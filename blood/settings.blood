@@ -115,6 +115,7 @@ priv fn general_settings(s: State, mut v: ui.View<Msg>) {
             ui.kit.segments(mut v, "gathers", GATHER, s.settings.gather, 280.0, theme(v)) { n => .Gather(n) }
         }
     }
+    phone_settings(s, mut v)
     group(mut v, "version", "Version", "") { mut v =>
         option(mut v, "update", "Threadlane $VERSION", upgrade_words(s)) { mut v =>
             if !s.upgrading { button(mut v, "update", "", if s.upgrade.version.is_empty() { "Check for updates" } else { "Update and restart" }, .Secondary, .Upgrade) }

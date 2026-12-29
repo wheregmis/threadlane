@@ -697,6 +697,7 @@ priv fn open_space(mut db: bsqlite.Database, mut s: State, name: str) needs { Se
     // A new space starts with the settings of this one, and the look belongs to the window.
     let known = std.sys.Fs.exists("${next.home}/settings.json") ?? false
     let _ = keep_settings(mut next, if known { Settings { look: s.settings.look, ..stored_settings(next.home) } } else { s.settings })
+    next.door = phone_door(next.home)
     apply_look(mut next)
     let _ = ensure_hub(next.home)
     start_mirrors(root)
@@ -710,7 +711,7 @@ priv fn hold_front() -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env,
 }
 
 /// `pressed` is the press on a notification that opened this window, or empty.
-fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host } {
+fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Random, ui.WindowHost, ui.desktop.Host } {
     // First, because macOS hands over a press on a notification as soon as the app runs.
     hear_presses("")
     // While this is held, the hubs leave notifications to this window.
@@ -752,6 +753,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
     } }
     if !select_folder(mut s, cwd) { return 2u8 }
     s.settings = stored_settings(s.home)
+    s.door = phone_door(s.home)
     take_notices(mut s)
     s.space = space_of(root_dir(), s.home)
     s.spaces = list_spaces(root_dir())
@@ -832,6 +834,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             }
             if msg is .ChatPaste { paste = true; return }
             if msg is .PastePic { state.view.notice = ""; paste_picture(mut state) }
+            if msg is .Phone(on) { state.view.notice = set_phone(mut state, on); start_mirrors(root_dir()) }
             if msg is .LinkSpace { state.view.notice = begin_link(mut state) }
             if msg is .Tick && !state.linking.is_empty() { end_link(mut state) }
             if msg is .ExportSpace(name) {

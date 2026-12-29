@@ -1,0 +1,459 @@
+namespace threadlane
+
+// Threadlane for iPhone. It keeps a copy of a space's board like a linked computer does, see far.blood, and reads it
+// from the window on the Mac, see phones.blood. ios/main.m is the app around it, and Blood's UIKit host draws.
+
+// What the phone calls the other end.
+const THE_MAC: str = "your Mac"
+const PHONE_WIDE: f32 = 600.0
+// A longer text goes in more than one message.
+const FIELD_BYTES: u32 = 60000u32
+
+/// The code the person typed, and the folder of the copy that belongs to it.
+// shortcut: the code is a plain file in the app's own folder. A real phone keeps it in the Keychain.
+@derive(std.Json) priv struct Tie { code: str = "", board: str = "" }
+
+/// What the scene works on. A press that needs more than the scene waits in `later` until that is done.
+priv struct Hands { s: State, later: Vec<Msg> = [] }
+
+priv linear struct Phone {
+    a: Hands
+    surf: ui.ios.Surface<Msg>
+    db: bsqlite.Database
+    tie: Tie
+    wire: Option<std.os.Fd> = .None
+    heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    greeted: bool = false
+    // A call is out and its answer is not here yet.
+    out: bool = false
+    call: Call = Call {}
+    // The click for the Mac, and whether it has gone out.
+    wish: str = ""
+    sent: bool = false
+    next_beat: u64 = 0
+    next_call: u64 = 0
+    since: u64 = 0
+}
+
+/// Whether the window is as narrow as a phone. Pages that are shared with the desktop lay themselves out by it.
+fn phone(mut v: ui.View<Msg>) -> bool { v.width() < PHONE_WIDE }
+
+/// Open the copy that belongs to a code, or an empty one.
+priv fn open_copy(tie: Tie) -> (State, bsqlite.Database) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let s = State { projects: [], space: MAIN, home: "${std.os.env("THREADLANE_BLOOD_HOME") ?? ""}/${if tie.board.is_empty() { "none" } else { tie.board }}" }
+    std.sys.Fs.make_dir_all(s.home) ?? fail bsqlite.Error.Io
+    // Marks the board as a copy.
+    let _ = save_projects("${s.home}/far", std.json.encode(Far { host: THE_MAC }))
+    s.reads = stored_reads(s.home)
+    if !tie.code.is_empty() { s.spaces = [Space { name: MAIN, waiting: 0, host: THE_MAC, trouble: "" }] }
+    s.view.page = .Home
+    let db = open_store(s.home)?
+    let _ = sync_copy(mut db, mut s) catch { e => { bsqlite.Database.close(move db); fail e } }
+    (move s, move db)
+}
+
+/// Take in what is new in the copy. Every page expects a project, so an empty one stands in until there are others.
+priv fn sync_copy(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !s.projects.is_empty() && s.projects[0].id == 0 { s.projects = [] }
+    let changed = sync(mut db, mut s)?
+    if s.projects.is_empty() { s.projects.push(Project {}) }
+    changed
+}
+
+priv fn tie_file() -> str needs { std.sys.Env } { "${std.os.env("THREADLANE_BLOOD_HOME") ?? ""}/link.json" }
+
+/// Start with the copy for another code, or with none. The copy before it goes.
+priv fn retie(mut p: Phone, move tie: Tie) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net } {
+    hang_up(mut p, "")
+    let (s, db) = open_copy(tie) catch { e => { p.a.s.view.notice = bsqlite.error_text(e); return } }
+    let old = p.a.s.home.clone()
+    bsqlite.Database.close(std.mem.replace(mut p.db, move db))
+    if old != s.home { std.sys.Fs.remove_tree(old) ?? {} }
+    p.a.s = move s
+    p.tie = move tie
+    p.call = Call {}
+    p.next_call = 0
+}
+
+/// Forget the code and go back to the screen that asks for one.
+priv fn untie(mut p: Phone, why: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net } {
+    std.sys.Fs.remove(tie_file()) ?? {}
+    let typed = p.a.s.space_host.clone()
+    retie(mut p, Tie {})
+    p.a.s.space_host = move typed
+    p.a.s.view.notice = why.clone()
+}
+
+/// End the connection. The next one starts a moment later.
+priv fn hang_up(mut p: Phone, why: str) needs { std.sys.Net, std.sys.Clock } {
+    if std.mem.replace(mut p.wire, .None) is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    p.heard.clear()
+    p.greeted = false
+    p.out = false
+    p.next_call = std.sys.Clock.now() + 2000000000
+    for n in 0..p.a.s.spaces.len() { p.a.s.spaces[n].trouble = why.clone() }
+    if p.a.s.asked is .None { return }
+    p.a.s.asked = .None
+    p.wish = ""
+    p.a.s.view.notice = if p.sent { "$why Look whether it was done before you try again." } else { "$why Nothing was done." }
+}
+
+const NO_MAC: str = "Cannot reach Threadlane on your Mac. Its window has to be open, with the phone switched on in Settings."
+
+/// Go on with the connection as far as that works without waiting. True when there is something new to show.
+priv fn beat(mut p: Phone) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process } {
+    if p.tie.code.is_empty() { return false }
+    let now = std.sys.Clock.now()
+    let linking = !p.a.s.linking.is_empty()
+    if p.wire is .None {
+        if now < p.next_call { return false }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(code_port(p.tie.code).to_u16()), .Some(std.os.Timespec { sec: 1, nsec: 0 })) ?? {
+            hang_up(mut p, NO_MAC)
+            if linking { untie(mut p, NO_MAC) }
+            return true
+        }
+        let open = true
+        std.sys.Net.set_nonblocking(fd, true) ?? { open = false }
+        open = open && tell(fd, p.tie.code, 1)
+        if std.mem.replace(mut p.wire, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+        p.since = now
+        if !open { hang_up(mut p, NO_MAC); return true }
+    }
+    let open = match p.wire { .Some(fd) => hear(fd, mut p.heard, PART_MOST), .None => false }
+    if whole_line(mut p.heard) is .Some(line) { return take_line(mut p, line) }
+    if !open || (p.out || !p.greeted) && now > p.since + FAR_WAIT * 1000000000 {
+        hang_up(mut p, NO_MAC)
+        if linking { untie(mut p, NO_MAC) }
+        return true
+    }
+    if !p.greeted || p.out || (now < p.next_call && p.wish.is_empty()) { return false }
+    p.call.wish = std.mem.take(mut p.wish)
+    p.sent = p.sent || !p.call.wish.is_empty()
+    let gone = match p.wire { .Some(fd) => tell(fd, std.json.encode(p.call), 2), .None => false }
+    p.call.wish = ""
+    p.out = true
+    p.since = now
+    if !gone { hang_up(mut p, NO_MAC) }
+    !gone
+}
+
+priv fn take_line(mut p: Phone, line: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process } {
+    if !p.greeted {
+        if line != "ok" { untie(mut p, "Your Mac does not take this code. Look for the current one in Settings there."); return true }
+        p.greeted = true
+        return false
+    }
+    p.out = false
+    let linking = !p.a.s.linking.is_empty()
+    let part = std.json.decode<Parcel>(line) ?? {
+        let code = if line.starts_with("!") { std.json.decode<i64>(line[1..line.len()]) ?? 0 } else { 0 }
+        let why = far_trouble(Far { host: THE_MAC }, code)
+        hang_up(mut p, why)
+        if linking { untie(mut p, why) }
+        return true
+    }
+    try {
+        take_part(mut p.db, p.a.s.home, mut p.call, part)?
+        let changed = sync_copy(mut p.db, mut p.a.s)?
+        p.next_call = if part.more { 0 } else { std.sys.Clock.now() + 700000000 }
+        for n in 0..p.a.s.spaces.len() { if !p.a.s.spaces[n].trouble.is_empty() { p.a.s.spaces[n].trouble = ""; changed = true } }
+        if linking && !part.more {
+            if !save_projects(tie_file(), std.json.encode(p.tie)) { p.a.s.view.notice = "This phone cannot keep the code, so it asks again next time." }
+            p.a.s.linking = ""
+            p.a.s.space_host = ""
+            p.a.s.spaces = [Space { name: MAIN, waiting: 0, host: THE_MAC, trouble: "" }]
+            changed = true
+        }
+        if !part.done.is_empty() && p.a.s.asked.clone() is .Some(q) {
+            p.a.s.asked = .None
+            show_answer(mut p.db, mut p.a.s, q, part.done)?
+            // The rest of the click happens here, as in the desktop's window.
+            on(mut p.a.s, q.msg.clone(), mut ui.Cmds.new<Msg>())
+            read_shown(mut p.a.s)
+            changed = true
+        }
+        if changed { p.a.s.fresh = count_new(p.a.s) }
+        changed
+    } catch { e => { p.a.s.asked = .None; p.a.s.view.notice = bsqlite.error_text(e); true } }
+}
+
+/// A press or a key.
+priv fn press_here(mut a: Hands, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if a.s.asked is .Some(_) { return }
+    // These settings are the phone's own.
+    let own = msg is .Go(.Settings)
+    if own || !(msg is .LinkSpace || msg is .DropSpace(_) || for_board(msg)) {
+        // Opening a page does not bring up the keyboard. Asking to write something does.
+        if msg is .Go(_) || msg is .Pick(_) || msg is .Open(_, _) { on(mut a.s, msg.clone(), mut ui.Cmds.new<Msg>()) } else { on(mut a.s, msg.clone(), mut cmds) }
+    }
+    if !own { a.later.push(move msg) }
+}
+
+/// The part of a press that takes files, the board or the Mac.
+priv fn do_later(mut p: Phone, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process } {
+    if msg is .LinkSpace {
+        let code = plain_code(p.a.s.space_host)
+        let typed = p.a.s.space_host.clone()
+        if code.is_empty() { p.a.s.view.notice = "A code has 16 letters and digits, such as ABCD-EFGH-JKMN-2345."; return }
+        retie(mut p, Tie { code, board: "board-${std.sys.Clock.wall().ns}" })
+        p.a.s.spaces = []
+        p.a.s.linking = MAIN
+        p.a.s.space_host = move typed
+        return
+    }
+    if msg is .DropSpace(_) { untie(mut p, ""); return }
+    if msg is .WorkflowCreate || msg is .WorkflowStart(_) || msg is .WorkflowReview(_) || msg is .SignIn(_) { p.a.s.view.notice = "Do that on your Mac."; return }
+    if msg is .Link(url) {
+        // The app around this opens it.
+        if url.starts_with("https://") || url.starts_with("http://") { let _ = save_projects("${std.os.env("THREADLANE_BLOOD_HOME") ?? ""}/open", url) }
+        return
+    }
+    if !for_board(msg) { act(mut p.db, mut p.a.s, msg) catch { e => p.a.s.view.notice = bsqlite.error_text(e) }; return }
+    if !p.greeted { p.a.s.view.notice = "$NO_MAC Nothing was done."; return }
+    let now = std.sys.Clock.now()
+    p.wish = std.json.encode(wish_of(p.a.s, msg))
+    p.sent = false
+    p.a.s.asked = .Some(Asked { id: "", host: THE_MAC, until: now + FAR_WAIT * 1000000000, msg: msg.clone() })
+    // Most answers are here before a word about waiting could be read.
+    while p.a.s.asked is .Some(_) && std.sys.Clock.now() < now + FAR_QUICK {
+        let _ = beat(mut p)
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+@export("blood_ios_open")
+pub fn phone_open(saved: [u8]) -> u64 {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tie = std.json.decode<Tie>(std.sys.Fs.read_text(tie_file()) ?? "{}") ?? Tie {}
+        let (s, db) = open_copy(tie) ?? return 0u64
+        match std.hot.try_box_new<Phone>(Phone { a: Hands { s }, surf: ui.ios.Surface.new<Msg>(4096, .Dark), db, tie }) {
+            .Ok(h) => h
+            .Err(p) => { close_phone(move p); 0u64 }
+        }
+    }
+}
+
+@export("blood_ios_event")
+pub fn phone_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64, still: u32, text: [u8]) -> u32 {
+    provide { std.sys.Host, std.sys.ProcSys, ui.WindowHost } {
+        let .Some(p) = std.hot.try_box_take<Phone>(handle) else { return 0u32 }
+        defer std.hot.box_put<Phone>(handle, move p)
+        let i = p.a.s.project
+        let before = draft_text(p.a.s.projects[i])
+        if kind == ui.engine.EV_COMMIT || kind == ui.engine.EV_PREEDIT {
+            // UIKit sends the whole text of the field, so it replaces what is there.
+            let all = std.text.from_utf8_lossy(text)
+            type_in(mut p, .Key { key: .Char { ch: 97 }, mods: ui.Mods { cmd: true } })
+            type_in(mut p, if all.is_empty() { .Key { key: .Backspace } } else { .Commit { text: all } })
+        } else { ui.ios.route_with(mut p.surf.window, mut p.a, ui.engine.HostEvent { kind, mods, a, b, t_ns }, |a, mut v| draw(a.s, mut v), |mut a, move msg, move cmds| { press_here(mut a, move msg, mut cmds); cmds }) }
+        let todo = std.mem.take(mut p.a.later)
+        if !todo.is_empty() {
+            if i < p.a.s.projects.len() { save_drafts(mut p.db, before, p.a.s.projects[i]) catch { e => p.a.s.view.notice = bsqlite.error_text(e) } }
+            for msg in todo { do_later(mut p, msg) }
+            read_shown(mut p.a.s)
+            p.a.s.fresh = count_new(p.a.s)
+        }
+        let now = std.sys.Clock.now()
+        let changed = !todo.is_empty()
+        if now >= p.next_beat {
+            p.next_beat = now + 90000000
+            if beat(mut p) { changed = true }
+            let clock = unix_now()
+            // Times on screen go on, those of a run by the second.
+            if clock != p.a.s.now && (!p.a.s.live.is_empty() || clock % 20 == 0) { changed = true }
+            p.a.s.now = clock
+            on(mut p.a.s, .Tick, mut ui.Cmds.new<Msg>())
+        }
+        if changed { p.surf.window.invalidate() }
+        keep_latest(mut p.a.s, mut p.surf.window)
+        p.surf.frame_with(p.a.s, handle, draw)
+        let typing = ui.engine.current_field(p.surf.window, p.surf.window.eph.focus) is .Some(_)
+        p.surf.requests(if typing { FIELD_BYTES } else { 0u32 }, false)
+    }
+}
+
+priv fn type_in(mut p: Phone, ev: ui.Input) {
+    p.surf.window.input_with(mut p.a, ev, |a, mut v| draw(a.s, mut v), |mut a, move msg, move cmds| { press_here(mut a, move msg, mut cmds); cmds })
+}
+
+/// Nothing to keep between two starts, because the board is on disk.
+@export("blood_ios_snapshot")
+pub fn phone_snapshot(handle: u64, mut out: [u8]) -> u64 { 0u64 }
+
+@export("blood_ios_close")
+pub fn phone_close(handle: u64) {
+    provide { std.sys.Host } {
+        let .Some(p) = std.hot.try_box_into_inner<Phone>(handle) else { return }
+        close_phone(move p)
+    }
+}
+
+priv fn close_phone(move p: Phone) needs { std.sys.Fs, std.sys.Net } {
+    let Phone { a: _, surf: _, db, tie: _, wire, heard: _, greeted: _, out: _, call: _, wish: _, sent: _, next_beat: _, next_call: _, since: _ } = move p
+    if move wire is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    bsqlite.Database.close(move db)
+}
+
+/// The whole screen of a phone. The names of its parts are the desktop's, because messages focus and scroll by them.
+fn phone_draw(s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(if s.light { PAPER } else { BG }, 1.0)) })
+    v.row("window", ui.Box { h: .Fill, style: root }) { mut v =>
+        menu_shade(s, mut v)
+        waiting_for(s, mut v)
+        v.col("middle", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let there = linked(s) is .Some(_)
+            v.col("project", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 8.0 } }) { mut v =>
+                if !there { connect_page(s, mut v); return }
+                phone_header(s, mut v)
+                banners(s, mut v)
+                if s.view.creating { task_form(s, mut v); return }
+                match s.view.page {
+                    .Inbox => inbox(s, mut v)
+                    .Chat => transcript(s, mut v)
+                    .Tasks => if s.task is .Some(k) { task_page(s, k, mut v) } else { board(s, mut v) }
+                    .Settings => phone_settings_page(s, mut v)
+                    _ => home_page(s, mut v)
+                }
+            }
+            // The keyboard leaves no room for them.
+            if there && v.height() > 560.0 { phone_tabs(s, mut v) }
+        }
+    }
+}
+
+priv fn connect_page(s: State, mut v: ui.View<Msg>) {
+    v.col("connect", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets { top: 48.0 } }) { mut v =>
+        mark(mut v)
+        para(mut v, "title", "Connect to your Mac", face(mut v, 24.0, ui.FACE_BOLD, INK))
+        v.describe_heading()
+        para(mut v, "how", "Open Threadlane on your Mac, go to Settings and turn on “Let a phone connect to this space”. Then type the code it shows.", muted(mut v))
+        let field = inset(mut v)
+        v.row("code", ui.Box { style: field, h: .Fixed(44.0), align: .Center }) { mut v =>
+            entry(mut v, "text", "ABCD-EFGH-JKMN-2345", s.space_host) { move text => .SpaceHost(move text) }
+            v.on_key(.Enter, ui.Mods {}, .LinkSpace)
+        }
+        if s.linking.is_empty() { button_sized(mut v, "go", "", "Connect", .Accent, .Fill, .LinkSpace) }
+        else {
+            v.row("busy", ui.Box { align: .Center, gap: 9.0, h: .Fixed(40.0) }) { mut v =>
+                ui.kit.spinner(mut v, "spin", 13.0, rgb(v, BLUE))
+                v.text("words", "Connecting…", muted(mut v))
+            }
+        }
+        if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
+    }
+}
+
+priv fn phone_header(s: State, mut v: ui.View<Msg>) {
+    let board = !s.view.creating && (s.view.page == .Chat || s.view.page == .Tasks)
+    // A task has its own way back.
+    if board && s.view.page == .Tasks && s.task is .Some(_) { return }
+    let p = s.projects[s.project]
+    let name = if s.view.creating { "New task" } else { page_words(s.view.page).0 }
+    v.row("header", ui.Box { align: .Center, gap: 10.0, h: .Fixed(46.0) }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("name", name, face(mut v, 24.0, ui.FACE_BOLD, INK))
+            v.describe_heading()
+            if board || s.view.creating { v.text_box("detail", short_label(project_name(p), 40), .Fill, .Hug, muted(mut v)) }
+        }
+        if s.view.creating { button(mut v, "Cancel", "", "Cancel", .Secondary, .Go(s.view.page)) }
+        else if board && p.gone_as == 0 { button(mut v, "New task", "plus", "New task", .Accent, .NewTask) }
+    }
+}
+
+priv const PHONE_TABS: [Page; 5] = [.Home, .Inbox, .Chat, .Tasks, .Settings]
+
+priv fn phone_tabs(s: State, mut v: ui.View<Msg>) {
+    rule(mut v, "edge")
+    let bar = v.style(ui.Style { bg: .Some(rgb(v, SIDE)), pad: ui.Insets.xy(6.0, 4.0) })
+    v.row("tabs", ui.Box { h: .Fixed(58.0), style: bar }) { mut v =>
+        for page in PHONE_TABS {
+            let (name, symbol) = page_words(page)
+            let here = s.view.page == page
+            let count = if page == .Inbox { waiting(s) } else if page == .Home { s.fresh } else { 0 }
+            let st = ui.Style { bg: .Some(ui.Color.clear()), pressed_bg: .Some(rgb(v, RAISED)), radius: 10.0 }
+            press(mut v, name, "$name${if count > 0 { if page == .Inbox { ", $count waiting for you" } else { ", $count new" } } else { "" }}", if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, st, .Go(page)) { mut v =>
+                v.col("words", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+                    v.row("top", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                        icon(mut v, "icon", symbol, 18.0, if here { BLOOD } else { MUTED })
+                        if count > 0 { badge(mut v, count) }
+                    }
+                    v.text("name", name, face(mut v, 11.0, ui.FACE_MEDIUM, if here { INK } else { MUTED }))
+                }
+            }
+        }
+    }
+}
+
+/// On Home, because a phone has no sidebar.
+fn phone_projects(s: State, mut v: ui.View<Msg>) {
+    let live = sidebar_live(s)
+    section(mut v, "projects", "Projects", 0) { mut v =>
+        for i in 0..s.projects.len() { if s.projects[i].gone_as == 0 && !s.projects[i].directory.is_empty() {
+            let name = project_name(s.projects[i])
+            let st = ui.Style { bg: .Some(ui.Color.clear()), pressed_bg: .Some(rgb(v, HOVER)), radius: 7.0, pad: ui.Insets.xy(11.0, 0.0) }
+            press(mut v, "project$i", "$name${if live.asks[i] > 0 { ", ${live.asks[i]} waiting for you" } else { "" }}", 0u8, ui.Box { h: .Fixed(44.0), align: .Center, gap: 11.0 }, st, .Pick(i)) { mut v =>
+                icon(mut v, "icon", "folder", 14.0, MUTED)
+                v.text_box("name", name, .Fill, .Hug, body(mut v))
+                if live.asks[i] > 0 { badge(mut v, live.asks[i]) } else if live.running[i] { ui.kit.spinner(mut v, "running", 12.0, rgb(v, BLUE)) }
+                icon(mut v, "go", "chevron.right", 11.0, FAINT)
+            }
+        } }
+    }
+}
+
+priv fn phone_settings_page(s: State, mut v: ui.View<Msg>) {
+    let trouble = if linked(s) is .Some(x) { x.trouble.clone() } else { "" }
+    if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
+    v.scroll("settings", ui.Box { h: .Fill, w: .Fill, gap: 24.0 }) { mut v =>
+        group(mut v, "mac", "Your Mac", "") { mut v =>
+            option(mut v, "link", if trouble.is_empty() { "Connected" } else { "Not connected" }, "Agents, limits and the team are set in Threadlane on the Mac.") { mut v =>
+                button(mut v, "drop", "", "Disconnect", .Secondary, .DropSpace(MAIN))
+            }
+        }
+        para(mut v, "version", "Threadlane $VERSION", meta(mut v))
+    }
+}
+
+test "a phone takes in the Mac's board, and a press is done there" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Net.Live } {
+        std.sys.Fs.make_dir_all("/there") ?? fail bsqlite.Error.Io
+        let there = open_store("/there")?
+        defer bsqlite.Database.close(move there)
+        add_project(mut there, "/code")?
+        let mac = State { projects: [], home: "/there" }
+        let _ = sync(mut there, mut mac)?
+        let last = ""
+        let tie = Tie { code: "CDEF2345GHJK6789", board: "one" }
+        let (s, db) = open_copy(tie)?
+        s.spaces = []
+        s.linking = MAIN
+        let p = Phone { a: Hands { s }, surf: ui.ios.Surface.new<Msg>(4096, .Dark), db, tie }
+        defer close_phone(move p)
+        // Before the first part there is an empty project, and no page that needs the Mac.
+        assert p.a.s.projects.len() == 1 && linked(p.a.s) is .None
+        assert !take_line(mut p, "ok") && p.greeted
+        let (_, first) = answer_call(mut there, mut mac, mut last, std.json.encode(p.call))
+        assert take_line(mut p, first) && linked(p.a.s) is .Some(_) && p.a.s.projects.len() == 1 && p.a.s.projects[0].directory == "/code"
+        // What stays here is done at once. What the Mac does waits for its answer.
+        press_here(mut p.a, .NewTask, mut ui.Cmds.new<Msg>())
+        press_here(mut p.a, .Edit("Fix the export"), mut ui.Cmds.new<Msg>())
+        press_here(mut p.a, .Submit, mut ui.Cmds.new<Msg>())
+        assert p.a.s.view.creating && p.a.later.len() == 3
+        p.a.s.asked = .Some(Asked { id: "", host: THE_MAC, until: 0, msg: .Submit })
+        press_here(mut p.a, .Go(.Home), mut ui.Cmds.new<Msg>())
+        assert p.a.s.view.creating
+        p.call.wish = std.json.encode(wish_of(p.a.s, .Submit))
+        let (_, second) = answer_call(mut there, mut mac, mut last, std.json.encode(p.call))
+        assert take_line(mut p, second) && p.a.s.asked is .None && !p.a.s.view.creating
+        assert p.a.s.projects[0].tasks.len() == 1 && p.a.s.projects[0].tasks[0].text == "Fix the export" && num_at(there.query("SELECT COUNT(*) FROM tasks")?, 0, 0) == 1
+        // A connection that ends says so, and the copy stays readable. Another version is named.
+        assert take_line(mut p, "!8") && p.a.s.spaces[0].trouble.contains("another version") && p.a.s.projects[0].tasks.len() == 1
+        p.a.s.asked = .Some(Asked { id: "", host: THE_MAC, until: 0, msg: .Submit })
+        p.sent = true
+        hang_up(mut p, NO_MAC)
+        assert p.a.s.view.notice.contains("before you try again")
+        // A code that is refused leads back to the start, without the board.
+        p.greeted = false
+        assert take_line(mut p, "no") && linked(p.a.s) is .None && p.a.s.projects[0].directory.is_empty() && !(std.sys.Fs.exists("/one") ?? true)
+    }
+}

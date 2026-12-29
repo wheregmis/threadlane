@@ -253,6 +253,25 @@ With several projects there, say which one: `threadlane -s desk -C /home/me/app 
 To give a project a repository of that computer, type its path in the project's dialog.
 Signing in to a CLI opens a browser, so do that over there.
 
+## Use Threadlane on an iPhone
+
+A first version runs in the iOS Simulator on the Mac that has the board. With Xcode installed, on Apple Silicon:
+
+```sh
+scripts/build-ios.sh
+xcrun simctl install booted blood/Threadlane-iOS.app
+xcrun simctl launch booted dev.threadlane.phone
+```
+
+Turn on **Settings → General → Let a phone connect to this space** in the window on the Mac, and
+type the code shown there into the phone. The phone then has Home, Inbox, Chat and Tasks of that
+space. What you press is done on the Mac, which has to have its window open and the same version
+of Threadlane. Without a connection you can still read the last copy.
+
+The Mac listens only on its own address, 127.0.0.1, so nothing else on the network can connect,
+and neither can a real iPhone yet. Whoever has the code can start agents, so keep it private.
+Turning the switch off and on again makes a new one. One phone connects at a time.
+
 ## Set up the agent CLIs
 
 **Settings → Agent CLIs** lists the agent CLIs on this computer with their version, whether you are
