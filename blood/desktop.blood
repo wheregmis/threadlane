@@ -971,6 +971,13 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 r.wake_now()
             }
         }
+        if !s.view.copy.is_empty() {
+            if r.find_slot(ui.app.MAIN) is .Some(ix) && r.take_slot(ix) is .Some(slot) {
+                slot.sh.clipboard_write(s.view.copy)
+                r.restore_slot(ix, move slot)
+            }
+            s.view.copy = ""
+        }
         follow_talk(mut s, mut r)
         let turns = spinning(s)
         r.set_idle_wait_ms(if turns { SPIN_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS })
