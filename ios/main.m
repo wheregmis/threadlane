@@ -9,6 +9,7 @@
 - (void)stop;
 - (void)forget;
 - (void)pair:(UIViewController *)screen;
+- (void)scan:(UIViewController *)screen;
 @end
 
 // The view inside Blood's controller. It takes the same events there.
@@ -53,6 +54,7 @@
     if (!text) return;
     [NSFileManager.defaultManager removeItemAtURL:self.link error:nil];
     if ([text isEqualToString:@"threadlane:pair"]) { [PhoneRelay.shared pair:self.window.rootViewController]; return; }
+    if ([text isEqualToString:@"threadlane:scan"]) { [PhoneRelay.shared scan:self.window.rootViewController]; return; }
     if ([text isEqualToString:@"threadlane:forget"]) { [PhoneRelay.shared forget]; return; }
     NSURL *url = [NSURL URLWithString:text];
     if ([@[@"https", @"http"] containsObject:url.scheme.lowercaseString ?: @""]) [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];

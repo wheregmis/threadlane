@@ -189,6 +189,7 @@ async function main() {
     const raw = readFileSync(0, 'utf8').trim()
     if (!raw.startsWith('tl1.') || raw.length > 4096) throw Error('Invalid invitation')
     let v; try { v = JSON.parse(Buffer.from(raw.slice(4), 'base64url')) } catch { throw Error('Invalid invitation') }
+    if (v.phone) throw Error('This code is for an iPhone, not for a worker')
     const c = { url: endpoint(v.url), space: v.space, peer: v.peer, key: v.key, token: token() }
     if (!isId(c.space) || !isId(c.peer) || !isToken(c.key) || !isToken(v.invite)) throw Error('Invalid invitation')
     const worker = name(v.node)

@@ -50,7 +50,7 @@ done
 xcrun --sdk "$sdk" swiftc -swift-version 5 -O -target "$triple" -parse-as-library -module-name PhoneRelay \
     ../ios/Relay.swift ../ios/Pairing.swift "$work"/*.o "$work/libthreadlane.a" \
     -framework UIKit -framework Metal -framework QuartzCore -framework CoreText -framework CoreGraphics \
-    -framework ImageIO -framework UniformTypeIdentifiers -framework CoreVideo -framework IOSurface -framework Security \
+    -framework ImageIO -framework UniformTypeIdentifiers -framework CoreVideo -framework IOSurface -framework Security -framework VisionKit -framework AVFoundation \
     "$@" -o "$app/Threadlane"
 cp ../ios/Info.plist "$app/Info.plist"
 # The icon of the Mac app, with its corners filled, since iOS rounds them itself.

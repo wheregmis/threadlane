@@ -1,6 +1,6 @@
 // Sign-in with the real client and Workers runtime. A local server stands in for Cloudflare Access's signing keys.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, createSign, generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -54,8 +54,8 @@ test("a signed-in person approves devices, which then share a key that the relay
     return { status: response.status, text: await response.text() };
   };
 
-  function run(home, args) {
-    const child = spawn(process.execPath, [client, ...args], {
+  function run(home, args, program) {
+    const child = spawn(program ?? process.execPath, program ? args : [client, ...args], {
       env: { PATH: process.env.PATH, HOME: home, THREADLANE_RELAY_HOME: home, THREADLANE_NO_BROWSER: "1" }, stdio: "pipe",
     });
     children.add(child);
@@ -145,6 +145,26 @@ test("a signed-in person approves devices, which then share a key that the relay
   assert.equal((await finish(mac, ["revoke", "box"])).code, 0);
   assert.equal(await new Promise((resolve) => worker.once("exit", resolve)), 2, "a revoked device stops");
   assert.match((await finish(mac, ["devices"])).out, /No device/);
+
+  // The Mac app signs in with a helper of its own, and this client can go on with what it stored.
+  if (process.platform !== "darwin") return;
+  const here = (name) => fileURLToPath(new URL(name, import.meta.url)), helper = join(root, "helper"), app = join(root, "app");
+  await mkdir(app, { mode: 0o700 });
+  execFileSync("xcrun", ["swiftc", "-swift-version", "5", "-parse-as-library", here("../../ios/Relay.swift"), here("../../relay-client/mac.swift"), "-o", helper], { stdio: "inherit" });
+  const window = run(app, ["login", base], helper);
+  const { link } = JSON.parse((await window.until(/(.*)\n/))[1]);
+  assert.equal((await open(link)).status, 200);
+  assert.equal((await approve(link)).status, 200);
+  assert.equal(await window.done, 0);
+  assert.match(window.out, /\{"done":true\}\n$/);
+  const next = await mkdtemp(join(root, "next-")), join3 = run(next, ["join", base, "again"]);
+  assert.equal((await approve(await join3.link())).status, 200);
+  await join3.until(/type the code/);
+  join3.child.stdin.end(`${/again {2}Waiting {2}(\S+)/.exec((await finish(app, ["devices"])).out)[1]}\n`);
+  assert.equal(await join3.done, 0, join3.out);
+  assert.equal((await finish(app, ["accept", "again"])).code, 0);
+  const [one, two] = await Promise.all([join(next, ".threadlane-cloud/peer-again.json"), join(app, ".threadlane-cloud/hub-again.json")].map(async (file) => JSON.parse(await readFile(file, "utf8")).key));
+  assert.equal(one, two);
 });
 
 test("without Access settings there is no login page", { timeout: 60_000 }, async (t) => {
