@@ -1,17 +1,17 @@
 namespace threadlane
 
-fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    db.transaction_immediate { mut tx => queue_in_tx(mut tx, mut s, i, k, r)? }?
+fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run, source: str = "") -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx => queue_in_tx(mut tx, mut s, i, k, r, source)? }?
 }
 
 /// The caller holds the write transaction, including any checks on the action being claimed.
-fn queue_in_tx(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+fn queue_in_tx(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run, source: str = "") -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     if away(s.projects[i], k) > 0 {
         s.view.notice = "Restore ${tag(s.projects[i], k)} first. It is ${if away(s.projects[i], k) == LATER { "set aside for later" } else { "archived" }}."
         return false
     }
     clear_wait(mut db, s.projects[i].tasks[k].id)?
-    if enqueue(mut db, s.projects[i].tasks[k].id, r)? == 0 {
+    if enqueue(mut db, s.projects[i].tasks[k].id, r, .Now, source)? == 0 {
         s.view.notice = "This task already has a run in progress."
         return false
     }
@@ -33,7 +33,7 @@ fn start(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys.Fs }
     if !model_ready(mut s) { return }
     let run = Run { task: k, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), status: QUEUED, node: node.clone(), prompt: s.projects[i].tasks[k].text.clone(), tree, approved: mode_for(s.team, s.projects[i], s.view.role) > 0 }
     run.images = packed(s)
-    if queue(mut db, mut s, i, k, run)? { drop_pictures(mut s) }
+    if queue(mut db, mut s, i, k, run, "run choice")? { drop_pictures(mut s) }
 }
 
 /// What starts without a question starts a moment later, see take_back.
@@ -86,7 +86,8 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
         return
     }
     if !pressed && !model_ready(mut s) { return }
-    let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: if pressed { talk_model(s) } else { picked(s) }, status: QUEUED, node: chat_machine(s), prompt: text.clone(), approved: if pressed { send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) } else { mode_for(s.team, p, s.view.role) > 0 } }
+    let (machine, source) = chat_placement(s)
+    let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: if pressed { talk_model(s) } else { picked(s) }, status: QUEUED, node: machine, prompt: text.clone(), approved: if pressed { send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) } else { mode_for(s.team, p, s.view.role) > 0 } }
     hold_back(mut run)
     // Keep a conversation on the same project and machine, with the same member or CLI. `seat` decides which CLI a member has.
     let known: Option<u64> = .None
@@ -103,7 +104,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
             }
             if !r.request.is_empty() { s.view.notice = "Answer ${chosen(s)}'s question first."; return }
             run.images = packed(s)
-            line_up(mut db, p.tasks[r.task].id, run)?
+            line_up(mut db, p.tasks[r.task].id, run, source)?
             s.view.notice = ""
             s.projects[i].draft = ""
             drop_pictures(mut s)
@@ -121,7 +122,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
     }
     run.task = k
     run.images = packed(s)
-    if queue(mut db, mut s, i, k, run)? { s.projects[i].draft = ""; drop_pictures(mut s) }
+    if queue(mut db, mut s, i, k, run, source)? { s.projects[i].draft = ""; drop_pictures(mut s) }
 }
 
 /// Make the open task wait for an earlier one, or stop waiting. Earlier only, so no two can wait for each other.
@@ -796,6 +797,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
     // Each CLI takes seconds to list its models, so another process asks them.
     let exe = std.sys.Process.self_path() ?? return 2u8
     if far is .None { let _ = detached(std.sys.argv_command([exe.clone(), "--models"])) }
+    let listed_at = unix_now()
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     r.font(FACE_ITALIC, ITALIC)
@@ -909,6 +911,8 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) | .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
+            // A window can stay open for weeks, and a CLI's new models should not wait for the next start: every six hours.
+            if msg is .Tick && far is .None && unix_now() - listed_at > 6 * 3600 { listed_at = unix_now(); let _ = detached(std.sys.argv_command([exe.clone(), "--models"])) }
             if msg is .Tick && state.view.page == .Usage && ticks % 4 == 0 { show_usage(mut state) }
             // The process of a window that was just closed may have held the place of this one's.
             if msg is .Tick && ticks % (if state.asked is .Some(_) { 2 } else { 20 }) == 0 { start_mirrors(root_dir()) }
@@ -975,6 +979,13 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 }
                 r.wake_now()
             }
+        }
+        if !s.view.copy.is_empty() {
+            if r.find_slot(ui.app.MAIN) is .Some(ix) && r.take_slot(ix) is .Some(slot) {
+                slot.sh.clipboard_write(s.view.copy)
+                r.restore_slot(ix, move slot)
+            }
+            s.view.copy = ""
         }
         follow_talk(mut s, mut r)
         let turns = spinning(s)

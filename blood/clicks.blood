@@ -163,7 +163,7 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     // The list is below the edge of the smallest window.
     look(h, mut scene, mut sh)
     send(mut h, mut scene, .Move { x: 600.0, y: 300.0 })
-    send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: 250.0 })
+    send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: 340.0 })
     assert h.s.projects[0].mode == 1 && tap(mut h, mut db, mut scene, mut sh, "Remove npm test") && h.s.rules.is_empty()
     // Notes: write one, remove it, bring it back.
     assert tap(mut h, mut db, mut scene, mut sh, "Notes") && write(mut h, mut db, mut scene, mut sh, "Tell every agent something about this project…", "Use tabs") && tap(mut h, mut db, mut scene, mut sh, "Add")
@@ -509,6 +509,84 @@ test "Chat opens at its newest message, follows new words, and leaves a reader a
     }
 }
 
+test "a long conversation starts with its newest messages, and earlier ones come in above the words on screen" {
+    provide { ui.WindowHost } {
+        let s = State { projects: [Project { directory: "/code", tasks: [Task { id: 1, text: "Hi", kind: CHAT }] }] }
+        for n in 0..70u64 { s.projects[0].runs.push(Run { id: n + 1, task: 0, agent: "Codex", status: DONE, prompt: "Question $n", output: "Answer $n\n\n| File | Change |\n| --- | --- |\n| `a.ts` | Streams |\n\n```\nfor await (row) yield csv(row)\n```" }) }
+        let sh = ui.Window.open(860.0, 580.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 860.0, 580.0)
+        let thread = chat_column().child("talk").child("thread")
+        let now = 0u64
+        on(mut s, .Go(.Chat), mut ui.Cmds.new<Msg>())
+        play(mut s, mut scene, mut sh, mut now, .Move { x: 500.0, y: 300.0 })
+        assert scene.rect_of(thread.child("turn40")).is_some() && scene.rect_of(thread.child("turn39")).is_none()
+        let _ = scene.eph.scroll_by(thread, -10000000.0, 10000000.0, now)
+        play(mut s, mut scene, mut sh, mut now, .Move { x: 500.0, y: 301.0 })
+        assert scene.eph.scroll_of(thread) == 0.0
+        for left in [10u64, 0] {
+            let first = scene.rect_of(thread.child("turn${s.view.skip}")) ?? { assert false; ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+            let at = find_label(scene, "Show earlier messages", 580.0) ?? { assert false; (0.0, 0.0) }
+            play(mut s, mut scene, mut sh, mut now, .Down { x: at.0, y: at.1 })
+            play(mut s, mut scene, mut sh, mut now, .Up { x: at.0, y: at.1 })
+            assert s.view.skip == left && scene.eph.scroll_of(thread) > 100.0
+            let was = scene.rect_of(thread.child("turn${if left == 10 { 40u64 } else { 10u64 }}")) ?? { assert false; ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+            // The words below the button did not move.
+            assert was.y - first.y < 1.0 && first.y - was.y < 1.0
+            let _ = scene.eph.scroll_by(thread, -10000000.0, 10000000.0, now)
+        play(mut s, mut scene, mut sh, mut now, .Move { x: 500.0, y: 301.0 })
+        }
+        assert find_label(scene, "Show earlier messages", 580.0) is .None
+        // Back at the end, the start is left out again. Nothing waits for a message that is not drawn, which would redraw
+        // the window without end.
+        for go in [Msg.Latest, Msg.Go(.Tasks)] {
+            on(mut s, .Go(.Chat), mut ui.Cmds.new<Msg>())
+            on(mut s, .More, mut ui.Cmds.new<Msg>())
+            assert s.view.hold is .Some(_)
+            on(mut s, go.clone(), mut ui.Cmds.new<Msg>())
+            assert s.view.hold is .None && (s.view.page == .Tasks || s.view.skip == 40)
+        }
+    }
+}
+
+test "long lists end with a button for more, and leaving the page shortens them again" {
+    let s = State { projects: [Project { directory: "/code" }] }
+    for n in 0..260u64 {
+        s.projects[0].tasks.push(Task { id: n + 1, text: "Task $n" })
+        s.projects[0].runs.push(Run { id: n + 1, task: n, agent: "Codex", status: DONE, output: "Done" })
+    }
+    let w = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
+    let sh = ui.Window.headless(.Dark)
+    let page = ui.key("window").child("middle").child("project")
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Go(.Tasks), mut cmds)
+    for step in 0..3u64 {
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let lane = page.child("lanes").child(LANES[3]).child("cards")
+        let list = page.child("list")
+        if step == 0 { assert w.rect_of(lane.child("task210")).is_some() && w.rect_of(lane.child("task209")).is_none() && w.rect_of(lane.child("rest")).is_some(); on(mut s, .Layout(1), mut cmds) }
+        if step == 1 { assert w.rect_of(list.child("rest")).is_some(); on(mut s, .More, mut cmds); on(mut s, .More, mut cmds) }
+        if step == 2 { assert w.rect_of(list.child("rest")).is_none(); on(mut s, .Go(.History), mut cmds); assert s.view.more == 0 }
+    }
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(page.child("runs").child("run160")).is_some() && w.rect_of(page.child("runs").child("run159")).is_none() && w.rect_of(page.child("runs").child("rest")).is_some()
+}
+
+test "Copy puts an agent's whole answer on the clipboard" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let s = State { projects: [Project { directory: "/code", tasks: [Task { id: 1, text: "Hi", kind: CHAT }], runs: [Run { id: 7, task: 0, agent: "Codex", status: DONE, prompt: "Why?", output: " **Because** \n\n- it is \n" }] }] }
+        on(mut s, .Copy(9), mut ui.Cmds.new<Msg>())
+        assert s.view.copy.is_empty()
+        on(mut s, .Copy(7), mut ui.Cmds.new<Msg>())
+        assert s.view.copy == "**Because** \n\n- it is" && s.view.copied == 7
+        // The words on the button change back with the page.
+        on(mut s, .Go(.Tasks), mut ui.Cmds.new<Msg>())
+        assert s.view.copied == 0
+    }
+}
+
 test "the window's loop scrolls Chat to its end" {
     provide { ui.WindowHost } {
         let s = State { projects: [Project { directory: "/code", tasks: [Task { id: 1, text: "Hi", kind: CHAT }] }] }
@@ -731,6 +809,28 @@ test "lead management approval is actionable in the native window and not a task
     }
 }
 
+priv fn visible_copy(scene: ui.Scene<Msg>, words: str, width: f32, height: f32) -> bool {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let gone: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = scene.a11y.pack_full(mut nodes, mut gone, mut bytes)
+    for n in nodes {
+        let label = std.bytes.to_str(bytes.view_of()[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()]) ?? ""
+        if !label.contains(words) { continue }
+        let x=n.x
+        let y=n.y
+        let up=n.parent
+        for _ in 0..nodes.len() {
+            let next=0u64
+            for parent in nodes { if parent.id==up { x+=parent.x; y+=parent.y; next=parent.parent } }
+            if next==0 { break }
+            up=next
+        }
+        return x>=0.0 && y>=0.0 && n.w>0.0 && n.h>0.0 && x+n.w<=width && y+n.h<=height
+    }
+    false
+}
+
 test "PR workspace status and project filters fit the compact and wide desktop windows" {
     let sizes: Vec<(f32,f32)>=[(1240.0,760.0),(860.0,580.0)]
     for (w,high) in sizes {
@@ -740,17 +840,24 @@ test "PR workspace status and project filters fit the compact and wide desktop w
             defer bsqlite.Database.close(move db)
             add_project(mut db,"/alpha")?
             add_project(mut db,"/beta")?
-            let now=unix_now()
+            let now: i64=100 // A positive reading time keeps this fixture fresh under Clock.Test.
             keep_open(mut db,OpenRepo {project:1,dir:"/alpha",repo:"a/b",seenAt:now,rows:[OpenPull {number:1,title:"Open PR",url:"https://github.com/a/b/pull/1",checks:"checks passed",state:"OPEN"},OpenPull {number:2,title:"Draft PR",url:"https://github.com/a/b/pull/2",checks:"checks passed",state:"OPEN",draft:true}]})?
             keep_open(mut db,OpenRepo {project:2,dir:"/beta",repo:"a/c",seenAt:now,rows:[OpenPull {number:3,title:"Closed PR",url:"https://github.com/a/c/pull/3",checks:"checks passed",state:"MERGED"}]})?
             let h=Hand {s:State {projects:[],home:"/board",now},high}
             let _=sync(mut db,mut h.s)?
-            h.s.view.page=.Pulls
             let sh=ui.Window.open(w,high,"Threadlane",.Dark,.Headless)
             defer sh.close()
             let scene=ui.Scene.open<Msg>(4096,w,high)
+            h.s.view.page=.Approvals
+            look(h,mut scene,mut sh)
+            assert visible_copy(scene,QUEUE_GUIDE,w,high)
+            h.s.view.page=.Pulls
+            look(h,mut scene,mut sh)
+            assert visible_copy(scene,QUEUE_GUIDE,w,high)
             assert workspace_rows(h.s).len()==2
             assert tap(mut h,mut db,mut scene,mut sh,"Draft") && workspace_rows(h.s).len()==1
+            look(h,mut scene,mut sh)
+            assert visible_copy(scene,"Mark ready on GitHub",w,high)
             assert tap(mut h,mut db,mut scene,mut sh,"Closed") && workspace_rows(h.s).len()==1
             assert tap(mut h,mut db,mut scene,mut sh,"All") && workspace_rows(h.s).len()==3
             assert tap(mut h,mut db,mut scene,mut sh,"Project") && tap(mut h,mut db,mut scene,mut sh,"beta") && h.s.view.pr_project==2 && workspace_rows(h.s).len()==1

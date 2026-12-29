@@ -208,7 +208,10 @@ priv fn file_row(mut v: ui.View<Msg>, key: str, f: Changed, here: bool, move msg
     press(mut v, key, "${f.path}, ${f.added} added, ${f.removed} removed", if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0 }, st, move msg) { mut v =>
         let ink = face(mut v, 12.0, ui.FACE_MONO, if here { INK } else { CODE_INK })
         let compact = key.starts_with("pick") && narrow(mut v)
-        v.text("path", tail_label(f.path, if compact { 19 } else if here || key.starts_with("pick") { 22 } else { 58 }), ink)
+        let most = if compact { 19u64 } else if here || key.starts_with("pick") { 22 } else { 58 }
+        // The letters of another computer's font can be wider.
+        if compact { while most > 8 && v.measure_text(tail_label(f.path, most), ui.Font.sized(12.0, ui.FACE_MONO)) > 138.0 { most -= 1 } }
+        v.text("path", tail_label(f.path, most), ink)
         if !compact { push(mut v); counts(mut v, f.added, f.removed) }
     }
 }
@@ -253,8 +256,8 @@ fn review_pane(s: State, mut v: ui.View<Msg>) {
                 counts(mut v, f.added, f.removed)
                 push(mut v)
                 if d.files.len() > 1 {
-                    ui.kit.icon_button(mut v, "prev", "Previous file", "chevron.up", .Sm, .Ghost, theme(v), .Review(s.view.review.run, if at == 0 { d.files.len() - 1 } else { at - 1 }))
-                    ui.kit.icon_button(mut v, "next", "Next file", "chevron.down", .Sm, .Ghost, theme(v), .Review(s.view.review.run, if at + 1 == d.files.len() { 0 } else { at + 1 }))
+                    icon_button(mut v, "prev", "Previous file", "chevron.up", .Quiet, .Review(s.view.review.run, if at == 0 { d.files.len() - 1 } else { at - 1 }))
+                    icon_button(mut v, "next", "Next file", "chevron.down", .Quiet, .Review(s.view.review.run, if at + 1 == d.files.len() { 0 } else { at + 1 }))
                 }
                 button(mut v, "close", "", "Close", .Quiet, .CloseReview)
             }

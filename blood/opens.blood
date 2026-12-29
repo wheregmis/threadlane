@@ -47,11 +47,18 @@ priv fn read_opens(raw: str) -> Vec<OpenPull> {
     for row in open_rows(raw) {
         let bytes = std.bytes.of_str(row)
         let whole = std.json.Cursor.new(bytes.view_of())
-        let n = count_checks(whole)
+        let n = count_checks(whole,true)
         out.push(OpenPull { number: whole.u64_or("number", 0) ?? 0, title: headline(read(row, "title"), 200), url: read(row, "url"), author: who(row, "author"), draft: whole.bool_or("isDraft", false) ?? false
-            head: read(row, "headRefOid"), base: read(row, "baseRefName"), baseOid:read(row,"baseRefOid"),headBranch:read(row,"headRefName"),headRepository:merge_head_repo(row),checkKeys:merge_check_keys(row),state:if read(row,"state").is_empty() { "OPEN" } else { read(row,"state") },updated:read(row,"updatedAt"),mergeability:read(row,"mergeable"), checks: check_words(n), failed: n.failed.len(), busy: n.busy, review: read(row, "reviewDecision"), conflict: read(row, "mergeable") == "CONFLICTING" })
+            head: read(row, "headRefOid"), base: read(row, "baseRefName"), baseOid:read(row,"baseRefOid"),headBranch:read(row,"headRefName"),headRepository:merge_head_repo(row),checkKeys:merge_check_keys(row),state:if read(row,"state").is_empty() { "OPEN" } else { read(row,"state") },updated:read(row,"updatedAt"),mergeability:read(row,"mergeable"), checks: workspace_checks(n), failed: n.failed.len(), busy: n.busy, review: read(row, "reviewDecision"), conflict: read(row, "mergeable") == "CONFLICTING" })
     }
     move out
+}
+
+priv fn workspace_checks(n: Checks) -> str {
+    let parts: Vec<str> = []
+    if !n.failingNames.is_empty() { parts.push("failed checks — ${headline(std.text.join(n.failingNames,", "),120)}") }
+    if !n.runningNames.is_empty() { parts.push("pending checks — ${headline(std.text.join(n.runningNames,", "),120)}") }
+    if parts.is_empty() { check_words(n) } else { std.text.join(parts,", ") }
 }
 
 /// The ways to merge that a repository allows, the person's usual one first. None without the right to merge.
@@ -78,9 +85,10 @@ priv fn open_words(o: OpenPull) -> str {
     if o.state!="OPEN" { return if o.state=="MERGED" { "Merged" } else { "Closed" } }
     let parts: Vec<str> = []
     if o.draft { parts.push("Draft") }
-    match o.review { "APPROVED" => parts.push("Approved"), "CHANGES_REQUESTED" => parts.push("Changes requested"), "REVIEW_REQUIRED" => parts.push("Needs a review"), _ => {} }
+    match o.review { "APPROVED" => parts.push("Review approved"), "CHANGES_REQUESTED" => parts.push("Changes requested"), "REVIEW_REQUIRED" => parts.push("Needs a review"), _ => {} }
     let checks=if o.checks.is_empty() { "checks unknown" } else { o.checks.clone() }
     parts.push(if parts.is_empty() { "${checks[0..1].upper()}${checks[1..]}" } else { checks })
+    if o.mergeability=="UNKNOWN" || o.mergeability.is_empty() { parts.push("mergeability unknown") }
     if o.conflict { parts.push("has conflicts") }
     if o.detailKnown && o.unresolved>0 { parts.push("${o.unresolved} unresolved review threads") }
     else if o.metaAt>0 && !o.detailKnown { parts.push("review details not current") }
@@ -253,12 +261,16 @@ priv fn find_open(s: State, url: str) -> Option<(u64, u64)> {
     .None
 }
 
+priv fn merge_snapshot(x: OpenRepo,o: OpenPull) -> Merging {
+    Merging { url: o.url.clone(), head: o.head.clone(), base: o.base.clone(), way: x.ways[0].clone(), baseOid:o.baseOid.clone(), headBranch:o.headBranch.clone(), headRepository:o.headRepository.clone(),repo:x.repo.clone(),project:x.project,dir:x.dir.clone(),checkKeys:o.checkKeys.clone(),requiredReview:merge_review_required(o.review) }
+}
+
 /// Ask about a merge, or change how it is done. What is merged stays what the person saw first.
 fn ask_merge(mut s: State, url: str, way: str) {
     let (n, m) = find_open(s, url) ?? { s.view.merging = Merging {}; return }
     let x = s.opens[n]
     if x.ways.is_empty() || x.rows[m].state!="OPEN" || workspace_stale(s,x) { return }
-    if s.view.merging.url != url { s.view.merging = Merging { url: url.clone(), head: x.rows[m].head.clone(), base: x.rows[m].base.clone(), way: x.ways[0].clone(), baseOid:x.rows[m].baseOid.clone(), headBranch:x.rows[m].headBranch.clone(), headRepository:x.rows[m].headRepository.clone(),repo:x.repo.clone(),project:x.project,dir:x.dir.clone(),checkKeys:x.rows[m].checkKeys.clone(),requiredReview:merge_review_required(x.rows[m].review) } }
+    if s.view.merging.url != url { s.view.merging = merge_snapshot(x,x.rows[m]) }
     if x.ways.contains(way) { s.view.merging.way = way.clone() }
 }
 
@@ -295,6 +307,7 @@ fn start_merge(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.s
 fn opens_page(s: State, mut v: ui.View<Msg>) {
     if !s.view.notice.is_empty() { banner(mut v,"problem","info.circle",AMBER,s.view.notice,"",.Refresh) }
     v.col("pr-filters",ui.Box {gap:8.0,pad:ui.Insets.xy(12.0,6.0)}) { mut v =>
+        para(mut v,"queue-guide",QUEUE_GUIDE,meta(mut v))
         v.row("project",ui.Box {align:.Center,gap:8.0}) { mut v =>
             combo(s,mut v,"project-filter",PR_PROJECT,false,true)
             button(mut v,"refresh","arrow.clockwise","Refresh",.Secondary,.Go(.Pulls))
@@ -317,7 +330,7 @@ fn opens_page(s: State, mut v: ui.View<Msg>) {
             if s.view.pr_project>0 && s.view.pr_project!=x.project { continue }
             if workspace_stale(s,x) { banner(mut v,"bad${x.project}-${x.dir}","exclamationmark.triangle.fill",AMBER,"${x.repo}: ${if x.problem.is_empty() { "Cached reading is stale. Refresh before acting." } else { headline(x.problem,160) }}","",.Go(.Pulls)) }
         }
-        for (at,name) in [(0u64,"Ready to merge"),(1,"Needs work"),(2,"Waiting"),(3,"Closed and merged")] {
+        for (at,name) in [(0u64,"No reported blockers"),(1,"Needs work"),(2,"Waiting"),(3,"Closed and merged")] {
             let count=0u64
             for (n,m) in rows { if stage(s.opens[n].rows[m])==at { count+=1 } }
             if count==0 { continue }
@@ -331,11 +344,43 @@ fn opens_page(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn queue_note(s: State,x: OpenRepo,o: OpenPull,latest: Option<MergeIntent>,asked: bool) -> str {
+    if o.state!="OPEN" { return "" }
+    let prior = ""
+    if latest is .Some(q) {
+        if q.status==MERGED && q.approved.head==o.head { return "Threadlane queue · Merged. Refresh the pull request." }
+        if merge_active(q) {
+            if q.status!=MERGE_SENDING && !workspace_stale(s,x) && (q.approved.head!=o.head || q.approved.baseOid!=o.baseOid || q.approved.base!=o.base) {
+                return "Threadlane queue · Head or base changed. The previous approval does not cover these commits."
+            }
+            return "Threadlane queue · Owner approved · ${q.status}. ${q.reason}".trim()
+        }
+        prior = "Last queue entry · ${q.status}. ${q.reason} "
+    }
+    if workspace_stale(s,x) { return "${prior}Queue eligibility unknown. Refresh GitHub." }
+    if o.draft { return "${prior}Mark ready on GitHub before scheduling a merge." }
+    if o.conflict { return "${prior}Resolve conflicts before scheduling a merge." }
+    if x.ways.is_empty() { return "${prior}Queue unavailable. No permitted merge method was reported." }
+    let wrong = merge_target_problem(merge_snapshot(x,o))
+    if !wrong.is_empty() { return "${prior}Queue unavailable. $wrong" }
+    if asked {
+        let m = s.view.merging
+        if !merge_matches(o,m) || !x.ways.contains(m.way) || m.project!=x.project || m.dir!=x.dir {
+            return "${prior}The pull request changed. Cancel and review the latest revision."
+        }
+        return "${prior}Waiting for owner approval. Nothing has been queued yet."
+    }
+    "${prior}Eligible to queue with owner approval."
+}
+
 priv fn open_row(s: State, x: OpenRepo, o: OpenPull, mut v: ui.View<Msg>) {
     let narrow=phone(mut v)
-    let color = if o.doing == MERGED || (o.doing.is_empty() && stage(o) == 0) { GREEN } else if stage(o) == 1 { RED } else { MUTED }
+    let color = if o.doing == MERGED || (o.doing.is_empty() && stage(o) == 0 && !workspace_stale(s,x) && o.detailKnown && o.mergeability=="MERGEABLE" && !o.checks.is_empty()) { GREEN } else if stage(o) == 1 { RED } else { MUTED }
     let asked = s.view.merging.url == o.url
-    let queued = if latest_merge(s,o.url) is .Some(q) { merge_active(q) || q.status==MERGED && q.approved.head==o.head } else { false }
+    let latest = latest_merge(s,o.url)
+    let queued = if latest is .Some(q) { merge_active(q) || q.status==MERGED && q.approved.head==o.head } else { false }
+    let offer = !workspace_stale(s,x)&&o.state=="OPEN"&&!queued&&!o.draft&&!o.conflict&&!x.ways.is_empty()&&!asked
+    let note = queue_note(s,x,o,latest,asked)
     v.col("open-${o.url}", ui.Box { gap: 10.0, pad: ui.Insets.xy(11.0, 9.0) }) { mut v =>
         v.row("row", ui.Box { align: .Center, gap: 11.0 }) { mut v =>
             icon(mut v, "icon", "arrow.triangle.pull", 14.0, color)
@@ -345,6 +390,7 @@ priv fn open_row(s: State, x: OpenRepo, o: OpenPull, mut v: ui.View<Msg>) {
                 para(mut v, "title", o.title, title)
                 para(mut v,"about","${x.repo} #${o.number} by ${o.author}, into ${o.base} · ${workspace_project(s,x.project)}",quiet)
                 para(mut v,"state",if o.doing.is_empty() { open_words(o) } else { o.doing.clone() },face(mut v,12.0,ui.FACE_MEDIUM,color))
+                if !note.is_empty() { para(mut v,"queue",note,quiet) }
                 if x.seenAt>0 { para(mut v,"fresh","Last read ${if s.now>=x.seenAt { time_words(s.now-x.seenAt) } else { "earlier" }} ago${if workspace_stale(s,x) { " · stale" } else { "" }}",quiet) }
             }
         }
@@ -353,9 +399,9 @@ priv fn open_row(s: State, x: OpenRepo, o: OpenPull, mut v: ui.View<Msg>) {
             let scoped=!workspace_stale(s,x)&&o.state=="OPEN"&&workspace_sha(o.head)&&workspace_sha(o.baseOid)&&s.projects.any(|p| p.id==x.project&&p.directory==x.dir)
             if scoped { button(mut v,"review","","Review",.Secondary,.PrWork(x.project,o.url.clone(),o.head.clone(),o.baseOid.clone(),false)) }
             if scoped && stage(o)==1 { button(mut v,"fix","","Fix in copy",.Secondary,.PrWork(x.project,o.url.clone(),o.head.clone(),o.baseOid.clone(),true)) }
-            if !narrow && !workspace_stale(s,x)&&o.state=="OPEN"&&!queued&&!o.draft&&!o.conflict&&!x.ways.is_empty()&&!asked { button(mut v,"merge","","Merge",if stage(o)==0 { .Primary } else { .Secondary },.AskMerge(o.url.clone(),"")) }
+            if !narrow && offer { button(mut v,"merge","","Merge",if stage(o)==0 { .Primary } else { .Secondary },.AskMerge(o.url.clone(),"")) }
         }
-        if narrow && !workspace_stale(s,x)&&o.state=="OPEN"&&!queued&&!o.draft&&!o.conflict&&!x.ways.is_empty()&&!asked { button(mut v,"merge-narrow","","Merge",if stage(o)==0 { .Primary } else { .Secondary },.AskMerge(o.url.clone(),"")) }
+        if narrow && offer { button(mut v,"merge-narrow","","Merge",if stage(o)==0 { .Primary } else { .Secondary },.AskMerge(o.url.clone(),"")) }
         for n in 0..s.projects.len() { for t in s.pulls {
             if (s.view.pr_project==0 || s.view.pr_project==s.projects[n].id) && t.url==o.url && !t.follow && spot(s.projects[n],t.task) is .Some(k) && away(s.projects[n],k)==0 { row_button(mut v,"task$n-$k","Open ${tag(s.projects[n],k)} · ${project_name(s.projects[n])}","Open related task and its worktree",.Open(n,k)) }
         } }
@@ -386,7 +432,7 @@ test "open pull requests are sorted by what they need, and only what was seen is
 ,{\"number\":9,\"title\":\"Three\",\"url\":\"https://github.com/a/b/pull/9\",\"author\":{\"login\":\"bo\"},\"isDraft\":true,\"headRefOid\":\"c\",\"baseRefName\":\"main\",\"reviewDecision\":\"REVIEW_REQUIRED\",\"mergeable\":\"UNKNOWN\",\"statusCheckRollup\":[]}]"
     let rows = read_opens(raw)
     assert rows.len() == 3 && stage(rows[0]) == 0 && stage(rows[1]) == 1 && stage(rows[2]) == 2
-    assert open_words(rows[0]) == "Approved, checks passed" && open_words(rows[1]) == "No checks, has conflicts" && open_words(rows[2]) == "Draft, Needs a review, no checks"
+    assert open_words(rows[0]) == "Review approved, checks passed" && open_words(rows[1]) == "No checks, has conflicts" && open_words(rows[2]) == "Draft, Needs a review, no checks, mergeability unknown"
     let about = "\"viewerDefaultMergeMethod\":\"SQUASH\",\"mergeCommitAllowed\":true,\"squashMergeAllowed\":true,\"rebaseMergeAllowed\":false}"
     assert read_ways("{\"viewerPermission\":\"WRITE\",$about") == ["squash", "merge"] && read_ways("{\"viewerPermission\":\"READ\",$about").is_empty()
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
@@ -471,4 +517,43 @@ test "workspace filters duplicate repositories, closed and draft rows and refuse
         workspace_work(mut db,mut s,1,open.url,head,base,false)?
         assert s.view.notice.contains("stale") && s.projects[0].tasks.len()==1
     }
+}
+
+test "queue guidance separates draft blockers, consent and recorded outcomes" {
+    let m=fixture_merge("/alpha")
+    let raw=fixture_pr(m,"OPEN","BLOCKED","REVIEW_REQUIRED","[{\"name\":\"Build\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\"},{\"context\":\"Lint\",\"state\":\"PENDING\"}]")
+    let o=read_opens("[$raw]")[0].clone()
+    o.draft=true
+    o.detailKnown=true
+    o.unresolved=2
+    let words=open_words(o)
+    assert words.contains("Draft") && words.contains("Needs a review") && words.contains("failed checks — Build") && words.contains("pending checks — Lint") && words.contains("2 unresolved")
+    let x=OpenRepo {project:1,dir:"/alpha",repo:"acme/repo",ways:["squash"],seenAt:100}
+    let s=State {projects:[],now:100}
+    assert queue_note(s,x,o,.None,false).contains("Mark ready")
+    o.draft=false
+    o.conflict=true
+    assert queue_note(s,x,o,.None,false).contains("Resolve conflicts")
+    o.conflict=false
+    assert queue_note(s,x,o,.None,false).contains("Eligible to queue")
+    s.view.merging=merge_snapshot(x,o)
+    assert queue_note(s,x,o,.None,true).contains("Waiting for owner")
+    s.view.merging.checkKeys=[]
+    assert queue_note(s,x,o,.None,true).contains("changed")
+    let q=MergeIntent {approved:m.clone(),status:MERGE_WAITING,reason:"Waiting for required reviews."}
+    assert queue_note(s,x,o,.Some(q.clone()),false).contains("Owner approved · Waiting")
+    q.status=MERGE_EXPIRED
+    q.reason="Approval expired."
+    assert queue_note(s,x,o,.Some(q.clone()),false).contains("Approval expired")
+    q.status=MERGED
+    assert queue_note(s,x,o,.Some(q.clone()),false).contains("Merged")
+    q.status=MERGE_WAITING
+    o.baseOid=m.head.clone()
+    assert queue_note(s,x,o,.Some(q.clone()),false).contains("base changed")
+    o.baseOid=""
+    assert queue_note(s,x,o,.None,false).contains("exact head and base")
+    x.ways=[]
+    assert queue_note(s,x,o,.None,false).contains("No permitted merge method")
+    s.now+=PR_STALE+1
+    assert queue_note(s,x,o,.None,false).contains("eligibility unknown")
 }

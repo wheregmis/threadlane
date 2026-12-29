@@ -34,10 +34,18 @@ fn edit_task(mut db: bsqlite.Database, p: Project, k: u64, text: str) -> str nee
 
 /// Give a run that no machine has started to another agent. The person's rules decide again whether it asks.
 /// A yes for an agent that only reads does not cover Antigravity, which cannot be limited to that.
-fn assign(mut db: bsqlite.Database, team: Vec<Member>, p: Project, run: Run, to: Run) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let node = if to.node.is_empty() { run.node.clone() } else { to.node.clone() }
-    run_sql(mut db, "UPDATE runs SET agent = ?, role = ?, model = ?, node = ?, approved = ?, waiting = '', due = 0, tries = 0, delegated = CASE WHEN delegated = 'work' THEN '' ELSE delegated END WHERE id = ? AND live = 1 AND job = '' AND session = '' AND publish = 0 AND plan = ''",
-        [txt(to.agent), txt(to.role), txt(to.model), txt(node), num(if run.approved && (to.agent != AGENTS[ANTIGRAVITY] || !run.tree.is_empty()) && mode_for(team, Project { mode: 1 }, to.role) > 0 || mode_for(team, p, to.role) > 0 { 1 } else { 0 }), num(run.id)])? == 1
+fn assign(mut db: bsqlite.Database, team: Vec<Member>, p: Project, run: Run, to: Run, source: str = "run choice") -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        if run_sql(mut tx, "UPDATE runs SET agent = ?, role = ?, model = ?, node = CASE WHEN ? = '' THEN node ELSE ? END, approved = ?, waiting = '', due = 0, tries = 0, delegated = CASE WHEN delegated = 'work' THEN '' ELSE delegated END WHERE id = ? AND live = 1 AND job = '' AND session = '' AND publish = 0 AND plan = ''",
+            [txt(to.agent), txt(to.role), txt(to.model), txt(to.node), txt(to.node), num(if run.approved && (to.agent != AGENTS[ANTIGRAVITY] || !run.tree.is_empty()) && mode_for(team, Project { mode: 1 }, to.role) > 0 || mode_for(team, p, to.role) > 0 { 1 } else { 0 }), num(run.id)])? == 0 { return false }
+        // Agent-only assignment retains the stored node and its source, even
+        // when the caller's snapshot predates another assignment.
+        if !to.node.is_empty() {
+            let _ = run_sql(mut tx, "DELETE FROM options WHERE name GLOB ?", [txt("placement:${run.id}:*")])?
+            set_option(mut tx, "placement:${run.id}:${to.node}", source)?
+        }
+        true
+    }?
 }
 
 /// Whether a run can still go to another agent.
