@@ -1,0 +1,301 @@
+namespace threadlane
+
+// Versioned, person-selected workflows. The template is copied into the board when
+// created. Stages are ordinary dependent tasks; starting each is deliberate, and
+// GitHub writes use the same approval path as every other task.
+const WORKFLOW_VERSION: u64 = 1
+const WORKFLOW_BYTES: u64 = 16384
+const WORKFLOW_STAGES: u64 = 12
+
+@derive(std.Json) struct WorkflowStage {
+    title: str
+    instruction: str
+    agent: str
+}
+
+@derive(std.Json) struct WorkflowTemplate {
+    version: u64
+    name: str
+    stages: Vec<WorkflowStage>
+    reviewer: str
+}
+
+@derive(std.Json) struct WorkflowInstance {
+    template: WorkflowTemplate
+    goal: str
+    project: u64
+    tasks: Vec<u64>
+    // The last separately requested review, not a claim that it passed.
+    review: u64 = 0
+}
+
+fn software_workflow() -> WorkflowTemplate {
+    WorkflowTemplate { version: WORKFLOW_VERSION, name: "Software change", reviewer: "Claude", stages: [
+        WorkflowStage { title: "Build", agent: "Codex", instruction: "Implement the goal. Keep the change focused, add regression coverage and run the affected checks. Report what changed and what remains unverified." },
+        WorkflowStage { title: "Verify", agent: "Codex", instruction: "Check the inherited work against the goal. Run the project's relevant tests, lint and build; report actual commands, outcomes and any checks you could not run. Do not treat a skipped or failed check as a pass. Report problems for the person to decide instead of making fixes; do not publish." }
+    ] }
+}
+
+priv fn workflow_problem(t: WorkflowTemplate, goal: str, team: Vec<Member>) -> str {
+    if t.version != WORKFLOW_VERSION { return "Unsupported workflow version. Use version 1." }
+    if t.name.trim().is_empty() || t.name.len() > 100 || t.name.contains("\n") || t.name.contains("\r") { return "Give the workflow a short, one-line name." }
+    if goal.trim().is_empty() || goal.len() > 8000 { return "Give a nonempty workflow goal (up to 8000 bytes)." }
+    if t.stages.is_empty() || t.stages.len() > WORKFLOW_STAGES { return "A workflow needs 1 to $WORKFLOW_STAGES stages." }
+    if cast(team, t.reviewer, "").is_none() { return "Unknown reviewer ${t.reviewer}." }
+    let names: Vec<str> = []
+    for stage in t.stages {
+        if stage.title.trim().is_empty() || stage.title.len() > 100 || stage.title.contains("\n") || stage.title.contains("\r") { return "Each stage needs a short, one-line title." }
+        if names.contains(stage.title.trim().lower()) { return "Duplicate stage title ${stage.title}." }
+        names.push(stage.title.trim().lower())
+        if stage.instruction.trim().is_empty() || stage.instruction.len() > 8000 { return "Stage ${stage.title} needs instructions (up to 8000 bytes)." }
+        if cast(team, stage.agent, "").is_none() { return "Unknown agent ${stage.agent} for stage ${stage.title}." }
+    }
+    ""
+}
+
+priv fn read_workflow(path: str, cwd: str) -> Result<WorkflowTemplate, str> needs { std.sys.Fs } {
+    if path == "software" { return .Ok(software_workflow()) }
+    let file = if path.starts_with("/") { path.clone() } else { "$cwd/$path" }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(file, WORKFLOW_BYTES) ?? return .Err("Cannot read the workflow as a regular file of at most $WORKFLOW_BYTES bytes.")
+    let data = std.bytes.to_str(raw.view_of()) ?? return .Err("The workflow is not UTF-8.")
+    let template = std.json.decode<WorkflowTemplate>(data) ?? return .Err("The workflow is not valid template JSON.")
+    .Ok(move template)
+}
+
+priv fn workflow_text(t: WorkflowTemplate, goal: str, i: u64) -> str {
+    let stage = t.stages[i]
+    "${t.name}: ${stage.title} (${i + 1}/${t.stages.len()})\n\nWorkflow template version ${t.version}. Goal:\n${goal.trim()}\n\nStage instructions:\n${stage.instruction.trim()}\n\nReport the actual result for the person to inspect before the next stage. Do not push, merge or publish as part of this stage."
+}
+
+priv fn workflow_preview(t: WorkflowTemplate, goal: str) -> str {
+    let rows: Vec<str> = ["${t.name} (template v${t.version})", "Goal: ${goal.trim()}"]
+    for i in 0..t.stages.len() {
+        let stage = t.stages[i]
+        rows.push("${i + 1}. ${stage.title} — ${stage.agent}${if i == 0 { "" } else { ", after ${i}" }}\n   ${stage.instruction.trim()}")
+    }
+    rows.push("Final review: ${t.reviewer}, in a separate session.\nInspect checks and review findings, open a pull request, and approve any merge yourself. Nothing starts or publishes from the template alone.")
+    std.text.join(rows, "\n")
+}
+
+priv fn workflow_key(id: u64) -> str { "workflow:$id" }
+
+/// Materialize every stage and its immutable template snapshot in one transaction.
+priv fn create_workflow(mut db: bsqlite.Database, project: u64, t: WorkflowTemplate, goal: str) -> WorkflowInstance needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let ids: Vec<u64> = []
+        for i in 0..t.stages.len() {
+            let id = add_task(mut tx, project, workflow_text(t, goal, i), TASK, if i == 0 { [] } else { [ids[i - 1]] })?
+            ids.push(id)
+        }
+        let w = WorkflowInstance { template: t.clone(), goal: goal.trim(), project, tasks: ids.clone() }
+        set_option(mut tx, workflow_key(ids[0]), std.json.encode(w))?
+        move w
+    }?
+}
+
+priv fn workflow_id(name: str) -> u64 { let raw = name.upper(); std.json.decode<u64>(if raw.starts_with("W-") { raw[2..raw.len()].clone() } else { raw.clone() }) ?? 0 }
+
+priv fn get_workflow(mut db: bsqlite.Database, id: u64) -> Option<WorkflowInstance> needs { std.sys.Fs } fails { bsqlite.Error } {
+    .Some(std.json.decode<WorkflowInstance>(text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt(workflow_key(id))])?, 0, 0)) ?? return .None)
+}
+
+/// Refuse a missing, edited or rearranged stage. It is still an ordinary task and
+/// can be run manually, but it no longer matches the template snapshot.
+priv fn workflow_matches(p: Project, w: WorkflowInstance) -> bool {
+    if p.id != w.project || w.tasks.is_empty() || w.tasks.len() != w.template.stages.len() || w.template.version != WORKFLOW_VERSION { return false }
+    for i in 0..w.tasks.len() {
+        let k = spot(p, w.tasks[i]) ?? return false
+        if p.tasks[k].kind != TASK || p.tasks[k].text != workflow_text(w.template, w.goal, i) || away(p, k) != 0 { return false }
+        let expected: Vec<u64> = if i == 0 { [] } else { [w.tasks[i - 1]] }
+        if p.tasks[k].after != expected { return false }
+    }
+    true
+}
+
+/// The first stage without a finished run. Explicit commands never advance past
+/// a failed stage or launch a second run while that stage is in progress.
+priv fn workflow_next(p: Project, w: WorkflowInstance) -> u64 {
+    for i in 0..w.tasks.len() {
+        let k = spot(p, w.tasks[i]) ?? return i
+        if !finished(p, k) { return i }
+    }
+    w.tasks.len()
+}
+
+/// A later stage's worktree was based on its predecessor when it first ran.
+/// Do not reuse it if the predecessor has run again since then; that would
+/// misrepresent the changes being checked. Start a fresh workflow instead.
+priv fn workflow_work_problem(p: Project, w: WorkflowInstance, completed: u64) -> str {
+    let before = 0u64
+    for i in 0..w.tasks.len() {
+        let k = spot(p, w.tasks[i]) ?? return "Stage missing."
+        if i > 0 && before > 0 && p.runs.any(|r| r.task == k && !r.publish && r.id < before) { return "An earlier stage ran again after a later stage started. Create a fresh workflow rather than reusing stale worktrees." }
+        if i >= completed { break }
+        let last = last_work(p, k) ?? return "Stage has no result."
+        let r = p.runs[last]
+        if r.status != DONE || r.node != "Local" || r.tree.is_empty() || r.tree == "*" { return "Earlier stages must have finished worktrees on Local." }
+        before = r.id
+    }
+    ""
+}
+
+priv fn workflow_status(p: Project, w: WorkflowInstance) -> str {
+    let rows: Vec<str> = ["W-${w.tasks[0]} ${w.template.name} (v${w.template.version})"]
+    for i in 0..w.tasks.len() {
+        let k = spot(p, w.tasks[i]) ?? continue
+        rows.push("${i + 1}. T-${w.tasks[i]} ${w.template.stages[i].title} — ${w.template.stages[i].agent}: ${state(p, k)}")
+    }
+    if w.review > 0 {
+        if spot(p, w.review) is .Some(k) {
+            let recent = spot(p, w.tasks[w.tasks.len() - 1]) ?? 0
+            let work = last_work(p, recent)
+            let checked = last_work(p, k)
+            let stale = if work is .Some(a) && checked is .Some(b) { p.runs[a].id > p.runs[b].id } else { true }
+            rows.push("Review T-${w.review}: ${state(p, k)}. ${if stale { "Earlier review is stale; request a new one." } else { "Inspect findings before deciding whether to publish." }}")
+        }
+        else { rows.push("The earlier review is missing. Request a new one.") }
+    }
+    let wrong = workflow_work_problem(p, w, workflow_next(p, w))
+    if !wrong.is_empty() { rows.push(wrong); return std.text.join(rows, "\n") }
+    if workflow_next(p, w) < w.tasks.len() { rows.push("Inspect the last result before starting the next stage: threadlane workflow start W-${w.tasks[0]}.") }
+    else { rows.push("Stage runs ended. Check the actual test evidence, then request or repeat the independent review: threadlane workflow review W-${w.tasks[0]}. Publishing and merging still require your approval.") }
+    std.text.join(rows, "\n")
+}
+
+fn workflow_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
+    let usage = "Use: threadlane workflow template | preview TEMPLATE GOAL | create TEMPLATE GOAL | status W-ID | start W-ID | review W-ID"
+    if args.len() == 2 && args[1] == "template" { say(std.json.encode(software_workflow())); return 0u8 }
+    if args.len() == 4 && (args[1] == "create" || args[1] == "preview") {
+        let template = match read_workflow(args[2], cwd) { .Ok(t) => move t, .Err(e) => return problem(e) }
+        let wrong = workflow_problem(template, args[3], s.team)
+        if !wrong.is_empty() { return problem(wrong) }
+        if args[1] == "preview" { say(workflow_preview(template, args[3])); return 0u8 }
+        if !enter(mut s, cwd) { return problem("Add this project to Threadlane before creating a workflow.") }
+        if s.projects[s.project].gone_as > 0 { return problem("Restore this project before creating a workflow.") }
+        let w = create_workflow(mut db, s.projects[s.project].id, template, args[3])?
+        let _ = sync(mut db, mut s)?
+        say(workflow_status(s.projects[s.project], w))
+        return 0u8
+    }
+    if args.len() != 3 || !(args[1] == "status" || args[1] == "start" || args[1] == "review") { return problem(usage) }
+    let id = workflow_id(args[2])
+    let w = get_workflow(mut db, id)? ?? return problem("There is no workflow ${args[2]}.")
+    if w.tasks.is_empty() || w.tasks[0] != id { return problem("The workflow record is invalid.") }
+    let found: Option<u64> = .None
+    for i in 0..s.projects.len() { if s.projects[i].id == w.project { found = .Some(i); break } }
+    let i = found ?? return problem("The workflow's project is missing.")
+    let p = s.projects[i].clone()
+    if !workflow_matches(p, w) { return problem("A workflow stage is missing, archived or changed. Inspect its ordinary tasks; this workflow no longer matches its saved template.") }
+    if args[1] == "status" { say(workflow_status(p, w)); return 0u8 }
+    if p.gone_as > 0 || p.paused { return problem("Resume the workflow's project first.") }
+    if !home_of(s, p.id).is_empty() && home_of(s, p.id) != "Local" { return problem("This workflow version uses Local only. It cannot start in a project pinned to another machine.") }
+    let next = workflow_next(p, w)
+    let wrong = workflow_work_problem(p, w, next)
+    if !wrong.is_empty() { return problem(wrong) }
+    s.project = i
+    if args[1] == "start" {
+        if next == w.tasks.len() { return problem("All stage runs ended. Inspect their evidence and request the independent review.") }
+        let k = spot(p, w.tasks[next]) ?? return problem("Stage missing.")
+        if p.runs.any(|r| r.task == k && r.live) { return problem("This stage already has a run in progress.") }
+        if !appoint(mut s, w.template.stages[next].agent, "") { return problem(WHO) }
+        if !model_ready(mut s) { return problem(s.view.notice) }
+        s.task = .Some(k)
+        start(mut db, mut s, "Local")?
+        if !s.view.notice.is_empty() { return problem(s.view.notice) }
+        if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
+        say("Queued T-${w.tasks[next]}. Inspect its result before starting another stage. Normal project approvals apply.")
+        return 0u8
+    }
+    if next < w.tasks.len() { return problem("Finish the stage runs and inspect their checks before requesting a review.") }
+    if w.review > 0 && spot(p, w.review) is .Some(old) && p.runs.any(|r| r.task == old && r.live) { return problem("The earlier review is still in progress.") }
+    let k = spot(p, w.tasks[w.tasks.len() - 1]) ?? return problem("Stage missing.")
+    let review = review_task(mut db, mut s, i, k, w.template.reviewer)?
+    if review == 0 { return problem(s.view.notice) }
+    w.review = review
+    set_option(mut db, workflow_key(id), std.json.encode(w))?
+    if !ensure_hub(s.home) { return problem("Review queued, but the hub could not start.") }
+    say("Review queued as T-$review. Inspect findings and approve any GitHub changes separately.")
+    0u8
+}
+
+test "workflow templates validate before creation and materialize an ordered snapshot without runs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let template = software_workflow()
+        assert workflow_problem(template, "Add export", []).is_empty()
+        let bad = template.clone()
+        bad.version = 99
+        assert !workflow_problem(bad, "Add export", []).is_empty()
+        bad.version = WORKFLOW_VERSION
+        bad.stages[1].title = bad.stages[0].title.clone()
+        assert !workflow_problem(bad, "Add export", []).is_empty()
+        bad.stages[1].title = "Verify"
+        bad.stages[1].agent = "Nobody"
+        assert !workflow_problem(bad, "Add export", []).is_empty()
+        assert !workflow_problem(template, "", []).is_empty()
+        let w = create_workflow(mut db, 1, template, "Add export")?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let p = s.projects[0]
+        assert p.tasks.len() == 2 && p.runs.is_empty() && p.tasks[1].after == [w.tasks[0]]
+        assert workflow_matches(p, w) && workflow_next(p, w) == 0
+        assert workflow_status(p, w).contains("Inspect the last result")
+        let stored = get_workflow(mut db, w.tasks[0])? ?? fail bsqlite.Error.Io
+        assert stored.goal == "Add export" && stored.template.stages[0].title == "Build" && stored.tasks == w.tasks
+        template.stages[0].instruction = "Different"
+        assert workflow_matches(p, stored)
+        let _ = enqueue(mut db, w.tasks[0], Run { task: 0, agent: "Codex", status: "", node: "Local" })?
+        let _ = sync(mut db, mut s)?
+        assert workflow_next(s.projects[0], stored) == 0
+        finish(mut db, s.projects[0].runs[0], Reply { status: DONE, output: "Built" })?
+        let _ = sync(mut db, mut s)?
+        assert workflow_next(s.projects[0], stored) == 1
+        assert !workflow_work_problem(s.projects[0], stored, 1).is_empty()
+        let done = s.projects[0].clone()
+        done.runs[0].tree = "T-1-tree"
+        assert workflow_work_problem(done, stored, 1).is_empty()
+        let altered = s.projects[0].clone()
+        altered.tasks[1].after = []
+        assert !workflow_matches(altered, stored)
+    }
+}
+
+test "workflow stage progression refuses stale worktrees and failed checks" {
+    let t = software_workflow()
+    let w = WorkflowInstance { template: t.clone(), goal: "Test", project: 1, tasks: [1, 2] }
+    let p = Project { id: 1, tasks: [
+        Task { id: 1, text: workflow_text(t, "Test", 0) },
+        Task { id: 2, text: workflow_text(t, "Test", 1), after: [1] }
+    ], runs: [
+        Run { task: 0, id: 10, agent: "Codex", status: DONE, node: "Local", tree: "build" },
+        Run { task: 1, id: 11, agent: "Codex", status: "Failed", node: "Local", tree: "verify" }
+    ] }
+    assert workflow_next(p, w) == 1
+    assert workflow_work_problem(p, w, 1).is_empty()
+    p.runs[1].status = DONE
+    assert workflow_next(p, w) == 2 && workflow_work_problem(p, w, 2).is_empty()
+    p.runs.push(Run { task: 0, id: 12, agent: "Codex", status: DONE, node: "Local", tree: "build" })
+    assert workflow_work_problem(p, w, 2).contains("stale worktrees")
+    let _ = p.runs.pop()?
+    p.runs[0].node = "remote"
+    assert !workflow_work_problem(p, w, 2).is_empty()
+}
+
+test "workflow preview, malformed templates and unknown roles never add work" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/code") ?? fail bsqlite.Error.Io
+        assert save_projects("/code/template.json", std.json.encode(software_workflow()))
+        let t = match read_workflow("template.json", "/code") { .Ok(x) => move x, .Err(_) => fail bsqlite.Error.Io }
+        assert workflow_preview(t, "Fix bug").contains("Final review: Claude")
+        assert save_projects("/code/bad.json", "{")
+        assert read_workflow("bad.json", "/code") is .Err(_)
+        assert read_workflow("missing.json", "/code") is .Err(_)
+        t.reviewer = "Unknown"
+        assert !workflow_problem(t, "Fix bug", []).is_empty()
+    }
+}

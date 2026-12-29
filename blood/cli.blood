@@ -1,7 +1,7 @@
 namespace threadlane
 
 // Every command. A test keeps this list and the help text the same.
-const COMMANDS: [str; 56] = ["flags", "judge", "saved", "space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+const COMMANDS: [str; 57] = ["workflow", "flags", "judge", "saved", "space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
 
 const HELP: str = "Threadlane
 
@@ -10,6 +10,10 @@ const HELP: str = "Threadlane
                                              Add a task for this folder
   threadlane goal TEXT AGENT [--on MACHINE]  Give a goal to a lead. Auto can start an eligible plan
   threadlane chat TEXT AGENT [--on MACHINE]  Talk to the lead about this folder. It can also change and start tasks
+  threadlane workflow template | preview TEMPLATE GOAL | create TEMPLATE GOAL
+                                             Reuse a staged workflow (TEMPLATE is software or a JSON file)
+  threadlane workflow status | start | review W-1
+                                             Inspect, start the next stage, or request the final review
   threadlane tasks [--all]                   List this folder's tasks, or also those in the archive
   threadlane edit T-1 TEXT                   Change what a task asks for
   threadlane assign T-1 AGENT [--on MACHINE] Give a run that has not started to another agent
@@ -228,6 +232,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         "update" => update_command(mut s, move args)
         "add" | "goal" => add_command(mut db, mut s, verb, move args, cwd)?
         "follow" | "unfollow" => follow_command(mut db, mut s, verb, move args, cwd)?
+        "workflow" => workflow_command(mut db, mut s, move args, cwd)?
         "routine" => routine_command(mut db, mut s, move args, cwd)?
         "routines" => routines_command(mut s, move args, cwd)
         "team" => team_command(mut db, mut s, move args)?
