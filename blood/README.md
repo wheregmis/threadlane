@@ -1105,7 +1105,7 @@ machine/worktree before applying an explicit answer. It never reuses the
 delegated session, changes the project, or grants a blanket exemption from
 action gates. If the original worktree or one of its linked copies is missing,
 the worker fails without creating a replacement. This requires worker protocol
-22 and linked board protocol 26; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
+22 and linked board protocol 27; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
 
 This follows [Noop's decision workflow](https://github.com/huacnlee/noop/blob/03047dc/backend/src/runner.ts)
 (preparation first; pause and resume by decision) without copying its
