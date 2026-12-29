@@ -155,6 +155,16 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
     }
     for i in 0..s.nodes.len() { if s.nodes[i] == node && i < s.capacities.len() { para(mut v, "capacity", s.capacities[i], meta(mut v)) } }
     if guest_of(s, node) == 0 {
+        v.row("worker-mode", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("label", "Worker usage", .Fill, .Hug, muted(mut v))
+            pill(mut v, "Interactive", !unattended_worker(s, node), .Option("unattended:$node", ""))
+            pill(mut v, "Unattended", unattended_worker(s, node), .Option("unattended:$node", "1"))
+        }
+        v.row("build-budget", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("label", "Build parallelism", .Fill, .Hug, muted(mut v))
+            pill(mut v, "Adaptive", budget_enabled(s, node), .Option("budget:$node", ""))
+            pill(mut v, "Agent defaults", !budget_enabled(s, node), .Option("budget:$node", "off"))
+        }
         v.row("rank", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             v.text_box("label", "Machine priority", .Fill, .Hug, muted(mut v))
             for (n, word) in [(0u64, "Low"), (1, "Normal"), (2, "High")] { pill(mut v, word, machine_rank(s, node) == n, .Option("rank:$node", "$n")) }
