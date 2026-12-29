@@ -243,9 +243,21 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         let done = if t.deeds.is_empty() { publish(home, t, t.prompt, t.prompt, copies) } else { perform(home, t, wanted, copies) }
         return if save_projects("$dir/result", std.json.encode(done)) { 0u8 } else { 2u8 }
     }
+    let account = account_choice(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64())
+    if !account.reason.is_empty() {
+        let status = if account.wait > 0 { ACCOUNT_WAIT } else { ACCOUNT_BLOCKED }
+        return if save_projects("$dir/result", std.json.encode(Reply { status, output: account.reason.clone(), wait: account.wait })) { 0u8 } else { 2u8 }
+    }
     let slot: Option<std.sys.Fs.Lock> = take_slot(dir, node, t.build_slots, t.owner_at)
     defer { if move slot is .Some(held) { held.release() } }
     if slot is .None { return if save_projects("$dir/result", std.json.encode(Reply { status: STOPPED, output: "Stopped while waiting for worker capacity." })) { 0u8 } else { 2u8 } }
+    // Selection is worker-local. Re-check after waiting for a slot; another run may have reported a limit or the owner disabled a profile.
+    let selected = verified_account(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64())
+    if !selected.reason.is_empty() {
+        let status = if selected.wait > 0 { ACCOUNT_WAIT } else { ACCOUNT_BLOCKED }
+        return if save_projects("$dir/result", std.json.encode(Reply { status, output: selected.reason.clone(), wait: selected.wait })) { 0u8 } else { 2u8 }
+    }
+    // Explicit per-child environment: never mutate the shared worker's process environment.
     let note = ""
     let root = ""
     let place = cwd.clone()
@@ -298,9 +310,10 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let kept_to = if root.is_empty() { place.clone() } else { root.clone() }
     let limit = (if t.hours >= 1 && t.hours <= 24 { t.hours } else { 2 }) * 3600000000000
     let bare = t.agent != CLAUDE && t.agent != OPENCODE
-    let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, edit, limit, also, t.delegated) } else {
-        if !t.delegated.is_empty() {
-            let args = filtered_env(t.agent, true)
+    let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, edit, limit, also, t.delegated, selected.folder) } else {
+        if !t.delegated.is_empty() || !selected.name.is_empty() {
+            let args = filtered_env(t.agent, !t.delegated.is_empty(), !selected.name.is_empty())
+            if !selected.name.is_empty() { args.push("${FOLDER_VARS[t.agent]}=${selected.folder}") }
             args.push(cmd.program.clone())
             for a in cmd.args { args.push(a.clone()) }
             cmd = std.sys.argv_command(args)
@@ -310,8 +323,31 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     }
     unpack(mut reply, t.agent)
     judge(mut reply)
+    account_failed(base_dir(), t.agent, selected, reply, unix_now().to_u64())
+    if !selected.name.is_empty() && !reply.session.is_empty() && !bind_account(base_dir(), t.agent, reply.session, selected) {
+        reply.status = "Account binding failed"
+        reply.output = "Could not safely save the account association. Do not resume this run until the original profile is restored.\n${reply.output}"
+        reply.session = ""
+        reply.wait = 0
+        reply.limit = false
+    }
+    if !selected.name.is_empty() && reply.limit && reply.wait > 0 {
+        // No silent handoff to another account or provider for an already-started native session.
+        if !reply.session.is_empty() || !t.session.is_empty() {
+            reply.status = ACCOUNT_WAIT
+            reply.output = "The original account reached its usage limit. Its session will stay with that account.\n${reply.output}"
+        } else {
+            reply.status = ACCOUNT_BLOCKED
+            reply.output = "The account reached its usage limit before a native session ID was available. Start a fresh run only after reviewing the partial work.\n${reply.output}"
+            reply.wait = 0
+            reply.limit = false
+        }
+    }
     if !t.session.is_empty() && !reply.session.is_empty() && t.session != reply.session {
         reply.status = "Session changed"
+        reply.wait = 0
+        reply.limit = false
+        if !selected.name.is_empty() { reply.session = "" }
         reply.output = "The CLI created a different session.\n${reply.output}"
     }
     if !root.is_empty() && !advisory(t.delegated) { checkpoint(mut reply, parts, if t.title.is_empty() { t.prompt } else { t.title }) }

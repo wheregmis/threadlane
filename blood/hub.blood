@@ -379,7 +379,7 @@ fn lead_failure(reply: Reply) -> str {
         if reply.wait > 0 { return "temporary service error" }
         return "unknown"
     }
-    for kind in [NO_START, TIMED_OUT, "Worker failed", "Worker stopped", "Disconnected", "Session changed", "Too much output", "Plan unreadable", DEED_FAILED] {
+    for kind in [NO_START, TIMED_OUT, "Worker failed", "Worker stopped", "Disconnected", "Session changed", "Too much output", "Plan unreadable", ACCOUNT_BLOCKED, "Account binding failed", DEED_FAILED] {
         if reply.status == kind { return kind.clone() }
     }
     ""
@@ -431,7 +431,13 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         note_use(mut db, s.home, r, reply)?
         save_todo(mut db, r, reply.todo)?
         note_limit(mut db, r, reply)?
-        if r.delegated.is_empty() && postpone(mut db, s, r, dir, reply)? { return }
+        if reply.status == ACCOUNT_WAIT && reply.limit && r.tries >= LIMIT_TRIES {
+            reply.status = ACCOUNT_BLOCKED
+            reply.output = "The account retry limit was reached; review and resume explicitly.\n${reply.output}"
+            reply.wait = 0
+            reply.limit = false
+        }
+        if (r.delegated.is_empty() || reply.status == ACCOUNT_WAIT) && postpone(mut db, s, r, dir, reply)? { return }
         if r.publish { settle_publish(mut db, s, r, dir, reply)?; return }
         if lead { settle_lead(mut db, s, r, dir, move reply)? } else { settle_turn(mut db, s, r, dir, move reply)? }
         return

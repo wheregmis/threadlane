@@ -248,6 +248,7 @@ struct State {
     // The CLI card on the Settings page.
     clis: Vec<Cli> = []
     setups: Vec<Setup> = []
+    account_rows: Vec<Vec<str>> = []
     options: Vec<Choose> = []
     // Which results were seen, see read.blood, and how many are new.
     reads: Reads = Reads {}

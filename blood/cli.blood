@@ -109,6 +109,8 @@ const HELP: str = "Threadlane
   threadlane clis model AGENT MODEL | none   Use a model for every new run that names none
   threadlane clis path AGENT DIR | none      Look for a CLI in this folder first
   threadlane clis folder AGENT DIR | none    Give Codex or Claude its own settings and sign-in here
+  threadlane clis accounts AGENT [add NAME PRIORITY | check NAME | enable NAME | disable NAME | priority NAME N]
+                                             Local named account profiles for Codex and Claude
   threadlane hours N                         Choose how long an agent may take, 1 to 24
   threadlane awake on | off                  Keep this Mac awake while agents work
   threadlane feed                            Follow everything that happens in this space, until you press Control-C
@@ -201,6 +203,7 @@ fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock,
     }
     if from_agent() { return problem("An agent cannot use Threadlane's commands. Use the structured decision requests in your prompt to propose changes for the person to approve instead.") }
     if args[0] == "benchmark" { return problem("Run benchmark directly on the owned worker, without a linked-space or remote folder selector.") }
+    if args[0] == "clis" && args.len() > 1 && args[1] == "accounts" { return account_command(base_dir(), real_path(std.os.env("HOME") ?? "/"), args) }
     let cwd = workspace()
     if args[0] == "space" { return space_command(root_dir(), args, cwd) }
     let s = State {}
