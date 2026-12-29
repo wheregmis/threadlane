@@ -214,7 +214,7 @@ fn cleared_of(s: State, job: Live) -> Vec<u64> { if s.view.cleared_for == ask_id
 fn approval(s: State, job: Live) -> Option<Msg> {
     let r = s.projects[job.project].runs[job.index]
     let cleared = cleared_of(s, job)
-    if job.request != PLAN_REQUEST || cleared.is_empty() { return .Some(.Answer(r.id, job.request.clone(), true)) }
+    if job.request != PLAN_REQUEST || cleared.is_empty() || (std.json.decode<Plan>(r.plan) ?? Plan {}).manage.is_some() { return .Some(.Answer(r.id, job.request.clone(), true)) }
     let only: Vec<u64> = []
     for n in 1..(std.json.decode<Plan>(r.plan) ?? Plan {}).tasks.len() + 1 { if !cleared.contains(n) { only.push(n) } }
     if only.is_empty() { .None } else { .Some(.StartOnly(r.id, only)) }

@@ -83,15 +83,19 @@ priv fn workflow_key(id: u64) -> str { "workflow:$id" }
 /// Materialize every stage and its immutable template snapshot in one transaction.
 priv fn create_workflow(mut db: bsqlite.Database, project: u64, t: WorkflowTemplate, goal: str) -> WorkflowInstance needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate { mut tx =>
-        let ids: Vec<u64> = []
-        for i in 0..t.stages.len() {
-            let id = add_task(mut tx, project, workflow_text(t, goal, i), TASK, if i == 0 { [] } else { [ids[i - 1]] })?
-            ids.push(id)
-        }
-        let w = WorkflowInstance { template: t.clone(), goal: goal.trim(), project, tasks: ids.clone() }
-        set_option(mut tx, workflow_key(ids[0]), std.json.encode(w))?
-        move w
+        insert_workflow(mut tx, project, t, goal)?
     }?
+}
+
+fn insert_workflow(mut db: bsqlite.Database, project: u64, t: WorkflowTemplate, goal: str) -> WorkflowInstance needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids: Vec<u64> = []
+    for i in 0..t.stages.len() {
+        let id = add_task(mut db, project, workflow_text(t, goal, i), TASK, if i == 0 { [] } else { [ids[i - 1]] })?
+        ids.push(id)
+    }
+    let w = WorkflowInstance { template: t.clone(), goal: goal.trim(), project, tasks: ids.clone() }
+    set_option(mut db, workflow_key(ids[0]), std.json.encode(w))?
+    move w
 }
 
 priv fn workflow_id(name: str) -> u64 { let raw = name.upper(); std.json.decode<u64>(if raw.starts_with("W-") { raw[2..raw.len()].clone() } else { raw.clone() }) ?? 0 }

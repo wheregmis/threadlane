@@ -617,6 +617,21 @@ the desktop shows its tasks, stage timeline and dependency graph. Linked
 boards are read-only on the Workflows page; open the board on its own computer
 to edit or advance its workflows. There is not yet an automatic workflow runner.
 
+## Agent-managed project settings
+
+Ask the lead or any of your project's agents to create, update, pause,
+resume or remove a routine, or create, update or remove a workflow. The agent
+proposes the exact change through a decision card; it cannot run Threadlane's
+CLI or change the board database directly. Even in Auto, the hub applies
+these requests only after you approve the displayed change. A routine approval
+covers its future scheduled lead launches, not permission to publish or
+bypass work approvals. A workflow is created without starting any stage.
+A workflow that has started is immutable; create a replacement for a new
+definition. Removing an inactive workflow archives its tasks and preserves
+their run history. Removing a routine keeps its past tasks and runs.
+Changes to an item since the proposal, another project's item, or ongoing
+work that would be affected require a fresh or different decision.
+
 ## Routines
 
 A routine gives a lead the same goal on a schedule. In the project's **Routines** tab,
