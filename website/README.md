@@ -21,5 +21,5 @@ narrow column of claims beside something to try. The drawings are our own, made 
 `site.js` without a library, and the page reads fine without it. The fonts are Anton
 and Victor Mono, both under the SIL Open Font License (texts in `fonts/`).
 
-Describe only what the latest release does. Work that is merged but not released goes
-under **Coming next**; move it out when a release has it.
+Describe what the latest release does. Work that is on `main` but not in the download
+goes under **Just built**, which says so; move it up when a release has it.
