@@ -4,22 +4,30 @@ set -euo pipefail
 cd "$(dirname "$0")/../blood"
 root=$(mktemp -d)
 first=''
-trap 'if [[ -n "$first" ]]; then kill "$first" 2>/dev/null || true; fi; rm -rf "$root"' EXIT
+slot_owner=''
+trap 'if [[ -n "$first" ]]; then kill "$first" 2>/dev/null || true; fi; if [[ -n "$slot_owner" ]]; then kill "$slot_owner" 2>/dev/null || true; fi; rm -rf "$root"' EXIT
 export THREADLANE_BLOOD_HOME="$root/board" THREADLANE_SPACES="$root/board"
 unset THREADLANE_RELAY_HOME
-mkdir -p "$THREADLANE_BLOOD_HOME/jobs"
-# A separate process represents an active worker, not a reentrant lock in one process.
-python3 - "$THREADLANE_BLOOD_HOME/jobs/slot-2" "$root/slot-ready" <<'PYLOCK' &
-import fcntl, sys, time
-from pathlib import Path
-with open(sys.argv[1], 'a') as slot:
-    fcntl.flock(slot, fcntl.LOCK_EX)
-    fcntl.lockf(slot, fcntl.LOCK_EX)
-    Path(sys.argv[2]).touch()
-    time.sleep(2)
-PYLOCK
+app="$PWD/threadlane"
+export HOME="$root/home"
+mkdir -p "$HOME" "$root/project" "$root/bin" "$THREADLANE_BLOOD_HOME/jobs/.job-fixture"
+export PATH="$root/bin:$PATH" THREADLANE_FIXTURE_READY="$root/slot-ready"
+# Launch the actual Threadlane worker entry point with a local fixture CLI.
+# Blood lock paths have implementation-specific backing files, so a foreign
+# flock fixture could accidentally simulate the wrong lock.
+cat > "$root/bin/codex" <<'STUB'
+#!/bin/sh
+: > "$THREADLANE_FIXTURE_READY"
+sleep 4
+printf '%s\n' '{"thread_id":"fixture"}' '{"type":"item.completed","item":{"type":"agent_message","text":"fixture done"}}'
+STUB
+chmod +x "$root/bin/codex"
+cat > "$THREADLANE_BLOOD_HOME/jobs/.job-fixture/ticket" <<'TICKET'
+{"node":"Local","agent":0,"prompt":"fixture","review":false}
+TICKET
+(cd "$root/project"; exec "$app" --threadlane-worker "$THREADLANE_BLOOD_HOME/jobs/.job-fixture") &
 slot_owner=$!
-for _ in {1..100}; do
+for _ in {1..400}; do
   [[ -f "$root/slot-ready" ]] && break
   kill -0 "$slot_owner"
   sleep .02
@@ -33,7 +41,8 @@ for _ in {1..100}; do
 done
 [[ $(cat "$THREADLANE_BLOOD_HOME/jobs/measurement-state") == draining ]]
 kill -0 "$slot_owner"
-wait "$slot_owner"
+wait "$slot_owner"; slot_owner=''
+grep '"status":"Done"' "$THREADLANE_BLOOD_HOME/jobs/.job-fixture/result"
 wait "$first"; first=''
 grep drained "$root/drain"
 ./threadlane benchmark 5 -- /bin/sh -c 'sleep 2; echo measured' > "$root/first" & first=$!
