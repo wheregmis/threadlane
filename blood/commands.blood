@@ -520,6 +520,11 @@ priv fn tasks_command(mut s: State, move args: Vec<str>, cwd: str) -> u8
     0u8
 }
 
+priv fn pull_actions(s: State, task: u64) -> str {
+    if pull_busy(s, task) { return "Run in progress. Dismiss with: threadlane dismiss T-$task" }
+    "Answer with: threadlane fix T-$task | dismiss T-$task"
+}
+
 priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Stdio } {
     let n = args.len()
@@ -540,7 +545,7 @@ priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
         if x.behind > 0 { count += 1; say("T-${x.task}  ${if x.url.is_empty() { UNSENT } else { "${x.url}  ${x.words}\n    $BEHIND" }}\n    Answer with: threadlane publish T-${x.task} | dismiss T-${x.task}") }
         if x.news.is_empty() { continue }
         count += 1
-        say("T-${x.task}  ${x.url}  ${x.words}\n    ${news_text(x).replace("\n", "\n    ")}\n    Answer with: threadlane fix T-${x.task} | dismiss T-${x.task}")
+        say("T-${x.task}  ${x.url}  ${x.words}\n    ${news_text(x).replace("\n", "\n    ")}\n    ${pull_actions(s, x.task)}")
     }
     if count == 0 { say(if verb == "inbox" { "No questions." } else { "Nothing in progress." }) }
     0u8
@@ -963,7 +968,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
             say("Dismissed.")
             return 0u8
         }
-        fix_pull(mut db, mut s, p.tasks[k].id)?
+        fix_pull(mut db, mut s, p.tasks[k].id, true)?
     } else if verb == "run" {
         if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
         if args[2] == "--team" {
