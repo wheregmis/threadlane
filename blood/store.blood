@@ -248,6 +248,7 @@ fn set_after(mut db: bsqlite.Database, task: u64, after: Vec<u64>) needs { std.s
 
 /// Add a run for the hub to start. Returns 0 when the task already has one in progress, or when its lead is paused.
 fn enqueue(mut db: bsqlite.Database, task: u64, r: Run, turn: Turn = .Now) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if num_at(read_sql(mut db, "SELECT chat FROM tasks WHERE id = ?", [num(task)])?, 0, 0) == RECOVERY_TASK && r.agent != RECOVERY_AGENT { return 0 }
     let next = turn is .Next
     // The person's own default. A session goes on with the model it has.
     let usual = if r.model.is_empty() && r.session.is_empty() && !r.publish { text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("model:${r.agent}")])?, 0, 0) } else { r.model.clone() }

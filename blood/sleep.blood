@@ -105,7 +105,7 @@ fn observed_quiet(w: SleepWatch, node: str, has_job: bool) -> u64 {
     (w.last - start) / 1000000000
 }
 
-fn fresh_owner(owner: bool, born: i64, run: u64, woke: i64, floor: Option<u64>, backwards: bool) -> bool {
+priv fn fresh_owner(owner: bool, born: i64, run: u64, woke: i64, floor: Option<u64>, backwards: bool) -> bool {
     if !owner { return false }
     if floor is .Some(boundary) && run > 0 { return run > boundary }
     // A worker does not have the hub's insertion sequence. Never infer freshness

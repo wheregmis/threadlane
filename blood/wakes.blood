@@ -122,7 +122,7 @@ fn follow_up(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clo
                 let before = told.len()
                 if r.live {
                     if r.request == ASK_REQUEST && !owner_asks(r) && !r.told { heads.push("$name asks something"); parts.push("$title\n$ASKS\n${short_label(r.output, 4000)}"); told.push(r.id) }
-                    let words = if r.told || r.slow { "" } else { stuck_words(p, r, s.sleep) }
+                    let words = if s.sleep.seen || r.told || r.slow { "" } else { stuck_words(p, r, s.sleep) }
                     if !words.is_empty() {
                         heads.push("$name does not get on")
                         parts.push("$title\n$words")

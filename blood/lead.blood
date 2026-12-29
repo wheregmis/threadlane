@@ -404,7 +404,7 @@ fn board_lines(p: Project, skip: u64, all: bool) -> str {
     let old = 0u64
     for n in 0..p.tasks.len() {
         let k = p.tasks.len() - 1 - n
-        if k == skip || p.tasks[k].kind == CHAT || away(p, k) == ARCHIVED || away(p, k) == DELETED || rows.len() == 45 { continue }
+        if k == skip || p.tasks[k].kind == CHAT || p.tasks[k].kind == RECOVERY_TASK || away(p, k) == ARCHIVED || away(p, k) == DELETED || rows.len() == 45 { continue }
         if finished(p, k) || away(p, k) > 0 {
             if !all || old == 15 { continue }
             old += 1
