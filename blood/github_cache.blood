@@ -526,3 +526,55 @@ fn github_list(home: str,name: str,now: i64) -> GithubCache needs { std.sys.Fs,s
     }
     move c
 }
+
+priv fn fixture_list_page(first: u64,count: u64,state: str,more: bool,after: str) -> str {
+    let nodes: Vec<str>=[]
+    for n in first..first+count {
+        let field=fixture_meta(n,"head",0,false)
+        let gap=field.find(":") ?? 0
+        nodes.push(field[gap+1..field.len()].replace("\"state\":\"OPEN\"","\"state\":\"$state\""))
+    }
+    "{\"data\":{\"repository\":{\"prs\":{\"pageInfo\":{\"hasNextPage\":${if more { "true" } else { "false" }},\"endCursor\":\"$after\"},\"nodes\":[${std.text.join(nodes,",")}]}}}}"
+}
+
+test "workspace paginates all open PRs and bounded recent history once per mapped repository" {
+    provide { std.sys.Host,Setenv } {
+        let tmp=std.test.TempDir.with_prefix("threadlane-workspace-list-")?
+        defer tmp.close_quiet()
+        let home=tmp.path()
+        let old=std.os.env("PATH") ?? ""
+        defer set_env("PATH",old)
+        assert save_projects("$home/gh","#!/bin/sh\nprintf '%s\\n' \"$$*\" >> '$home/calls'\ncase \"$$*\" in\n*'repo view'*) printf '%s\\n' '{\"nameWithOwner\":\"acme/repo\",\"viewerPermission\":\"READ\"}';;\n*'states:[OPEN]'*'after:'*) cat '$home/open2';;\n*'states:[OPEN]'*) cat '$home/open1';;\n*'states:[CLOSED,MERGED]'*'after:'*) cat '$home/closed2';;\n*'states:[CLOSED,MERGED]'*) cat '$home/closed1';;\n*'reviewThreads(first:100)'*) cat '$home/details';;\n*) exit 1;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700","$home/gh"])).status==DONE
+        set_env("PATH","$home:/usr/bin:/bin")
+        assert save_projects("$home/open1",fixture_list_page(1,50,"OPEN",true,"open-next"))
+        assert save_projects("$home/open2",fixture_list_page(51,1,"OPEN",false,""))
+        assert save_projects("$home/closed1",fixture_list_page(100,50,"MERGED",true,"closed-next"))
+        assert save_projects("$home/closed2",fixture_list_page(150,50,"CLOSED",true,"older"))
+        let detail: Vec<str>=[]
+        for n in 1..52u64 { detail.push(fixture_detail(n,"head",0)) }
+        assert save_projects("$home/details",fixture_graph(detail))
+        let db=open_store(home)?
+        defer bsqlite.Database.close(move db)
+        for dir in ["$home/one","$home/two"] {
+            std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+            assert git(dir,["init","--quiet"]).status==DONE
+            assert git(dir,["remote","add","origin","https://github.com/acme/repo.git"]).status==DONE
+            add_project(mut db,dir)?
+        }
+        let s=State {projects:[],home:home.clone(),now:unix_now()}
+        let _=sync(mut db,mut s)?
+        list_opens(mut db,s)?
+        let _=sync(mut db,mut s)?
+        assert s.opens.len()==2 && s.opens[0].rows.len()==151 && s.opens[1].rows.len()==151
+        assert s.opens[0].closedMore && s.opens[1].closedMore && s.opens[0].ways.is_empty() && s.opens[1].ways.is_empty()
+        assert workspace_rows(s).len()==51
+        s.view.pr_status=2
+        assert workspace_rows(s).len()==100
+        let calls=std.sys.Fs.read_text("$home/calls") ?? ""
+        let lists=0u64
+        let permissions=0u64
+        for line in std.text.lines(calls) { if line.contains("states:[") { lists+=1 }; if line.contains("repo view") { permissions+=1 } }
+        assert lists==4 && permissions==1
+    }
+}
