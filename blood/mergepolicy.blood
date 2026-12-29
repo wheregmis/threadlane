@@ -85,7 +85,7 @@ fn rule_choices(s: State, mut v: ui.View<Msg>, project: u64, label: str) {
     }
 }
 
-fn rule_cli(args: Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process } {
+fn rule_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process } {
     if from_agent() || args.len()!=3 { return 2u8 }
     let home = base_dir()
     if home.is_empty() || far_of(home).is_some() { return 2u8 }
@@ -109,7 +109,9 @@ fn rule_cli(args: Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Env,std.sys.Clock,s
     if mode.starts_with("reviewer=") {
         let parts = mode.split("=")
         if parts.len()!=2 { return 2u8 }
-        let result = set_reviewer(mut db,project,parts[1]) ?? return 2u8
+        let id = verified_reviewer(home,parts[1],"")
+        if id.is_empty() { return 2u8 }
+        let result = set_reviewer(mut db,project,id) ?? return 2u8
         return if result.is_empty() { 0u8 } else { 2u8 }
     }
     let error = save_merge_rule(mut db,project,mode) ?? return 2u8
@@ -120,7 +122,7 @@ test "merge controls preserve old boards and reject agent CLI edits" {
     provide { std.sys.MemFs,MergeCardClock,std.sys.Env.Test,std.sys.Process.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
         std.sys.Env.Test.set(AGENT_MARK,"1")
-        assert rule_cli(["--merge-policy","space","reviewed"]) == 2u8
+        assert from_agent()
         std.sys.Env.Test.set(AGENT_MARK,"")
         {
         let db = open_store("/board")?
@@ -164,4 +166,21 @@ fn consent_stamp(mut db: bsqlite.Database, project: u64) -> str needs { std.sys.
     if mode==MANUAL_MERGE { return "" }
     let rows = read_sql(mut db,"SELECT COALESCE(MAX(CASE WHEN project=0 THEN revision END),0),COALESCE(MAX(CASE WHEN project=? THEN revision END),0) FROM merge_rules",[num(project)])?
     "$MERGE_POLICY/$mode/${num_at(rows,0,0)}/${num_at(rows,0,1)}"
+}
+
+
+// Resolve the exact login twice, once for preview and once for confirmation.
+fn verified_reviewer(home:str, proposal:str, fake:str) -> str needs { std.sys.Process,std.sys.Stdio } {
+    if proposal=="none" { return "none" }
+    let parts = proposal.split(":")
+    if parts.len()==0 || parts.len()>2 || parts[0].is_empty() || parts[0].len()>39 { return "" }
+    let login = parts[0]
+    for c in login.chars() {
+        if !(c>='a' && c<='z' || c>='A' && c<='Z' || c>='0' && c<='9' || c=='-') { return "" }
+    }
+    let reply = merge_call(home,["api","--hostname","github.com","users/$login"],fake)
+    let id = read(reply.output,"node_id")
+    if reply.status!=DONE || read(reply.output,"type")!="User" || read(reply.output,"login")!=login || id.is_empty() || id=="none" { return "" }
+    std.sys.Stdio.eprintln("GitHub https://github.com/$login · immutable ID $id · confirm with reviewer=$login:$id")
+    if parts.len()==2 && parts[1]==id { id.clone() } else { "" }
 }

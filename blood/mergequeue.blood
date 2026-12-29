@@ -128,7 +128,7 @@ priv fn insert_card(mut db: bsqlite.Database,m: Merging,now: u64,reviewer: str,e
         }
         let stamp = consent_stamp(mut tx,m.project)?
         if stamp.is_empty() { return "Manual policy requires a direct merge decision." }
-        if !reviewer.is_empty() && (stamp!=expected || trusted_id(mut tx,m.project)?!=reviewer) { return "Consent changed" }
+        if !reviewer.is_empty() && (!reviewed_enabled(mut tx,m.project)? || stamp!=expected || trusted_id(mut tx,m.project)?!=reviewer) { return "Consent changed" }
         let q = MergeIntent { reviewerId:reviewer.clone(),approved:m.clone(),policy:stamp,at:now,deadline:now+MERGE_QUEUE_LIFE,next:now,parent,reason:"Approved; waiting for GitHub readiness." }
         let _ = run_sql(mut tx,"INSERT INTO merge_queue(url,data) VALUES(?,?)",[txt(m.url),txt(std.json.encode(q))])?
         q.id = tx.last_insert_rowid().to_u64()
@@ -317,7 +317,13 @@ priv fn fresh_merge(home: str, m: Merging, fake: str) -> Reply needs { std.sys.P
 
 // One attempt serializes state before sending the PUT. Cancel and restart are
 // safe: a lost response is verified on the next attempt, not assumed merged.
+fn reviewed_enabled(mut db: bsqlite.Database, project:u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rules = stored_rules(mut db)?
+    project>0 && selected_rule(rules,0)==REVIEWED_MERGE && selected_rule(rules,project)==REVIEWED_MERGE
+}
+
 priv fn q_policy_changed(mut db: bsqlite.Database,q: MergeIntent) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !q.reviewerId.is_empty() && !reviewed_enabled(mut db,q.approved.project)? { return true }
     q.policy.is_empty() || q.policy != consent_stamp(mut db,q.approved.project)?
 }
 
@@ -578,8 +584,15 @@ test "durable merge polling with fake GitHub waits for CI, handles paginated rev
         let fake = "$home/gh"
         // This script never invokes GitHub; its only effects are on files in
         // the temporary directory. It validates the exact SHA/method on PUT.
-        assert save_projects(fake,"#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$*\" >> calls\ncase \"$$1 $$2\" in\n'pr view') case \"$$*\" in *changedFiles*) cat evidence; exit 0;; esac; if [ -f unseen ]; then rm unseen; echo 'network timeout' >&2; exit 1; fi; cat pr;;\n'pr list') cat stack;;\n'api graphql') cat threads;;\n'api --hostname') case \"$$*\" in *'PUT repos/acme/repo/pulls/7/merge -f sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -f merge_method=squash'*) printf x >> sent; cp merged pr; touch unseen; echo '{\"merged\":true}';; *) exit 3;; esac;;\n*) exit 4;;\nesac\n")
+        assert save_projects(fake,"#!/bin/sh\nset -eu\nif [ \"$$1\" = api ] && [ \"$$2\" = --hostname ] && [ \"$$4\" = users/alice ]; then cat identity; exit 0; fi\nprintf '%s\\n' \"$$*\" >> calls\ncase \"$$1 $$2\" in\n'pr view') case \"$$*\" in *changedFiles*) cat evidence; exit 0;; esac; if [ -f unseen ]; then rm unseen; echo 'network timeout' >&2; exit 1; fi; cat pr;;\n'pr list') cat stack;;\n'api graphql') cat threads;;\n'api --hostname') case \"$$*\" in *'PUT repos/acme/repo/pulls/7/merge -f sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -f merge_method=squash'*) printf x >> sent; cp merged pr; touch unseen; echo '{\"merged\":true}';; *) exit 3;; esac;;\n*) exit 4;;\nesac\n")
         assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status==DONE
+        assert save_projects("$home/identity","{\"login\":\"alice\",\"type\":\"User\",\"node_id\":\"R\"}")
+        assert verified_reviewer(home,"alice",fake).is_empty()
+        assert verified_reviewer(home,"alice:R",fake)=="R"
+        assert verified_reviewer(home,"alice:Other",fake).is_empty()
+        assert verified_reviewer(home,"alice:R:R",fake).is_empty()
+        assert save_projects("$home/identity","{}")
+        assert verified_reviewer(home,"alice:R",fake).is_empty()
         let m = fixture_merge(home)
         let now = unix_now().to_u64()
         let db = open_store(home)?
@@ -619,6 +632,15 @@ test "durable merge polling with fake GitHub waits for CI, handles paginated rev
         assert save_merge_rule(mut again,0,REVIEWED_MERGE)?.is_empty()
         assert save_merge_rule(mut again,m.project,REVIEWED_MERGE)?.is_empty()
         assert set_reviewer(mut again,m.project,"R")?.is_empty()
+        for cap in [APPROVED_QUEUE,MANUAL_MERGE,"Inherit"] {
+            assert save_merge_rule(mut again,m.project,cap)?.is_empty()
+            assert !reviewed_card(mut again,m,q.next,fake)?.is_empty()
+        }
+        assert save_merge_rule(mut again,m.project,REVIEWED_MERGE)?.is_empty()
+        assert save_merge_rule(mut again,0,APPROVED_QUEUE)?.is_empty()
+        assert !reviewed_card(mut again,m,q.next,fake)?.is_empty()
+        assert merge_records(mut again)?.len()==1
+        assert save_merge_rule(mut again,0,REVIEWED_MERGE)?.is_empty()
         let stamp = consent_stamp(mut again,m.project)?
         let evidence = "{\"url\":${std.json.encode(m.url)},\"headRefOid\":\"${m.head}\",\"baseRefOid\":\"${m.baseOid}\",\"author\":{\"id\":\"A\"},\"reviewDecision\":\"APPROVED\",\"changedFiles\":1,\"files\":[{\"path\":\"docs/typos.txt\"}],\"reviews\":[{\"author\":{\"id\":\"R\"},\"state\":\"APPROVED\",\"commit\":{\"oid\":\"${m.head}\"},\"body\":\"I inspected the diff ${m.baseOid}...${m.head}\"}]}"
         assert save_projects("$home/evidence",evidence)
@@ -635,20 +657,27 @@ test "durable merge polling with fake GitHub waits for CI, handles paginated rev
         assert !(std.sys.Fs.exists("$home/sent") ?? false)
         assert save_projects("$home/evidence",evidence)
         assert reviewed_card(mut again,m,q.next,fake)?.is_empty()
-        let revoked = merge_records(mut again)?[1].clone()
+        assert save_projects("$home/evidence",evidence.replace("\"R\"","\"Other\""))
+        let changed = merge_records(mut again)?[1].clone()
+        advance_merge(mut again,home,changed,changed.next,fake)?
+        assert merge_records(mut again)?[1].status==MERGE_STALE
+        assert !(std.sys.Fs.exists("$home/sent") ?? false)
+        assert save_projects("$home/evidence",evidence)
+        assert reviewed_card(mut again,m,q.next,fake)?.is_empty()
+        let revoked = merge_records(mut again)?[2].clone()
         assert set_reviewer(mut again,m.project,"none")?.is_empty()
         advance_merge(mut again,home,revoked,revoked.next,fake)?
-        assert merge_records(mut again)?[1].status==MERGE_STALE
+        assert merge_records(mut again)?[2].status==MERGE_STALE
         assert !(std.sys.Fs.exists("$home/sent") ?? false)
         assert set_reviewer(mut again,m.project,"R")?.is_empty()
         assert reviewed_card(mut again,m,q.next,fake)?.is_empty()
-        let q = merge_records(mut again)?[2].clone()
+        let q = merge_records(mut again)?[3].clone()
         advance_merge(mut again,home,q,q.next,fake)?
-        let q = merge_records(mut again)?[2].clone()
-        assert num_at(again.query("SELECT COUNT(*) FROM merge_history")?,0,0)==6
+        let q = merge_records(mut again)?[3].clone()
+        assert num_at(again.query("SELECT COUNT(*) FROM merge_history")?,0,0)==8
         assert q.status==MERGE_SENDING && (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
         advance_merge(mut db,home,q,q.next,fake)?
-        let done = merge_records(mut db)?[2].clone()
+        let done = merge_records(mut db)?[3].clone()
         assert done.status==MERGED && (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
         advance_merge(mut db,home,done,done.next,fake)?
         assert (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
@@ -700,6 +729,7 @@ priv fn record_review(mut db: bsqlite.Database,m:Merging,stamp:str,reviewer:str,
 
 // Explicit local submission only. Never scan or enqueue from an agent message.
 priv fn reviewed_card(mut db: bsqlite.Database,m:Merging,now:u64,fake:str) -> str needs { std.sys.Fs,std.sys.Process } fails { bsqlite.Error } {
+    if !reviewed_enabled(mut db,m.project)? { return "Both scopes must explicitly allow reviewed merges" }
     let stamp = consent_stamp(mut db,m.project)?
     let reviewer = trusted_id(mut db,m.project)?
     let reason = routine_evidence(m,[reviewer.clone()],stamp,fake)
