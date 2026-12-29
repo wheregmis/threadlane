@@ -253,6 +253,8 @@ publishing the isolated copy. Only the matching current database schema is accep
 older backups remain available for recovery with the matching app build. Restored
 projects and routines are paused, in-flight runs stopped, previously approved
 questions retained as history only, and automatic approvals/worker mappings reset.
+Queued and waiting merges need fresh approval. If a merge was being sent when the
+snapshot was taken, check GitHub for its outcome. Recovery never retries it.
 Old agent sessions and worktree references are cleared from the recovered board to
 prevent replay or accidentally operating on the original checkout. Re-enroll workers
 and review the recovered board before explicitly resuming projects and routines.
