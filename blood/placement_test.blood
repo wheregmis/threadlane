@@ -51,7 +51,7 @@ test "placement keeps role limits separate from machine choice and session affin
         r.waiting = choose(s, 0, 0).reason
         assert run_place(s, 1, r).contains("Local (project default)") && run_place(s, 1, r).contains("Reporter already has 1 run")
         r.node = "worker-321"
-        assert run_place(s, 1, r).contains("run choice") && run_place(s, 1, r).contains("Machine unavailable") && !run_place(s, 1, r).contains("slots")
+        assert !run_place(s, 1, r).contains("run choice") && run_place(s, 1, r).contains("Machine unavailable") && !run_place(s, 1, r).contains("slots")
         r.session = "abc"
         assert run_place(s, 1, r).contains("existing session") && !run_place(s, 1, r).contains(r.node)
     }
@@ -81,4 +81,52 @@ test "placement wraps inside actionable task and history rows at both widths" {
             if width < 1000.0 { assert detail.h > 20.0 }
         }
     }
+}
+
+test "placement distinguishes chat defaults from an explicit choice of the same machine after reload" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        for source in ["role assignment", "project default", "run choice"] {
+            let home = "/board-$source"
+            std.sys.Fs.make_dir_all(home) ?? fail bsqlite.Error.Io
+            let db = open_store(home)?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db, "/code")?
+            let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '')", [])?
+            set_option(mut db, "machine:1", "mac")?
+            if source != "project default" { set_option(mut db, role_key(1, "Reporter"), "mac")? }
+            let s = State { projects: [], home: home.clone() }
+            let _ = sync(mut db, mut s)?
+            s.view.role = "Reporter"
+            s.target = 1
+            s.view.route_default = source != "run choice"
+            s.projects[0].draft = "Report"
+            send_chat(mut db, mut s, true)?
+            set_option(mut db, "machine:1", "Local")?
+            set_option(mut db, role_key(1, "Reporter"), "Local")?
+            let loaded = State { projects: [], home: home.clone() }
+            let _ = sync(mut db, mut loaded)?
+            let r = loaded.projects[0].runs[0]
+            assert r.node == "mac" && run_place(loaded, 1, r).contains("mac ($source)")
+        }
+    }
+}
+
+test "placement keeps saved reasons separate from a reassigned target and matches whole machine IDs" {
+    let s = State { nodes: ["Local", "mac", "macbook"], options: [Choose { name: "machine-name:mac", value: "Office" }, Choose { name: role_key(1, "Reporter"), value: "mac" }] }
+    let r = Run { task: 0, agent: "Codex", role: "Reporter", status: QUEUED, live: true }
+    for reason in ["Studio is paused", "Studio is updating", "Resource pressure: Studio: Low disk", "Benchmark running on Studio"] {
+        r.waiting = reason.clone()
+        let line = run_place(s, 1, r)
+        assert line.contains("Target: Office") && line.contains("Last check: $reason")
+    }
+    r.waiting = "Office is updating"
+    assert run_place(s, 1, r).contains("Machine updating")
+    r.waiting = "Earlier work is on macbook. Run there, or create a new task from the merged base."
+    assert run_place(s, 1, r).contains(r.waiting)
+    s.options.push(Choose { name: "machine-name:macbook", value: "Studio" })
+    assert run_place(s, 1, r).contains("Earlier work is on Studio.")
+    r.waiting = "Codex is not available on mac"
+    assert run_place(s, 1, r).contains("Codex is not available on Office")
+    r.waiting = "This project is paused"
+    assert run_place(s, 1, r).contains(r.waiting)
 }

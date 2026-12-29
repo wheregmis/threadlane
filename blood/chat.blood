@@ -63,15 +63,19 @@ fn talk_model(s: State) -> str { if find_member(s.team, s.view.role) is .Some(m)
 
 // A conversation stays on its originating worker unless the person explicitly picks another machine.
 // Only a new conversation uses the configured placement, falling back to Local for a stable session.
-fn chat_machine(s: State) -> str {
-    if !s.view.route_default { return s.nodes[s.target].clone() }
+fn chat_machine(s: State) -> str { chat_placement(s).0 }
+
+fn chat_placement(s: State) -> (str, str) {
+    if !s.view.route_default { return (s.nodes[s.target].clone(), "run choice") }
     let p = s.projects[s.project]
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if !r.node.is_empty() && (!r.role.is_empty() || r.agent == AGENTS[s.view.agent]) && r.role == s.view.role && !r.publish && in_talk(p, r) { return r.node.clone() }
+        if !r.node.is_empty() && (!r.role.is_empty() || r.agent == AGENTS[s.view.agent]) && r.role == s.view.role && !r.publish && in_talk(p, r) { return (r.node.clone(), "existing conversation") }
     }
-    let pin = route_for(s, p.id, s.view.role)
-    if pin.is_empty() { "Local" } else { pin }
+    let pin = role_home_of(s, p.id, s.view.role)
+    if !pin.is_empty() { return (pin, "role assignment") }
+    let home = home_of(s, p.id)
+    if home.is_empty() { ("Local", "local fallback") } else { (home, "project default") }
 }
 
 /// The conversation with whoever is chosen, on the chosen machine. A member keeps it on another CLI too.
