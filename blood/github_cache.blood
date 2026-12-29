@@ -532,7 +532,7 @@ priv fn fixture_list_page(first: u64,count: u64,state: str,more: bool,after: str
     for n in first..first+count {
         let field=fixture_meta(n,"head",0,false)
         let gap=field.find(":") ?? 0
-        nodes.push(field[gap+1..field.len()].replace("\"state\":\"OPEN\"","\"state\":\"$state\""))
+        nodes.push(field[gap+1..field.len()].clone().replace("\"state\":\"OPEN\"","\"state\":\"$state\""))
     }
     "{\"data\":{\"repository\":{\"prs\":{\"pageInfo\":{\"hasNextPage\":${if more { "true" } else { "false" }},\"endCursor\":\"$after\"},\"nodes\":[${std.text.join(nodes,",")}]}}}}"
 }
