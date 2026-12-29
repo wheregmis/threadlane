@@ -674,3 +674,29 @@ test "management revisions preserve decimal digits and reject numeric input" {
     assert request.revision == "11504213857801575650"
     assert read_plan("${prefix}broken$suffix", []).problem == "The plan was not valid JSON."
 }
+
+test "handoff binding requires an owner decision even in Auto" {
+    provide { std.sys.MemFs,std.sys.Clock.Test,std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/binding") ?? fail bsqlite.Error.Io
+        let db = open_store("/binding")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        assert save_member(mut db,[],Member {name:LEAD,agent:"Codex",mode:3})?.is_empty()
+        let s = State {projects:[],home:"/binding"}
+        let id = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Inspect",1)?
+        let w = insert_workflow(mut db,1,software_workflow(),"Investigate")?
+        let target = w.tasks[0]
+        let revision = workflow_revision(mut db,1,target)?
+        let m = Management { act:"routine-bind",id,revision:routine_revision(mut db,1,id)?,text:"$target $revision" }
+        let denied = request_management(mut db,mut s,1,m)?
+        confirm_management(mut db,mut s,denied,false)?
+        assert handoff_link(mut db,id)?.workflow == 0
+        let allowed = request_management(mut db,mut s,1,m)?
+        confirm_management(mut db,mut s,allowed)?
+        assert handoff_link(mut db,id)?.workflow == target
+        let disable = Management { act:"routine-unbind",id,revision:routine_revision(mut db,1,id)? }
+        let off = request_management(mut db,mut s,1,disable)?
+        confirm_management(mut db,mut s,off)?
+        assert handoff_link(mut db,id)?.workflow == 0
+    }
+}

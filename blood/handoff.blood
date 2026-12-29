@@ -30,6 +30,14 @@ fn handoff_link(mut db: bsqlite.Database,id: u64) -> LinkConfig needs { std.sys.
     std.json.decode<LinkConfig>(text_at(rows,0,0)) ?? LinkConfig {}
 }
 
+priv fn mentions_issue(text: str, issue: u64) -> bool {
+    let parts = text.split("#$issue")
+    for i in 1..parts.len() {
+        if parts[i].is_empty() || parts[i].byte(0) < 48 || parts[i].byte(0) > 57 { return true }
+    }
+    false
+}
+
 priv fn source_config(mut db: bsqlite.Database,p: u64,id: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = read_sql(mut db,"SELECT r.task,t.title,r.rule,r.agent,r.role,r.model,r.node FROM routines r JOIN tasks t ON t.id=r.task WHERE r.id=? AND r.project=? AND t.project=r.project AND t.gone=0 AND t.chat=$GOAL AND r.dream=0 AND r.paused=0",[num(id),num(p)])?
     if rows.is_empty() { return "" }
@@ -81,6 +89,12 @@ fn drain_findings(mut db: bsqlite.Database,s: State) needs { std.sys.Fs,std.sys.
             let fresh = s.clone()
             let _ = sync(mut tx,mut fresh,true)?
             if is_paused(fresh,"Local") || taken(fresh,"Local","") >= effective_slots(fresh,"Local").slots { return }
+            let reserved = 0u64
+            for job in fresh.live {
+                let active = fresh.projects[job.project].runs[job.index]
+                if !active.publish && (active.node == "Local" || active.node.is_empty()) { reserved += 1 }
+            }
+            if reserved >= effective_slots(fresh,"Local").slots { return }
             let w = get_workflow(mut tx,b.workflow)? ?? return
             let issue = num_at(rows,0,1)
             for j in 0..fresh.projects.len() {
@@ -90,10 +104,10 @@ fn drain_findings(mut db: bsqlite.Database,s: State) needs { std.sys.Fs,std.sys.
                 if !workflow_launch_problem(fresh,p,w,false).is_empty() || workflow_next(p,w) != 0 { return }
                 if p.paused || p.gone_as > 0 { return }
                 for pull in fresh.pulls {
-                    if pull.state == "OPEN" && spot(p,pull.task).is_some() && pull.words.contains("#$issue") { return }
+                    if pull.state == "OPEN" && spot(p,pull.task).is_some() && mentions_issue(pull.words,issue) { return }
                 }
                 for task in p.tasks {
-                    if task.gone == 0 && task.kind == TASK && task.text.contains("#$issue") { return }
+                    if task.gone == 0 && task.kind == TASK && mentions_issue(task.text,issue) { return }
                 }
                 let copies = read_sql(mut tx,"SELECT child FROM findings WHERE project=? AND child>0",[num(b.project)])?
                 for k in 0..copies.len() {
@@ -144,6 +158,13 @@ test "handoff persists a scheduled result and only queues a new first stage once
             drain_findings(mut db,s)?
             assert read_sql(mut db,"SELECT id FROM runs WHERE routine=0",[])?.is_empty()
             pause_machine(mut db,"Local",false)?
+            // A queued Local job reserves the sole slot before its ticket exists.
+            assert wake(mut db,s,s.routines[0])?
+            drain_findings(mut db,s)?
+            assert read_sql(mut db,"SELECT id FROM runs WHERE routine=0",[])?.is_empty()
+            let _ = sync(mut db,mut s)?
+            let busy = s.projects[0].runs[s.projects[0].runs.len()-1]
+            finish(mut db,busy,Reply { status:DONE,output:"No changes" })?
             let _ = db.exec("CREATE TRIGGER interrupt_handoff BEFORE UPDATE OF queued ON findings BEGIN SELECT RAISE(ABORT,'lost before commit'); END")?
             let interrupted = false
             drain_findings(mut db,s) ?? { interrupted = true }
@@ -178,6 +199,7 @@ test "handoff checks project ownership and current approval before immediate del
         let _ = save_link(mut db,1,bind)?
         let _ = add_task(mut db,1,"Already fixing #51",TASK,[])?
         let _ = add_task(mut db,2,"Unrelated #52",TASK,[])?
+        let _ = add_task(mut db,1,"Different #520",TASK,[])?
         for issue in 51..55u64 {
             let _ = sync(mut db,mut s)?
             assert wake(mut db,s,s.routines[0])?
