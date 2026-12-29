@@ -378,6 +378,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
 // Match terminal failures across sessions by category. Exit codes, prompts and
 // diagnostic text can vary even for the same unknown, unsafe-to-retry error.
 fn lead_failure(reply: Reply) -> str {
+    if workspace_empty(reply) { return "Workspace credits exhausted" }
     if reply.status.starts_with("Failed") {
         if reply.limit { return "usage limit" }
         if reply.wait > 0 { return "temporary service error" }
