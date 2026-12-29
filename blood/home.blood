@@ -44,7 +44,7 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
             }
         }
         let (fresh, seen): (Vec<(u64, u64)>, Vec<(u64, u64)>) = ([], [])
-        for (n, j) in done { if is_new(s, s.projects[n], s.projects[n].runs[j].task) { fresh.push((n, j)) } else { seen.push((n, j)) } }
+        for (n, j, is_fresh) in done { if is_fresh { fresh.push((n, j)) } else { seen.push((n, j)) } }
         if !fresh.is_empty() { section(mut v, "fresh", "New results", fresh.len(), "Mark all as read", .ReadAll) { mut v => results(s, fresh, true, mut v) } }
         if !seen.is_empty() { section(mut v, "ended", "Finished", 0) { mut v => results(s, seen, false, mut v) } }
     }
@@ -70,33 +70,29 @@ priv fn results(s: State, rows: Vec<(u64, u64)>, fresh: bool, mut v: ui.View<Msg
 }
 
 /// The last run of each task that is not in progress, newest first, as project and run. New results are never left out.
-fn ended(s: State, limit: u64) -> Vec<(u64, u64)> {
-    let all: Vec<(u64, u64, u64)> = []
+fn ended(s: State, limit: u64) -> Vec<(u64, u64, bool)> {
+    let all: Vec<(u64, u64, u64, bool)> = []
+    let seen = seen_ids(s.reads)
     for n in 0..s.projects.len() {
         let p = s.projects[n]
         if p.gone_as > 0 { continue }
-        // Index the runs once: walking the whole history for every task costs quadratic time.
-        let latest_runs: Vec<u64> = Vec.filled(p.tasks.len(), p.runs.len())
+        // Reuse the last-run index for freshness too: don't rescan history for old unread results.
+        let index = result_index(p)
         let busy: Vec<bool> = Vec.filled(p.tasks.len(), false)
-        for j in 0..p.runs.len() {
-            let run = p.runs[j]
-            if run.task < p.tasks.len() && !taken_back(run) { latest_runs[run.task] = j }
-        }
         for job in s.live {
             if job.project == n && job.index < p.runs.len() && p.runs[job.index].task < p.tasks.len() { busy[p.runs[job.index].task] = true }
         }
         for k in 0..p.tasks.len() {
-            let j = latest_runs[k]
+            let j = index.last[k]
             // A task with a non-taken-back run cannot be an unsaid chat.
             if p.tasks[k].gone > 0 || j == p.runs.len() || busy[k] || p.runs[j].live { continue }
-            all.push((p.runs[j].id, n, j))
+            all.push((p.runs[j].id, n, j, indexed_new(s.reads, seen, p, k, j, index.prior[k])))
         }
     }
     all.sort_by(|a, b| b.0.cmp(a.0))
-    let out: Vec<(u64, u64)> = []
-    for (_, n, j) in all {
-        let p = s.projects[n]
-        if out.len() < limit || (s.reads.known && p.runs[j].at > s.reads.all && is_new(s, p, p.runs[j].task)) { out.push((n, j)) }
+    let out: Vec<(u64, u64, bool)> = []
+    for (_, n, j, fresh) in all {
+        if out.len() < limit || fresh { out.push((n, j, fresh)) }
     }
     move out
 }
@@ -202,7 +198,7 @@ test "Home lists the latest end of each task, newest first, and leaves out what 
     s.projects = [Project { tasks: [Task { text: "a" }, Task { text: "b" }], runs: [Run { id: 1, task: 0, agent: "Codex", status: "Failed (exit 1)" }, Run { id: 5, task: 0, agent: "Codex", status: "Done" }, Run { id: 6, task: 1, agent: "Codex", status: "Running", live: true }] }
         Project { tasks: [Task { text: "c" }], runs: [Run { id: 9, task: 0, agent: "Claude", status: "Done" }] }]
     s.live = [Live { project: 0, index: 2, dir: "" }]
-    assert ended(s, 12) == [(1u64, 0u64), (0u64, 1u64)] && ended(s, 1).len() == 1
+    assert ended(s, 12) == [(1u64, 0u64, false), (0u64, 1u64, false)] && ended(s, 1).len() == 1
     assert ago(0, 5).is_empty() && ago(100, 0).is_empty() && ago(100, 160) == "just now" && ago(7300, 100) == "2 h ago" && ago(90000, 1) == "yesterday"
     assert plain_line("\n## **Done** with `x`, see [this](https://a.b)") == "Done with x, see this (a.b)"
 }
@@ -216,7 +212,7 @@ test "Home indexes only visible runs, including unread older results" {
             Run { agent: "Codex", id: 5, task: 2, status: CANCELLED, output: TAKEN }, Run { agent: "Codex", id: 6, task: 3, status: DONE },
             Run { agent: "Codex", id: 7, task: 4, status: RUNNING, live: true }, Run { agent: "Codex", id: 10, task: 5, at: 10, status: DONE }] }]
     s.live = [Live { project: 0, index: 2, dir: "" }]
-    assert ended(s, 1) == [(0u64, 7u64), (0u64, 0u64)]
+    assert ended(s, 1) == [(0u64, 7u64, false), (0u64, 0u64, true)]
 }
 
 test "Home separates queued runs from running and approval requests" {
