@@ -999,9 +999,18 @@ Its captured output is limited to 16 MiB.
 
 Run `make test`, `make check` and `make build` from the repository root.
 
+## CI and releases
+
+Regular PRs and main pushes run the full lint, test, package/install and SSH checks on Ubuntu x86-64.
+Manual runs also cover Linux ARM64 and macOS ARM64. To validate all three without publishing, use `gh workflow run blood.yml --ref main -f publish=false` (or select a branch in the
+Actions UI). Every actual release still checks all platforms before signing. PR checks restore
+only compatible Blood dependency and native-object caches; successful main builds warm them.
+The compiler is always downloaded and checksum-verified, dependencies are verified, tests are
+always executed, and no release binaries, test verdicts or signing material are cached.
+
 ## Releases
 
-`gh workflow run blood.yml --ref main` tests `main` on every platform. If all of it passes, the
+`gh workflow run blood.yml --ref main -f publish=true` tests `main` on every platform. If all of it passes, the
 workflow signs the builds and publishes them as the latest release on GitHub, with a tag such as `v0.2.0`.
 Merging alone publishes nothing. The workflow also updates the `blood` prerelease, the only place where
 the beta, 0.1.0, looks for updates.
