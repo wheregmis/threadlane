@@ -601,6 +601,16 @@ test "durable merge polling with fake GitHub waits for CI, handles paginated rev
         // A new, explicit approval after the parent ends is required.
         let fresh_repo=fixture_merge_repo(m); fresh_repo.seenAt=q.next.to_i64()
         keep_open(mut again,fresh_repo)?
+        assert save_merge_rule(mut again,0,REVIEWED_MERGE)?.is_empty()
+        assert save_merge_rule(mut again,m.project,REVIEWED_MERGE)?.is_empty()
+        let stamp = consent_stamp(mut again,m.project)?
+        let evidence = "{\"url\":${std.json.encode(m.url)},\"headRefOid\":\"${m.head}\",\"baseRefOid\":\"${m.baseOid}\",\"author\":{\"id\":\"A\"},\"reviewDecision\":\"APPROVED\",\"changedFiles\":1,\"files\":[{\"path\":\"docs/typos.txt\"}],\"reviews\":[{\"author\":{\"id\":\"R\"},\"state\":\"APPROVED\",\"commit\":{\"oid\":\"${m.head}\"},\"body\":\"I inspected the diff ${m.baseOid}...${m.head}\"}]}"
+        assert save_projects("$home/pr",evidence)
+        assert routine_evidence(m,["R"],stamp,fake).is_empty()
+        assert !routine_evidence(m,["X"],stamp,fake).is_empty()
+        assert save_projects("$home/pr",evidence.replace("docs/typos.txt","security.txt"))
+        assert !routine_evidence(m,["R"],stamp,fake).is_empty()
+        assert save_projects("$home/pr",fixture_pr(m,"OPEN","CLEAN","APPROVED","[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]"))
         assert enqueue_merge(mut again,m,q.next)?.is_empty()
         let q = merge_records(mut again)?[1].clone()
         advance_merge(mut again,home,q,q.next,fake)?
@@ -612,4 +622,26 @@ test "durable merge polling with fake GitHub waits for CI, handles paginated rev
         advance_merge(mut db,home,done,done.next,fake)?
         assert (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
     }
+}
+
+// A single bounded snapshot. Refuse truncated lists and ambiguous review histories.
+priv fn routine_evidence(m: Merging, trusted: Vec<str>, stamp: str, fake: str) -> str needs { std.sys.Process } {
+    if !stamp.starts_with("$MERGE_POLICY/$REVIEWED_MERGE/") || trusted.is_empty() { return "Missing consent or reviewer" }
+    let response = merge_call(m.dir,["pr","view",m.url.clone(),"--repo",m.repo.clone(),"--json","url,author,headRefOid,baseRefOid,changedFiles,files,reviews,reviewDecision"],fake)
+    let raw = response.output
+    if response.status!=DONE || read(raw,"url")!=m.url || read(raw,"headRefOid")!=m.head || read(raw,"baseRefOid")!=m.baseOid || read(raw,"reviewDecision")!="APPROVED" { return "Missing or stale review" }
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let files = rows_of(root,"files")
+    if files.len()!=1 || (root.u64_or("changedFiles",0) ?? 0)!=1 || read(files[0],"path")!="docs/typos.txt" { return "Sensitive or unknown scope" }
+    let reviews = rows_of(root,"reviews")
+    if reviews.len()!=1 { return "Ambiguous review history" }
+    let review_bytes = std.bytes.of_str(reviews[0])
+    let review_root = std.json.Cursor.new(review_bytes.view_of())
+    let reviewer = review_root.field("author") ?? return "Missing reviewer"
+    let author = root.field("author") ?? return "Missing author"
+    let commit = review_root.field("commit") ?? return "Missing commit"
+    let approval = DiffApproval {reviewer:value(reviewer,"id"),commit:value(commit,"oid"),state:read(reviews[0],"state"),body:read(reviews[0],"body")}
+    if !inspected_diff(approval,trusted,value(author,"id"),m.baseOid,m.head) { return "Untrusted or outdated approval" }
+    ""
 }
