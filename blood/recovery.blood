@@ -223,7 +223,7 @@ priv fn pause_restored(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Er
             "UPDATE runs SET live = 0, status = '$STOPPED', request = '', question = '', waiting = '', plan = '' WHERE live = 1",
             "UPDATE runs SET job = '', session = '', tree = '', approved = 0, told = 1",
             "DELETE FROM machines", "DELETE FROM rules",
-            "DELETE FROM options WHERE name LIKE 'machine:%' OR name LIKE 'machine-name:%' OR name LIKE 'role-machine:%' OR name LIKE 'ssh-endpoint:%' OR name LIKE 'cloud:%' OR name LIKE 'place:%' OR name LIKE 'managed:%' OR name LIKE 'guest:%' OR name LIKE 'slots:%' OR name LIKE 'paused:%' OR name LIKE 'auto-%' OR name LIKE 'limit:%' OR name IN ('tidy', 'judge')"] { let _ = tx.exec(sql)? }
+            "DELETE FROM options WHERE name LIKE 'machine:%' OR name LIKE 'machine-name:%' OR name LIKE 'role-machine:%' OR name LIKE 'prefer:%' OR name LIKE 'ssh-endpoint:%' OR name LIKE 'cloud:%' OR name LIKE 'place:%' OR name LIKE 'managed:%' OR name LIKE 'guest:%' OR name LIKE 'slots:%' OR name LIKE 'paused:%' OR name LIKE 'auto-%' OR name LIKE 'limit:%' OR name IN ('tidy', 'judge')"] { let _ = tx.exec(sql)? }
         set_option(mut tx, "ceiling", "ask")?
         set_option(mut tx, "default-mode", "ask")?
         set_option(mut tx, "recovered", "1")?
@@ -341,8 +341,11 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
         let _ = db.exec("INSERT INTO machines(node, pool) VALUES('remote', '/old')")?
         set_option(mut db, "ssh-endpoint:remote", "host")?
         set_option(mut db, "machine:1", "remote")?
+        set_option(mut db, "prefer:$task", "remote")?
         set_option(mut db, "ceiling", "auto")?
         assert save_projects("$home/phone.json", "never copied")
+        std.sys.Fs.make_dir_all("$home/account-pool")?
+        assert save_projects("$home/account-pool/profiles.json", "never copied")
         // The board remains open and has committed WAL state. An uncommitted
         // concurrent change must not appear in the consistent snapshot.
         db.transaction_immediate { mut tx =>
@@ -369,7 +372,8 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
         assert text_at(copy.query("SELECT job FROM runs")?, 0, 0).is_empty() && text_at(copy.query("SELECT session FROM runs")?, 0, 0).is_empty() && text_at(copy.query("SELECT tree FROM runs")?, 0, 0).is_empty()
         assert num_at(copy.query("SELECT paused FROM routines")?, 0, 0) == 1 && num_at(copy.query("SELECT paused FROM projects")?, 0, 0) == 1
         assert copy.query("SELECT node FROM machines")?.is_empty() && copy.query("SELECT value FROM options WHERE name = 'ssh-endpoint:remote'")?.is_empty()
-        assert !(std.sys.Fs.exists("$recovered/phone.json") ?? true)
+        assert copy.query("SELECT value FROM options WHERE name LIKE 'prefer:%'")?.is_empty()
+        assert !(std.sys.Fs.exists("$recovered/phone.json") ?? true) && !(std.sys.Fs.exists("$recovered/account-pool") ?? true)
         assert !restore_snapshot(root, home, RestoreAsk { id: id.clone(), name: "Recovered", checksum: m.checksum.clone() }).is_empty()
         assert !restore_snapshot(root, home, RestoreAsk { id: id.clone(), name: "New", checksum: "wrong" }).is_empty()
         // Interrupted output is never listed; truncating a verified snapshot
