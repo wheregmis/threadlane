@@ -1,4 +1,4 @@
-import { createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, scryptSync } from 'node:crypto'
+import { createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, pbkdf2Sync } from 'node:crypto'
 
 // Without letters and digits that are mistaken for each other.
 const LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -21,10 +21,10 @@ export function sharedKey(priv, pub, space, peer) {
   return Buffer.from(hkdfSync('sha256', shared, '', `${LABEL}/${space}/${peer}`, 32)).toString('hex')
 }
 
-// A relay that swapped keys would need two sets of keys with the same code. scrypt makes each try slow, so 80 bits are
-// enough, and short enough to type.
+// A relay that swapped keys would need two sets of keys with the same code while a person waits for the page. PBKDF2
+// makes each try slow, so 80 bits are enough, and short enough to type. Apple's systems have it too, for the iPhone app.
 export function compareCode(space, peer, hubPub, peerPub) {
-  const bytes = scryptSync(`${space}/${peer}/${hubPub}/${peerPub}`, LABEL, 10, { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 })
+  const bytes = pbkdf2Sync(`${space}/${peer}/${hubPub}/${peerPub}`, LABEL, 600000, 10, 'sha256')
   let bits = BigInt('0x' + bytes.toString('hex')), code = ''
   for (let i = 0; i < 16; i++) { code = LETTERS[Number(bits & 31n)] + code; bits >>= 5n }
   return code.match(/.{4}/g).join('-')
