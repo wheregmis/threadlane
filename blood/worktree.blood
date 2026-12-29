@@ -108,13 +108,25 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str) -> Reply 
     let _ = git(cwd, ["worktree", "prune"])
     if known.status != DONE && base.starts_with("origin/") { fetch_branch(cwd, base) }
     let into = ""
+    let pull_start = ""
     if known.status != DONE && base.starts_with("pull/") {
-        let (wrong, found) = fetch_pull(cwd, base[5..base.len()])
-        if !wrong.is_empty() { return Reply { status: "Workspace failed", output: move wrong } }
-        into = move found
+        let parts=base[5..base.len()].split("/")
+        if parts.len()!=1 && parts.len()!=3 { return Reply {status:"Workspace failed",output:"Invalid pinned pull request."} }
+        let number=std.json.decode<u64>(parts[0]) ?? 0
+        if number==0 { return Reply {status:"Workspace failed",output:"Invalid pull request number."} }
+        if parts.len()==3 && (!workspace_sha(parts[1]) || !workspace_sha(parts[2])) { return Reply {status:"Workspace failed",output:"Invalid pinned pull request commits."} }
+        let (wrong,found)=fetch_pull(cwd,parts[0])
+        if !wrong.is_empty() { return Reply {status:"Workspace failed",output:wrong} }
+        into=move found
+        pull_start="refs/threadlane/pull/$number"
+        if parts.len()==3 {
+            let head=git(cwd,["rev-parse","--verify",pull_start.clone()])
+            if head.status!=DONE || head.output!=parts[1] || into!=parts[2] { return Reply {status:"Workspace failed",output:"The pull request changed after you chose it. Refresh and ask for a new review or fix."} }
+            pull_start=parts[1].clone()
+        }
     }
     let from = if base.starts_with("origin/") { base.clone() } else if base.is_empty() { chosen_before(cwd, bases) } else { "" }
-    let start = if known.status == DONE || base == "current" { "HEAD" } else if base.is_empty() { usual_start(cwd, bases, from) } else if base.starts_with("pull/") { "refs/threadlane/$base" } else { base.clone() }
+    let start = if known.status == DONE || base == "current" { "HEAD" } else if base.is_empty() { usual_start(cwd, bases, from) } else if base.starts_with("pull/") { pull_start } else { base.clone() }
     if known.status != DONE && git(cwd, ["rev-parse", "--verify", "--quiet", "$start^{commit}"]).status != DONE {
         return Reply { status: "Workspace failed", output: "This checkout has no branch or commit $start to start from." }
     }

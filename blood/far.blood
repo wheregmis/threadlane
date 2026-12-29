@@ -10,7 +10,7 @@ namespace threadlane
 // v24: independent worker IDs, names and endpoints; older linked clients cannot interpret the new records.
 // v25 adds the typed routine/workflow management proposal and its exact decision semantics.
 // v26 adds owner-only decisions and exact worktree handoff.
-const FAR_VERSION: u64 = 26
+const FAR_VERSION: u64 = 27
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -395,8 +395,8 @@ fn far_command(f: Far, args: Vec<str>, folder: str) -> u8 needs { std.sys.Env, s
 /// here already. Every message is listed, so that a new one cannot be left out.
 fn for_board(msg: Msg) -> bool {
     match msg {
-        .WorkflowCreate | .WorkflowStart(_) | .WorkflowReview(_) => true
-        .WorkflowNew(_) | .WorkflowField(_, _, _) | .WorkflowStep(_, _) | .WorkflowCancel => false
+        .WorkflowCreate | .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) => true
+        .WorkflowNew(_) | .WorkflowField(_, _, _) | .WorkflowStep(_, _) | .WorkflowCancel | .PrStatus(_) => false
         .SettingsTab(_, fresh) => fresh
         .Go(page) => page == .Machines || page == .Settings || page == .Usage || page == .Pulls
         .AddMachine(_) | .DetachProject(_, _) | .Join(_) | .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Switch(_) | .Unlink(_) | .UpdateMachine(_) | .RunTeam | .Auto
@@ -564,7 +564,7 @@ test "a change to what linked computers exchange comes with a new version" {
     provide { std.sys.Host } {
         let all = ""
         for (file, names) in [("far", "Mark Table Call Parcel Aim Wish"), ("model", "Page Msg View"), ("combo", "Menu"), ("schedule", "Timing"), ("review", "Review"), ("mention", "Mention"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("projects", "Found"), ("join", "Joining")
-            ("workflow_view", "WorkflowDraft"), ("workflows", "WorkflowStage WorkflowTemplate")
+            ("workflow_view", "WorkflowDraft"), ("workflows", "WorkflowStage WorkflowTemplate"), ("opens", "OpenPull OpenRepo")
             ("lead", "Plan"), ("management", "Management")
             ("clis", "Renewal"), ("usage", "Window Limits"), ("health", "Figure"), ("tasks", "Copies"), ("rules", "Decided")] {
             let source = std.sys.Fs.read_text("$file.blood")?
@@ -575,6 +575,7 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
+        dbg("$FAR_VERSION ${hash_of(all)}")
         assert "$FAR_VERSION ${hash_of(all)}" == "26 14349758814074023848"
     }
 }

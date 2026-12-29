@@ -605,7 +605,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
             let _ = detached(std.sys.argv_command([exe.clone(), "--pulls"]))
         }
         // A pull request that an agent opened by itself is only in GitHub's list.
-        if unix_now() - listed >= PULL_WAIT && worked_since(s, listed) {
+        if unix_now() - listed >= PULL_WAIT && (worked_since(s, listed) || !s.opens.is_empty()) {
             listed = unix_now()
             let _ = detached(std.sys.argv_command([exe.clone(), "--opens"]))
         }

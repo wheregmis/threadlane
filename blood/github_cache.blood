@@ -53,7 +53,7 @@ const DETAIL_FIELDS: str = "number headRefOid updatedAt comments(first:100){tota
     meta_problem: str = ""
     detail_problem: str = ""
 }
-@derive(std.Json) struct GithubCache { repo: str = "", rows: Vec<GithubPull> = [], problem: str = "" }
+@derive(std.Json) struct GithubCache { repo: str = "", rows: Vec<GithubPull> = [], problem: str = "", list_at: i64 = 0, list_attempt: i64 = 0, list_problem: str = "", list_numbers: Vec<u64> = [], closed_more: bool = false }
 @derive(std.Json) struct GhBudget { until: i64 = 0, why: str = "" }
 struct GhRead { body: str = "", problem: str = "" }
 
@@ -449,4 +449,79 @@ test "batched tracked GitHub polling reads 55 PRs, pages details, preserves fail
         let _=github_refresh(home,"acme/repo",numbers,true,now+361)
         assert std.text.lines(std.sys.Fs.read_text("$home/calls") ?? "").len()==stopped
     }
+}
+
+// The workspace lists every open PR and the newest 100 closed/merged ones.
+// Open pages are complete; the bounded historical slice is explicitly labeled.
+const GH_LIST_PAGE: u64 = 50
+const GH_CLOSED_MOST: u64 = 100
+priv fn list_slice(home: str,repo: str,states: str,limit: u64,now: i64) -> (Vec<GithubPull>,bool,str) needs { std.sys.Fs,std.sys.Process } {
+    let out: Vec<GithubPull>=[]
+    let cursors: Vec<str>=[]
+    let after=""
+    for _ in 0..GH_PAGE_LIMIT {
+        let field="prs:pullRequests(first:$GH_LIST_PAGE,states:[$states],orderBy:{field:UPDATED_AT,direction:DESC}${if after.is_empty() { "" } else { ",after:${std.json.encode(after)}" }}){pageInfo{hasNextPage endCursor} nodes{$META_FIELDS}}"
+        let q="query($$owner:String!,$$name:String!){repository(owner:$$owner,name:$$name){$field}}"
+        let got=graphql(home,repo,q,now)
+        let b=std.bytes.of_str(got.body)
+        let root=std.json.Cursor.new(b.view_of())
+        let data=root.field("data") ?? return (out,false,if got.problem.is_empty() { "Incomplete repository reading." } else { got.problem })
+        let row=data.field("repository") ?? return (out,false,"Repository is unavailable.")
+        let page=row.field("prs") ?? return (out,false,"Incomplete pull request list.")
+        if !valid_page(page) { return (out,false,"Incomplete pull request page.") }
+        for raw in rows_of(page,"nodes") {
+            let cbytes=std.bytes.of_str(raw)
+            let n=std.json.Cursor.new(cbytes.view_of()).u64_or("number",0) ?? 0
+            let p=parse_meta(raw,repo,n,now) ?? return (out,false,"Incomplete pull request metadata.")
+            if !finish_checks(home,repo,raw,mut p,now) { return (out,false,"Incomplete check rollup.") }
+            if !out.any(|r| r.number==n) { out.push(p) }
+        }
+        if !has_next(page) { return (move out,false,"") }
+        if limit>0 && out.len()>=limit { return (move out,true,"") }
+        after=page_cursor(page)
+        if after.is_empty() || cursors.contains(after) { return (out,false,"GitHub repeated a pagination cursor.") }
+        cursors.push(after.clone())
+    }
+    (move out,false,"GitHub pull request page limit reached; last complete reading retained.")
+}
+
+fn github_list(home: str,repo: str,now: i64) -> GithubCache needs { std.sys.Fs,std.sys.Process } {
+    let repo=repo.lower()
+    let c=github_cached(home,repo)
+    if !outside_repo(repo) { return move c }
+    std.sys.Fs.make_dir_all(cache_dir(home)) ?? return move c
+    let lock=std.sys.Fs.try_lock_path("${cache_dir(home)}/refresh.lock") ?? return move c
+    let .Some(guard)=move lock else { return move c }
+    c=github_cached(home,repo)
+    if !recently(c.list_attempt,now) {
+        c.list_attempt=now
+        let (open,_,problem)=list_slice(home,repo,"OPEN",0,now)
+        c.list_problem=problem.clone()
+        if problem.is_empty() {
+            let (closed,more,wrong)=list_slice(home,repo,"CLOSED,MERGED",GH_CLOSED_MOST,now)
+            c.list_problem=wrong.clone()
+            if wrong.is_empty() {
+                let numbers: Vec<u64>=[]
+                for rows in [open.clone(),closed.clone()] { for p in rows {
+                    if numbers.contains(p.number) { continue }
+                    numbers.push(p.number)
+                    if cached_pr(c,p.number) is .Some(old) { inherit_details(mut p,old) }
+                    save_github_row(mut c,p)
+                } }
+                c.list_numbers=move numbers
+                c.list_at=now
+                c.closed_more=more
+            }
+        }
+        let _=save_projects(cache_path(home,repo),std.json.encode(c))
+    }
+    guard.release()
+    // Share the same exact-version detail cache as tracked PRs, without
+    // re-fetching metadata for the just-listed open rows.
+    if c.list_problem.is_empty() {
+        let open: Vec<u64>=[]
+        for n in c.list_numbers { if cached_pr(c,n) is .Some(p) && p.state=="OPEN" { open.push(n) } }
+        return github_refresh(home,repo,open,true,now)
+    }
+    move c
 }
