@@ -287,7 +287,13 @@ fn quota_words(l: Limits, now: i64) -> str {
 
 fn provider_status(s: State, node: str, a: u64, limits: Vec<Limits>, now: i64) -> str {
     let quota = if node == "Local" && a < limits.len() { quota_words(limits[a], now) } else { "Quota unavailable" }
-    let status = if is_paused(s, node) { "Paused" } else { "Readiness unknown" }
+    let status = if is_paused(s, node) { "Paused" } else { "Sign-in unknown" }
+    for i in 0..s.nodes.len() {
+        if s.nodes[i] == node && i < s.machines.len() && s.machines[i] == "Offline" { status = "Offline"; break }
+    }
+    let until = std.json.decode<u64>(option_of(s, "limit:${AGENTS[a]}@$node")) ?? 0
+    if now > 0 && until > now.to_u64() { status = "$status · Provider cooldown" }
+    if a >= 2 { quota = "Quota unsupported" }
     "$node · ${AGENTS[a]} · $status · $quota"
 }
 
