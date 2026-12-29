@@ -1,0 +1,43 @@
+namespace threadlane
+
+const MANUAL_MERGE: str = "Manual"
+const APPROVED_QUEUE: str = "Approved queue"
+const REVIEWED_MERGE: str = "Reviewed low risk"
+
+fn merge_ceiling(space: str, project: str) -> str {
+    if space == REVIEWED_MERGE && project == REVIEWED_MERGE { return REVIEWED_MERGE }
+    let allowed = [APPROVED_QUEUE, REVIEWED_MERGE]
+    if one_of(allowed,space) && one_of(allowed,project) { return APPROVED_QUEUE }
+    MANUAL_MERGE
+}
+
+// IDs are immutable GitHub user IDs. Trust comes from owner configuration.
+struct DiffApproval {
+    reviewer: str = ""
+    commit: str = ""
+    state: str = ""
+    body: str = ""
+}
+
+fn inspected_diff(review: DiffApproval, trusted: Vec<str>, author: str, base: str, head: str) -> bool {
+    !author.is_empty() && !review.reviewer.is_empty() && review.reviewer != author &&
+    trusted.contains(review.reviewer) && review.state == "APPROVED" &&
+    base.len() == 40 && head.len() == 40 && base != head &&
+    review.commit == head && review.body == "I inspected the diff $base...$head"
+}
+
+test "merge ceiling fails closed and approval binds both revisions" {
+    assert merge_ceiling("",REVIEWED_MERGE) == MANUAL_MERGE
+    assert merge_ceiling(REVIEWED_MERGE,"") == MANUAL_MERGE
+    assert merge_ceiling(APPROVED_QUEUE,REVIEWED_MERGE) == APPROVED_QUEUE
+    assert merge_ceiling(REVIEWED_MERGE,APPROVED_QUEUE) == APPROVED_QUEUE
+    assert merge_ceiling(REVIEWED_MERGE,REVIEWED_MERGE) == REVIEWED_MERGE
+    let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let review = DiffApproval {reviewer:"2",commit:head.clone(),state:"APPROVED",body:"I inspected the diff $base...$head"}
+    assert inspected_diff(review.clone(),["2"],"1",base.clone(),head.clone())
+    assert !inspected_diff(review.clone(),["2"],"2",base.clone(),head.clone())
+    assert !inspected_diff(review.clone(),["3"],"1",base.clone(),head.clone())
+    assert !inspected_diff(review.clone(),["2"],"1",head.clone(),base.clone())
+    assert !inspected_diff(DiffApproval {body:"LGTM",..review.clone()},["2"],"1",base.clone(),head.clone())
+}
