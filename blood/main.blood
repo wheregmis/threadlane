@@ -110,6 +110,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     .History => history(s, mut v)
                     .Machines => machines(s, mut v)
                     .Routines => routines(s, mut v)
+                    .Workflows => workflows_page(s, mut v)
                     .Team => team_page(s, mut v)
                     .Approvals => approvals_page(s, mut v)
                     .Notes => notes_page(s, mut v)
@@ -302,7 +303,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
         button(mut v, "New task", "plus", "New task", .Accent, .NewTask)
     }
     v.col("tabs", ui.Box {}) { mut v =>
-        v.row("row", ui.Box { gap: 20.0, align: .End }) { mut v =>
+        v.row("row", ui.Box { gap: if narrow(mut v) { 10.0 } else { 20.0 }, align: .End }) { mut v =>
             for page in PROJECT_PAGES { tab(mut v, page_words(page).0, s.view.page == page, .Go(page)) }
         }
         rule(mut v, "rule")

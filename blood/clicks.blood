@@ -559,3 +559,28 @@ test "project approval switches persist independently and the space maximum limi
         assert tap(mut h, mut db, mut scene, mut sh, "Change maximum") && h.s.view.page == .Settings && h.s.view.settings_tab == 1
     }
 }
+
+test "visual workflow page creates staged work by clicking and preserves Ask mode" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        set_mode(mut db, 1, 0)?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let h = Hand { s, high: 1100.0 }
+        let sh = ui.Window.open(1240.0, h.high, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, h.high)
+        assert tap(mut h, mut db, mut scene, mut sh, "Workflows")
+        assert tap(mut h, mut db, mut scene, mut sh, "New workflow")
+        assert write(mut h, mut db, mut scene, mut sh, "Workflow goal", "Export the data")
+        assert tap(mut h, mut db, mut scene, mut sh, "Create workflow")
+        assert h.s.projects[0].tasks.len() == 2 && h.s.projects[0].runs.is_empty()
+        assert tap(mut h, mut db, mut scene, mut sh, "Start next stage")
+        assert h.s.projects[0].runs.len() == 1 && !h.s.projects[0].runs[0].approved
+        assert tap(mut h, mut db, mut scene, mut sh, "Reuse template") && h.s.view.workflow_draft.is_some()
+        assert tap(mut h, mut db, mut scene, mut sh, "Cancel") && h.s.view.workflow_draft.is_none()
+    }
+}

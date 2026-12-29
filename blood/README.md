@@ -548,10 +548,14 @@ the goal again, message the lead or use **Run now** on its routine to resume.
 ## Reusable software workflows
 
 A workflow is a versioned template for a goal, a series of named agent stages
-and a separate reviewer. The first version works in the terminal and creates
-ordinary Threadlane tasks on the board, in order. Start from the built-in
-software workflow (build, verify, independent review), or save a template
-with your own agents or team roles.
+and a separate reviewer. In the project's **Workflows** tab choose
+**New workflow**. Edit the goal, name, stage titles and instructions, choose
+agents or team roles, and add, remove or reorder stages. A vertical timeline
+shows the tasks, independent review and your final decision. **Reuse template**
+copies an existing workflow's pinned definition without changing it; enter a
+new goal. Create makes ordinary dependent tasks but starts no agents.
+Use **Start next stage** and **Request review** after checking the actual
+results, or use the terminal with the same workflow records.
 
 ```sh
 threadlane workflow template > workflow.json
@@ -588,8 +592,9 @@ evidence before advancing. Fixes, re-review, PR creation, CI and merge remain
 the existing explicit Threadlane actions and GitHub changes still ask.
 Nothing launches when previewing or creating; no workflow automatically
 advances, pushes, merges, or deploys. The workflow is local to this board;
-the desktop shows its tasks and dependency graph, but there is not yet a
-dedicated workflow editor or automatic workflow runner.
+the desktop shows its tasks, stage timeline and dependency graph. Linked
+boards are read-only on the Workflows page; open the board on its own computer
+to edit or advance its workflows. There is not yet an automatic workflow runner.
 
 ## Routines
 

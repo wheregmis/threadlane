@@ -5,7 +5,7 @@ namespace threadlane
 // over there, so tasks, agents and rules stay in one place. Whoever may sign in there by SSH can do all of it anyway.
 
 // Raise this whenever a build before would read a call, a click or a view differently.
-const FAR_VERSION: u64 = 18
+const FAR_VERSION: u64 = 19
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -377,6 +377,8 @@ fn far_command(f: Far, args: Vec<str>, folder: str) -> u8 needs { std.sys.Env, s
 /// here already. Every message is listed, so that a new one cannot be left out.
 priv fn for_board(msg: Msg) -> bool {
     match msg {
+        .WorkflowCreate | .WorkflowStart(_) | .WorkflowReview(_) => true
+        .WorkflowNew(_) | .WorkflowField(_, _, _) | .WorkflowStep(_, _) | .WorkflowCancel => false
         .SettingsTab(_, fresh) => fresh
         .Go(page) => page == .Machines || page == .Settings || page == .Usage || page == .Pulls
         .AddMachine(_) | .Join(_) | .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Switch(_) | .Unlink(_) | .UpdateMachine(_) | .RunTeam | .Auto
@@ -407,6 +409,7 @@ const FAR_QUICK: u64 = 300000000
 
 /// What act() does, on the computer that has the board. If the answer takes long, `s.asked` is set and take_answer() ends it.
 fn act_far(mut db: bsqlite.Database, mut s: State, f: Far, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    if msg is .WorkflowCreate || msg is .WorkflowStart(_) || msg is .WorkflowReview(_) { s.view.notice = "Open this workflow on ${f.host}; visual workflow actions are local-only for now."; return }
     if msg is .LinkFolder(_) { s.view.notice = "Do that on ${f.host}, or with: threadlane -s ${s.space} -C FOLDER project with OTHER-FOLDER"; return }
     if msg is .SignIn(_) { s.view.notice = "Sign in on ${f.host}, because its browser opens."; return }
     if !for_board(msg) { act(mut db, mut s, msg)?; return }
@@ -533,6 +536,7 @@ test "a change to what linked computers exchange comes with a new version" {
     provide { std.sys.Host } {
         let all = ""
         for (file, names) in [("far", "Mark Table Call Parcel Aim Wish"), ("model", "Page Msg View"), ("combo", "Menu"), ("schedule", "Timing"), ("review", "Review"), ("mention", "Mention"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("projects", "Found"), ("join", "Joining")
+            ("workflow_view", "WorkflowDraft"), ("workflows", "WorkflowStage WorkflowTemplate")
             ("clis", "Renewal"), ("usage", "Window Limits"), ("health", "Figure"), ("tasks", "Copies"), ("rules", "Decided")] {
             let source = std.sys.Fs.read_text("$file.blood")?
             for name in names.split(" ") {
@@ -542,6 +546,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "18 16988256691453788298"
+        assert "$FAR_VERSION ${hash_of(all)}" == "19 16626679312731597909"
     }
 }
