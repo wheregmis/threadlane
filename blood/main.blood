@@ -24,6 +24,7 @@ pub fn main() -> u8 {
         if args.len() == 4 && args[0] == "--relay-job" { return work(args[1], args[2], args[3]) }
         if args.len() == 2 && args[0] == "--serve" { return serve(args[1]) }
         if args.len() == 1 && args[0] == "--hub" { return hub() }
+        if args.len() == 1 && args[0] == "--backup" { if from_agent() { return 2u8 }; return if backup_now(base_dir()).is_empty() { 0u8 } else { 2u8 } }
         if args.len() == 2 && args[0] == "--copies" { return sweep_now(args[1]) }
         if args.len() == 1 && args[0] == "--pulls" { return poll_pulls() }
         if args.len() == 1 && args[0] == "--opens" { return poll_opens() }
@@ -55,6 +56,8 @@ pub fn main() -> u8 {
         if args.len() == 2 && args[0] == "--board" { return serve_board(args[1]) }
         if args.len() == 3 && args[0] == "--mirror" { let _ = mirror(args[1], std.json.decode<u64>(args[2]) ?? return 2u8, false); return 0u8 }
         if args.len() == 3 && args[0] == "--phone" { return phone_host(args[1], std.json.decode<u64>(args[2]) ?? return 2u8) }
+        // Benchmark commands are deliberately host-local and never forwarded through a board.
+        if !args.is_empty() && args[0] == "benchmark" { return benchmark_command(args) }
         // Before a command only, because text after it is the person's own.
         let asked = ""
         let folder = ""
@@ -94,6 +97,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         routine_dialog(s, mut v)
         new_project(s, mut v)
         join_dialog(s, mut v)
+        phone_dialog(s, mut v)
         palette(s, mut v)
         sidebar(s, mut v)
         waiting_for(s, mut v)

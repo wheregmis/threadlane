@@ -3,7 +3,8 @@ namespace threadlane
 // One request and one response in flight on an authenticated SSH channel.
 // Only the desktop supplies a ticket. Neither peer supplies paths to the other.
 // Raise this whenever a worker of an earlier build would do something else with the same ticket.
-const RELAY_VERSION: u64 = 22
+// Account waiting carries a new session-preserving result meaning; older hosts must not treat it as generic provider fallback.
+const RELAY_VERSION: u64 = 29
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
 
@@ -16,6 +17,7 @@ const FRAME_LIMIT: u64 = 16777216
     answer: str = ""
     ack: bool = false
     stop: bool = false
+    @std.Json(omit_empty) cleanup: str = ""
 }
 
 @derive(std.Json) struct Update {
@@ -23,11 +25,15 @@ const FRAME_LIMIT: u64 = 16777216
     node: str
     id: str
     installed: Vec<str> = []
+    resources: Resources = Resources {}
+    capabilities: Capabilities = Capabilities {}
+    measurement: str = ""
     request: str = ""
     question: str = ""
     result: str = ""
     progress: str = ""
     todo: str = ""
+    @std.Json(omit_empty) cleanup: str = ""
 }
 
 @derive(std.Json) struct Station {
@@ -54,7 +60,8 @@ fn safe_component(name: str, prefix: str) -> bool {
 
 fn valid_exchange(q: Exchange, node: str) -> bool {
     if q.version != RELAY_VERSION || q.node != node { return false }
-    if q.id.is_empty() { return q.ticket.is_empty() && !q.ack && q.request.is_empty() && q.answer.is_empty() }
+    if q.id.is_empty() { return q.ticket.is_empty() && !q.ack && q.request.is_empty() && q.answer.is_empty() && !q.stop && q.cleanup.len() <= 8192 }
+    if !q.cleanup.is_empty() { return false }
     if !safe_component(q.id, ".job-") { return false }
     if q.ack { return q.ticket.is_empty() && q.request.is_empty() && q.answer.is_empty() }
     if q.answer.is_empty() { return q.request.is_empty() }
@@ -92,10 +99,20 @@ fn launch_remote(dir: str, node: str, at: str) -> bool needs { std.sys.Process }
     detached(cmd)
 }
 
-fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Option<Update> needs { std.sys.Fs, std.sys.Process } {
+fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>, home: str = "", now: i64 = 0, wake: SleepWatch = SleepWatch {}, turns: str = "") -> Option<Update> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !valid_exchange(q, cfg.node) { return .None }
     let u = Update { node: cfg.node.clone(), id: q.id.clone(), installed: installed.clone() }
-    if q.id.is_empty() { return .Some(move u) }
+    if q.id.is_empty() {
+        if !q.cleanup.is_empty() {
+            let request = std.json.decode<CleanRequest>(q.cleanup) ?? return .None
+            let locked: Option<std.sys.Fs.Lock> = if turns.is_empty() { .None } else { std.sys.Fs.make_dir_all(turns) ?? return .None; std.sys.Fs.try_lock_path("$turns/measurement.lock") ?? return .None }
+            defer { if move locked is .Some(held) { held.release() } }
+            if !turns.is_empty() && locked.is_none() {
+                u.cleanup = std.json.encode(CleanReport { id: request.id.clone(), mode: request.mode.clone(), problem: "Benchmark measurement lease; cleanup deferred." })
+            } else { u.cleanup = std.json.encode(worker_cleanup(home, root, cfg, request, now)) }
+        }
+        return .Some(move u)
+    }
     let dir = "$root/${q.id}"
     if q.ack {
         if std.sys.Fs.exists("$dir/result") ?? false { std.sys.Fs.remove_tree(dir) ?? return .None }
@@ -104,7 +121,7 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Opt
     // A link sends the ticket once. After that the copy here counts.
     let raw = if q.ticket.is_empty() { std.sys.Fs.read_text("$dir/ticket") ?? return .None } else { q.ticket.clone() }
     let ticket = std.json.decode<Ticket>(raw) ?? return .None
-    if !ticket.review || ticket.node != cfg.node || ticket.agent >= AGENTS.len() || ticket.session.starts_with("-") { return .None }
+    if !ticket.review || ticket.node != cfg.node || ticket.agent >= AGENTS.len() || ticket.owner_at > 253402300799 || ticket.session.starts_with("-") { return .None }
     if !(std.sys.Fs.exists(dir) ?? return .None) {
         std.sys.Fs.create_dir(dir) ?? return .None
     }
@@ -112,16 +129,31 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Opt
         let old = std.sys.Fs.read_text("$dir/ticket") ?? return .None
         if old != raw { return .None }
     } else if !save_projects("$dir/ticket", raw) { return .None }
+    // A claimed worker whose lock is no longer held ended without a result. Never launch
+    // the same ticket again; recover its terminal evidence instead. A suspended worker
+    // retains its lock, and reconnect continues the exact same ticket.
+    let gone = abandoned(dir)
+    if gone && !(std.sys.Fs.exists("$dir/result") ?? return .None) {
+        let err = Reply { status: "Worker stopped", output: "The worker ended without a result. Its worktree keeps any edits." }
+        if !save_projects("$dir/result", std.json.encode(err)) { return .None }
+    }
+    if q.stop && !(std.sys.Fs.exists("$dir/stop") ?? true) && !save_projects("$dir/stop", "") { return .None }
     if !(std.sys.Fs.exists("$dir/result") ?? return .None) && !(std.sys.Fs.exists("$dir/claimed") ?? return .None) {
+        if q.stop {
+            let _ = finish_unclaimed(dir, Reply { status: STOPPED, output: "Stopped before remote launch." })
+            u.result = std.sys.Fs.read_text("$dir/result") ?? ""
+            return .Some(move u)
+        }
+        // Store the original ticket but do not claim it until this host stays awake.
+        if !ticket_awake(wake, ticket) { return .Some(move u) }
         let at = place_dir(cfg, ticket.place)
         if at.is_empty() || !installed.contains(AGENTS[ticket.agent]) || !launch_remote(dir, cfg.node, at) {
             let err = Reply { status: NO_START, output: if at.is_empty() { "This project is not set up on ${cfg.node}. Set it up again in Machines." } else { "Check the worker checkout and CLI installation." } }
-            u.result = std.json.encode(err)
-            if !save_projects("$dir/result", u.result) { return .None }
+            let _ = finish_unclaimed(dir, err)
+            u.result = std.sys.Fs.read_text("$dir/result") ?? ""
             return .Some(move u)
         }
     }
-    if q.stop && !(std.sys.Fs.exists("$dir/stop") ?? true) && !save_projects("$dir/stop", "") { return .None }
     u.result = std.sys.Fs.read_text("$dir/result") ?? ""
     if !u.result.is_empty() { return .Some(move u) }
     u.progress = std.sys.Fs.read_text("$dir/progress") ?? ""
@@ -145,7 +177,7 @@ fn read_station(home: str, node: str) -> Option<Station> needs { std.sys.Fs } {
     if cfg.node == node && (cfg.workspace.is_empty() || cfg.workspace.starts_with("/")) && cfg.projects.all(|p| !p.name.is_empty() && p.dir.starts_with("/")) { .Some(cfg) } else { .None }
 }
 
-fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     if !ssh_label(node) { return 2u8 }
     let home = std.os.env("THREADLANE_RELAY_HOME") ?? (std.os.env("HOME") ?? return 2u8)
     if !home.starts_with("/") { return 2u8 }
@@ -161,6 +193,9 @@ fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, st
     let installed = installed_agents()
     let exe = std.sys.Fs.resolve(own_path()) ?? own_path()
     let built = stamp(exe)
+    let awake_file = "$root/awake-$node"
+    let wake = worker_wake(awake_file)
+    worker_beat(mut wake, awake_file)
     loop {
         let buf = std.bytes.Bytes.new()
         loop {
@@ -173,9 +208,19 @@ fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, st
         reap()
         let line = buf.to_str() ?? return 2u8
         let q = std.json.decode<Exchange>(line) ?? return 2u8
+        worker_beat(mut wake, awake_file)
         // A project can be set up here while this link is open.
         let cfg = read_station(home, node) ?? return NOT_SET_UP
-        let .Some(u) = worker_sync(q, cfg, root, installed) else { return 2u8 }
+        let .Some(u) = worker_sync(q, cfg, root, installed, std.os.env("HOME") ?? "", unix_now(), wake, physical_slots()) else { return 2u8 }
+        if q.id.is_empty() {
+            u.resources = read_resources(root)
+            u.capabilities = detect_capabilities()
+            u.measurement = measurement_words(physical_slots())
+            for checkout in cfg.projects {
+                let free = free_kb(checkout.dir)
+                if free == 0 || free < u.resources.disk { u.resources.disk = free }
+            }
+        }
         let frame = std.bytes.of_str("${std.json.encode(u)}\n")
         if frame.len() > FRAME_LIMIT { return 2u8 }
         std.sys.Stdio.write_out_no_sigpipe(frame.view_of()) ?? return 2u8
@@ -272,7 +317,11 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64, cloud
             if owner != 0 && link_ended(node, cloud) { return }
             let .Some(u) = rpc(mut child, Exchange { node: node.clone() }) else { return }
             if !save_projects(stamp_path(pool, node), std.json.encode(u.installed)) { return }
+            save_capacity(pool, node, u.resources, unix_now())
+            save_capabilities(pool, node, u.capabilities)
+            let _ = save_projects(measurement_path(pool, node), u.measurement)
             last = now
+            if owner != 0 && !link_cleanup(mut child, pool, node) { return }
         }
         let entries = std.sys.Fs.list(pool) ?? return
         let active = false
@@ -470,7 +519,9 @@ fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Pro
 fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     s.machines.clear()
     s.updates.clear()
+    s.capacities.clear()
     for name in s.nodes {
+        s.capacities.push("${pressure_label(effective_slots(s, name), slots_of(s, name))}\n${capability_words(s, name)}${if benchmark_state(s, name).is_empty() { "" } else { "\n${benchmark_state(s, name)}" }}")
         s.updates.push(if s.ssh.contains(name) { std.sys.Fs.read_text("${route(s, name)}/update") ?? "" } else { "" })
         let installed = if name == "Local" { installed_agents() }
             else { roster(route(s, name), name) ?? {
@@ -484,7 +535,7 @@ fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock 
 }
 
 test "remote RPC rejects unattended execution, reattaches by ticket and retains output until acknowledged" {
-    provide { std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
         let cfg = Station { node: "host", workspace: "/code" }
         let root = "/spool"
         let dir = "$root/.job-42"
@@ -548,13 +599,13 @@ test "a change to what workers receive comes with a new version" {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "22\nTicket node agent prompt session title asked review delegated tree existing publish deeds model bases base also place titles hours shelf\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows todo\nExchange version node id ticket request answer ack stop\nUpdate version node id installed request question result progress todo"
+        assert std.text.join(rows, "\n") == "29\nTicket node agent prompt session title asked review delegated tree existing publish deeds model bases base also place titles hours build_slots unattended heavy budget_off shelf owner_at\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows todo\nExchange version node id ticket request answer ack stop cleanup\nUpdate version node id installed resources capabilities measurement request question result progress todo cleanup"
     }
 }
 
 
 test "an enrolled worker without a named checkout advertises agents but never launches a ticket" {
-    provide { std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
         let cfg = Station { node: "office", workspace: "" }
         let agents: Vec<str> = ["Codex"]
         std.sys.Fs.make_dir_all("/spool") ?? fail bsqlite.Error.Io
@@ -567,5 +618,84 @@ test "an enrolled worker without a named checkout advertises agents but never la
             let reply = std.json.decode<Reply>(result.result) ?? fail bsqlite.Error.Io
             assert reply.status == NO_START && reply.output.contains("not set up") && !(std.sys.Fs.exists("/spool/$job/claimed") ?? true)
         }
+    }
+}
+
+test "reconnect keeps a live claim and records an abandoned claim without running it again" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
+        let cfg = Station { node: "host", workspace: "/code" }
+        let dir = "/spool/.job-sleep"
+        std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+        let ticket = Ticket { node: "host", agent: 0, prompt: "existing task", session: "prior-session", tree: "T-2-copy", review: true }
+        let q = Exchange { node: "host", id: ".job-sleep", ticket: std.json.encode(ticket) }
+        let agents: Vec<str> = ["Codex"]
+        let held = std.sys.Fs.try_lock_path("$dir/lock") ?? fail bsqlite.Error.Io
+        let .Some(guard) = move held else { assert false; return }
+        assert claim(dir)
+        let .Some(live) = worker_sync(q, cfg, "/spool", agents) else { assert false; return }
+        assert live.result.is_empty()
+        guard.release()
+        let .Some(dead) = worker_sync(q, cfg, "/spool", agents) else { assert false; return }
+        let reply = std.json.decode<Reply>(dead.result)?
+        assert reply.status == "Worker stopped"
+        assert (std.sys.Fs.read_text("$dir/ticket") ?? "") == q.ticket
+        let .Some(again) = worker_sync(q, cfg, "/spool", agents) else { assert false; return }
+        assert again.result == dead.result
+        let cancelled = Exchange { node: "host", id: ".job-cancelled", ticket: q.ticket.clone(), stop: true }
+        let .Some(stopped) = worker_sync(cancelled, cfg, "/spool", agents) else { assert false; return }
+        assert (std.json.decode<Reply>(stopped.result) ?? Reply { status: "", output: "" }).status == STOPPED
+        assert !(std.sys.Fs.exists("/spool/.job-cancelled/claimed") ?? true)
+    }
+}
+
+test "worker wake admission retains an unclaimed ticket and permits only a fresh owner request" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
+        let cfg = Station { node: "host", workspace: "" }
+        std.sys.Fs.make_dir_all("/spool") ?? fail bsqlite.Error.Io
+        let w = SleepWatch {}
+        sleep_beat(mut w, 1000000000, 1000000000000)
+        sleep_beat(mut w, 2000000000, 29800000000000)
+        let t = Ticket { node: "host", agent: 0, review: true, prompt: "background" }
+        let first = Exchange { node: "host", id: ".job-background", ticket: std.json.encode(t) }
+        let agents: Vec<str> = ["Codex"]
+        let deferred = worker_sync(first, cfg, "/spool", agents, "", 0, w) ?? fail bsqlite.Error.Io
+        assert deferred.result.is_empty()
+        assert !(std.sys.Fs.exists("/spool/.job-background/claimed") ?? true)
+        assert (std.sys.Fs.read_text("/spool/.job-background/ticket") ?? "") == first.ticket
+        t.owner_at = 29801
+        let owner = Exchange { node: "host", id: ".job-owner", ticket: std.json.encode(t) }
+        // The owner is admitted and reaches the actual checkout check; not a real launch.
+        let result = worker_sync(owner, cfg, "/spool", agents, "", 0, w) ?? fail bsqlite.Error.Io
+        assert (std.json.decode<Reply>(result.result) ?? Reply { status: "", output: "" }).status == NO_START
+        for n in 1..11u64 { sleep_beat(mut w, 2000000000 + n * 60000000000, 29800000000000 + (n * 60000000000).to_i64()) }
+        let background = worker_sync(first, cfg, "/spool", agents, "", 0, w) ?? fail bsqlite.Error.Io
+        assert (std.json.decode<Reply>(background.result) ?? Reply { status: "", output: "" }).status == NO_START
+        let again = worker_sync(first, cfg, "/spool", agents, "", 0, w) ?? fail bsqlite.Error.Io
+        assert again.result == background.result
+    }
+}
+
+test "prelaunch stop cannot overwrite a competing worker claim or an existing result" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
+        let cfg = Station { node: "host", workspace: "/code" }
+        let dir = "/spool/.job-race"
+        std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+        let ticket = Ticket { node: "host", agent: 0, prompt: "same task", review: true }
+        let q = Exchange { node: "host", id: ".job-race", ticket: std.json.encode(ticket), stop: true }
+        let agents: Vec<str> = ["Codex"]
+        let lock = std.sys.Fs.try_lock_path("$dir/lock") ?? fail bsqlite.Error.Io
+        let .Some(guard) = move lock else { assert false; return }
+        // The child has the lock but has not yet made the claim visible.
+        let update = worker_sync(q, cfg, "/spool", agents) ?? Update { node: "", id: "", result: "invalid" }
+        assert update.result.is_empty() && (std.sys.Fs.exists("$dir/stop") ?? false)
+        assert !(std.sys.Fs.exists("$dir/result") ?? true)
+        assert claim(dir)
+        guard.release()
+        // Even after releasing the lock, a claimed worker's result is its own.
+        assert !finish_unclaimed(dir, Reply { status: STOPPED, output: "wrong early result" })
+        let actual = std.json.encode(Reply { status: STOPPED, output: "worker acknowledged stop" })
+        assert save_projects("$dir/result", actual)
+        assert finish_unclaimed(dir, Reply { status: STOPPED, output: "wrong early result" })
+        assert (std.sys.Fs.read_text("$dir/result") ?? "") == actual
     }
 }

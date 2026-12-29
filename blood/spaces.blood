@@ -231,6 +231,7 @@ fn space_command(root: str, args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, 
         done = "Added $name. Its routines are paused, and its projects need their folders at the same place on this computer."
     } else {
         let name = find_space(root, args[2]) ?? return problem("There is no space ${args[2]}.")
+        if one_of(["backup", "snapshots", "recover"], args[1]) { return recovery_command(root, name, args) }
         if args[1] == "export" && n == 4 {
             let file = if args[3].starts_with("/") { args[3].clone() } else { std.path.join(cwd, args[3]) }
             wrong = export_space(root, name, file)

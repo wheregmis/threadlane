@@ -1,7 +1,7 @@
 namespace threadlane
 
 // Every command. A test keeps this list and the help text the same.
-const COMMANDS: [str; 57] = ["workflow", "flags", "judge", "saved", "space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+const COMMANDS: [str; 58] = ["benchmark", "workflow", "flags", "judge", "saved", "space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
 
 const HELP: str = "Threadlane
 
@@ -23,6 +23,7 @@ const HELP: str = "Threadlane
   threadlane delete T-1                      Delete an archived task and its results for good. Its branch stays
   threadlane base [BRANCH | latest | current]
                                              Show or set what this folder's tasks start from: a branch, the latest main or this commit
+  threadlane benchmark SECONDS -- COMMAND [ARGS...]  Drain owned worker agents and measure one command, up to 120 seconds
   threadlane copies [clean]                  Show agents' copies of projects here, or remove those not in use
   threadlane run T-1 --team [--on MACHINE]   Run a copy for each enabled member
   threadlane run T-1 AGENT [--on MACHINE]    Queue a task. The hub picks a machine without --on
@@ -52,7 +53,8 @@ const HELP: str = "Threadlane
                                              Repeat a goal: 'weekdays 09:00', 'mon,thu 8:00', 'every 2h'
   threadlane routines                        List this folder's routines
   threadlane routine edit R-1 WHEN [TEXT]    Change when it runs, or what it does
-  threadlane routine run | pause | resume | remove R-1
+  threadlane routine run | pause | resume | remove | history R-1
+  threadlane routine notify R-1 changes|all   Report changes only (default), or every result
   threadlane notes                           List what every agent in this folder is told
   threadlane notes add TEXT [--all]          Tell every agent something here, or with --all in every project
   threadlane notes write NAME FILE | LINK [--all]   Keep a longer page, or a link
@@ -64,6 +66,10 @@ const HELP: str = "Threadlane
   threadlane saved [add NAME TEXT | remove NAME]   Messages you use often. Type /NAME in the app to put one in
   threadlane space                           List your spaces. Each has its own projects, notes, team and machines
   threadlane space new NAME                  Make a space
+  threadlane space backup NAME               Make a verified local SQLite snapshot now
+  threadlane space snapshots NAME            List completed recovery snapshots
+  threadlane space recover NAME ID NEW-NAME  Preview a restore into a new paused space
+    --confirm CHECKSUM                       Restore exactly the verified snapshot after approval
   threadlane space export NAME FILE          Write a space to a file, for another computer
   threadlane space import FILE [NAME]        Add a space that you exported yourself
   threadlane space link NAME HOST [SPACE]    Show the board of another computer here. HOST is from your SSH settings
@@ -82,6 +88,8 @@ const HELP: str = "Threadlane
   threadlane team remove NAME
   threadlane models AGENT                    List the models an agent offers on this computer
   threadlane import [SPACE [PROJECT]]        Bring a project over from the Rust app, or list what it has
+  threadlane usage digest [project]           Compare the last two completed local calendar weeks
+  threadlane usage digest notify on|off       Optional weekly summary for this space
   threadlane usage [7 | 30 | all]            Show plan limits, tokens, cost and how runs went for that many days
   threadlane search WORDS                    Find words in tasks, messages and results
   threadlane project [name NAME]             List the projects, or rename this one. NAME can be folder
@@ -102,11 +110,14 @@ const HELP: str = "Threadlane
   threadlane machines slots NAME N           Choose how many agents a machine runs at once
   threadlane machines home NAME | any        Run this project's work on one machine
   threadlane machines guest | own NAME       Treat a machine over SSH as someone else's, for this project only, or as yours
+  threadlane machines cleanup NAME [--apply | --status] [--offset N] Preview, remove or inspect verified old clean merged worktrees
   threadlane machines update NAME            Update Threadlane on a machine over SSH
   threadlane clis [update AGENT]             Show the agent CLIs' versions, or update one
   threadlane clis model AGENT MODEL | none   Use a model for every new run that names none
   threadlane clis path AGENT DIR | none      Look for a CLI in this folder first
   threadlane clis folder AGENT DIR | none    Give Codex or Claude its own settings and sign-in here
+  threadlane clis accounts AGENT [add NAME PRIORITY | check NAME | enable NAME | disable NAME | priority NAME N]
+                                             Local named account profiles for Codex and Claude
   threadlane hours N                         Choose how long an agent may take, 1 to 24
   threadlane awake on | off                  Keep this Mac awake while agents work
   threadlane feed                            Follow everything that happens in this space, until you press Control-C
@@ -198,6 +209,8 @@ fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock,
         return if asked { 0u8 } else { 2u8 }
     }
     if from_agent() { return problem("An agent cannot use Threadlane's commands. Use the structured decision requests in your prompt to propose changes for the person to approve instead.") }
+    if args[0] == "benchmark" { return problem("Run benchmark directly on the owned worker, without a linked-space or remote folder selector.") }
+    if args[0] == "clis" && args.len() > 1 && args[1] == "accounts" { return account_command(base_dir(), real_path(std.os.env("HOME") ?? "/"), args) }
     let cwd = workspace()
     if args[0] == "space" { return space_command(root_dir(), args, cwd) }
     let s = State {}

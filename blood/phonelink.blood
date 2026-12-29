@@ -1,0 +1,277 @@
+namespace threadlane
+
+// How an iPhone gets to this Mac through the person's own relay. relay-client/mac.swift does the work in a process
+// beside this app: it signs in, makes the code that the iPhone scans, and keeps the way open, see phone_host().
+// Its lines come through a pipe, because the code lets whoever has it use the board. It is never written to a file here.
+const PHONE_HELPER: str = "threadlane-phone-relay"
+const RELAY_HELP: str = "https://github.com/wheregmis/threadlane/tree/main/relay#readme"
+// The dialog closes by itself after so many seconds.
+const LINKED_FOR: i64 = 3
+
+@derive(Copy, Eq) enum LinkStep { Rest, SignIn, Code, Linked, Remove }
+
+/// The way through the relay as this window shows it.
+struct PhoneLink {
+    // Whether this app came with the helper. The one for Linux does not.
+    helper: bool = false
+    // The relay that this Mac is signed in to, or empty, and an address being typed.
+    host: str = ""
+    address: str = ""
+    phones: Vec<str> = []
+    // Which of them are connected now.
+    here: Vec<str> = []
+    step: LinkStep = .Rest
+    // The iPhone that the code is for, and the code: a line for each row, with 1 for a dark square.
+    name: str = ""
+    code: Vec<str> = []
+    since: i64 = 0
+    trouble: str = ""
+}
+
+@derive(std.Json) priv struct RelayFile { url: str = "", phone: bool = false, until: f64 = 0.0 }
+@derive(std.Json) priv struct PhonesOn { at: i64 = 0, names: Vec<str> = [] }
+@derive(std.Json) priv struct HelperLine { name: str = "", qr: Vec<str> = [], done: bool = false, problem: str = "" }
+
+priv fn helper_path() -> str needs { std.sys.Fs, std.sys.Process } {
+    let path = "${std.path.parent(std.sys.Process.self_path() ?? return "") ?? return ""}/$PHONE_HELPER"
+    if std.sys.Fs.exists(path) ?? false { move path } else { "" }
+}
+
+/// Start the helper. It ends when its input is closed.
+fn phone_helper(args: Vec<str>) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process } {
+    let path = helper_path()
+    if path.is_empty() { return .None }
+    let cmd = std.sys.argv_command([path])
+    for a in args { std.sys.arg(mut cmd, a) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) ?? return .None
+    .Some(move child)
+}
+
+/// Let the helper finish by itself: it may still have to withdraw a code that nobody scanned.
+fn end_phone_link(move child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    if move child is .Some(c) {
+        c.close_stdin()
+        match c.detach() { .Ok(_) => {}, .Err(std.sys.IoDetachError { child: left, error: _ }) => left.abort() }
+    }
+}
+
+priv fn relay_folder() -> str needs { std.sys.Env } {
+    let own = std.os.env("THREADLANE_CLOUD_DIR") ?? ""
+    if own.is_empty() { "${std.os.env("THREADLANE_RELAY_HOME") ?? (std.os.env("HOME") ?? "")}/.threadlane-cloud" } else { own }
+}
+
+/// Look up the sign-in and the paired iPhones. The secrets in these files stay there.
+fn read_phone_link(mut s: State, folder: str) needs { std.sys.Fs, std.sys.Clock } {
+    let owner = std.json.decode<RelayFile>(std.sys.Fs.read_text("$folder/owner.json") ?? "{}") ?? RelayFile {}
+    s.relay.host = owner.url.replace("https://", "").replace("http://", "")
+    let phones: Vec<str> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if !e.name.starts_with("hub-") || !e.name.ends_with(".json") { continue }
+        let one = std.json.decode<RelayFile>(std.sys.Fs.read_text("$folder/${e.name}") ?? "{}") ?? continue
+        // With a time in it, nobody has scanned its code yet.
+        if one.phone && one.until == 0.0 { phones.push(e.name[4..e.name.len() - 5].clone()) }
+    }
+    phones.sort()
+    s.relay.phones = move phones
+    let on = std.json.decode<PhonesOn>(std.sys.Fs.read_text("${s.home}/phones-on") ?? "{}") ?? PhonesOn {}
+    // The helper writes it every two seconds.
+    s.relay.here = if s.door.on && unix_now() - on.at < 10 { on.names.clone() } else { [] }
+}
+
+/// Do what was pressed on the settings page or in the dialog.
+fn ask_phone_link(mut s: State, mut child: Option<std.sys.IoChild>, mut told: std.bytes.Bytes, msg: Msg) needs { std.sys.Fs, std.sys.Process } {
+    end_phone_link(std.mem.replace(mut child, .None))
+    told.clear()
+    s.relay.code = []
+    s.relay.trouble = ""
+    s.relay.step = .Rest
+    let (step, args): (LinkStep, Vec<str>) = match msg {
+        .RelayIn => (.SignIn, ["login", s.relay.address.trim().clone()])
+        .AddPhone => (.Code, ["invite"])
+        .RemovePhone(name) => (.Remove, ["remove", name.clone()])
+        _ => return
+    }
+    if std.mem.replace(mut child, phone_helper(args)) is .Some(old) { old.abort() }
+    if child is .None { s.relay.trouble = "Could not start $PHONE_HELPER, which belongs beside Threadlane."; return }
+    s.relay.step = step
+}
+
+/// Take up what the helper said since the last time.
+fn hear_phone_link(mut s: State, mut child: Option<std.sys.IoChild>, mut told: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if s.view.page == .Settings && s.space == MAIN { s.relay.helper = !helper_path().is_empty(); read_phone_link(mut s, relay_folder()) }
+    if s.relay.step == .Linked && unix_now() - s.relay.since >= LINKED_FOR { s.relay.step = .Rest }
+    let over = false
+    if std.mem.replace(mut child, .None) is .Some(c) {
+        // Longer than nothing, so that a line that is there is read. Running out of time is an error here, and the end is 0.
+        over = (c.read_stdout_within(mut told, 1000000) ?? 1) == 0
+        if std.mem.replace(mut child, .Some(move c)) is .Some(old) { old.abort() }
+    } else { return }
+    if !over && (told.is_empty() || told.byte(told.len() - 1) != 10) { return }
+    for line in std.text.lines(std.text.from_utf8_lossy(told.view_of())) { take_helper_line(mut s, line, unix_now()) }
+    told.clear()
+    // It never ends without a word unless something stopped it.
+    if over && s.relay.step != .Rest && s.relay.step != .Linked && s.relay.trouble.is_empty() { s.relay.trouble = "This stopped before it was done. Try again." }
+    if over || !s.relay.trouble.is_empty() {
+        s.relay.code = []
+        if s.relay.step == .SignIn || s.relay.step == .Remove { s.relay.step = .Rest }
+        end_phone_link(std.mem.replace(mut child, .None))
+    }
+}
+
+priv fn take_helper_line(mut s: State, line: str, now: i64) {
+    let said = std.json.decode<HelperLine>(line) ?? return
+    if !said.problem.is_empty() { s.relay.trouble = said.problem.clone(); s.relay.code = [] }
+    if !said.qr.is_empty() { s.relay.name = said.name.clone(); s.relay.code = said.qr.clone() }
+    if !said.done { return }
+    s.relay.code = []
+    s.relay.since = now
+    s.relay.step = if s.relay.step == .Code { .Linked } else { .Rest }
+}
+
+/// The part of the iPhone settings that needs the relay.
+fn relay_rows(s: State, mut v: ui.View<Msg>) {
+    let r = s.relay
+    if r.host.is_empty() {
+        option(mut v, "relay", "Your relay", if r.step == .SignIn { "Approve this Mac on the page that opened in your browser." } else { "It passes on encrypted data between this Mac and your iPhone, and cannot read it." }) { mut v =>
+            if r.step == .SignIn {
+                ui.kit.spinner(mut v, "busy", 14.0, rgb(v, BLUE))
+                button(mut v, "stop", "", "Cancel", .Secondary, .RelayStop)
+                return
+            }
+            let field = inset(mut v)
+            v.row("address", ui.Box { w: .Fixed(230.0), style: field }) { mut v =>
+                entry(mut v, "text", "relay.example.com", r.address) { move text => .RelayText(move text) }
+                v.on_key(.Enter, ui.Mods {}, .RelayIn)
+            }
+            button(mut v, "sign in", "", "Sign in", .Primary, .RelayIn)
+        }
+        if r.step != .SignIn { v.row("help", ui.Box {}) { mut v => row_button(mut v, "open", "How to set up a relay", "How to set up a relay", .Link(RELAY_HELP)) } }
+    } else {
+        option(mut v, "relay", "Signed in to ${r.host}", if r.phones.is_empty() { "Your iPhone connects through it, wherever you are." } else { "Your iPhones connect through it, wherever you are." }) { mut v =>
+            button(mut v, "add", "", "Connect an iPhone", if r.phones.is_empty() { .Primary } else { .Secondary }, .AddPhone)
+        }
+        for name in r.phones {
+            rule(mut v, "line $name")
+            option(mut v, name, name, if !s.door.on { "Off, because no phone may connect to this space now." } else if r.here.contains(name) { "Connected" } else { "Not connected. Open Threadlane on the iPhone." }) { mut v =>
+                row_button(mut v, "remove", "Remove", "Remove $name", .RemovePhone(name.clone()))
+            }
+        }
+    }
+    if !r.trouble.is_empty() && r.step == .Rest {
+        v.row("trouble", ui.Box { pad: ui.Insets.xy(10.0, 6.0) }) { mut v => para(mut v, "words", r.trouble, face(mut v, 13.0, ui.FACE_REGULAR, AMBER)) }
+    }
+    rule(mut v, "relay end")
+}
+
+/// The code for a new iPhone.
+fn phone_dialog(s: State, mut v: ui.View<Msg>) {
+    let r = s.relay
+    if r.step != .Code && r.step != .Linked { return }
+    sheet(mut v, "phone link", 400.0, 20.0, .RelayStop) { mut v =>
+        v.text("title", if r.step == .Linked { "${r.name} is connected" } else { "Connect an iPhone" }, face(mut v, 16.0, ui.FACE_SEMIBOLD, INK))
+        v.describe_heading()
+        v.spacer("above", .Fixed(1.0), .Fixed(4.0))
+        para(mut v, "detail", if r.step == .Linked { "It shows this space now." } else { "Open Threadlane on the iPhone, press “Scan the code on your Mac” and point the camera here." }, muted(mut v))
+        v.spacer("then", .Fixed(1.0), .Fixed(16.0))
+        if r.step == .Code {
+            v.row("middle", ui.Box { justify: .Center, align: .Center }) { mut v =>
+                if !r.trouble.is_empty() { para(mut v, "trouble", r.trouble, face(mut v, 13.0, ui.FACE_REGULAR, AMBER)) }
+                else if r.code.is_empty() { ui.kit.spinner(mut v, "busy", 20.0, rgb(v, BLUE)) }
+                else { qr_code(mut v, r.code) }
+            }
+            if !r.code.is_empty() {
+                v.spacer("under", .Fixed(1.0), .Fixed(14.0))
+                para(mut v, "private", "It works once, within ten minutes. Whoever scans it can start agents here, so do not share your screen now.", muted(mut v))
+            }
+            v.spacer("below", .Fixed(1.0), .Fixed(20.0))
+        }
+        v.row("actions", ui.Box { align: .Center, gap: 8.0, justify: .End }) { mut v =>
+            if r.step == .Linked { button(mut v, "done", "", "Done", .Primary, .RelayStop); return }
+            button(mut v, "cancel", "", "Cancel", .Secondary, .RelayStop)
+            if !r.trouble.is_empty() { button(mut v, "again", "", "Show a new code", .Primary, .AddPhone) }
+        }
+    }
+}
+
+/// Black on white in both looks, with the empty edge that a camera needs. A canvas holds 256 lines, so each row has its own.
+priv fn qr_code(mut v: ui.View<Msg>, rows: Vec<str>) {
+    let dot: f32 = if v.height() < 700.0 { 3.0 } else { 4.0 }
+    let wide = rows.len().to_f32() * dot
+    let paper = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 1.0)), radius: 8.0, pad: ui.Insets.all(4.0 * dot) })
+    v.col("qr", ui.Box { w: .Hug, style: paper }) { mut v =>
+        for y in 0..rows.len() {
+            v.canvas_static("row$y", ui.Size { w: wide, h: dot }) { mut c =>
+                let st = ui.canvas.StrokeStyle { width: dot, ink: ui.Color.from_rgb(0x000000, 1.0) }
+                let x = 0u64
+                while x < rows[y].len() {
+                    let end = x
+                    while end < rows[y].len() && rows[y].byte(end) == 49 { end += 1 }
+                    if end > x { c.line(ui.canvas.Pt { x: x.to_f32() * dot, y: dot / 2.0 }, ui.canvas.Pt { x: end.to_f32() * dot, y: dot / 2.0 }, st) }
+                    x = end + 1
+                }
+            }
+        }
+    }
+    v.describe(0u8, "A code to scan with the iPhone")
+}
+
+test "the window follows the helper from the code to the connected iPhone" {
+    let s = State { relay: PhoneLink { step: .Code } }
+    take_helper_line(mut s, "{\"name\":\"iPhone-1a2b\",\"qr\":[\"101\",\"010\",\"111\"]}", 5)
+    assert s.relay.step == .Code && s.relay.name == "iPhone-1a2b" && s.relay.code.len() == 3
+    take_helper_line(mut s, "{\"done\":true}", 7)
+    assert s.relay.step == .Linked && s.relay.code.is_empty() && s.relay.since == 7
+    s.relay = PhoneLink { step: .Code, code: ["1"] }
+    take_helper_line(mut s, "{\"problem\":\"This code has expired.\"}", 9)
+    assert s.relay.step == .Code && s.relay.code.is_empty() && s.relay.trouble == "This code has expired."
+    s.relay = PhoneLink { step: .SignIn }
+    take_helper_line(mut s, "{\"link\":\"https://relay.example.com/login?r=x\"}", 9)
+    assert s.relay.step == .SignIn
+    take_helper_line(mut s, "{\"done\":true}", 9)
+    assert s.relay.step == .Rest
+}
+
+test "settings list paired iPhones, but no workers and no code that is still open" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/cloud") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let s = State { home: "/board", door: PhoneDoor { on: true } }
+        read_phone_link(mut s, "/cloud")
+        assert s.relay.host.is_empty() && s.relay.phones.is_empty()
+        for (name, text) in [("owner", "{\"url\":\"https://relay.example.com\",\"token\":\"x\"}"), ("hub-iPhone-b", "{\"url\":\"x\",\"phone\":true}"), ("hub-iPhone-a", "{\"url\":\"x\",\"phone\":true}"), ("hub-iPhone-c", "{\"phone\":true,\"until\":1798570000.25}"), ("hub-box", "{\"url\":\"x\"}")] {
+            assert save_projects("/cloud/$name.json", text)
+        }
+        assert save_projects("/board/phones-on", "{\"at\":${unix_now()},\"names\":[\"iPhone-a\"]}")
+        read_phone_link(mut s, "/cloud")
+        assert s.relay.host == "relay.example.com" && s.relay.phones == ["iPhone-a", "iPhone-b"] && s.relay.here == ["iPhone-a"]
+        // Nothing connects while the switch is off, whatever was written last.
+        s.door.on = false
+        read_phone_link(mut s, "/cloud")
+        assert s.relay.here.is_empty()
+    }
+}
+
+test "the window reads the helper without waiting for it, and closing its input ends it" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/threadlane-link-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? {} }
+        let s = State { relay: PhoneLink { step: .Code } }
+        let told = std.bytes.Bytes.new()
+        // Stands in for the helper: a code, and a word once its input is closed.
+        let cmd = std.sys.argv_command(["/bin/sh", "-c", "echo '{\"name\":\"iPhone-1a2b\",\"qr\":[\"1\"]}'; cat > /dev/null; echo gone > \"$$0/end\"", dir.clone()])
+        let child: Option<std.sys.IoChild> = .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?)
+        let start = std.sys.Clock.now()
+        while s.relay.code.is_empty() && std.sys.Clock.now() - start < 5000000000 { hear_phone_link(mut s, mut child, mut told) }
+        assert s.relay.code == ["1"] && child is .Some(_)
+        let from = std.sys.Clock.now()
+        hear_phone_link(mut s, mut child, mut told)
+        assert std.sys.Clock.now() - from < 100000000 && s.relay.step == .Code && s.relay.trouble.is_empty()
+        ask_phone_link(mut s, mut child, mut told, .RelayStop)
+        assert child is .None && s.relay.step == .Rest && s.relay.code.is_empty()
+        let asked = std.sys.Clock.now()
+        while !(std.sys.Fs.exists("$dir/end") ?? false) && std.sys.Clock.now() - asked < 5000000000 {}
+        end_phone_link(move child)
+        assert std.sys.Fs.exists("$dir/end") ?? false
+    }
+}

@@ -13,6 +13,9 @@ const PLAN_LIMIT: u64 = 12
     goal: str = ""
     agent: str = ""
     after: Vec<u64> = []
+    @std.Json(omit_empty) required: Vec<str> = []
+    @std.Json(omit_empty) prefer: str = ""
+    heavy: bool = false
     // Another project's name. The step is then a goal for a lead there.
     @std.Json(omit_empty) project: str = ""
 }
@@ -64,7 +67,7 @@ const PLAN_FORM: str = "To propose tasks, end your reply with one block in exact
 ```threadlane
 {\"tasks\":[{\"title\":\"Short imperative title\",\"goal\":\"What to do, where, and what done looks like\",\"agent\":\"Codex\",\"after\":[]}]}
 ```
-`after` lists the numbers of earlier tasks in this block, starting at 1, that must finish first. A task starts from the changes of the tasks it waits for. Tasks without `after` run at the same time in separate copies of the project, so tasks that edit the same lines must wait for each other."
+Optional `required` lists exact capabilities (e.g. [\"macos\",\"ios\"] or [\"linux\",\"cargo\"]), `prefer` is an optional machine ID, and `heavy` is true for build/test-intensive tasks. Routing requirements need explicit owner approval. `after` lists the numbers of earlier tasks in this block, starting at 1, that must finish first. A task starts from the changes of the tasks it waits for. Tasks without `after` run at the same time in separate copies of the project, so tasks that edit the same lines must wait for each other."
 
 fn lead_prompt(goal: str, agents: Vec<str>, own: str, board: str, routine: str) -> str {
     let known = if board.is_empty() { "" } else { "\n\n$board" }
@@ -114,6 +117,7 @@ fn read_plan(text: str, team: Vec<Member>) -> Answer {
     if plan.tasks.len() > PLAN_LIMIT { problem = "The plan has more than $PLAN_LIMIT tasks." }
     for i in 0..plan.tasks.len() {
         let t = plan.tasks[i]
+        if t.required.len() > 16 || !t.required.all(|tag| valid_capability(tag)) || t.prefer.len() > 64 || (!t.prefer.is_empty() && t.prefer != "Local" && !ssh_label(t.prefer)) { problem = "Task ${i + 1} has invalid routing requirements." }
         if t.title.trim().is_empty() { problem = "Task ${i + 1} in the plan has no title." }
         if !t.agent.is_empty() && cast(team, t.agent, "").is_none() { problem = "The plan names an unknown agent, ${short_label(t.agent, 40)}." }
         if !t.project.is_empty() && !t.after.is_empty() { problem = "Task ${i + 1} in the plan is for another project and cannot wait for others." }
@@ -144,6 +148,7 @@ fn step_run(t: Step, lead: Run, team: Vec<Member>) -> Run {
 fn plan_question(plan: Plan, r: Run, team: Vec<Member>) -> str {
     let rows: Vec<str> = [if plan.tasks.len() == 1 { "Start this task on ${r.node}? It launches without asking again. Pull requests still ask." }
         else { "Start these ${plan.tasks.len()} tasks on ${r.node}? They launch without asking again. Pull requests still ask." }]
+    if plan.tasks.any(|t| has_routing(t)) { rows[0] = "Start this plan? Tasks with routing requirements use a compatible owned machine under the project and role pins. Pull requests still ask." }
     for i in 0..plan.tasks.len() {
         let t = plan.tasks[i]
         let wait: Vec<str> = []
@@ -152,6 +157,7 @@ fn plan_question(plan: Plan, r: Run, team: Vec<Member>) -> str {
         let model = if by.model.is_empty() { "" } else { ", ${model_words(by.model)}" }
         let after = if wait.is_empty() { "" } else { ", after ${std.text.join(wait, " and ")}" }
         rows.push("${i + 1}. ${t.title.trim()} (${run_name(by)}$model$after${if t.project.is_empty() { "" } else { ", as a goal for ${t.project.trim()}" }})")
+        if has_routing(t) { rows.push("   Worker requirements: ${std.text.join(t.required, ", ")}${if t.prefer.is_empty() { "" } else { "; prefer ${t.prefer}" }}${if t.heavy { "; heavy workload" } else { "" }}") }
         if !t.goal.trim().is_empty() { rows.push("   ${t.goal.trim().replace("\n", "\n   ")}") }
     }
     std.text.join(rows, "\n")
@@ -261,12 +267,13 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
                 let text = step_text(t)
                 let other: Option<u64> = if t.project.is_empty() { .None } else { named_project(s, t.project) }
                 let id = add_task(mut tx, if other is .Some(n) { s.projects[n].id } else { num_at(rows, 0, 4) }, text, if other.is_some() { GOAL } else { TASK }, after, goal)?
+                step_routing(mut tx, id, t)?
                 ids.push(id)
                 made.push(id)
                 if said == "later" { let _ = run_sql(mut tx, "UPDATE tasks SET gone = $LATER WHERE id = ?", [num(id)])? }
                 if other.is_some() {
                     let r = step_run(t, own, team)
-                    r.node = own.node.clone()
+                    r.node = if has_routing(t) { "" } else { own.node.clone() }
                     r.prompt = move text
                     r.approved = true
                     if said != "later" { let _ = enqueue(mut tx, id, r)? }
@@ -274,7 +281,7 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
                 }
                 let _ = run_sql(mut tx, "UPDATE tasks SET base = (SELECT base FROM tasks WHERE id = ?) WHERE id = ?", [num(num_at(rows, 0, 1)), num(id)])?
                 let r = step_run(t, own, team)
-                r.node = own.node.clone()
+                r.node = if has_routing(t) { "" } else { own.node.clone() }
                 r.prompt = move text
                 r.tree = "*"
                 r.approved = true
@@ -397,7 +404,7 @@ fn board_lines(p: Project, skip: u64, all: bool) -> str {
     let old = 0u64
     for n in 0..p.tasks.len() {
         let k = p.tasks.len() - 1 - n
-        if k == skip || p.tasks[k].kind == CHAT || away(p, k) == ARCHIVED || away(p, k) == DELETED || rows.len() == 45 { continue }
+        if k == skip || p.tasks[k].kind == CHAT || p.tasks[k].kind == RECOVERY_TASK || away(p, k) == ARCHIVED || away(p, k) == DELETED || rows.len() == 45 { continue }
         if finished(p, k) || away(p, k) > 0 {
             if !all || old == 15 { continue }
             old += 1

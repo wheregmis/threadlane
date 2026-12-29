@@ -14,7 +14,7 @@ namespace threadlane
 }
 
 /// What a window and a hub that takes over from it have to know of each other's notifications.
-@derive(std.Json) struct Notices { told: Vec<Told> = [], held: Vec<Alert> = [], gathered: i64 = 0, watched: Vec<u64> = [] }
+@derive(std.Json) struct Notices { told: Vec<Told> = [], held: Vec<Alert> = [], gathered: i64 = 0, watched: Vec<u64> = [], routine_cursor: u64 = 0, routine_known: bool = false, digest_week: u64 = 0 }
 
 /// A press on a notification: of which space, on what, and which button. Empty means the notification itself.
 struct Press { space: str = "", id: str = "", act: str = "", text: str = "" }
@@ -128,15 +128,25 @@ fn announce(mut s: State, now: i64) -> (Vec<Alert>, Vec<str>) {
     // A run seen in progress before, and not anymore, has just ended.
     let watched: Vec<u64> = []
     for job in s.live { watched.push(s.projects[job.project].runs[job.index].id) }
-    for id in s.watched {
-        if watched.contains(id) { continue }
-        for p in s.projects {
-            for r in p.runs {
-                // The person ended the others.
-                if r.id != id || column(r.status) != 2 || r.status == CANCELLED || r.status == DECLINED || r.status == STOPPED { continue }
-                post.push(Alert { id: "end-${p.tasks[r.task].id}", title: "${project_name(p)}: ${r.status}", body: "${task_name(p, r.task)}\n${headline(r.output, 300)}" })
-            }
-        }
+    let active = Set.new<u64>()
+    for id in watched { let _ = active.insert(id) }
+    let previous = Set.new<u64>()
+    for id in s.watched { let _ = previous.insert(id) }
+    // A cheap routine may end between polls. Its durable ID, together with the watched live
+    // runs, prevents missed fast outcomes and replays after the hub/window changes hands.
+    if !s.routine_known || !s.watched.is_empty() || s.routine_notice_rev != s.seen_run {
+        let newest = s.routine_cursor
+        for p in s.projects { for r in p.runs {
+            if r.routine > 0 && r.id > newest { newest = r.id }
+            let fast = r.routine > 0 && s.routine_known && r.id > s.routine_cursor
+            if active.contains(r.id) || (!fast && !previous.contains(r.id)) || r.routine_quiet || r.status == CANCELLED || r.status == DECLINED || r.status == STOPPED { continue }
+            // Manual successful results have the existing in-app badge, not a new toast.
+            if column(r.status) != 2 && !(r.routine > 0 && r.status == DONE) { continue }
+            post.push(Alert { id: "end-${p.tasks[r.task].id}", title: "${project_name(p)}: ${routine_words(r)}", body: "${task_name(p, r.task)}\n${headline(r.output, 300)}" })
+        } }
+        s.routine_cursor = newest
+        s.routine_known = true
+        s.routine_notice_rev = s.seen_run
     }
     s.watched = move watched
     (move post, move gone)
@@ -176,6 +186,7 @@ fn open_alert(s: State, id: str) -> Msg {
         let task = std.json.decode<u64>(id[4..id.len()].clone()) ?? 0
         for i in 0..s.projects.len() { if spot(s.projects[i], task) is .Some(k) { return .Open(i, k) } }
     }
+    if id.starts_with("digest-") { return .Go(.Usage) }
     if id.starts_with("space-") { return .Space(id[6..id.len()].clone()) }
     .Go(.Inbox)
 }
@@ -221,9 +232,12 @@ fn take_notices(mut s: State) needs { std.sys.Fs } {
     s.held = n.held.clone()
     s.gathered = n.gathered
     s.watched = n.watched.clone()
+    s.routine_cursor = n.routine_cursor
+    s.routine_known = n.routine_known
+    s.digest_week = n.digest_week
 }
 
-priv fn notices_of(s: State) -> str { std.json.encode(Notices { told: s.told.clone(), held: s.held.clone(), gathered: s.gathered, watched: s.watched.clone() }) }
+priv fn notices_of(s: State) -> str { std.json.encode(Notices { told: s.told.clone(), held: s.held.clone(), gathered: s.gathered, watched: s.watched.clone(), routine_cursor: s.routine_cursor, routine_known: s.routine_known, digest_week: s.digest_week }) }
 
 /// Take up presses: of one space, or of all without a name. macOS ignores both, because it hands them only to the app.
 fn hear_presses(space: str) needs { NoticeSys, std.sys.Env } { NoticeSys.start(std.bytes.of_str("${root_dir()}/shown").view_of(), std.bytes.of_str(space).view_of()) }
@@ -255,9 +269,16 @@ fn show_badge(mut s: State) needs { ui.desktop.Host } {
 
 /// Show what is new. The hub does this while no window is open, and does not ask for permission.
 /// Outside an app bundle, macOS shows no notifications.
-fn alert(mut s: State, space: str, now: i64, window: bool) needs { std.sys.Fs, std.sys.Clock, NoticeSys } {
+fn alert(mut db: bsqlite.Database, mut s: State, space: str, now: i64, window: bool) needs { std.sys.Fs, std.sys.Clock, NoticeSys } {
     let was = notices_of(s)
     let (post, gone) = announce(mut s, now)
+    // Only the owning board emits the local digest. The mirror still shows the report in Usage.
+    if option_of(s, "weekly-digest") == "1" && far_of(s.home).is_none() {
+        let bounds = digest_bounds(now)
+        if bounds.end > s.digest_week {
+            if (try weekly_digest(mut db, bounds)) is .Ok(d) { if digest_notice(mut s, d) is .Some(a) { post.push(move a) } }
+        }
+    } else { for a in s.held { if a.id.starts_with("digest-") { gone.push(a.id.clone()) } } }
     let clock = std.time.local(std.time.Timestamp { ns: now * 1000000000 }) ?? std.time.at_offset(std.time.Timestamp { ns: now * 1000000000 }, 0)
     let show = pace(mut s, post, gone, now, clock.time.hour.to_u64() * 60 + clock.time.minute.to_u64())
     // Written first, so a crash loses one instead of repeating it for ever.
