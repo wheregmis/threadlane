@@ -119,10 +119,12 @@ fn rule_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs,std.sys.Env,
 }
 
 test "merge controls preserve old boards and reject agent CLI edits" {
-    provide { std.sys.MemFs,MergeCardClock,std.sys.Env.Test,std.sys.Process.Test } {
+    provide { std.sys.Host } { provide { std.sys.MemFs,MergeCardClock,std.sys.Env.Test,std.sys.Process.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
         std.sys.Env.Test.set(AGENT_MARK,"1")
-        assert from_agent()
+        std.sys.Env.Test.set("THREADLANE_BLOOD_HOME","/board")
+        assert rule_cli(["--merge-policy","space","reviewed"]) == 2u8
+        assert !(std.sys.Fs.exists("/board/threadlane.db") ?? true)
         std.sys.Env.Test.set(AGENT_MARK,"")
         {
         let db = open_store("/board")?
@@ -134,10 +136,18 @@ test "merge controls preserve old boards and reject agent CLI edits" {
         assert !save_merge_rule(mut db,99,REVIEWED_MERGE)?.is_empty()
         assert save_merge_rule(mut db,0,APPROVED_QUEUE)?.is_empty()
         assert save_merge_rule(mut db,1,REVIEWED_MERGE)?.is_empty()
+        assert set_reviewer(mut db,1,"fixture-user")?.is_empty()
         }
+        std.sys.Env.Test.set(AGENT_MARK,"1")
+        assert rule_cli(["--merge-policy","space","manual"]) == 2u8
+        assert rule_cli(["--merge-policy","1","manual"]) == 2u8
+        assert rule_cli(["--merge-policy","1","reviewer=none"]) == 2u8
+        std.sys.Env.Test.set(AGENT_MARK,"")
         let reopened = open_store("/board")?
         defer bsqlite.Database.close(move reopened)
         let rules = stored_rules(mut reopened)?
+        assert selected_rule(rules,0)==APPROVED_QUEUE && selected_rule(rules,1)==REVIEWED_MERGE
+        assert trusted_id(mut reopened,1)?=="fixture-user"
         assert rule_title(rules,1,"Project").contains("Effective Approved queue")
         let stamp = consent_stamp(mut reopened,1)?
         assert !stamp.is_empty()
@@ -146,7 +156,7 @@ test "merge controls preserve old boards and reject agent CLI edits" {
         assert save_merge_rule(mut reopened,0,APPROVED_QUEUE)?.is_empty()
         assert consent_stamp(mut reopened,1)? != stamp
         assert merge_ceiling(selected_rule(rules,0),selected_rule(rules,1))==APPROVED_QUEUE
-    }
+    } }
 }
 
 fn rule_title(rules: Vec<MergeRuleRow>, project: u64, label: str) -> str {
