@@ -212,7 +212,10 @@ fn clean_worker_copy(home: str, root: str, cfg: Station, item: CleanItem, mode: 
     let copy = clean_git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
     let top = clean_git(path, ["rev-parse", "--show-toplevel"])
     let on = clean_git(path, ["symbolic-ref", "--short", "HEAD"])
-    let base = clean_git(cwd, ["config", "--get", "branch.${branch(item.tree)}.threadlane-base"])
+    // Older generated branches sometimes have only the review baseline.
+    // A plain legacy branch without either marker must be retained.
+    let owned = clean_git(cwd, ["config", "--get", "branch.${branch(item.tree)}.threadlane-owned"])
+    let base = if owned.status == DONE { owned } else { clean_git(cwd, ["config", "--get", "branch.${branch(item.tree)}.threadlane-base"]) }
     if src.status != DONE || copy.status != DONE || top.status != DONE || on.status != DONE || base.status != DONE || !hex_commit(base.output) ||
         (std.sys.Fs.resolve(src.output) ?? "") != (std.sys.Fs.resolve(copy.output) ?? "/") ||
         (std.sys.Fs.resolve(top.output) ?? "") != full || on.output != branch(item.tree) {
@@ -376,7 +379,7 @@ test "remote cleanup protects unmerged, dirty, ignored, active and non-owned wor
         let items: Vec<CleanItem> = []
         for n in 1..8u64 {
             let tree = "T-$n-test"
-            let made = prepare(home, repo, tree, [], "main")
+            let made = prepare(home, repo, tree, [], "current")
             assert made.status == DONE
             if n == 2 { assert save_projects("${made.output}/tracked", "edited") }
             if n == 3 { assert save_projects("${made.output}/untracked", "user data") }
@@ -406,6 +409,10 @@ test "remote cleanup protects unmerged, dirty, ignored, active and non-owned wor
         assert save_projects("$pending/ticket", std.json.encode(Ticket { node: "worker", agent: 0, prompt: "", review: true, tree: items[5].tree.clone(), place: "mapped" }))
         assert clean_worker_copy(home, root, cfg, items[5], "apply", now).reason.contains("pending")
         std.sys.Fs.remove_tree(pending)?
+        // Legacy plain HEAD branches never received a marker; keep those copies.
+        assert git(repo, ["config", "--unset", "branch.${branch(items[5].tree)}.threadlane-owned"]).status == DONE
+        let unknown = clean_worker_copy(home, root, cfg, items[5], "apply", now)
+        assert !unknown.removed && unknown.reason.contains("ownership")
         let alien = "$home/.threadlane-worktrees/T-99-test"
         assert execute(std.sys.argv_command(["/bin/ln", "-s", repo.clone(), alien.clone()])).status == DONE
         assert !clean_worker_copy(home, root, cfg, CleanItem { tree: "T-99-test", place: "mapped", at: before }, "apply", now).removed
