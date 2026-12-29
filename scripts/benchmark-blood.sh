@@ -58,6 +58,7 @@ wait "$first"; first=''
 grep 'measured' "$root/first"
 # Expired measurement releases the lock, and explicit literal argv is preserved.
 if ./threadlane benchmark 1 -- /bin/sleep 3 > "$root/timeout"; then echo 'Timeout unexpectedly succeeded' >&2; exit 1; fi
+cat "$root/timeout"
 grep -i 'timed out' "$root/timeout"
 ./threadlane benchmark 2 -- /bin/echo 'literal ; $HOME' | grep -F 'literal ; $HOME'
 # Stale state after a process exit is ignored; the OS lock is authoritative.

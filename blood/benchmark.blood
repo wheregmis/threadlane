@@ -75,9 +75,13 @@ fn benchmark_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     let began = std.sys.Clock.now()
     let result = execute(measure)
     let elapsed = (std.sys.Clock.now() - began) / 1000000
-    say(result.output)
-    say("Measurement ${result.status}; elapsed ${elapsed} ms. Threadlane agent admission resumed.")
-    if result.status == DONE { 0u8 } else { 1u8 }
+    // run_bytes can return an I/O error rather than a result when its deadline
+    // expires. Do not misleadingly report that a command running until its limit
+    // never launched. The monotonic deadline is the lease's authoritative bound.
+    let status = if result.status != DONE && elapsed >= seconds * 1000 { TIMED_OUT } else { result.status.clone() }
+    if status != TIMED_OUT || result.status != NO_START { say(result.output) }
+    say("Measurement $status; elapsed ${elapsed} ms. Threadlane agent admission resumed.")
+    if status == DONE { 0u8 } else { 1u8 }
 }
 
 test "benchmark lease drains held slots and stale text cannot retain admission" {
