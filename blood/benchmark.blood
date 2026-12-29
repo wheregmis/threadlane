@@ -80,14 +80,19 @@ fn benchmark_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     if result.status == DONE { 0u8 } else { 1u8 }
 }
 
-test "benchmark lease stale text cannot retain admission" {
+test "benchmark lease drains held slots and stale text cannot retain admission" {
     provide { std.sys.Host } {
         let home = std.test.TempDir.new_in("/tmp", "threadlane-benchmark-") ?? { assert false; return }
         let root = home.path()
         defer home.close_quiet()
-        // Some platforms permit reentrant lock operations in a single process.
-        // The actual CLI smoke test verifies competing processes and timeout.
-        assert save_projects("$root/measurement-state", "measuring")
+        let .Some(active) = (std.sys.Fs.try_lock_path("$root/slot-2") ?? .None) else { assert false; return }
+        let .Some(lease) = (std.sys.Fs.try_lock_path("$root/measurement.lock") ?? .None) else { assert false; return }
+        assert save_projects("$root/measurement-state", "draining")
+        assert measurement_waiting(root) && !slots_clear(root)
+        active.release()
+        assert slots_clear(root)
+        assert save_projects("$root/measurement-state", "measuring") && measurement_words(root) == "Benchmark measurement in progress"
+        lease.release()
         // A crash can leave the state file, but cannot retain the OS lock.
         assert !measurement_waiting(root) && measurement_words(root).is_empty() && slots_clear(root)
     }
