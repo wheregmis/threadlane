@@ -29,15 +29,14 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
             }
         }
         if flags > 0 { section(mut v, "flags", "Flagged by agents", flags) { mut v => flag_rows(s, mut v) } }
-        let busy = 0u64
-        for job in s.live { if job.request.is_empty() && s.projects[job.project].runs[job.index].status != NEXT { busy += 1 } }
-        if busy > 0 {
-            section(mut v, "running", "Running", busy) { mut v =>
-                for job in s.live {
-                    if !job.request.is_empty() { continue }
+        for queued in [false, true] {
+            let rows = home_jobs(s, queued)
+            if rows.is_empty() { continue }
+            section(mut v, if queued { "queued" } else { "running" }, if queued { "Queued" } else { "Running" }, rows.len()) { mut v =>
+                for n in rows {
+                    let job = s.live[n]
                     let p = s.projects[job.project]
                     let r = p.runs[job.index]
-                    if r.status == NEXT { continue }
                     // The last thing the agent said is the most telling line.
                     let said = last_line(r.output)
                     event(mut v, "run-${r.id}-${job.index}", p, r.task, if !r.waiting.is_empty() { r.waiting.clone() } else if said.is_empty() { worker(r) } else { "${worker(r)}: $said" }, r.status, "", .Open(job.project, r.task))
@@ -49,6 +48,17 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
         if !fresh.is_empty() { section(mut v, "fresh", "New results", fresh.len(), "Mark all as read", .ReadAll) { mut v => results(s, fresh, true, mut v) } }
         if !seen.is_empty() { section(mut v, "ended", "Finished", 0) { mut v => results(s, seen, false, mut v) } }
     }
+}
+
+/// Queued runs are waiting on a worker or a retry, not actively running. Questions stay in Needs you.
+priv fn home_jobs(s: State, queued: bool) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    for n in 0..s.live.len() {
+        let job = s.live[n]
+        let status = s.projects[job.project].runs[job.index].status
+        if job.request.is_empty() && status != NEXT && (status == QUEUED) == queued { rows.push(n) }
+    }
+    move rows
 }
 
 priv fn results(s: State, rows: Vec<(u64, u64)>, fresh: bool, mut v: ui.View<Msg>) {
@@ -207,4 +217,10 @@ test "Home indexes only visible runs, including unread older results" {
             Run { agent: "Codex", id: 7, task: 4, status: RUNNING, live: true }, Run { agent: "Codex", id: 10, task: 5, at: 10, status: DONE }] }]
     s.live = [Live { project: 0, index: 2, dir: "" }]
     assert ended(s, 1) == [(0u64, 7u64), (0u64, 0u64)]
+}
+
+test "Home separates queued runs from running and approval requests" {
+    let s = State { projects: [Project { tasks: [Task {}], runs: [Run { id: 1, task: 0, agent: "Codex", status: RUNNING }, Run { id: 2, task: 0, agent: "Codex", status: QUEUED, waiting: "Machine busy" }, Run { id: 3, task: 0, agent: "Codex", status: WAITING }, Run { id: 4, task: 0, agent: "Codex", status: NEXT }, Run { id: 5, task: 0, agent: "Claude", status: APPROVED }] }] }
+    s.live = [Live { project: 0, index: 0, dir: "" }, Live { project: 0, index: 1, dir: "" }, Live { project: 0, index: 2, dir: "", request: "ask" }, Live { project: 0, index: 3, dir: "" }, Live { project: 0, index: 4, dir: "" }]
+    assert home_jobs(s, false) == [0u64, 4u64] && home_jobs(s, true) == [1u64]
 }
