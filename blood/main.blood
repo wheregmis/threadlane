@@ -176,7 +176,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
             v.text("label", "Projects", quiet)
             push(mut v)
-            ui.kit.icon_button(mut v, "add", "New project", "plus", .Sm, .Ghost, theme(v), .AddFolder)
+            icon_button(mut v, "add", "New project", "plus", .Quiet, .AddFolder)
         }
         v.scroll("checkouts", ui.Box { h: .Fill, w: .Fill, gap: 2.0 }) { mut v =>
             let old: Vec<u64> = []
@@ -307,7 +307,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
             v.text("path", if linked(s) is .Some(x) { "On ${x.host}: ${short_label(s.workspace, 64)}" } else { short_label(s.workspace, 80) }, quiet)
         }
         if s.projects[s.project].gone_as > 0 { return }
-        ui.kit.icon_button(mut v, "manage", "Project settings", "gearshape", .Sm, .Ghost, theme(v), .Manage)
+        icon_button(mut v, "manage", "Project settings", "gearshape", .Quiet, .Manage)
         button(mut v, "New task", "plus", "New task", .Accent, .NewTask)
     }
     v.col("tabs", ui.Box {}) { mut v =>

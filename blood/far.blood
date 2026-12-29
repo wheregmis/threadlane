@@ -15,7 +15,8 @@ namespace threadlane
 // v29 adds weekly productivity digest.
 // v30 adds the scoped pull request workspace and its exact revision work request.
 // v31 adds the durable owner-approved merge intent and cancellation.
-const FAR_VERSION: u64 = 32
+// v32 adds the start of a long chat, more of a long list and the answer to copy.
+const FAR_VERSION: u64 = 33
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -420,7 +421,7 @@ fn for_board(msg: Msg) -> bool {
             | .NoteAll(_) | .NoteName(_) | .OpenNote(_) | .EditPage(_) | .WritePage | .DropDraft | .Menu(_, _) | .MenuText(_) | .MenuStep(_, _)
             | .MenuPick(_) | .MenuScroll(_) | .CustomizeRun | .MenuShut | .Link(_) | .Review(_, _) | .CloseReview | .Mark(_, _) | .Unmark | .Palette | .AskStep(_)
             | .AskOpen(_) | .Rewrite | .RewriteLine(_, _) | .Look(_) | .QuietText(_) | .SavedText(_) | .AskMerge(_, _) | .SaveQuiet | .Gather(_) | .MentionStep(_) | .MentionPick(_, _)
-            | .MentionShut | .BaseText(_) | .Latest | .ReadBack | .Phone(_) | .RelayText(_) | .RelayIn | .AddPhone | .RelayStop | .RemovePhone(_) => false
+            | .MentionShut | .BaseText(_) | .Latest | .ReadBack | .More | .Copy(_) | .Phone(_) | .RelayText(_) | .RelayIn | .AddPhone | .RelayStop | .RemovePhone(_) => false
     }
 }
 
@@ -580,6 +581,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "32 15495077304162778106"
+        assert "$FAR_VERSION ${hash_of(all)}" == "33 1404138640633555530"
     }
 }
