@@ -811,7 +811,9 @@ and checkout belong to Threadlane, and Git has no dirty, untracked **or ignored*
 files. It checks the current origin's default head and retains work not proven
 merged into it. For GitHub repositories, an authenticated open-PR check is also
 required. Forks, unknown remote services, stale remote state and unverifiable
-pull requests are retained instead of guessed.
+pull requests are retained instead of guessed. Plain legacy branches without a
+Threadlane ownership marker or recorded review baseline are also retained.
+A worker performing or waiting for a benchmark lease defers cleanup.
 
 ```sh
 threadlane machines cleanup OfficeLinux          # preview only
