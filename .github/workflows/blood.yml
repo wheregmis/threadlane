@@ -14,6 +14,15 @@ on:
         description: Publish a release after all platform checks pass
         type: boolean
         default: true
+      worker_target:
+        description: Platform for validation-only developer worker artifact
+        type: choice
+        default: all
+        options:
+          - all
+          - linux-x86_64
+          - linux-arm64
+          - macos-arm64
 
 permissions:
   contents: read
@@ -39,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["linux-x86_64","linux-arm64","macos-arm64"]' || '["linux-x86_64"]') }}
+        platform: ${{ fromJSON(github.event_name == 'workflow_dispatch' && ((inputs.publish || inputs.worker_target == 'all' || inputs.worker_target == '') && '["linux-x86_64","linux-arm64","macos-arm64"]' || format('["{0}"]', inputs.worker_target)) || '["linux-x86_64"]') }}
     runs-on: ${{ matrix.platform == 'macos-arm64' && 'macos-15' || matrix.platform == 'linux-arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     steps:
@@ -104,6 +113,7 @@ jobs:
       # No workspace/store, cached test verdicts, executable packages, or signing material.
       - run: blood pkg fetch && git diff --exit-code -- package.lock
         working-directory: blood
+      - run: scripts/check-build-stamp.sh
       - run: blood lint
         working-directory: blood
       - run: blood test
@@ -136,6 +146,16 @@ jobs:
       - name: Add a machine over SSH
         if: runner.os == 'Linux'
         run: bash scripts/join-blood.sh
+      # The exact build can also be installed on a worker by its development hub.
+      # No extra runner, release credentials, or mutable/latest artifact lookup.
+      - name: Pack the worker for this build
+        run: scripts/worker-artifact.sh worker-artifact
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: threadlane-worker-${{ matrix.platform }}
+          path: worker-artifact
+          if-no-files-found: error
+          retention-days: 7
       - name: Bound reusable compiler cache
         id: prune
         if: success() && github.ref == 'refs/heads/main' && steps.blood-cache.outputs.cache-hit != 'true'

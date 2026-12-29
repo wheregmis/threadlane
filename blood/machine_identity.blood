@@ -1,0 +1,108 @@
+namespace threadlane
+
+// Machine IDs are the durable routing/worker-ticket keys. Display names and SSH endpoints
+// are local board options. Old boards keep their original ID as both fallback values.
+fn worker_label(options: Vec<Choose>, node: str) -> str {
+    for choice in options { if choice.name == "machine-name:$node" && !choice.value.is_empty() { return choice.value.clone() } }
+    node.clone()
+}
+fn worker_name(s: State, node: str) -> str { worker_label(s.options, node) }
+fn worker_text(options: Vec<Choose>, node: str, text: str) -> str {
+    let label = worker_label(options, node)
+    if node.is_empty() || node == label { return text.clone() }
+    text.replace("on $node", "on $label").replace("from $node", "from $label")
+}
+
+fn ssh_endpoint(s: State, node: str) -> str {
+    let endpoint = option_of(s, "ssh-endpoint:$node")
+    if endpoint.is_empty() { node.clone() } else { move endpoint }
+}
+
+fn worker_id(s: State, label: str) -> str {
+    if s.nodes.contains(label) || label.is_empty() { return label.clone() }
+    for node in s.nodes { if worker_name(s, node).lower() == label.trim().lower() { return node.clone() } }
+    label.clone()
+}
+
+fn valid_worker_name(name: str) -> bool {
+    let name = name.trim()
+    if name.is_empty() || name.len() > 96 || name.lower() == "local" || name.lower() == "any" { return false }
+    for b in std.bytes.of_str(name).view_of() { if b < 32 || b == 127 { return false } }
+    true
+}
+
+fn worker_name_problem(s: State, node: str, label: str) -> str {
+    if !valid_worker_name(label) { return "Choose a name of up to 96 bytes, without control characters or reserved names." }
+    for other in s.nodes {
+        if other != node && (worker_name(s, other).lower() == label.trim().lower() || other.lower() == label.trim().lower()) { return "A different worker already uses that name." }
+    }
+    ""
+}
+
+fn rename_worker(mut db: bsqlite.Database, s: State, node: str, label: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if node == "Local" || !s.nodes.contains(node) { return "Choose an enrolled worker." }
+    let wrong = worker_name_problem(s, node, label)
+    if !wrong.is_empty() { return move wrong }
+    let lock = std.sys.Fs.try_lock_path("${s.home}/setup.lock") ?? return "Cannot lock worker enrollment."
+    let .Some(guard) = move lock else { return "Wait for worker setup to finish." }
+    defer guard.release()
+    db.transaction_immediate { mut tx =>
+        // Test the current DB rather than trusting a stale window's list.
+        let rows = tx.query("SELECT node FROM machines")?
+        let present = false
+        for i in 0..rows.len() { if text_at(rows,i,0) == node { present = true } }
+        if !present { return "Choose an enrolled worker." }
+        let options = tx.query("SELECT name, value FROM options WHERE name LIKE 'machine-name:%'")?
+        for i in 0..rows.len() {
+            let other = text_at(rows, i, 0)
+            if other == node { continue }
+            let name = other.clone()
+            for j in 0..options.len() { if text_at(options,j,0) == "machine-name:$other" { name = text_at(options,j,1) } }
+            if other.lower() == label.trim().lower() || name.lower() == label.trim().lower() { return "A different worker already uses that name." }
+        }
+        set_option(mut tx, "machine-name:$node", label.trim())?
+        ""
+    }?
+}
+
+fn endpoint_argv(endpoint: str) -> Vec<str> {
+    if !is_far_address(endpoint) { return if ssh_label(endpoint) { ["--", endpoint.clone()] } else { ["--", ""] } }
+    let .Some((user, host, port)) = address_parts(endpoint) else { return ["--", ""] }
+    let out: Vec<str> = []
+    if !port.is_empty() { out.push("-p"); out.push(port.clone()) }
+    out.push("--")
+    out.push(if user.is_empty() { host.clone() } else { "$user@$host" })
+    move out
+}
+
+fn ssh_copy_command(endpoint: str) -> str { let args: Vec<str> = ["ssh-copy-id"]; for a in endpoint_argv(endpoint) { if a != "--" { args.push(a.clone()) } }; std.text.join(args, " ") }
+
+fn endpoint_valid(endpoint: str) -> bool { if is_far_address(endpoint) { address_parts(endpoint).is_some() } else { ssh_label(endpoint) } }
+
+fn stored_worker_artifacts() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let db = open_store(base_dir()) ?? return ""
+    defer bsqlite.Database.close(move db)
+    let rows = read_sql(mut db, "SELECT value FROM options WHERE name = 'worker-artifacts'", []) ?? return ""
+    if rows.len() > 0 { text_at(rows, 0, 0) } else { "" }
+}
+
+fn stored_worker_endpoint(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let db = open_store(base_dir()) ?? return ""
+    defer bsqlite.Database.close(move db)
+    let found = read_sql(mut db, "SELECT node FROM machines WHERE node = ? AND pool = ''", [txt(node)]) ?? return ""
+    if found.len() != 1 { return "" }
+    if (read_sql(mut db, "SELECT value FROM options WHERE name = ? AND value = '1'", [txt("cloud:$node")]) ?? return "").len() > 0 { return "" }
+    let rows = read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("ssh-endpoint:$node")]) ?? return ""
+    if rows.len() == 0 { return node.clone() }
+    text_at(rows, 0, 0)
+}
+
+test "machine label and endpoint are independent and stored IDs still resolve" {
+    let s = State { nodes: ["Local", "worker-123", "old"], ssh: ["worker-123", "old"], options: [Choose { name: "machine-name:worker-123", value: "Office Linux" }, Choose { name: "ssh-endpoint:worker-123", value: "me@10.0.0.7:2222" }] }
+    assert worker_name(s, "worker-123") == "Office Linux" && worker_id(s, "office linux") == "worker-123"
+    assert worker_name(s, "old") == "old" && ssh_endpoint(s, "old") == "old"
+    assert ssh_endpoint(s, "worker-123") == "me@10.0.0.7:2222"
+    assert endpoint_argv("me@10.0.0.7:2222") == ["-p", "2222", "--", "me@10.0.0.7"] && endpoint_argv("OfficeLinux") == ["--", "OfficeLinux"]
+    assert !worker_name_problem(s,"old","office linux").is_empty() && worker_name_problem(s,"worker-123","A different display name").is_empty()
+    for bad in ["", "Local", "any", "bad\nname", "bad\tname"] { assert !valid_worker_name(bad) }
+}

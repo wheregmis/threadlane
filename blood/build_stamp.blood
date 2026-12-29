@@ -1,0 +1,5 @@
+namespace threadlane
+
+// make build stamps this value for the executable, then restores this source file.
+// Direct unstamped Blood builds never claim to be an exact GitHub artifact.
+const WORKER_BUILD: str = ""

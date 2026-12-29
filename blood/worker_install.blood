@@ -1,0 +1,225 @@
+namespace threadlane
+
+// A worker is an SSH endpoint, not a release updater. Never ask its old executable to install "latest".
+// Download and verify on the hub; only a checked raw executable is streamed over the pinned SSH connection.
+@derive(std.Json) struct WorkerBuild { version: str = "", relay: u64 = 0, build: str = "" }
+
+fn worker_build_info() -> str { std.json.encode(WorkerBuild { version: VERSION, relay: RELAY_VERSION, build: WORKER_BUILD }) }
+
+priv fn hex_id(s: str, size: u64) -> bool {
+    if s.len() != size { return false }
+    for b in std.bytes.of_str(s).view_of() { if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return false } }
+    true
+}
+
+priv fn worker_target(system: str, arch: str) -> str {
+    match (system, arch) {
+        ("Darwin", "arm64") => "macos-arm64"
+        ("Linux", "x86_64") => "linux-x86_64"
+        ("Linux", "aarch64") => "linux-arm64"
+        _ => ""
+    }
+}
+
+priv fn matches_worker(here: WorkerBuild, there: WorkerBuild) -> bool {
+    here.version == there.version && here.relay == there.relay && here.build == there.build
+}
+
+const READ_WORKER: str = "p=\"$$HOME/.local/bin/threadlane-blood\"\n[ -x \"$$p\" ] || exit 1\ninfo=$$(\"$$p\" --worker-build 2>/dev/null | tail -n 1)\nprintf 'tl:build=%s\\n' \"$$info\""
+const READ_WORKER_CARD: str = "p=\"$$HOME/.local/bin/threadlane-blood\"\n[ -x \"$$p\" ] || exit 1\nexec \"$$p\" --station"
+
+// Keep the old inode (and any symlink target) until the candidate has verified on the target.
+// Recovery on a failed post-install check uses the previous link or regular file, never a desktop app bundle.
+const PUT_WORKER: str = "set -eu\numask 077\nbin=\"$$HOME/.local/bin\"\nto=\"$$bin/threadlane-blood\"\nmkdir -p \"$$bin\"\n[ ! -d \"$$to\" ] || { echo 'Worker path is a directory'; exit 1; }\nlock=\"$$bin/.threadlane-worker-install.lock\"\nmkdir \"$$lock\" || { echo 'Another worker install is running'; exit 1; }\nstation_lock=\"$$HOME/.threadlane-worker-setup.lock\"\nmkdir \"$$station_lock\" || { rmdir \"$$lock\"; echo 'Another worker setup is running; retry'; exit 1; }\ntmp=$$(mktemp -d \"$$bin/.threadlane-worker.XXXXXX\") || { rmdir \"$$station_lock\" \"$$lock\"; exit 1; }\ntrap 'rm -rf \"$$tmp\"; rmdir \"$$station_lock\" \"$$lock\"' EXIT\ntrap 'exit 1' HUP INT TERM\ncat > \"$$tmp/new\"\nsum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum \"$$1\"; else shasum -a 256 \"$$1\"; fi; }\ngot=$$(sum \"$$tmp/new\")\n[ \"$${got%% *}\" = \"$$1\" ] || { echo 'Worker checksum does not match'; exit 1; }\nchmod 755 \"$$tmp/new\"\nprobe() { [ \"$$(\"$$1\" --version 2>/dev/null)\" = \"$$2\" ] && [ \"$$(\"$$1\" --worker-build 2>/dev/null)\" = \"$$3\" ]; }\nprobe \"$$tmp/new\" \"$$2\" \"$$3\" || { echo 'Candidate does not match this app version, protocol and build, or cannot start on this system'; exit 1; }\ncurrent=$$([ ! -f \"$$HOME/.threadlane-worker.json\" ] || tr -d '\\n' < \"$$HOME/.threadlane-worker.json\")\n[ \"$$current\" = \"$$4\" ] || { echo 'Worker configuration changed during update; retry'; exit 1; }\nfor root in \"$$HOME/.threadlane-jobs\" \"$${THREADLANE_RELAY_HOME:-$$HOME}/.threadlane-jobs\"; do\n  for job in \"$$root\"/.job-*; do\n    if [ -f \"$$job/ticket\" ] && [ ! -f \"$$job/result\" ]; then echo 'Worker has unfinished work. Finish or stop it before updating'; exit 1; fi\n  done\ndone\nif [ -e \"$$to\" ] || [ -L \"$$to\" ]; then cp -Pp \"$$to\" \"$$tmp/previous\"; fi\nmv -f \"$$tmp/new\" \"$$to\"\nif ! probe \"$$to\" \"$$2\" \"$$3\"; then\n  if [ -e \"$$tmp/previous\" ] || [ -L \"$$tmp/previous\" ]; then mv -f \"$$tmp/previous\" \"$$to\"; else rm -f \"$$to\"; fi\n  echo 'Installed worker failed its check; previous worker restored'; exit 1\nfi\necho tl:installed=yes"
+
+priv fn worker_sha(path: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 200000000) ?? return ""
+    if raw.len() == 0 { return "" }
+    std.enc.hex_str(std.crypto.sha256(raw.view_of()))
+}
+
+priv fn worker_copy(path: str, checksum: str, to: str) -> bool needs { std.sys.Fs } {
+    if !hex_id(checksum, 64) { return false }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 200000000) ?? return false
+    if raw.len() == 0 || std.enc.hex_str(std.crypto.sha256(raw.view_of())) != checksum { return false }
+    std.sys.Fs.write_atomic(to, raw.view_of()) ?? return false
+    true
+}
+
+// Write only the one named executable, never extract arbitrary archive paths into a directory.
+priv fn extract_one(file: str, member: str, to: str, zip: bool) -> bool needs { std.sys.Process } {
+    let script = if zip { "exec /usr/bin/unzip -p \"$$1\" \"$$2\" > \"$$3\"" } else { "exec tar -xOf \"$$1\" \"$$2\" > \"$$3\"" }
+    let cmd = std.sys.argv_command(["/bin/sh", "-c", script, "threadlane", file.clone(), member.clone(), to.clone()])
+    std.sys.timeout(mut cmd, 60000000000)
+    execute(cmd).status == DONE
+}
+
+priv fn signed_worker(dir: str, system: str, arch: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let manifest = "$dir/release.json"
+    let release = "$RELEASES/download/v$VERSION"
+    if !download("$release/$MANIFEST", manifest, 20) || !download("$release/$MANIFEST.sig", "$manifest.sig", 20) { return "No signed release for this app version." }
+    let data = std.sys.Fs.read_regular_bounded(manifest, 65536) ?? return "Cannot read release manifest."
+    let sig = std.sys.Fs.read_text("$manifest.sig") ?? return "Cannot read release signature."
+    if !signed(data.view_of(), sig, UPDATE_KEY) { return "Release signature is invalid. No worker was changed." }
+    let m = std.json.decode<Manifest>(std.bytes.to_str(data.view_of()) ?? "") ?? return "Invalid release manifest."
+    if m.version != VERSION { return "Release version does not match this app." }
+    let (name, want) = archive(m, system == "Darwin", arch)
+    if name.is_empty() || !hex_id(want, 64) { return "No signed package for this worker's system." }
+    let file = "$dir/package"
+    if !download("$release/$name", file, 600) || worker_sha(file) != want { return "Release download failed its signed checksum. No worker was changed." }
+    if !extract_one(file, if system == "Darwin" { "Threadlane.app/Contents/MacOS/threadlane" } else { "threadlane" }, "$dir/candidate", system == "Darwin") { return "Cannot extract the signed worker executable." }
+    ""
+}
+
+// Only the repository's own successful push or workflow_dispatch for the embedded exact commit is eligible.
+// A pull_request run's checkout can be a synthetic merge commit, so never use a run merely because its PR head matches.
+@derive(std.Json) priv struct WorkerRepo { full_name: str = "" }
+@derive(std.Json) priv struct WorkerRun { id: u64 = 0, head_sha: str = "", event: str = "", conclusion: str = "", repository: WorkerRepo = WorkerRepo {}, head_repository: WorkerRepo = WorkerRepo {} }
+@derive(std.Json) priv struct WorkerRuns { workflow_runs: Vec<WorkerRun> = [] }
+@derive(std.Json) priv struct WorkerArtifact { id: u64 = 0, name: str = "", expired: bool = true, digest: str = "", size_in_bytes: u64 = 0 }
+@derive(std.Json) priv struct WorkerArtifacts { artifacts: Vec<WorkerArtifact> = [] }
+
+const WORKER_REPO: str = "wheregmis/threadlane"
+
+priv fn eligible_run(r: WorkerRun, commit: str) -> bool {
+    r.id > 0 && r.head_sha == commit && r.conclusion == "success" && r.repository.full_name == WORKER_REPO && r.head_repository.full_name == WORKER_REPO && (r.event == "push" || r.event == "workflow_dispatch")
+}
+
+priv fn eligible_artifact(a: WorkerArtifact, target: str) -> bool {
+    a.id > 0 && !a.expired && a.name == "threadlane-worker-$target" && a.size_in_bytes > 0 && a.size_in_bytes <= 200000000 && a.digest.starts_with("sha256:") && hex_id(a.digest[7..a.digest.len()], 64)
+}
+
+priv fn worker_api(path: str) -> Reply needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["gh", "api", "--method", "GET", path.clone()])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 30000000000)
+    execute(cmd)
+}
+
+priv fn ci_worker(dir: str, target: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !hex_id(WORKER_BUILD, 40) { return "This development build has no clean commit to look up in CI." }
+    let reply = worker_api("repos/$WORKER_REPO/actions/workflows/blood.yml/runs?head_sha=$WORKER_BUILD&status=success&per_page=10")
+    if reply.status != DONE { return "Cannot read exact-commit CI builds. Sign into GitHub CLI on this computer, or provide a matching local worker artifact." }
+    let runs = std.json.decode<WorkerRuns>(reply.output) ?? return "Cannot read CI builds."
+    for run in runs.workflow_runs {
+        if !eligible_run(run, WORKER_BUILD) { continue }
+        let found = worker_api("repos/$WORKER_REPO/actions/runs/${run.id}/artifacts?per_page=100")
+        if found.status != DONE { continue }
+        let artifacts = std.json.decode<WorkerArtifacts>(found.output) ?? continue
+        for a in artifacts.artifacts {
+            if !eligible_artifact(a, target) { continue }
+            let file = "$dir/ci.zip"
+            let path = "repos/$WORKER_REPO/actions/artifacts/${a.id}/zip"
+            let cmd = std.sys.argv_command(["/bin/sh", "-c", "exec gh api --method GET \"$$1\" > \"$$2\"", "threadlane", path, file.clone()])
+            std.sys.timeout(mut cmd, 120000000000)
+            if execute(cmd).status != DONE || worker_sha(file) != a.digest[7..a.digest.len()] { return "CI artifact download failed its GitHub SHA-256. No worker was changed." }
+            if !extract_one(file, "threadlane-$target", "$dir/candidate", true) { return "Cannot extract the exact CI worker." }
+            return ""
+        }
+    }
+    "No compatible, successful exact-commit CI worker artifact for $target. Run the Blood workflow on this commit (validation only for non-main), or provide a matching local worker artifact."
+}
+
+priv fn candidate_install(endpoint: str, path: str, want: WorkerBuild, config: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let sha = worker_sha(path)
+    if sha.is_empty() { return "The worker artifact is empty, unreadable or over 200 MB." }
+    let done = run_there(endpoint, PUT_WORKER, [sha, want.version.clone(), std.json.encode(want), config.clone()], 300, path)
+    if done.status != DONE || said_there(done.output, "installed") != "yes" { return "Worker not updated: ${last_words(done.output)}" }
+    ""
+}
+
+fn ensure_worker(endpoint: str, seen: str, force: bool = false, local_folder: str = "") -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let want = WorkerBuild { version: VERSION, relay: RELAY_VERSION, build: WORKER_BUILD }
+    let version = said_there(seen, "version")
+    if newer(version, VERSION) { return "$endpoint has a newer Threadlane ($version). Update this app first; the worker was not downgraded." }
+    let prior = run_there(endpoint, READ_WORKER, [], 20)
+    let have = std.json.decode<WorkerBuild>(said_there(prior.output, "build")) ?? WorkerBuild {}
+    // The legacy station probe detects equal-version protocol mismatch; old workers cannot prove a build stamp.
+    if have.relay == 0 && !version.is_empty() {
+        let checked = run_there(endpoint, READ_WORKER_CARD, [], 120)
+        let card = std.json.decode<Card>(said_there(checked.output, "card")) ?? Card { relay: 0 }
+        have.version = version.clone()
+        have.relay = card.relay
+    }
+    // "Update" is idempotent when the installed executable already proves its match.
+    if version == want.version && matches_worker(want, have) { return "" }
+    let _ = force
+    let target = worker_target(said_there(seen, "system"), said_there(seen, "arch"))
+    if target.is_empty() { return "Cannot identify a supported target system for $endpoint." }
+    if want.build.is_empty() { return "This app is an unstamped development build. Rebuild it using make build or the app bundle script so Threadlane can identify a matching worker artifact. Nothing was replaced." }
+    let dir = "${std.os.env("TMPDIR") ?? "/tmp"}/threadlane-worker-${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}"
+    if !private_folder(dir) { return "Cannot create a private worker staging folder on this computer." }
+    defer std.sys.Fs.remove_tree(dir) ?? {}
+    let path = "$dir/candidate"
+    let supplied = if local_folder.is_empty() { std.os.env("THREADLANE_WORKER_ARTIFACTS") ?? "" } else { local_folder.clone() }
+    if !supplied.is_empty() {
+        if !supplied.starts_with("/") { return "Choose an absolute worker artifact directory." }
+        let file = "$supplied/threadlane-$target"
+        let checksum_bytes = std.sys.Fs.read_regular_bounded_nofollow("$file.sha256", 256) ?? return "Local worker SHA-256 is missing or invalid."
+        let checksum = (std.bytes.to_str(checksum_bytes.view_of()) ?? "").trim()
+        if !worker_copy(file, checksum, path) { return "Local worker artifact or its SHA-256 is missing or invalid for $target. No worker was changed." }
+        return candidate_install(endpoint, path, want, said_there(seen, "config"))
+    }
+    // A same-target worker can receive this exact executable even for a dirty development build.
+    let system = execute(std.sys.argv_command(["uname", "-s"]))
+    let arch = execute(std.sys.argv_command(["uname", "-m"]))
+    if system.status == DONE && arch.status == DONE && worker_target(system.output.trim(), arch.output.trim()) == target {
+        let own_exe = std.sys.Fs.resolve(std.sys.Process.self_path() ?? "") ?? return "Cannot locate this app's executable."
+        if !worker_copy(own_exe, worker_sha(own_exe), path) { return "Cannot stage this app's worker executable." }
+        return candidate_install(endpoint, path, want, said_there(seen, "config"))
+    }
+    if !hex_id(want.build, 40) { return "This development build has local changes. Build the matching source tree for $target and run scripts/worker-artifact.sh DIR; choose that artifact directory in Machines (or set THREADLANE_WORKER_ARTIFACTS). Nothing was replaced." }
+    // A development build may have the same version as a release but a different protocol or commit.
+    // Preflight of a signed artifact can fail before rename; then exact-commit CI is still eligible.
+    let release_problem = signed_worker(dir, said_there(seen, "system"), said_there(seen, "arch"))
+    let rejected = ""
+    if release_problem.is_empty() {
+        rejected = candidate_install(endpoint, path, want, said_there(seen, "config"))
+        if rejected.is_empty() { return "" }
+    }
+    let ci_problem = ci_worker(dir, target)
+    if ci_problem.is_empty() { return candidate_install(endpoint, path, want, said_there(seen, "config")) }
+    "${if rejected.is_empty() { release_problem.clone() } else { rejected.clone() }} $ci_problem"
+}
+
+test "worker updates distinguish same release version from same build and protocol" {
+    let want = WorkerBuild { version: "0.2.2", relay: 21, build: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    assert matches_worker(want, want)
+    assert !matches_worker(want, WorkerBuild { version: "0.2.2", relay: 20, build: want.build.clone() })
+    assert !matches_worker(want, WorkerBuild { version: "0.2.2", relay: 21, build: "" })
+    assert !matches_worker(want, WorkerBuild { version: "0.2.2", relay: 21, build: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" })
+    assert worker_target("Linux", "x86_64") == "linux-x86_64" && worker_target("Linux", "aarch64") == "linux-arm64" && worker_target("Darwin", "arm64") == "macos-arm64"
+    assert worker_target("Darwin", "x86_64").is_empty()
+}
+
+test "CI workers require exact trusted successful commit and authenticated artifact hash" {
+    let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let own = WorkerRepo { full_name: WORKER_REPO }
+    let run = WorkerRun { id: 1, head_sha: commit.clone(), event: "push", conclusion: "success", repository: own.clone(), head_repository: own }
+    assert eligible_run(run, commit)
+    run.event = "pull_request"
+    assert !eligible_run(run, commit)
+    run.event = "workflow_dispatch"
+    assert eligible_run(run, commit)
+    run.head_repository.full_name = "other/fork"
+    assert !eligible_run(run, commit)
+    let art = WorkerArtifact { id: 1, name: "threadlane-worker-linux-x86_64", expired: false, digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", size_in_bytes: 1 }
+    assert eligible_artifact(art, "linux-x86_64")
+    assert !eligible_artifact(art, "linux-arm64")
+    art.expired = true
+    assert !eligible_artifact(art, "linux-x86_64")
+}
+
+test "a rejected worker candidate preserves the previous worker symlink and configuration" {
+    provide { std.sys.Host } {
+        let want = WorkerBuild { version: "0.2.2", relay: 21, build: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+        let wrong = WorkerBuild { version: "0.2.2", relay: 20, build: want.build.clone() }
+        // Exercise the actual installer script in an isolated home, including a space in the path.
+        let scenario = "set -eu\nroot=$$(mktemp -d)\ntrap 'rm -rf \"$$root\"' EXIT\nexport HOME=\"$$root/worker home\"\nmkdir -p \"$$HOME/.local/bin\"\nold=\"$$root/desktop\"\ndest=\"$$HOME/.local/bin/threadlane-blood\"\nconfig=\"$$HOME/.threadlane-worker.json\"\nprintf 'original config\\n' > \"$$config\"\nmakebin() { printf '#!/bin/sh\\ncase \"$$1\" in --version) echo 0.2.2 ;; --worker-build) printf \"%%s\\\\n\" %s ;; *) exit 1 ;; esac\\n' \"$$2\" > \"$$1\"; chmod 755 \"$$1\"; }\nmakebin \"$$old\" \"$$4\"\nln -s \"$$old\" \"$$dest\"\nmakebin \"$$root/candidate\" \"$$4\"\nruninstall() { sum=$$(openssl dgst -sha256 -r \"$$root/candidate\"); /bin/sh -c \"$$1\" threadlane \"$${sum%% *}\" 0.2.2 \"$$2\" \"$${3:-original config}\" < \"$$root/candidate\"; }\nif runinstall \"$$1\" \"$$2\"; then exit 2; fi\n[ -L \"$$dest\" ]\n[ \"$$($$old --worker-build)\" = \"$$3\" ]\n[ \"$$(cat \"$$config\")\" = 'original config' ]\nmakebin \"$$root/candidate\" \"$$5\"\nif runinstall \"$$1\" \"$$2\" 'wrong config'; then exit 3; fi\n[ -L \"$$dest\" ]\nmkdir -p \"$$HOME/.threadlane-jobs/.job-active\"\ntouch \"$$HOME/.threadlane-jobs/.job-active/ticket\"\nif runinstall \"$$1\" \"$$2\"; then exit 4; fi\n[ -L \"$$dest\" ]\ntouch \"$$HOME/.threadlane-jobs/.job-active/result\"\nruninstall \"$$1\" \"$$2\"\n[ ! -L \"$$dest\" ]\n[ \"$$(\"$$dest\" --worker-build)\" = \"$$2\" ]\n[ \"$$($$old --worker-build)\" = \"$$3\" ]\n[ \"$$(cat \"$$config\")\" = 'original config' ]\n[ ! -e \"$$HOME/.local/bin/.threadlane-worker-install.lock\" ]\n[ ! -e \"$$HOME/.threadlane-worker-setup.lock\" ]"
+        // Keep the JSON quoted in the fixture scripts; the installer itself compares exact output.
+        let cmd = std.sys.argv_command(["/bin/sh", "-c", scenario, "threadlane", PUT_WORKER, std.json.encode(want), std.json.encode(wrong), quoted(std.json.encode(wrong)), quoted(std.json.encode(want))])
+        let result = execute(cmd)
+        assert result.status == DONE
+    }
+}

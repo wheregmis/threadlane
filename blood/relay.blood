@@ -255,10 +255,18 @@ fn alive(owner: u64) -> bool needs { std.sys.Process } {
     true
 }
 
+fn worker_update_busy(pool: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(pool) ?? false) { return false }
+    let lock = std.sys.Fs.try_lock_path("$pool/update.lock") ?? return true
+    let .Some(guard) = move lock else { return true }
+    guard.release()
+    false
+}
+
 fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let last = 0u64
     let sent: Vec<str> = []
-    while alive(owner) {
+    while alive(owner) && !worker_update_busy(pool) {
         let now = std.sys.Clock.now()
         if last == 0 || now - last > 5000000000 {
             let .Some(u) = rpc(mut child, Exchange { node: node.clone() }) else { return }
@@ -268,6 +276,7 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64) needs
         let entries = std.sys.Fs.list(pool) ?? return
         let active = false
         for entry in entries {
+            if worker_update_busy(pool) { return }
             if !safe_component(entry.name, ".job-") { continue }
             let dir = "$pool/${entry.name}"
             if std.sys.Fs.exists("$dir/result") ?? true { continue }
@@ -320,7 +329,7 @@ fn ssh_plain(node: str, config: str, options: Vec<str>) -> std.sys.Command {
         std.sys.arg(mut cmd, "-F")
         std.sys.arg(mut cmd, config)
     }
-    for arg in ["--", node.clone()] { std.sys.arg(mut cmd, arg) }
+    for arg in endpoint_argv(node) { std.sys.arg(mut cmd, arg) }
     move cmd
 }
 
@@ -331,18 +340,26 @@ fn ssh_command(node: str, config: str, args: Vec<str>) -> std.sys.Command {
     move cmd
 }
 
-fn connect(node: str, owner: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+fn connect(node: str, owner: u64, endpoint: str = "") -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     if !ssh_label(node) { return 2u8 }
+    let target = if endpoint.is_empty() { node.clone() } else { endpoint.clone() }
+    if !endpoint_valid(target) { return 2u8 }
     let home = std.os.env("THREADLANE_RELAY_HOME") ?? (std.os.env("HOME") ?? return 2u8)
     if !home.starts_with("/") { return 2u8 }
     let config = std.os.env("THREADLANE_SSH_CONFIG") ?? ""
     if !config.is_empty() && !config.starts_with("/") { return 2u8 }
-    let pool = "$home/.threadlane-links/$node"
+    let pool = "${links_dir()}/$node"
     std.sys.Fs.make_dir_all(pool) ?? return 2u8
     let guard = std.sys.Fs.lock_path_within("$pool/link", std.time.seconds(8)) ?? return 2u8
     defer guard.release()
     while alive(owner) {
-        let cmd = ssh_command(node, config, ["--relay-stdio", node.clone()])
+        if worker_update_busy(pool) {
+            if std.sys.Fs.exists(stamp_path(pool, node)) ?? false { std.sys.Fs.remove(stamp_path(pool, node)) ?? return 2u8 }
+            let _ = save_projects("$pool/update-idle", "1")
+            std.sys.Clock.sleep(std.time.millis(250))
+            continue
+        }
+        let cmd = ssh_command(target, config, ["--relay-stdio", node.clone()])
         let opts = std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Capture, stderr: if owner == 0 { .Inherit } else { .Null },
             own_group: true, reset_sigpipe: true
@@ -380,18 +397,43 @@ fn links_dir() -> str needs { std.sys.Env } {
     if base.starts_with("/") { "$base/.threadlane-links" } else { "" }
 }
 
-/// Install the newest release on a machine over SSH. It takes the release's own checks there, and does not need the
-/// two versions to understand each other. Returns how that went.
-fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+// Exclusively pause forwarding while the worker executable is staged. The lock is
+// released on process exit; the link can recover even after an interrupted update.
+fn update_worker_link(node: str, endpoint: str, seen: str, force: bool, supplied: str = "") -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let pool = "${links_dir()}/$node"
-    if !ssh_label(node) || !pool.starts_with("/") { return "Only a machine over SSH can be updated from here." }
+    std.sys.Fs.make_dir_all(pool) ?? return "Cannot create a local worker link folder."
+    let lock = std.sys.Fs.try_lock_path("$pool/update.lock") ?? return "Cannot lock the worker for updating."
+    let .Some(guard) = move lock else { return "This worker is already being updated." }
+    defer guard.release()
+    if std.sys.Fs.exists("$pool/update-idle") ?? false { std.sys.Fs.remove("$pool/update-idle") ?? return "Cannot reset worker update state." }
+    defer { if std.sys.Fs.exists("$pool/update-idle") ?? false { std.sys.Fs.remove("$pool/update-idle") ?? {} } }
+    let ready = false
+    for _ in 0..280u64 {
+        if std.sys.Fs.exists("$pool/update-idle") ?? false { ready = true; break }
+        let spare = std.sys.Fs.try_lock_path("$pool/link") ?? return "Cannot check worker connection."
+        if move spare is .Some(free) { free.release(); ready = true; break }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    if !ready { return "The worker connection did not become idle. Nothing was installed." }
+    ensure_worker(endpoint, seen, force, supplied)
+}
+
+/// The hub selects an authenticated artifact compatible with itself; an older worker need not understand this protocol.
+fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let pool = "${links_dir()}/$node"
+    let endpoint = stored_worker_endpoint(node)
+    if !ssh_label(node) || !pool.starts_with("/") || !endpoint_valid(endpoint) { return "Only an enrolled SSH worker can be updated here." }
     std.sys.Fs.make_dir_all(pool) ?? return "Cannot write to $pool."
-    let _ = save_projects("$pool/update", "Updating Threadlane there…")
-    let cmd = ssh_command(node, std.os.env("THREADLANE_SSH_CONFIG") ?? "", ["--install-update"])
-    cmd.stdout = .Capture
-    cmd.stderr = .Capture
-    std.sys.timeout(mut cmd, 900000000000)
-    let words = update_answer(node, execute(cmd))
+    let _ = save_projects("$pool/update", "Checking the worker's installed build…")
+    let checked = run_there(endpoint, LOOK_THERE, [], 60)
+    let raw = said_there(checked.output, "config")
+    let had = std.json.decode<Station>(raw) ?? Station { node: "", workspace: "" }
+    let words = if said_there(checked.output, "end").is_empty() { "Cannot reach the configured SSH endpoint: ${last_words(checked.output)}" }
+        else if !raw.is_empty() && had.node != node { "The configured endpoint has another worker identity. Nothing changed." }
+        else {
+            let wrong = update_worker_link(node, endpoint, checked.output, true, stored_worker_artifacts())
+            if wrong.is_empty() { if raw.is_empty() { "Compatible worker installed. Attach its projects again; its worker configuration is missing." } else { "Worker is compatible with this Threadlane build." } } else { wrong.clone() }
+        }
     let _ = save_projects("$pool/update", words)
     move words
 }

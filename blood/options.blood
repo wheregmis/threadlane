@@ -132,6 +132,15 @@ fn pause_machine(mut db: bsqlite.Database, node: str, on: bool) needs { std.sys.
 
 /// The choices for the machine that is selected on the Machines page.
 fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
+    if node != "Local" {
+        let box = inset(mut v)
+        v.row("worker-name", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("label", "Display name", muted(mut v))
+            v.row("field", ui.Box { w: .Fill, style: box }) { mut v => entry(mut v, "name", worker_name(s, node), s.view.worker_label_draft) { move value => .WorkerLabel(move value) } }
+            if !s.view.worker_label_draft.trim().is_empty() { button(mut v, "save", "", "Rename", .Secondary, .Option("machine-name:$node", s.view.worker_label_draft.clone())) }
+        }
+        if s.ssh.contains(node) && option_of(s, "cloud:$node") != "1" { para(mut v, "endpoint", "SSH endpoint: ${ssh_endpoint(s, node)}", meta(mut v)) }
+    }
     v.row("pause", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         let quiet = muted(mut v)
         v.text_box("about", if is_paused(s, node) { "Paused. What runs already goes on, and nothing new starts." } else { "New work can start here." }, .Fill, .Hug, quiet)
@@ -170,7 +179,7 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
             let quiet = muted(mut v)
             let words = ""
             for i in 0..s.updates.len() { if i < s.nodes.len() && s.nodes[i] == node { words = s.updates[i].clone() } }
-            v.text_box("about", if words.is_empty() { "Installs the newest release there. Agents that run go on." } else { words }, .Fill, .Hug, quiet)
+            v.text_box("about", if words.is_empty() { "Installs the matching verified worker build. Active agents keep running." } else { words }, .Fill, .Hug, quiet)
             button(mut v, "update", "", "Update Threadlane there", .Secondary, .UpdateMachine(node.clone()))
         }
     }
@@ -188,7 +197,7 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
         for m in s.team {
             let pin = role_home_of(s, p.id, m.name)
             v.row("role-${m.name}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                v.text_box("who", "${m.name} · ${if pin.is_empty() { "Project default" } else { pin }}", .Fill, .Hug, muted(mut v))
+                v.text_box("who", "${m.name} · ${if pin.is_empty() { "Project default" } else { worker_name(s, pin) }}", .Fill, .Hug, muted(mut v))
                 button(mut v, "pin", "", if pin == node { "Use default" } else { "Run here" }, .Secondary, .Option(role_key(p.id, m.name), if pin == node { "" } else { node.clone() }))
             }
         }

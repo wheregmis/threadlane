@@ -91,7 +91,8 @@ const HELP: str = "Threadlane
   threadlane project archive | restore | delete   Put this project away, bring it back, or delete it once archived
   threadlane tidy DAYS | never               Archive tasks this long after they are done
   threadlane machines [forget NAME]          List machines, or remove one
-  threadlane machines connect HOST [NAME]    Enroll a reusable SSH machine, without a project
+  threadlane machines rename WORKER NAME     Rename in Threadlane without changing worker ID or SSH endpoint
+  threadlane machines connect HOST [NAME]    Enroll a reusable SSH endpoint, with an optional display name
   threadlane machines add HOST [--folder PATH]  Attach this project to a machine, reusing or getting its checkout
   threadlane machines detach HOST            Detach this project, leaving the machine and checkout intact
   threadlane machines role MEMBER NAME | any Pin this project's team member to an eligible worker, or use project default
@@ -174,12 +175,12 @@ fn last_run(p: Project, k: u64) -> Option<u64> {
     .None
 }
 
-fn describe(p: Project, k: u64) -> str {
+fn describe(p: Project, k: u64, options: Vec<Choose> = []) -> str {
     let state = if away(p, k) == ARCHIVED { "Archived" } else if away(p, k) == LATER { "Later" } else { state(p, k) }
     let detail = ""
     if last_run(p, k) is .Some(j) {
         let r = p.runs[j]
-        detail = if r.node.is_empty() { "  ${run_name(r)}" } else { "  ${run_name(r)} on ${r.node}" }
+        detail = if r.node.is_empty() { "  ${run_name(r)}" } else { "  ${run_name(r)} on ${worker_label(options, r.node)}" }
         if !r.waiting.is_empty() { detail = "$detail  (${r.waiting})" }
     } else {
         let names = unmet(p, k)

@@ -10,7 +10,7 @@ run: build
 	cd blood && ./threadlane
 
 build: fetch
-	cd blood && blood build -o threadlane
+	scripts/build-blood.sh
 
 check: fetch
 	cd blood && blood check && blood lint
