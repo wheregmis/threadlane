@@ -230,6 +230,38 @@ looked at last. An export holds your prompts, results and rules, so keep it priv
 import only a file that you exported yourself. Routines in it start paused, machines are
 linked anew, and each project's folder has to be at the same place as before.
 
+### Local recovery snapshots
+
+While a local space's hub is running, Threadlane attempts a consistent SQLite recovery
+snapshot daily and keeps the seven newest completed copies, in that space's private
+`recovery/` folder. It retries failures hourly without discarding the previous copies.
+The host `/usr/bin/sqlite3` CLI performs a read-only `VACUUM INTO` (including committed
+WAL state); Linux users need their distribution's `sqlite3` package. Missing SQLite,
+low disk space or verification failure leaves the earlier snapshots in place.
+`threadlane check` shows the latest completed backup and any failed attempt.
+
+```sh
+threadlane space backup Main                # make one now
+threadlane space snapshots Main             # choose a completed snapshot ID
+threadlane space recover Main SNAPSHOT-ID Recovered
+# Review the displayed counts, then run the printed --confirm CHECKSUM command.
+```
+
+Recovery always creates a new space, never replaces the source board or deletes the
+snapshot. It verifies the stored SHA-256, schema and database integrity before
+publishing the isolated copy. Only the matching current database schema is accepted;
+older backups remain available for recovery with the matching app build. Restored
+projects and routines are paused, in-flight runs stopped, previously approved
+questions retained as history only, and automatic approvals/worker mappings reset.
+Old agent sessions and worktree references are cleared from the recovered board to
+prevent replay or accidentally operating on the original checkout. Re-enroll workers
+and review the recovered board before explicitly resuming projects and routines.
+
+Snapshots contain the database (which may include sensitive prompts, notes, results
+and diffs), not agent sign-ins, relay pairing keys, working directories, Git branches
+or external files. They stay on this computer; keep the folder private and make a
+separate backup if you need protection from loss of the computer.
+
 ## Open the board of another computer
 
 If you can sign in to your other computer with SSH, its board can show up here as a space:

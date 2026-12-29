@@ -336,6 +336,8 @@ fn cancel(mut db: bsqlite.Database, run: u64) -> bool needs { std.sys.Fs } fails
 
 /// Register the machines named by the environment, so a hub that is already running learns of them.
 fn register_machines(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    // A recovered board must enroll its workers explicitly, not inherit environment defaults.
+    if text_at(db.query("SELECT value FROM options WHERE name = 'recovered'")?, 0, 0) == "1" { return }
     let put = "INSERT INTO machines(node, pool) VALUES(?, ?) ON CONFLICT(node) DO UPDATE SET pool = excluded.pool WHERE pool <> excluded.pool"
     let pool = std.os.env("THREADLANE_POOL") ?? ""
     let mounted = std.os.env("THREADLANE_WORKERS") ?? ""

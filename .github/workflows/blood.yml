@@ -58,7 +58,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-19 pkg-config libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
-            libharfbuzz-dev libfontconfig-dev libfreetype-dev fonts-noto-core bubblewrap openssh-server
+            libharfbuzz-dev libfontconfig-dev libfreetype-dev fonts-noto-core bubblewrap openssh-server sqlite3
           # The test of what agents may write needs bubblewrap, which Ubuntu does not let start by default.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           echo "BLOOD_CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
