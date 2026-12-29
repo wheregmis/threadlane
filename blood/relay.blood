@@ -24,6 +24,7 @@ const FRAME_LIMIT: u64 = 16777216
     id: str
     installed: Vec<str> = []
     resources: Resources = Resources {}
+    capabilities: Capabilities = Capabilities {}
     request: str = ""
     question: str = ""
     result: str = ""
@@ -179,6 +180,7 @@ fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, st
         let .Some(u) = worker_sync(q, cfg, root, installed) else { return 2u8 }
         if q.id.is_empty() {
             u.resources = read_resources(root)
+            u.capabilities = detect_capabilities()
             for checkout in cfg.projects {
                 let free = free_kb(checkout.dir)
                 if free == 0 || free < u.resources.disk { u.resources.disk = free }
@@ -281,6 +283,7 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64, cloud
             let .Some(u) = rpc(mut child, Exchange { node: node.clone() }) else { return }
             if !save_projects(stamp_path(pool, node), std.json.encode(u.installed)) { return }
             save_capacity(pool, node, u.resources, unix_now())
+            save_capabilities(pool, node, u.capabilities)
             last = now
         }
         let entries = std.sys.Fs.list(pool) ?? return
@@ -481,7 +484,7 @@ fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock 
     s.updates.clear()
     s.capacities.clear()
     for name in s.nodes {
-        s.capacities.push(pressure_label(effective_slots(s, name), slots_of(s, name)))
+        s.capacities.push("${pressure_label(effective_slots(s, name), slots_of(s, name))}\n${capability_words(s, name)}")
         s.updates.push(if s.ssh.contains(name) { std.sys.Fs.read_text("${route(s, name)}/update") ?? "" } else { "" })
         let installed = if name == "Local" { installed_agents() }
             else { roster(route(s, name), name) ?? {

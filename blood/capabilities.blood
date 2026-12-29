@@ -1,0 +1,137 @@
+namespace threadlane
+
+// v1 reports detected platform and tools. Owner tags have a separate namespace;
+// a tag can never impersonate a detected OS or a tool installed on a worker.
+@derive(std.Json) struct Capabilities { version: u64 = 0, detected: Vec<str> = [] }
+const TOOL_CAPS: [str; 8] = ["git", "cargo", "make", "cmake", "go", "xcodebuild", "adb", "nvidia-smi"]
+fn detect_capabilities() -> Capabilities needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let c = Capabilities { version: 1 }
+    let cmd = std.sys.argv_command(["/usr/bin/uname", "-m"])
+    cmd.stdout = .Capture
+    let arch = execute(cmd)
+    let name = arch.output.trim()
+    let os = if std.os.macos() { "macos" } else { "linux" }
+    c.detected.push(os.clone())
+    if arch.status == DONE && one_of(["arm64", "aarch64", "x86_64"], name) { c.detected.push(if name == "aarch64" { "arm64" } else { name.clone() }) }
+    for tool in TOOL_CAPS { if std.sys.which(tool, .AllowScripts).is_some() { c.detected.push(tool.clone()) } }
+    if os == "macos" && c.detected.contains("xcodebuild") {
+        // The Xcode shim alone is present even on systems without the iOS SDK.
+        let cmd = std.sys.argv_command(["/usr/bin/xcrun", "--sdk", "iphoneos", "--show-sdk-path"])
+        cmd.stdout = .Capture
+        std.sys.timeout(mut cmd, 3000000000)
+        let sdk = execute(cmd)
+        if sdk.status == DONE && sdk.output.trim().starts_with("/") { c.detected.push("ios") }
+    }
+    move c
+}
+fn capability_path(pool: str, node: str) -> str { "$pool/capabilities-$node.json" }
+fn save_capabilities(pool: str, node: str, c: Capabilities) needs { std.sys.Fs } { let _ = save_projects(capability_path(pool, node), std.json.encode(c)) }
+fn capabilities_at(pool: str, node: str) -> Capabilities needs { std.sys.Fs, std.sys.Clock } {
+    let path = capability_path(pool, node)
+    let at = stamp(path)
+    let now = std.sys.Clock.wall().ns
+    if at <= 0 || now < at || now - at > PRESSURE_AGE * 1000000000 { return Capabilities {} }
+    let c = std.json.decode<Capabilities>(std.sys.Fs.read_text(path) ?? "") ?? Capabilities {}
+    if c.version != 1 || c.detected.len() > 32 || !c.detected.all(|tag| valid_capability(tag)) { return Capabilities {} }
+    move c
+}
+fn valid_capability(tag: str) -> bool {
+    if tag.is_empty() || tag.len() > 64 { return false }
+    for c in tag.chars() { if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == ':') { return false } }
+    true
+}
+fn capability_list(raw: str, tags: bool = false) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in raw.split(",") {
+        let token = item.trim().lower()
+        if token.is_empty() { continue }
+        let want = if tags { "tag:$token" } else { token.clone() }
+        if !out.contains(want) { out.push(move want) }
+    }
+    move out
+}
+fn has_capabilities(s: State, node: str, required: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if required.is_empty() { return true }
+    let seen = capabilities_at(resource_pool(s, node), node)
+    if seen.version != 1 { return false }
+    let tags = capability_list(option_of(s, "tags:$node"), true)
+    required.all(|tag| valid_capability(tag) && if tag.starts_with("tag:") { guest_of(s, node) == 0 && tags.contains(tag) } else { seen.detected.contains(tag) })
+}
+fn task_requires(s: State, id: u64) -> Vec<str> { capability_list(option_of(s, "requires:$id")) }
+fn task_prefer(s: State, id: u64) -> str { option_of(s, "prefer:$id") }
+fn task_heavy(s: State, id: u64) -> bool { option_of(s, "heavy:$id") == "1" }
+fn machine_rank(s: State, node: str) -> u64 { let n = std.json.decode<u64>(option_of(s, "rank:$node")) ?? 1; if n > 2 { 1 } else { n } }
+fn has_routing(t: Step) -> bool { !t.required.is_empty() || !t.prefer.is_empty() || t.heavy }
+fn step_routing(mut db: bsqlite.Database, id: u64, t: Step) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !t.required.is_empty() { set_option(mut db, "requires:$id", std.text.join(t.required, ","))? }
+    if !t.prefer.is_empty() { set_option(mut db, "prefer:$id", t.prefer)? }
+    if t.heavy { set_option(mut db, "heavy:$id", "1")? }
+}
+fn worker_score(s: State, node: str, preferred: str, heavy: bool) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let cap = effective_slots(s, node)
+    if cap.sampled == 0 { return 0 }
+    let running = taken(s, node, "")
+    let spare = if running >= cap.slots { 0 } else { cap.slots - running }
+    let rank = machine_rank(s, node)
+    (if node == preferred { 1000 } else { 0 }) + rank * 100 + if heavy { spare * 10 } else { spare }
+}
+fn capability_words(s: State, node: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let c = capabilities_at(resource_pool(s, node), node)
+    if c.version == 0 { "Capabilities unavailable or stale" } else { std.text.join(c.detected, ", ") }
+}
+
+fn task_routing_options(s: State, id: u64, mut v: ui.View<Msg>) {
+    v.text("routing", "Worker requirements", strong(mut v))
+    let key = "requires:$id"
+    // The stored value is kept as typed; invalid/unknown required tokens hold the task instead of relaxing it.
+    let box = inset(mut v)
+    v.row("require", ui.Box { style: box }) { mut v => entry(mut v, "caps", "e.g. macos, ios, cargo, tag:gpu", option_of(s, key)) { move value => .Option(key.clone(), move value) } }
+    para(mut v, "preference", "Preferred machine (optional)", muted(mut v))
+    pill(mut v, "Any", task_prefer(s, id).is_empty(), .Option("prefer:$id", ""))
+    for node in s.nodes { if guest_of(s, node) == 0 { pill(mut v, worker_name(s, node), task_prefer(s, id) == node, .Option("prefer:$id", node.clone())) } }
+    v.row("weight", ui.Box { gap: 5.0 }) { mut v =>
+        pill(mut v, "Light", !task_heavy(s, id), .Option("heavy:$id", ""))
+        pill(mut v, "Heavy", task_heavy(s, id), .Option("heavy:$id", "1"))
+    }
+}
+
+test "capability routing requires fresh detected facts and cannot spoof platform with a tag" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.sleep(std.time.seconds(1))
+        std.sys.Fs.make_dir_all("/spool/mac") ?? { assert false; return }
+        let s = State { nodes: ["Local", "mac", "linux"], ssh: ["mac", "linux"], links: "/spool", options: [Choose { name: "tags:mac", value: "gpu,linux" }] }
+        save_capabilities("/spool/mac", "mac", Capabilities { version: 1, detected: ["macos", "ios", "arm64", "cargo"] })
+        assert has_capabilities(s, "mac", ["ios", "tag:gpu"])
+        assert !has_capabilities(s, "mac", ["linux"]) && !has_capabilities(s, "linux", ["ios"])
+        std.sys.Clock.sleep(std.time.seconds(31))
+        assert !has_capabilities(s, "mac", ["ios"]) && !has_capabilities(s, "mac", ["tag:gpu"])
+    }
+}
+
+test "queued task routing honors iOS, Linux, machine pins and full preferred workers" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Clock.sleep(std.time.seconds(1))
+        let s = State { projects: [Project { id: 1, directory: "/code", tasks: [Task { id: 1 }, Task { id: 2 }], runs: [Run { task: 0, agent: "Codex", status: QUEUED }, Run { task: 1, agent: "Codex", status: RUNNING, node: "mac" }] }], nodes: ["mac", "linux"], ssh: ["mac", "linux"], links: "/spool", options: [Choose { name: "place:mac:1", value: "web" }, Choose { name: "place:linux:1", value: "web" }, Choose { name: "requires:1", value: "ios" }, Choose { name: "prefer:1", value: "mac" }] }
+        for node in s.nodes {
+            let pool = route(s, node)
+            std.sys.Fs.make_dir_all(pool) ?? { assert false; return }
+            assert save_projects(stamp_path(pool, node), std.json.encode(["Codex"].to_vec()))
+            save_capacity(pool,node,Resources { cpu: 5, cores: 8, memory: 8000000, disk: 80000000 },unix_now())
+            save_capabilities(pool,node,Capabilities { version: 1, detected: if node == "mac" { ["macos", "ios"] } else { ["linux"] } })
+        }
+        assert choose(s, 0, 0).node == "mac"
+        s.options[2].value = "linux"
+        assert choose(s, 0, 0).node == "linux"
+        s.projects[0].runs[0].node = "mac"
+        assert choose(s, 0, 0).reason.contains("required capabilities")
+        s.projects[0].runs[0].node = ""
+        s.options[2].value = ""
+        s.live = [Live { project: 0, index: 1, dir: "/spool/mac/.job-test" }]
+        assert choose(s, 0, 0).node == "linux"
+        s.live = []
+        s.options.push(Choose { name: "machine:1", value: "linux" })
+        assert choose(s, 0, 0).node == "linux"
+        s.options[2].value = "ios"
+        assert choose(s, 0, 0).reason.contains("required capabilities")
+    }
+}
