@@ -473,17 +473,25 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Proces
     move q
 }
 
-/// Do what was approved, in order, and stop at the first failure.
+/// Independent reads can finish after a request error. Any batch with writes
+/// keeps its original stop on the first nonzero exit.
 fn perform(home: str, t: Ticket, q: Request, copies: Vec<Part>) -> Reply needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    perform_with_gh(home, t, q, copies, "gh")
+}
+
+priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, program: str) -> Reply needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     let rows: Vec<str> = []
     let opened = 0u64
+    let independent = reads_github(t.deeds)
+    let failed = false
     for i in 0..t.deeds.len() {
         let d = t.deeds[i]
-        let r = do_deed(home, t, q, i, copies, opened)
+        let r = do_deed(home, t, q, i, copies, opened, program)
         if d.act == "pull_request" && r.status == DONE { opened = pull_number(r.output.lines()[0]) }
         if r.status != DONE {
             for url in opened_pulls(r.output) { rows.push("$PULL_LINE$url") }
             rows.push("Failed: ${deed_words(d).lines()[0]}\n${gh_reason(r.output)}")
+            if independent { failed = true; continue }
             if i + 1 < t.deeds.len() { rows.push("The rest was not done:\n${deeds_text(t.deeds[i + 1..t.deeds.len()].to_vec())}") }
             return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n") }
         }
@@ -505,7 +513,7 @@ fn perform(home: str, t: Ticket, q: Request, copies: Vec<Part>) -> Reply needs {
             _ => "Created the tag ${d.tag}."
         })
     }
-    Reply { status: DONE, output: std.text.join(rows, "\n") }
+    Reply { status: if failed { DEED_FAILED } else { DONE }, output: std.text.join(rows, "\n") }
 }
 
 // What `gh` needs to sign in and connect. The worker's other variables can hold secrets.
@@ -520,7 +528,27 @@ priv fn gh_env() -> Vec<str> needs { std.sys.Env } {
     move kept
 }
 
-priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, opened: u64) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+// gh reserves exit 8 for pending checks. Exit 1 also covers request errors,
+// so require a failed bucket in gh's non-interactive tab-separated stdout.
+priv fn read_checks(cmd: std.sys.Command) -> Reply needs { std.sys.Process } {
+    let result = std.sys.run_bytes(cmd, CAPTURE) ?? return Reply { status: NO_START, output: NO_LAUNCH.clone() }
+    let out = std.text.from_utf8_lossy(result.stdout.view_of()).trim()
+    let err = std.text.from_utf8_lossy(result.stderr.view_of()).trim()
+    if result.timed_out { return Reply { status: TIMED_OUT, output: TIMED_OUT.clone() } }
+    let code = match result.status { .Code { code: n } => n.to_i64(), _ => -1 }
+    let body = if result.truncated { "$out\n[Output truncated]" } else { out.clone() }
+    if code == 0 { return Reply { status: DONE, output: if body.is_empty() { err.clone() } else { move body } } }
+    if code == 8 { return Reply { status: DONE, output: "Checks pending\n$body" } }
+    if code == 1 && err.is_empty() {
+        for line in std.text.lines(out) {
+            let fields = line.split("\t")
+            if fields.len() >= 2 && fields[1] == "fail" { return Reply { status: DONE, output: "Checks failed\n$body" } }
+        }
+    }
+    Reply { status: DEED_FAILED, output: "$body\n$err" }
+}
+
+priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, opened: u64, program: str) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let d = t.deeds[i]
     let dir = q.seen[i].dir.clone()
     let at = "repos/${q.seen[i].repo}"
@@ -565,7 +593,11 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
             let args = d.args.clone()
             args.push("--repo")
             args.push(q.seen[i].repo.clone())
-            gh(dir, args, .Some(gh_env()))
+            let cmd = gh_command(dir, args, .Some(if program == "gh" { gh_env() } else { [] }), program)
+            if args[0] == "pr" && args[1] == "checks" && reads_github(t.deeds) { return read_checks(cmd) }
+            let r = execute(cmd)
+            r.output = r.output.trim()
+            move r
         }
         "label" => {
             // The API would create a label that does not exist. These commands refuse it.
@@ -739,5 +771,41 @@ test "approved typed GitHub results resume delegated work once in the same restr
                 assert next.prompt.contains("Finish the feature") && next.prompt.contains("Comment posted: #7") && next.prompt.contains("No further GitHub action has been approved")
             } else { assert s.projects[0].runs.len() == before && next.publish && !next.live }
         }
+    }
+}
+
+test "PR checks keep independent GitHub reads and stop before writes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-checks-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path().clone()
+        let fake = "$dir/gh"
+        assert save_projects(fake, "#!/bin/sh\nset -eu\necho \"$$*\" >> calls\ncase \"$$1 $$2 $$3\" in\n'pr checks 7') printf 'Linux\\tpending\\t0s\\nMac\\tpass\\t1s\\n'; exit 8;;\n'pr view 7') echo title;;\n'pr checks 8') printf 'Linux\\tpass\\t1s\\n';;\n'pr checks 9') printf 'Linux\\tfail\\t1s\\nMac\\tpass\\t1s\\n'; exit 1;;\n'pr checks 10') echo 'invalid PR' >&2; exit 1;;\n'pr checks 11') echo 'access denied' >&2; exit 1;;\n'pr checks 12') echo 'network timeout' >&2; exit 1;;\n'issue close 9') exit 8;;\n*) exit 99;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", fake.clone()])).status == DONE
+        let target = Seen { dir: dir.clone(), repo: "acme/repo" }
+        let q = Request { seen: [target.clone(), target.clone()] }
+        let checks = Deed { act: "gh", args: ["pr", "checks", "7"] }
+        let view = Deed { act: "gh", args: ["pr", "view", "7"] }
+        let t = Ticket { node: "test", agent: 0, prompt: "", deeds: [checks.clone(), view.clone()] }
+        assert stays_here(t.deeds)
+        let r = perform_with_gh(dir, t, q, [], fake)
+        assert r.status == DONE && r.output.contains("Checks pending") && r.output.contains("Linux\tpending") && r.output.contains("Mac\tpass") && r.output.contains("title")
+        let write = Deed { act: "gh", args: ["issue", "close", "9"] }
+        let calls = "pr checks 7 --repo acme/repo\npr view 7 --repo acme/repo\n"
+        for (id, detail, ok) in [("8", "Linux\tpass", true), ("9", "Linux\tfail", true), ("10", "invalid PR", false), ("11", "access denied", false), ("12", "network timeout", false)] {
+            t.deeds = [Deed { act: "gh", args: ["pr", "checks", id.clone()] }, view.clone()]
+            let got = perform_with_gh(dir, t, q, [], fake)
+            assert got.status == (if ok { DONE } else { DEED_FAILED }) && got.output.contains(detail) && got.output.contains("title")
+            if id == "9" { assert got.output.contains("Mac\tpass") && got.output.contains("Checks failed") }
+            calls = "${calls}pr checks $id --repo acme/repo\npr view 7 --repo acme/repo\n"
+        }
+        for first in [checks.clone(), Deed { act: "gh", args: ["pr", "checks", "9"] }, write.clone()] {
+            t.deeds = [first.clone(), write.clone()]
+            assert !stays_here(t.deeds) && !reads_github(t.deeds)
+            let stopped = perform_with_gh(dir, t, q, [], fake)
+            assert stopped.status == DEED_FAILED && stopped.output.contains("The rest was not done")
+            calls = "$calls${std.text.join(first.args, " ")} --repo acme/repo\n"
+        }
+        assert (std.sys.Fs.read_text("$dir/calls") ?? "") == calls
     }
 }
