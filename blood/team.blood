@@ -132,6 +132,8 @@ fn team_page(s: State, mut v: ui.View<Msg>) {
             for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.view.agent == i, .Agent(i), AGENTS[i]) }
         }
         model_menu(s, mut v)
+        let status = s.view.sync_status[s.view.agent]
+        if !status.is_empty() { v.text("sync-status", status, meta(mut v)) }
         v.row("backup", ui.Box { gap: 2.0, align: .Center }) { mut v =>
             let quiet = meta(mut v)
             v.text_box("label", "At a usage limit", .Fixed(100.0), .Hug, quiet)

@@ -193,6 +193,10 @@ fn model_menu(s: State, mut v: ui.View<Msg>, tall: bool = false) {
     } else {
         v.row("model", ui.Box { gap: 6.0 }) { mut v =>
             combo(s, mut v, "name", MODEL, up, false)
+            if s.view.page == .Team {
+                if !s.view.model_requests[s.view.agent].is_empty() { v.text("progress", "Syncing models…", meta(mut v)) }
+                else { button(mut v, "sync", "", "Sync models", .Secondary, .SyncModels) }
+            }
             if more { combo(s, mut v, "effort", EFFORT, up, false) }
         }
     }

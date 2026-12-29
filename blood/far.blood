@@ -24,7 +24,7 @@ const FAR_WAIT: u64 = 15
 @derive(std.Json) struct Wish { msg: Msg, view: View, at: Aim = Aim {}, draft: str = "", task_draft: str = "", text: str = "", images: Vec<Paper> = [] }
 
 // What the window reads next to the database, apart from its own settings.
-const FAR_FILES: [str; 11] = ["waiting", "copies.json", "clis.json", "cli-setup.json", "cli-update.json", "models.json", "skill-offer.json", "machines.json", "plan-0.json", "plan-1.json", "plan-2.json"]
+const FAR_FILES: [str; 15] = ["models-0.json", "models-1.json", "models-2.json", "models-3.json", "waiting", "copies.json", "clis.json", "cli-setup.json", "cli-update.json", "models.json", "skill-offer.json", "machines.json", "plan-0.json", "plan-1.json", "plan-2.json"]
 
 fn far_of(home: str) -> Option<Far> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text("$home/far") ?? return .None
@@ -384,7 +384,7 @@ priv fn for_board(msg: Msg) -> bool {
             | .UpdateCli(_) | .SaveCli | .Option(_, _) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _) | .Mode(_) | .Always(_, _) | .Merge | .CloseFlag(_, _)
             | .Forget(_) | .Login | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .AddNote
             | .RevertPage(_, _) | .SaveDraft | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep
-            | .Period(_) | .SaveBase => true
+            | .SyncModels | .Period(_) | .SaveBase => true
         .Asked | .SpaceHost(_) | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .SureDelete(_) | .Scan
             | .Target(_) | .AddPics | .PastePic | .DropPic(_) | .Follow(_) | .Why(_) | .WhyText(_) | .Include(_) | .Refresh | .ReadAll | .Tick | .Agent(_) | .Task(_)
             | .Pick(_) | .Edit(_) | .NewTask | .AddFolder | .Folder(_) | .Layout(_) | .RoutineText(_) | .RoutineWhen(_) | .EditRoutine(_) | .Role(_)

@@ -61,7 +61,10 @@ priv fn tap(mut h: Hand, mut db: bsqlite.Database, mut scene: ui.Scene<Msg>, mut
 priv fn handle(mut h: Hand, mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let sent = std.mem.take(mut h.sent)
     for msg in sent {
-        act(mut db, mut h.s, msg) catch { e => h.s.view.notice = bsqlite.error_text(e) }
+        // The test process cannot spawn the desktop. The walk supplies its replies.
+        if msg is .SyncModels {
+            await_models(mut h.s, ModelRequest { agent: h.s.view.agent, id: "click-${h.s.view.sync_status[h.s.view.agent]}" })
+        } else { act(mut db, mut h.s, msg) catch { e => h.s.view.notice = bsqlite.error_text(e) } }
         let cmds = ui.Cmds.new<Msg>()
         on(mut h.s, msg.clone(), mut cmds)
     }
@@ -190,14 +193,33 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "Team") && tap(mut h, mut db, mut scene, mut sh, "Add starter agents") && h.s.team.len() == STARTERS.len()
     assert tap(mut h, mut db, mut scene, mut sh, "Edit")
     let name = h.s.view.member.name.clone()
-    assert tap(mut h, mut db, mut scene, mut sh, "Claude") && tap(mut h, mut db, mut scene, mut sh, "Effort") && tap(mut h, mut db, mut scene, mut sh, "low")
+    assert tap(mut h, mut db, mut scene, mut sh, "Claude")
+    assert tap(mut h, mut db, mut scene, mut sh, "Sync models")
+    assert !h.s.view.model_requests[CLAUDE].is_empty()
+    let request = ModelRequest { agent: CLAUDE, id: h.s.view.model_requests[CLAUDE].clone() }
+    assert tap(mut h, mut db, mut scene, mut sh, "Codex")
+    let before = picked(h.s)
+    let fresh = read_models(CLAUDE, "{\"response\":{\"response\":{\"models\":[{\"value\":\"opus\"},{\"value\":\"nova\",\"supportedEffortLevels\":[\"low\"]}]}}}")
+    assert publish_models("/board", request, fresh)
+    check_models(mut h.s)
+    assert h.s.view.agent == CODEX && picked(h.s) == before && h.s.catalog[CODEX][0].id == "gpt-6"
+    assert h.s.view.sync_status[CLAUDE] == "1 new model found." && h.s.view.member.name == name
+    assert tap(mut h, mut db, mut scene, mut sh, "Claude") && tap(mut h, mut db, mut scene, mut sh, "Model") && tap(mut h, mut db, mut scene, mut sh, "nova")
+    assert tap(mut h, mut db, mut scene, mut sh, "Effort") && tap(mut h, mut db, mut scene, mut sh, "low")
     assert tap(mut h, mut db, mut scene, mut sh, "Use Codex") && tap(mut h, mut db, mut scene, mut sh, "Save")
     let m = find_member(h.s.team, name) ?? Member {}
-    assert m.agent == "Claude" && m.model == "opus#low" && m.backup == "Codex" && h.s.team.len() == STARTERS.len()
+    assert m.agent == "Claude" && m.model == "nova#low" && m.backup == "Codex" && h.s.team.len() == STARTERS.len()
+    assert tap(mut h, mut db, mut scene, mut sh, "Edit") && picked(h.s) == "nova#low"
+    assert tap(mut h, mut db, mut scene, mut sh, "Sync models")
+    assert publish_models("/board", ModelRequest { agent: CLAUDE, id: h.s.view.model_requests[CLAUDE].clone() }, [])
+    check_models(mut h.s)
+    assert h.s.view.sync_status[CLAUDE] == SYNC_FAILED && picked(h.s) == "nova#low"
+    assert tap(mut h, mut db, mut scene, mut sh, "Model") && offered(h.s).contains("nova")
+    assert tap(mut h, mut db, mut scene, mut sh, "nova") && tap(mut h, mut db, mut scene, mut sh, "Cancel")
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Chat") && tap(mut h, mut db, mut scene, mut sh, "To") && write(mut h, mut db, mut scene, mut sh, "Who do you want to talk to?", name) && tap(mut h, mut db, mut scene, mut sh, name)
     assert write(mut h, mut db, mut scene, mut sh, "Message $name…", "Any bugs?") && tap(mut h, mut db, mut scene, mut sh, "Send")
     let asked = h.s.projects[0].runs[h.s.projects[0].runs.len() - 1]
-    assert asked.role == name && asked.agent == "Claude" && asked.model == "opus#low"
+    assert asked.role == name && asked.agent == "Claude" && asked.model == "nova#low"
     assert tap(mut h, mut db, mut scene, mut sh, "To") && write(mut h, mut db, mut scene, mut sh, "Who do you want to talk to?", "Claude") && tap(mut h, mut db, mut scene, mut sh, "Claude") && h.s.view.role.is_empty() && picked(h.s).is_empty()
     assert tap(mut h, mut db, mut scene, mut sh, "Team") && tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.team.len() == STARTERS.len() - 1
     // Choose where tasks start, then change a task, archive it, bring it back and delete it.

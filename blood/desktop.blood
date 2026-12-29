@@ -137,6 +137,16 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
     tell_time(mut db)
     let i = s.project
     match msg {
+        .SyncModels => {
+            let a = s.view.agent
+            if !s.view.model_requests[a].is_empty() { return }
+            if s.catalog.is_empty() { s.catalog = stored_models(s.home) }
+            let request = ModelRequest { agent: a, id: "${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}" }
+            if own_process("--sync-models", std.json.encode(request)) {
+                await_models(mut s, request)
+            } else { s.view.sync_status[a] = SYNC_FAILED }
+            return
+        }
         .Run => start(mut db, mut s, s.nodes[s.target].clone())?
         .RunTeam => start_team(mut db, mut s, s.nodes[s.target].clone())?
         .Auto => start(mut db, mut s, "")?
@@ -728,6 +738,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                     msg = q.msg.clone()
                 } else if !(msg is .Tick || msg is .Scan) { return }
             }
+            if msg is .Tick { check_models(mut state) }
             let waited = state.asked is .Some(_)
             if msg is .Scan { state.view.scanning = false }
             state.view.save_error = false
@@ -738,6 +749,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             }
             // Linking a folder starts with choosing it, which only this window can show.
             let away = far_of(state.home)
+            if msg is .SyncModels && away is .Some(_) { state.sync_until[state.view.agent] = std.sys.Clock.now() + MODEL_WAIT }
             let wish = if msg is .LinkFolder(_) && away is .None { Msg.LinkFolder(pick_folder()) } else { msg.clone() }
             if !answered { try { if away is .Some(f) { act_far(mut db, mut state, f, wish)? } else { act(mut db, mut state, wish)? } } catch { e => {
                 state.view.save_error = true
