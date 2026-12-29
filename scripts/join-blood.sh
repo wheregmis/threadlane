@@ -213,9 +213,9 @@ PY2
 )
 threadlane "$root/My app" hub start >/dev/null
 for _ in {1..60}; do out=$(threadlane "$root/My app" machines); [[ $out == *"$label  Codex"* ]] && break; sleep .5; done
-for _ in {1..10}; do
+for _ in {1..60}; do
   out=$(threadlane "$root/My app" machines cleanup "$label")
-  [[ $out != *"Another cleanup"* ]] && break
+  [[ $out != *"Another cleanup"* && $out != *"must be online"* ]] && break
   sleep .5
 done
 says "Eligible: clean and merged"
