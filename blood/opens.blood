@@ -234,7 +234,7 @@ fn workspace_work(mut db: bsqlite.Database,mut s: State,project: u64,url: str,he
     select_project(mut s,i)
     let name=if fix { able(s,s.projects[i]) } else { reviewer(s) }
     let by=cast(s.team,name,"") ?? { s.view.notice="Choose an available agent."; return }
-    by.node="Local"
+    if fix { by.node="Local" }
     by.tree="*"
     by.approved=mode_for(s.team,s.projects[i],by.role)>0
     by.prompt=if fix { "$words\n\nFix the relevant failures, conflicts or review feedback in this separate copy. Run relevant tests and report exactly what changed. Leave the original PR branch untouched.\n\n$feedback" } else { "$words\n\n$REVIEW_FORM\n\n$feedback" }
@@ -470,5 +470,15 @@ test "workspace filters duplicate repositories, closed and draft rows and refuse
         let _=sync(mut db,mut s)?
         workspace_work(mut db,mut s,1,open.url,head,base,false)?
         assert s.view.notice.contains("stale") && s.projects[0].tasks.len()==1
+        assert s.projects[0].runs[0].node=="Local"
+        x.problem=""
+        x.seenAt=unix_now()
+        keep_open(mut db,x)?
+        assert save_member(mut db,[],Member {name:"Reviewer",about:"Check it.",agent:"Codex",mode:0})?.is_empty()
+        workspace_work(mut db,mut s,1,open.url,head,base,false)?
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].tasks.len()==2 && s.projects[0].tasks[1].base=="pull/1/$head/$base"
+        let review=s.projects[0].runs[1]
+        assert review.role=="Reviewer" && review.node.is_empty() && !review.approved && !review.publish
     }
 }
