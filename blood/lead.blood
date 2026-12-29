@@ -211,7 +211,7 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
             reply.status = "Plan unreadable"
             reply.output = "${a.problem} Reply to the lead to ask for a new one.\n\n${reply.output}"
         } else {
-            if hold_management(mut db, r, dir, reply, a)? { return }
+            if hold_management(mut db, s, r, dir, reply, a)? { return }
             if project_of(s, r.id) is .Some(i) && r.task < s.projects[i].tasks.len() && is_dream(s, s.projects[i].tasks[r.task].id) { only_notes(mut a) }
             if delegate_goal(mut db, s, r, reply, a)? { discard(dir); return }
             note_down(mut db, s, r, mut reply, mut a)?

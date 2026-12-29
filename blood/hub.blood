@@ -459,7 +459,7 @@ fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock
     for i in 0..rows.len() {
         let path = text_at(rows, i, 1)
         if path == PLAN_REQUEST {
-            if accept_management(mut db, num_at(rows, i, 0), num_at(rows, i, 3), text_at(rows, i, 2))? { continue }
+            if accept_management(mut db, s, num_at(rows, i, 0), num_at(rows, i, 3), text_at(rows, i, 2))? { continue }
             accept_plan(mut db, s, num_at(rows, i, 0), num_at(rows, i, 3), text_at(rows, i, 2))?
             continue
         }

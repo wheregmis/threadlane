@@ -30,7 +30,7 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
     if advisory(r.delegated) {
         if reply.status == DONE {
             let a = read_plan(reply.output, s.team)
-            if a.problem.is_empty() && hold_management(mut db,r,dir,reply,a)? { return }
+            if a.problem.is_empty() && hold_management(mut db,s,r,dir,reply,a)? { return }
         }
         settle(mut db, r, dir, reply)?; return
     }
@@ -44,7 +44,7 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
         if !a.problem.is_empty() && send_back(mut db, s, r, reply, a)? { discard(dir); return }
         if !a.problem.is_empty() { reply.output = "${reply.output}\n\nThe agent asked for something that could not be used. ${a.problem}" }
         else {
-            if hold_management(mut db, r, dir, reply, a)? { return }
+            if hold_management(mut db, s, r, dir, reply, a)? { return }
             note_down(mut db, s, r, mut reply, mut a)?
             if !a.plan.github.is_empty() { hand_over(mut db, s, r, dir, move reply, a)?; return }
             if start_asked(mut db, s, r, reply, mut a)? { discard(dir); return }
