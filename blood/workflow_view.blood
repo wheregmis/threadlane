@@ -117,10 +117,7 @@ fn workflows_page(s: State, mut v: ui.View<Msg>) {
         if local && p.gone_as == 0 { button(mut v, "new", "plus", "New workflow", .Accent, .WorkflowNew(0)) }
     }
     if rows.is_empty() {
-        v.col("empty", ui.Box { w: .Fill, h: .Fill, gap: 10.0, justify: .Center, align: .Center }) { mut v =>
-            icon(mut v, "icon", "checklist", 24.0, BLOOD)
-            v.text("title", "Run work in repeatable stages", strong(mut v))
-            para(mut v, "about", "Build → Verify → Review → Your decision. Start with the software template and choose your own agents.", muted(mut v))
+        nothing(mut v, "checklist", "Run work in repeatable stages", "Agents build, verify and review, and you make the final decision. Start with the software template and choose your own agents.") { mut v =>
             if local && p.gone_as == 0 { button(mut v, "start", "plus", "Use software template", .Secondary, .WorkflowNew(0)) }
         }
         return
