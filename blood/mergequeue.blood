@@ -635,13 +635,20 @@ test "durable merge polling with fake GitHub waits for CI, handles paginated rev
         assert !(std.sys.Fs.exists("$home/sent") ?? false)
         assert save_projects("$home/evidence",evidence)
         assert reviewed_card(mut again,m,q.next,fake)?.is_empty()
-        let q = merge_records(mut again)?[1].clone()
+        let revoked = merge_records(mut again)?[1].clone()
+        assert set_reviewer(mut again,m.project,"none")?.is_empty()
+        advance_merge(mut again,home,revoked,revoked.next,fake)?
+        assert merge_records(mut again)?[1].status==MERGE_STALE
+        assert !(std.sys.Fs.exists("$home/sent") ?? false)
+        assert set_reviewer(mut again,m.project,"R")?.is_empty()
+        assert reviewed_card(mut again,m,q.next,fake)?.is_empty()
+        let q = merge_records(mut again)?[2].clone()
         advance_merge(mut again,home,q,q.next,fake)?
-        let q = merge_records(mut again)?[1].clone()
-        assert num_at(again.query("SELECT COUNT(*) FROM merge_history")?,0,0)==5
+        let q = merge_records(mut again)?[2].clone()
+        assert num_at(again.query("SELECT COUNT(*) FROM merge_history")?,0,0)==6
         assert q.status==MERGE_SENDING && (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
         advance_merge(mut db,home,q,q.next,fake)?
-        let done = merge_records(mut db)?[1].clone()
+        let done = merge_records(mut db)?[2].clone()
         assert done.status==MERGED && (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
         advance_merge(mut db,home,done,done.next,fake)?
         assert (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
@@ -691,7 +698,7 @@ priv fn record_review(mut db: bsqlite.Database,m:Merging,stamp:str,reviewer:str,
     let _ = run_sql(mut db,"INSERT INTO merge_history(target,policy,reviewer,result) VALUES(?,?,?,?)",[txt(std.json.encode(m)),txt(stamp),txt(reviewer),txt(result)])?
 }
 
-// No scheduler registration until reviewed automation is released.
+// Explicit local submission only. Never scan or enqueue from an agent message.
 priv fn reviewed_card(mut db: bsqlite.Database,m:Merging,now:u64,fake:str) -> str needs { std.sys.Fs,std.sys.Process } fails { bsqlite.Error } {
     let stamp = consent_stamp(mut db,m.project)?
     let reviewer = trusted_id(mut db,m.project)?

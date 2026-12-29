@@ -312,12 +312,6 @@ fn opens_page(s: State, mut v: ui.View<Msg>) {
         return
     }
     v.scroll("opens",ui.Box {h:.Fill,w:.Fill,gap:18.0}) { mut v =>
-        rule_choices(s,mut v,0,"Space merge ceiling")
-        for repo in s.opens {
-            if repo.project > 0 && (s.view.pr_project == 0 || s.view.pr_project == repo.project) {
-                rule_choices(s,mut v,repo.project,"Project ${repo.project}")
-            }
-        }
         merge_queue_panel(s,mut v)
         for x in s.opens {
             if s.view.pr_project>0 && s.view.pr_project!=x.project { continue }
@@ -333,6 +327,12 @@ fn opens_page(s: State, mut v: ui.View<Msg>) {
         }
         if s.view.pr_status>=2 && s.opens.any(|x| x.closedMore && (s.view.pr_project==0 || s.view.pr_project==x.project)) {
             para(mut v,"older","Showing the newest 100 closed or merged PRs per repository. Older history is on GitHub.",meta(mut v))
+        }
+        rule_choices(s,mut v,0,"Space merge ceiling")
+        for repo in s.opens {
+            if repo.project > 0 && (s.view.pr_project == 0 || s.view.pr_project == repo.project) {
+                rule_choices(s,mut v,repo.project,"Project ${repo.project}")
+            }
         }
     }
 }
