@@ -127,6 +127,17 @@ fn spinner(mut v: ui.View<Msg>, key: str, size: f32, color: ui.Color) {
 /// Whether a ring turns somewhere: the sidebar shows every running agent on every page.
 fn spinning(s: State) -> bool { s.live.any(|job| job.request.is_empty()) }
 
+/// A small button that is only a symbol. Its words are for a screen reader. The library's own draws letters in place of
+/// symbols on Linux, too small to read.
+fn icon_button(mut v: ui.View<Msg>, key: str, spoken: str, symbol: str, kind: Kind, move msg: Msg) {
+    let quiet = !(kind is .Secondary)
+    let st = ui.Style {
+        bg: .Some(if quiet { ui.Color.clear() } else { rgb(v, RAISED) }), hover_bg: .Some(if quiet { rgb(v, HOVER) } else { rgb(v, PICKED) })
+        border_w: 1.0, border: .Some(if quiet { ui.Color.clear() } else { rgb(v, EDGE) }), radius: 7.0
+    }
+    press(mut v, key, spoken, 0u8, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }, st, move msg) { mut v => icon(mut v, "icon", symbol, 13.0, MUTED) }
+}
+
 fn push(mut v: ui.View<Msg>) { v.spacer("push", .Fill, .Fixed(1.0)) }
 
 fn rule(mut v: ui.View<Msg>, key: str) {
@@ -152,17 +163,6 @@ fn row_button(mut v: ui.View<Msg>, key: str, label: str, spoken: str, move msg: 
         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, MUTED)
         v.text("label", label, ink)
     }
-}
-
-/// A small button that is only a symbol. Its words are for a screen reader. The library's own draws letters in place of
-/// symbols on Linux, too small to read.
-fn icon_button(mut v: ui.View<Msg>, key: str, spoken: str, symbol: str, kind: Kind, move msg: Msg) {
-    let quiet = !(kind is .Secondary)
-    let st = ui.Style {
-        bg: .Some(if quiet { ui.Color.clear() } else { rgb(v, RAISED) }), hover_bg: .Some(if quiet { rgb(v, HOVER) } else { rgb(v, PICKED) })
-        border_w: 1.0, border: .Some(if quiet { ui.Color.clear() } else { rgb(v, EDGE) }), radius: 7.0
-    }
-    press(mut v, key, spoken, 0u8, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }, st, move msg) { mut v => icon(mut v, "icon", symbol, 13.0, MUTED) }
 }
 
 fn button_sized(mut v: ui.View<Msg>, key: str, symbol: str, label: str, kind: Kind, w: ui.Sizing, move msg: Msg) {
