@@ -83,7 +83,7 @@ fn both(a: Used, b: Used) -> Used { Used { input: a.input + b.input, output: a.o
 /// Add a turn to its run. A run has more than one when it was tried again or asked something.
 fn note_use(mut db: bsqlite.Database, home: str, r: Run, reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let agent = agent_index(r.agent)
-    if !reply.windows.is_empty() && r.node == "Local" { let _ = save_projects("$home/plan-$agent.json", std.json.encode(Limits { at: unix_now(), windows: reply.windows.clone() })) }
+    if !reply.windows.is_empty() && reply.windows.len() <= 8 && !r.node.is_empty() && agent < 2 { let _ = save_projects(plan_path(home, r.node, agent), std.json.encode(Limits { at: unix_now(), windows: reply.windows.clone() })) }
     let now = reply.used
     let spent = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)) ?? Spent {}
     if now.input + now.output + now.cost > 0 {
@@ -153,7 +153,7 @@ fn use_since(period: u64) -> i64 needs { std.sys.Clock } {
 fn show_usage(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
     s.view.use_now = unix_now()
     s.view.use_from = use_since(s.view.period)
-    s.view.limits = if far_of(s.home).is_none() { stored_limits(s.home) } else { [] }
+    s.view.limits = if far_of(s.home).is_none() { stored_limits(s.home, s.nodes) } else { [] }
 }
 
 fn group_line(g: Group) -> str {
@@ -162,9 +162,23 @@ fn group_line(g: Group) -> str {
 }
 
 /// The limits each CLI last reported. Codex answers when asked, Claude says it with every run.
-fn stored_limits(home: str) -> Vec<Limits> needs { std.sys.Fs } {
+fn plan_path(home: str, node: str, a: u64) -> str {
+    if node == "Local" { "$home/plan-$a.json" } else { "$home/plan-${hash_of(node)}-$a.json" }
+}
+
+test "legacy local readings cannot fill a remote worker" {
+    assert plan_path("demo", "Local", 0) == "demo/plan-0.json"
+    assert plan_path("demo", "OfficeLinux", 0) != plan_path("demo", "Local", 0)
+    assert plan_path("demo", "OfficeLinux", 0) != plan_path("demo", "OfficeLinux", 1)
+}
+
+fn stored_limits(home: str, nodes: Vec<str>) -> Vec<Limits> needs { std.sys.Fs } {
     let all: Vec<Limits> = []
-    for a in 0..AGENTS.len() { all.push(std.json.decode<Limits>(std.sys.Fs.read_text("$home/plan-$a.json") ?? "{}") ?? Limits {}) }
+    for node in nodes {
+        for a in 0..AGENTS.len() {
+            all.push(std.json.decode<Limits>(std.sys.Fs.read_text(plan_path(home, node, a)) ?? "{}") ?? Limits {})
+        }
+    }
     move all
 }
 
@@ -198,7 +212,7 @@ fn save_limits() -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.
 /// What the terminal prints.
 fn use_report(s: State, period: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
     let lines: Vec<str> = []
-    let limits = if far_of(s.home).is_none() { stored_limits(s.home) } else { [] }
+    let limits = if far_of(s.home).is_none() { stored_limits(s.home, s.nodes) } else { [] }
     let now = unix_now()
     for node in s.nodes {
         for a in 0..AGENTS.len() { lines.push(provider_status(s, node, a, limits, now)) }
@@ -306,10 +320,13 @@ test "two advertised tools on Linux stay distinct from offline and legacy report
 }
 
 fn provider_status(s: State, node: str, a: u64, limits: Vec<Limits>, now: i64) -> str {
-    let quota = if node == "Local" && a < limits.len() { quota_words(limits[a], now) } else { "Quota unavailable" }
+    let quota = "Quota unavailable"
     let status = "Roster unknown"
     for i in 0..s.nodes.len() {
-        if s.nodes[i] != node || i >= s.machines.len() { continue }
+        if s.nodes[i] != node { continue }
+        let index = i * AGENTS.len() + a
+        if index < limits.len() { quota = quota_words(limits[index], now) }
+        if i >= s.machines.len() { break }
         status = roster_status(s.machines[i], AGENTS[a])
         if i < s.capacities.len() {
             let lines = s.capacities[i].split("\n")
