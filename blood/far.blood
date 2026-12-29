@@ -10,6 +10,7 @@ namespace threadlane
 // v24: independent worker IDs, names and endpoints; older linked clients cannot interpret the new records.
 // v25 adds the typed routine/workflow management proposal and its exact decision semantics.
 // v26 adds owner-only decisions and exact worktree handoff.
+// v27 adds the scoped pull request workspace and its exact revision work request.
 const FAR_VERSION: u64 = 27
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
@@ -575,7 +576,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        dbg("$FAR_VERSION ${hash_of(all)}")
-        assert "$FAR_VERSION ${hash_of(all)}" == "26 14349758814074023848"
+        assert "$FAR_VERSION ${hash_of(all)}" == "27 1761947150284762588"
     }
 }

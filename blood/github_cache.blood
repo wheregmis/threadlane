@@ -485,8 +485,8 @@ priv fn list_slice(home: str,repo: str,states: str,limit: u64,now: i64) -> (Vec<
     (move out,false,"GitHub pull request page limit reached; last complete reading retained.")
 }
 
-fn github_list(home: str,repo: str,now: i64) -> GithubCache needs { std.sys.Fs,std.sys.Process } {
-    let repo=repo.lower()
+fn github_list(home: str,name: str,now: i64) -> GithubCache needs { std.sys.Fs,std.sys.Process } {
+    let repo=name.lower()
     let c=github_cached(home,repo)
     if !outside_repo(repo) { return move c }
     std.sys.Fs.make_dir_all(cache_dir(home)) ?? return move c
@@ -505,8 +505,9 @@ fn github_list(home: str,repo: str,now: i64) -> GithubCache needs { std.sys.Fs,s
                 for rows in [open.clone(),closed.clone()] { for p in rows {
                     if numbers.contains(p.number) { continue }
                     numbers.push(p.number)
-                    if cached_pr(c,p.number) is .Some(old) { inherit_details(mut p,old) }
-                    save_github_row(mut c,p)
+                    let saved=p.clone()
+                    if cached_pr(c,p.number) is .Some(old) { inherit_details(mut saved,old) }
+                    save_github_row(mut c,saved)
                 } }
                 c.list_numbers=move numbers
                 c.list_at=now

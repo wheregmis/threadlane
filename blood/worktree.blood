@@ -110,7 +110,8 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str) -> Reply 
     let into = ""
     let pull_start = ""
     if known.status != DONE && base.starts_with("pull/") {
-        let parts=base[5..base.len()].split("/")
+        let spec=base[5..base.len()].clone()
+        let parts=spec.split("/")
         if parts.len()!=1 && parts.len()!=3 { return Reply {status:"Workspace failed",output:"Invalid pinned pull request."} }
         let number=std.json.decode<u64>(parts[0]) ?? 0
         if number==0 { return Reply {status:"Workspace failed",output:"Invalid pull request number."} }
@@ -475,5 +476,47 @@ test "an approved handoff only reuses the original worktree without recreating i
         assert existing_copy(home, repo, "own").status == "Workspace failed"
         assert git(repo, ["worktree", "remove", "--force", "--", made.output.clone()]).status == DONE
         assert existing_copy(home, repo, "own").status == "Workspace failed" && !std.sys.Fs.exists(made.output)?
+    }
+}
+
+test "workspace review checkout refuses a moved approved head or base" {
+    provide { std.sys.Host,Setenv } {
+        let tmp=std.test.TempDir.with_prefix("threadlane-pinned-pr-")?
+        defer tmp.close_quiet()
+        let home=tmp.path()
+        let source="$home/origin"
+        let checkout="$home/code"
+        std.sys.Fs.make_dir_all(source) ?? fail bsqlite.Error.Io
+        assert git(source,["init","--quiet","-b","main"]).status==DONE
+        assert save_projects("$source/base.txt","base")
+        assert git(source,["add","."]).status==DONE && git(source,["commit","--quiet","-m","Base"]).status==DONE
+        let base=git(source,["rev-parse","HEAD"]).output
+        assert git(source,["switch","--quiet","-c","feature"]).status==DONE
+        assert save_projects("$source/feature.txt","feature")
+        assert git(source,["add","."]).status==DONE && git(source,["commit","--quiet","-m","Feature"]).status==DONE
+        let head=git(source,["rev-parse","HEAD"]).output
+        assert git(source,["update-ref","refs/pull/7/head",head.clone()]).status==DONE
+        assert git(source,["switch","--quiet","main"]).status==DONE
+        assert git(home,["clone","--quiet",source.clone(),checkout.clone()]).status==DONE
+        assert save_projects("$home/gh","#!/bin/sh\nprintf 'main\\n'\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700","$home/gh"])).status==DONE
+        let old=std.os.env("PATH") ?? ""
+        defer set_env("PATH",old)
+        set_env("PATH","$home:/usr/bin:/bin")
+        let pin="pull/7/$head/$base"
+        let made=prepare(home,checkout,"T-1-review",[],pin)
+        assert made.status==DONE && git(made.output,["rev-parse","HEAD"]).output==head
+        assert save_projects("$source/base.txt","new base")
+        assert git(source,["add","."]).status==DONE && git(source,["commit","--quiet","-m","Moved base"]).status==DONE
+        let moved=prepare(home,checkout,"T-2-review",[],pin)
+        assert moved.status!="Done" && moved.output.contains("changed after you chose")
+        let newbase=git(source,["rev-parse","HEAD"]).output
+        assert git(source,["switch","--quiet","feature"]).status==DONE
+        assert save_projects("$source/feature.txt","new head")
+        assert git(source,["add","."]).status==DONE && git(source,["commit","--quiet","-m","Moved head"]).status==DONE
+        let newhead=git(source,["rev-parse","HEAD"]).output
+        assert git(source,["update-ref","refs/pull/7/head",newhead]).status==DONE
+        let moved=prepare(home,checkout,"T-3-review",[],"pull/7/$head/$newbase")
+        assert moved.status!="Done" && moved.output.contains("changed after you chose")
     }
 }

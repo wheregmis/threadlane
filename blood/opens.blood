@@ -117,10 +117,10 @@ fn poll_opens() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Pr
 priv struct ListedRepo { repo: str, cache: GithubCache, ways: Vec<str> = [], problem: str = "" }
 
 priv fn workspace_row(p: GithubPull,old: OpenRepo) -> OpenPull {
-    let o=read_opens(std.json.encode([p.clone()].to_vec()))[0]
-    o.baseOid=p.baseRefOid
-    o.headBranch=p.headRefName
-    o.headRepository=p.headRepository
+    let o=read_opens(std.json.encode([p.clone()].to_vec()))[0].clone()
+    o.baseOid=p.baseRefOid.clone()
+    o.headBranch=p.headRefName.clone()
+    o.headRepository=p.headRepository.clone()
     o.metaAt=p.meta_at
     o.detailKnown=github_detail_fresh(p)
     o.unresolved=p.unresolved
@@ -379,7 +379,7 @@ priv fn open_row(s: State, x: OpenRepo, o: OpenPull, mut v: ui.View<Msg>) {
         }
         if narrow && !workspace_stale(s,x)&&o.state=="OPEN"&&o.doing.is_empty()&&!o.draft&&!o.conflict&&!x.ways.is_empty()&&!asked { button(mut v,"merge-narrow","","Merge",if stage(o)==0 { .Primary } else { .Secondary },.AskMerge(o.url.clone(),"")) }
         for n in 0..s.projects.len() { for t in s.pulls {
-            if t.url==o.url && !t.follow && spot(s.projects[n],t.task) is .Some(k) && away(s.projects[n],k)==0 { row_button(mut v,"task$n-$k","Open ${tag(s.projects[n],k)} · ${project_name(s.projects[n])}","Open related task and its worktree",.Open(n,k)) }
+            if (s.view.pr_project==0 || s.view.pr_project==s.projects[n].id) && t.url==o.url && !t.follow && spot(s.projects[n],t.task) is .Some(k) && away(s.projects[n],k)==0 { row_button(mut v,"task$n-$k","Open ${tag(s.projects[n],k)} · ${project_name(s.projects[n])}","Open related task and its worktree",.Open(n,k)) }
         } }
         if !o.trouble.is_empty() { para(mut v, "trouble", o.trouble, face(mut v, 12.0, ui.FACE_REGULAR, RED)) }
         if !asked { return }
@@ -433,5 +433,59 @@ test "open pull requests are sorted by what they need, and only what was seen is
         list_opens(mut db, s)?
         let _ = sync(mut db, mut s)?
         assert s.opens.len()==1 && workspace_stale(s,s.opens[0]) && s.opens[0].ways.is_empty()
+    }
+}
+
+test "workspace filters duplicate repositories, closed and draft rows and refuses stale actions" {
+    provide { std.sys.Host } {
+        let tmp=std.test.TempDir.with_prefix("threadlane-pr-workspace-")?
+        defer tmp.close_quiet()
+        let home=tmp.path()
+        let repo="$home/code"
+        let other="$home/other"
+        for dir in [repo.clone(),other.clone()] {
+            std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+            assert git(dir,["init","--quiet"]).status==DONE
+            assert git(dir,["remote","add","origin","https://github.com/acme/repo.git"]).status==DONE
+        }
+        let db=open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,repo)?
+        add_project(mut db,other)?
+        let now=unix_now()
+        let head="1111111111111111111111111111111111111111"
+        let base="2222222222222222222222222222222222222222"
+        let open=OpenPull {number:1,title:"Open",url:"https://github.com/acme/repo/pull/1",head:head.clone(),base:"main",baseOid:base.clone(),checks:"checks passed",detailKnown:true,state:"OPEN",metaAt:now}
+        let draft=OpenPull {number:2,title:"Draft",url:"https://github.com/acme/repo/pull/2",state:"OPEN",draft:true,checks:"checks passed"}
+        let closed=OpenPull {number:3,title:"Merged",url:"https://github.com/acme/repo/pull/3",state:"MERGED",checks:"checks passed"}
+        let x=OpenRepo {project:1,dir:repo.clone(),repo:"acme/repo",rows:[open.clone(),draft.clone(),closed.clone()],seenAt:now,ways:[]}
+        keep_open(mut db,x)?
+        keep_open(mut db,OpenRepo {project:2,dir:other.clone(),..x.clone()})?
+        let s=State {projects:[],home,now}
+        let _=sync(mut db,mut s)?
+        assert workspace_rows(s).len()==2 // duplicate mappings don't double count
+        s.view.pr_status=1
+        assert workspace_rows(s).len()==1 && s.opens[workspace_rows(s)[0].0].rows[workspace_rows(s)[0].1].draft
+        s.view.pr_status=2
+        assert workspace_rows(s).len()==1
+        s.view.pr_status=3
+        s.view.pr_project=2
+        assert workspace_rows(s).len()==3 && workspace_rows(s)[0].0==1
+        // Read-only repository has review/fix copies but no merge permission.
+        ask_merge(mut s,open.url,"")
+        assert s.view.merging.url.is_empty()
+        workspace_work(mut db,mut s,1,open.url,"changed",base,false)?
+        assert s.view.notice.contains("changed")
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].tasks.is_empty()
+        workspace_work(mut db,mut s,1,open.url,head,base,true)?
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].tasks.len()==1 && s.projects[0].tasks[0].base=="pull/1/$head/$base"
+        assert !s.projects[0].runs[0].publish && s.projects[0].runs[0].prompt.contains("Leave the original PR branch untouched")
+        x.problem="offline"
+        keep_open(mut db,x)?
+        let _=sync(mut db,mut s)?
+        workspace_work(mut db,mut s,1,open.url,head,base,false)?
+        assert s.view.notice.contains("stale") && s.projects[0].tasks.len()==1
     }
 }
