@@ -14,6 +14,11 @@ namespace threadlane
 const MODEL: u8 = 1
 const EFFORT: u8 = 2
 const TALK_TO: u8 = 4
+// Who leads a project, in its settings.
+const LEADER: u8 = 5
+// Who does a routine, and where.
+const RUNNER: u8 = 6
+const PLACE: u8 = 7
 const ROW: f32 = 30.0
 
 /// How many rows show at once. The half row at the edge tells there is more.
@@ -24,17 +29,24 @@ fn room(rows: u64, high: f32) -> f32 {
 
 /// What the open dropdown offers, as the value each row picks.
 fn offered(s: State) -> Vec<str> {
+    let text = s.view.menu.text.trim().lower()
     if s.view.menu.kind == EFFORT {
-        let rows: Vec<str> = [""]
-        for e in efforts_of(s, base_model(picked(s))) { rows.push(e.clone()) }
+        let rows: Vec<str> = []
+        if "default effort".contains(text) { rows.push("") }
+        for e in efforts_of(s, base_model(picked(s))) { if e.lower().contains(text) { rows.push(e.clone()) } }
         return move rows
     }
-    let text = s.view.menu.text.trim().lower()
     let rows: Vec<str> = []
-    if s.view.menu.kind == TALK_TO {
-        let off = s.projects[s.project].off.clone()
-        for a in AGENTS { if a.lower().contains(text) && !off.contains(a) { rows.push(a.clone()) } }
-        for m in s.team { if m.name.lower().contains(text) && !off.contains(m.name) && !off.contains(m.agent) { rows.push(m.name.clone()) } }
+    if s.view.menu.kind == PLACE {
+        for name in s.nodes { if place_label(name).lower().contains(text) { rows.push(name.clone()) } }
+        return move rows
+    }
+    if s.view.menu.kind == TALK_TO || s.view.menu.kind == RUNNER {
+        for name in talkers(s) { if name.lower().contains(text) { rows.push(name.clone()) } }
+        return move rows
+    }
+    if s.view.menu.kind == LEADER {
+        for name in lead_choices(s) { if lead_label(name).lower().contains(text) { rows.push(name.clone()) } }
         return move rows
     }
     if "default model".contains(text) { rows.push("") }
@@ -50,7 +62,7 @@ fn offered(s: State) -> Vec<str> {
     move rows
 }
 
-priv fn current(s: State, kind: u8) -> str { if kind == TALK_TO { chosen(s) } else if kind == EFFORT { effort_of(picked(s)) } else { base_model(picked(s)) } }
+priv fn current(s: State, kind: u8) -> str { if kind == RUNNER { s.view.routine_who.clone() } else if kind == PLACE { s.view.routine_node.clone() } else if kind == TALK_TO { chosen(s) } else if kind == LEADER { s.view.project_lead.clone() } else if kind == EFFORT { effort_of(picked(s)) } else { base_model(picked(s)) } }
 
 fn open_menu(mut s: State, kind: u8, from: u64, mut cmds: ui.Cmds<Msg>) {
     let again = s.view.menu.kind == kind
@@ -79,7 +91,14 @@ fn pick_row(mut s: State, value: str, mut cmds: ui.Cmds<Msg>) {
         cmds.focus(chat_column().child("composer").child("chat-entry").child("text"))
         return
     }
-    if s.view.menu.kind == EFFORT { s.view.picks[s.view.agent] = with_effort(base_model(now), value) }
+    if s.view.menu.kind == RUNNER {
+        // A model of the routine's own was for the one who had it.
+        if value != s.view.routine_who { s.view.routine_model = "" }
+        s.view.routine_who = value.clone()
+    }
+    else if s.view.menu.kind == PLACE { s.view.routine_node = value.clone() }
+    else if s.view.menu.kind == LEADER { s.view.project_lead = value.clone() }
+    else if s.view.menu.kind == EFFORT { s.view.picks[s.view.agent] = with_effort(base_model(now), value) }
     else {
         // The effort stays if the new model has it.
         let kept = effort_of(now)
@@ -105,7 +124,11 @@ fn scrolled(s: State, rows: u64, high: f32) -> f32 {
     if s.view.menu.top < 0.0 { 0.0 } else if s.view.menu.top > most { most } else { s.view.menu.top }
 }
 
+priv fn place_label(name: str) -> str { if name == "Local" { "This computer" } else { name.clone() } }
+
 priv fn row_label(kind: u8, value: str) -> str {
+    if kind == LEADER { return lead_label(value) }
+    if kind == PLACE { return place_label(value) }
     if !value.is_empty() { return value.clone() }
     if kind == EFFORT { "Default effort" } else { "Default model" }
 }
@@ -121,8 +144,8 @@ priv fn combo(s: State, mut v: ui.View<Msg>, key: str, kind: u8, up: bool, wide:
             bg: .Some(rgb(v, if open { PICKED } else { RAISED })), hover_bg: .Some(rgb(v, PICKED)), border_w: 1.0, border: .Some(rgb(v, EDGE))
             radius: 7.0, pad: ui.Insets.xy(9.0, 0.0)
         }
-        press(mut v, "open", "${if kind == TALK_TO { "To" } else if kind == EFFORT { "Effort" } else { "Model" }}, ${row_label(kind, now)}", if open { ui.EXPANDED } else { 0u8 }, ui.Box { w: if wide { .Fill } else { .Hug }, h: .Fixed(30.0), align: .Center, gap: 7.0 }, st, .Menu(kind, from.bits)) { mut v =>
-            if kind == TALK_TO { portrait(mut v, "face", now, 18.0) } else { icon(mut v, "icon", if kind == EFFORT { "gauge.with.dots.needle.50percent" } else { "cpu" }, 12.0, MUTED) }
+        press(mut v, "open", "${if kind == RUNNER { "Who does it" } else if kind == PLACE { "Runs on" } else if kind == TALK_TO { "To" } else if kind == LEADER { "Project lead" } else if kind == EFFORT { "Effort" } else { "Model" }}, ${row_label(kind, now)}", if open { ui.EXPANDED } else { 0u8 }, ui.Box { w: if wide { .Fill } else { .Hug }, h: .Fixed(30.0), align: .Center, gap: 7.0 }, st, .Menu(kind, from.bits)) { mut v =>
+            if kind == TALK_TO || kind == RUNNER || (kind == LEADER && now != NO_LEAD) { portrait(mut v, "face", now, 18.0) } else if kind == LEADER { icon(mut v, "icon", "person", 12.0, MUTED) } else { icon(mut v, "icon", if kind == PLACE { "desktopcomputer" } else if kind == EFFORT { "gauge.with.dots.needle.50percent" } else { "cpu" }, 12.0, MUTED) }
             let ink = face(mut v, 12.0, ui.FACE_MEDIUM, if now.is_empty() { MUTED } else { INK })
             let usual = if kind == MODEL && picked(s).is_empty() { option_of(s, "model:${AGENTS[s.view.agent]}") } else { "" }
             v.text("label", short_label(if kind == TALK_TO { "$now${if s.target == 0 { "" } else { " on ${s.nodes[s.target]}" }}" } else if kind == EFFORT && !now.is_empty() { "$now effort" } else if !usual.is_empty() { "Default, $usual" } else { row_label(kind, now) }, 26), ink)
@@ -146,7 +169,7 @@ priv fn menu_list(s: State, mut v: ui.View<Msg>, now: str, up: bool, wide: bool,
     // This box takes no room of its own, so the list hangs out of it over the page.
     v.col("list", ui.Box { w: if wide { .Fill } else { .Fixed(0.0) }, h: .Fixed(if up { 24.0 } else { 0.0 }), justify: if up { .End } else { .Start }, pad: ui.Insets { top: if up { 0.0 } else { 36.0 } } }) { mut v =>
         v.col("find", ui.Box { w: if wide { .Fill } else { .Fixed(280.0) }, h: .Fixed(tall), style: st }) { mut v =>
-            entry(mut v, "search", if kind == TALK_TO { "Who do you want to talk to?" } else if kind == EFFORT { "Effort" } else { "Search or type a model" }, s.view.menu.text) { move text => .MenuText(move text) }
+            entry(mut v, "search", if kind == RUNNER { "Who does it?" } else if kind == PLACE { "Which machine?" } else if kind == TALK_TO { "Who do you want to talk to?" } else if kind == LEADER { "Who leads this project?" } else if kind == EFFORT { "Search efforts" } else { "Search or type a model" }, s.view.menu.text) { move text => .MenuText(move text) }
             v.on_key(.Down, ui.Mods {}, .MenuStep(1, high))
             v.on_key(.Up, ui.Mods {}, .MenuStep(-1, high))
             v.on_key(.Escape, ui.Mods {}, .MenuShut)
@@ -156,7 +179,7 @@ priv fn menu_list(s: State, mut v: ui.View<Msg>, now: str, up: bool, wide: bool,
             v.spacer("gap", .Fixed(1.0), .Fixed(5.0))
             if rows.is_empty() {
                 let quiet = meta(mut v)
-                v.text("none", if kind == TALK_TO { "  Nobody has this name." } else { "  No model matches." }, quiet)
+                v.text("none", if kind == PLACE { "  No machine has this name." } else if kind == TALK_TO || kind == LEADER || kind == RUNNER { "  Nobody has this name." } else if kind == EFFORT { "  No effort matches." } else { "  No model matches." }, quiet)
                 return
             }
             let first = (top / ROW).to_u64()
@@ -183,7 +206,6 @@ priv fn menu_row(mut v: ui.View<Msg>, key: str, label: str, selected: bool, lit:
 
 /// The model and effort for the next run. `tall` stacks them in a narrow panel and opens upward.
 fn model_menu(s: State, mut v: ui.View<Msg>, tall: bool = false) {
-    let up = s.view.page == .Chat
     let more = efforts_of(s, base_model(picked(s))).len() > 0 || !effort_of(picked(s)).is_empty()
     if tall {
         v.col("model", ui.Box { gap: 6.0 }) { mut v =>
@@ -192,11 +214,23 @@ fn model_menu(s: State, mut v: ui.View<Msg>, tall: bool = false) {
         }
     } else {
         v.row("model", ui.Box { gap: 6.0 }) { mut v =>
-            combo(s, mut v, "name", MODEL, up, false)
-            if more { combo(s, mut v, "effort", EFFORT, up, false) }
+            combo(s, mut v, "name", MODEL, false, false)
+            if s.view.page == .Team {
+                if !s.view.model_requests[s.view.agent].is_empty() { v.text("progress", "Syncing models…", meta(mut v)) }
+                else { button(mut v, "sync", "", "Sync models", .Secondary, .SyncModels) }
+            }
+            if more { combo(s, mut v, "effort", EFFORT, false, false) }
         }
     }
 }
+
+/// Who leads the project, in its settings.
+fn lead_menu(s: State, mut v: ui.View<Msg>) { combo(s, mut v, "leader", LEADER, true, true) }
+
+/// Who does the routine in the dialog, and on which machine.
+fn runner_menu(s: State, mut v: ui.View<Msg>) { combo(s, mut v, "runner", RUNNER, true, true) }
+
+fn place_menu(s: State, mut v: ui.View<Msg>) { combo(s, mut v, "place", PLACE, true, true) }
 
 /// Who the next message goes to.
 fn who_menu(s: State, mut v: ui.View<Msg>) { combo(s, mut v, "who", TALK_TO, true, false) }
@@ -221,7 +255,7 @@ test "the dropdown is worked from the keyboard, scrolls to its highlight and clo
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
-        let from = ui.key("window").child("middle").child("project").child("composer").child("model").child("name")
+        let from = ui.key("window").child("member").child("back").child("panel").child("form").child("top").child("model").child("value").child("model").child("name")
         press_on(mut s, mut scene, mut sh, .Activate { id: from.child("open").child("action") })
         assert s.view.menu.kind == MODEL && s.view.menu.from == from.bits
         // The search field has the keyboard, so typing and arrows need no click.
@@ -233,9 +267,10 @@ test "the dropdown is worked from the keyboard, scrolls to its highlight and clo
         press_on(mut s, mut scene, mut sh, .Commit { text: "model-7" })
         press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
         assert picked(s) == "model-7" && s.view.menu.kind == 0
-        press_on(mut s, mut scene, mut sh, .Activate { id: ui.key("window").child("middle").child("project").child("composer").child("model").child("effort").child("open").child("action") })
-        press_on(mut s, mut scene, mut sh, .Key { key: .Down })
-        press_on(mut s, mut scene, mut sh, .Key { key: .Down })
+        press_on(mut s, mut scene, mut sh, .Activate { id: ui.key("window").child("member").child("back").child("panel").child("form").child("top").child("model").child("value").child("model").child("effort").child("open").child("action") })
+        // Typing in the effort menu must narrow the list, not silently pick Default.
+        press_on(mut s, mut scene, mut sh, .Commit { text: "HIGH" })
+        assert offered(s) == ["high"]
         press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
         assert picked(s) == "model-7#high"
         for out in [true, false] {
@@ -266,6 +301,54 @@ priv fn press_on(mut s: State, mut scene: ui.Scene<Msg>, mut sh: ui.Window, ev: 
         on(mut a, move msg, mut cmds)
         move cmds
     })
+}
+
+test "the keyboard goes to the name when the project settings open" {
+    provide { ui.WindowHost } {
+        let s = State { view: View { page: .Tasks }, projects: [Project { directory: "/code" }] }
+        let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
+        let gear = ui.key("window").child("middle").child("project").child("header").child("manage").child("action")
+        press_on(mut s, mut scene, mut sh, .Activate { id: gear })
+        press_on(mut s, mut scene, mut sh, .Commit { text: "-2" })
+        assert s.view.project_text == "code-2"
+        press_on(mut s, mut scene, mut sh, .Key { key: .Escape })
+        assert !s.view.managing
+        // The next key works on the button again.
+        press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
+        assert s.view.managing
+        press_on(mut s, mut scene, mut sh, .Key { key: .Escape })
+        // So it goes for a new project, also from the shortcut, which does not empty the dialog when pressed again.
+        press_on(mut s, mut scene, mut sh, .Key { key: .Char { ch: 111 }, mods: CMD })
+        press_on(mut s, mut scene, mut sh, .Commit { text: "Shop" })
+        press_on(mut s, mut scene, mut sh, .Key { key: .Char { ch: 111 }, mods: CMD })
+        assert s.view.adding && s.view.project_text == "Shop"
+        press_on(mut s, mut scene, mut sh, .Key { key: .Escape })
+        assert !s.view.adding
+        press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
+        assert s.view.adding
+    }
+}
+
+test "the keyboard goes to the name when the agent dialog opens, and back to its button" {
+    provide { ui.WindowHost } {
+        let s = State { view: View { page: .Team }, team: [Member { name: "Reviewer" }] }
+        let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
+        let page = ui.key("window").child("middle").child("project")
+        for (from, name) in [(page.child("part").child("new"), "-2"), (page.child("members").child("member-Reviewer").child("edit"), "Reviewer")] {
+            press_on(mut s, mut scene, mut sh, .Activate { id: from.child("action") })
+            if name == "-2" { press_on(mut s, mut scene, mut sh, .Commit { text: name.clone() }) }
+            assert s.view.member_open && s.view.member.name == name
+            press_on(mut s, mut scene, mut sh, .Key { key: .Escape })
+            assert !s.view.member_open
+            press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
+            assert s.view.member_open
+            press_on(mut s, mut scene, mut sh, .Key { key: .Escape })
+        }
+    }
 }
 
 test "keys open the palette, run its rows and answer only the question on screen" {

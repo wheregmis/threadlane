@@ -61,7 +61,10 @@ priv fn tap(mut h: Hand, mut db: bsqlite.Database, mut scene: ui.Scene<Msg>, mut
 priv fn handle(mut h: Hand, mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let sent = std.mem.take(mut h.sent)
     for msg in sent {
-        act(mut db, mut h.s, msg) catch { e => h.s.view.notice = bsqlite.error_text(e) }
+        // The test process cannot spawn the desktop. The walk supplies its replies.
+        if msg is .SyncModels {
+            await_models(mut h.s, ModelRequest { agent: h.s.view.agent, id: "click-${h.s.view.sync_status[h.s.view.agent]}" })
+        } else { act(mut db, mut h.s, msg) catch { e => h.s.view.notice = bsqlite.error_text(e) } }
         let cmds = ui.Cmds.new<Msg>()
         on(mut h.s, msg.clone(), mut cmds)
     }
@@ -105,6 +108,7 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Fix export")
     assert tap(mut h, mut db, mut scene, mut sh, "Create task") && h.s.projects[0].tasks.len() == 1 && h.s.projects[0].tasks[0].text == "Fix export"
     assert tap(mut h, mut db, mut scene, mut sh, "T-1") && h.s.task == .Some(0)
+    assert tap(mut h, mut db, mut scene, mut sh, "Customize this run")
     assert tap(mut h, mut db, mut scene, mut sh, "Claude") && tap(mut h, mut db, mut scene, mut sh, "Model")
     assert write(mut h, mut db, mut scene, mut sh, "Search or type a model", "op") && offered(h.s) == ["opus", "op"]
     assert tap(mut h, mut db, mut scene, mut sh, "opus") && tap(mut h, mut db, mut scene, mut sh, "Effort") && tap(mut h, mut db, mut scene, mut sh, "max")
@@ -116,7 +120,7 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     // A finished run takes a follow-up.
     run_sql(mut db, "UPDATE runs SET session = 's-1', status = '$DONE' WHERE id = ?", [num(1)])?
     let _ = sync(mut db, mut h.s)?
-    assert write(mut h, mut db, mut scene, mut sh, "Ask Claude for a change…", "Also test it") && tap(mut h, mut db, mut scene, mut sh, "Resume")
+    assert write(mut h, mut db, mut scene, mut sh, "Ask Claude for a change…", "Also test it") && tap(mut h, mut db, mut scene, mut sh, "Resume Claude")
     assert h.s.projects[0].runs[1].session == "s-1" && h.s.projects[0].runs[1].model == "opus#max"
     // The Inbox shows what the hub asked. Both answers reach the run.
     run_sql(mut db, "UPDATE runs SET status = '$WAITING', request = '/ask', question = 'Start Claude?\nAlso test it' WHERE id = ?", [num(2)])?
@@ -155,50 +159,99 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     let _ = sync(mut db, mut h.s)?
     assert tap(mut h, mut db, mut scene, mut sh, "Inbox") && tap(mut h, mut db, mut scene, mut sh, "Always allow this command here")
     assert h.s.rules.len() == 1 && h.s.live[0].request.is_empty() && granted(h.s, h.s.projects[0], "", "Claude wants to run a command\nnpm test")
-    assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Approvals") && tap(mut h, mut db, mut scene, mut sh, "Start what I ask for")
-    // Wider letters, as on Linux, push the list under the edge of the smallest window.
+    assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Approvals") && tap(mut h, mut db, mut scene, mut sh, "Start")
+    // The list is below the edge of the smallest window.
     look(h, mut scene, mut sh)
     send(mut h, mut scene, .Move { x: 600.0, y: 300.0 })
-    send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: 150.0 })
-    assert h.s.projects[0].mode == 1 && tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.rules.is_empty()
+    send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: 250.0 })
+    assert h.s.projects[0].mode == 1 && tap(mut h, mut db, mut scene, mut sh, "Remove npm test") && h.s.rules.is_empty()
     // Notes: write one, remove it, bring it back.
     assert tap(mut h, mut db, mut scene, mut sh, "Notes") && write(mut h, mut db, mut scene, mut sh, "Tell every agent something about this project…", "Use tabs") && tap(mut h, mut db, mut scene, mut sh, "Add")
     assert h.s.notes.len() == 1 && tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.notes[0].removed && tap(mut h, mut db, mut scene, mut sh, "Restore") && !h.s.notes[0].removed
     // A goal goes to a lead.
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "New task")
-    assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Ship export") && tap(mut h, mut db, mut scene, mut sh, "Plan with Claude (opus, max effort)")
-    assert h.s.projects[0].tasks.any(|t| t.kind == GOAL) && h.s.projects[0].runs[4].model == "opus#max" && h.s.projects[0].runs[4].approved
+    assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Ship export") && tap(mut h, mut db, mut scene, mut sh, "Plan with Codex")
+    assert h.s.projects[0].tasks.any(|t| t.kind == GOAL) && h.s.projects[0].runs[4].agent == "Codex" && h.s.projects[0].runs[4].model.is_empty() && h.s.projects[0].runs[4].approved
     assert tap(mut h, mut db, mut scene, mut sh, "Tasks") && h.s.task is .None
     // Chat.
     assert tap(mut h, mut db, mut scene, mut sh, "Chat") && tap(mut h, mut db, mut scene, mut sh, "To") && tap(mut h, mut db, mut scene, mut sh, "Codex")
-    assert write(mut h, mut db, mut scene, mut sh, "Message Codex…", "Explain this") && tap(mut h, mut db, mut scene, mut sh, "Send")
+    assert write(mut h, mut db, mut scene, mut sh, "Message Codex…", "Explain")
+    look(h, mut scene, mut sh)
+    send(mut h, mut scene, .Key { key: .Enter, mods: ui.Mods { shift: true } })
+    handle(mut h, mut db)
+    assert h.s.projects[0].draft == "Explain\n"
+    look(h, mut scene, mut sh)
+    send(mut h, mut scene, .Commit { text: "this" })
+    handle(mut h, mut db)
+    assert h.s.projects[0].draft == "Explain\nthis"
+    look(h, mut scene, mut sh)
+    send(mut h, mut scene, .Key { key: .Char { ch: 118 }, mods: CMD })
+    assert h.sent.len() == 1 && h.sent[0] is .ChatPaste
+    handle(mut h, mut db)
+    insert_chat(mut h.s, " https://example.org\r\nplease", mut ui.Cmds.new<Msg>())
+    look(h, mut scene, mut sh)
+    send(mut h, mut scene, .Key { key: .Enter, mods: ui.Mods {} })
+    handle(mut h, mut db)
+    assert h.s.projects[0].runs[5].prompt == "Explain\nthis https://example.org\nplease"
     assert h.s.projects[0].runs[5].agent == "Codex" && h.s.projects[0].draft.is_empty()
     // Nobody has read it, so it can come back.
-    assert tap(mut h, mut db, mut scene, mut sh, "Take back") && h.s.projects[0].draft == "Explain this" && !tap(mut h, mut db, mut scene, mut sh, "Take back")
+    assert tap(mut h, mut db, mut scene, mut sh, "Take back") && h.s.projects[0].draft == "Explain\nthis https://example.org\nplease" && !tap(mut h, mut db, mut scene, mut sh, "Take back")
     assert away(h.s.projects[0], h.s.projects[0].tasks.len() - 1) == DELETED
     h.s.projects[0].draft = ""
-    // A routine: add, run, pause, resume, remove.
-    assert tap(mut h, mut db, mut scene, mut sh, "Routines")
-    assert write(mut h, mut db, mut scene, mut sh, "What should Codex check or prepare each time?", "List failing tests") && tap(mut h, mut db, mut scene, mut sh, "Add")
-    assert h.s.routines.len() == 1 && h.s.view.notice.is_empty()
-    assert tap(mut h, mut db, mut scene, mut sh, "Edit") && h.s.view.routine_text == "List failing tests" && tap(mut h, mut db, mut scene, mut sh, "Save") && h.s.routines.len() == 1 && h.s.view.routine_edit == 0
+    // A routine: add it from an idea, change its days and time, pause, resume, run and remove it.
+    assert tap(mut h, mut db, mut scene, mut sh, "Routines") && tap(mut h, mut db, mut scene, mut sh, "Morning summary")
+    assert h.s.view.routine_open && h.s.view.routine_text == ideas()[0].text && h.s.view.routine_next.starts_with("Weekdays at 09:00. Next on ")
+    assert tap(mut h, mut db, mut scene, mut sh, "Cancel") && !h.s.view.routine_open && tap(mut h, mut db, mut scene, mut sh, "Write your own")
+    assert tap(mut h, mut db, mut scene, mut sh, "Add routine") && h.s.view.routine_open && !h.s.view.notice.is_empty() && h.s.routines.is_empty()
+    assert write(mut h, mut db, mut scene, mut sh, "What should it check or prepare each time?", "List failing tests")
+    assert tap(mut h, mut db, mut scene, mut sh, "Some days") && tap(mut h, mut db, mut scene, mut sh, "Thu") && tap(mut h, mut db, mut scene, mut sh, "Add routine")
+    assert h.s.routines.len() == 1 && h.s.view.notice.is_empty() && !h.s.view.routine_open && h.s.routines[0].rule == "mon,thu 09:00"
+    assert tap(mut h, mut db, mut scene, mut sh, "Edit") && h.s.view.routine_text == "List failing tests" && tap(mut h, mut db, mut scene, mut sh, "Every few hours") && tap(mut h, mut db, mut scene, mut sh, "4 h")
+    assert tap(mut h, mut db, mut scene, mut sh, "Save") && h.s.routines.len() == 1 && h.s.view.routine_edit == 0 && h.s.routines[0].rule == "every 4h"
     assert tap(mut h, mut db, mut scene, mut sh, "Pause") && h.s.routines[0].paused
     assert tap(mut h, mut db, mut scene, mut sh, "Resume") && !h.s.routines[0].paused
     assert tap(mut h, mut db, mut scene, mut sh, "Run now") && h.s.routines[0].now
-    assert tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.routines.is_empty()
+    assert tap(mut h, mut db, mut scene, mut sh, "Edit") && tap(mut h, mut db, mut scene, mut sh, "Remove routine") && h.s.routines.is_empty() && !h.s.view.routine_open
     // The team: fill it, change a member, give it a task, then remove it.
     assert tap(mut h, mut db, mut scene, mut sh, "Team") && tap(mut h, mut db, mut scene, mut sh, "Add starter agents") && h.s.team.len() == STARTERS.len()
     assert tap(mut h, mut db, mut scene, mut sh, "Edit")
     let name = h.s.view.member.name.clone()
-    assert tap(mut h, mut db, mut scene, mut sh, "Claude") && tap(mut h, mut db, mut scene, mut sh, "Effort") && tap(mut h, mut db, mut scene, mut sh, "low")
+    assert tap(mut h, mut db, mut scene, mut sh, "Claude")
+    assert tap(mut h, mut db, mut scene, mut sh, "Sync models")
+    assert !h.s.view.model_requests[CLAUDE].is_empty()
+    let request = ModelRequest { agent: CLAUDE, id: h.s.view.model_requests[CLAUDE].clone() }
+    assert tap(mut h, mut db, mut scene, mut sh, "Codex")
+    let before = picked(h.s)
+    let fresh = read_models(CLAUDE, "{\"response\":{\"response\":{\"models\":[{\"value\":\"opus\"},{\"value\":\"nova\",\"supportedEffortLevels\":[\"low\"]}]}}}")
+    assert publish_models("/board", request, fresh)
+    check_models(mut h.s)
+    assert h.s.view.agent == CODEX && picked(h.s) == before && h.s.catalog[CODEX][0].id == "gpt-6"
+    assert h.s.view.sync_status[CLAUDE] == "1 new model found." && h.s.view.member.name == name
+    assert tap(mut h, mut db, mut scene, mut sh, "Claude") && tap(mut h, mut db, mut scene, mut sh, "Model") && tap(mut h, mut db, mut scene, mut sh, "nova")
+    assert tap(mut h, mut db, mut scene, mut sh, "Effort") && tap(mut h, mut db, mut scene, mut sh, "low")
+    // In the small window, the end of the form has to be scrolled into view.
+    look(h, mut scene, mut sh)
+    send(mut h, mut scene, .Wheel { x: w / 2.0, y: high * 0.6, dy: 400.0, precise: true })
     assert tap(mut h, mut db, mut scene, mut sh, "Use Codex") && tap(mut h, mut db, mut scene, mut sh, "Save")
     let m = find_member(h.s.team, name) ?? Member {}
-    assert m.agent == "Claude" && m.model == "opus#low" && m.backup == "Codex" && h.s.team.len() == STARTERS.len()
+    assert m.agent == "Claude" && m.model == "nova#low" && m.backup == "Codex" && h.s.team.len() == STARTERS.len()
+    assert tap(mut h, mut db, mut scene, mut sh, "Edit") && picked(h.s) == "nova#low"
+    assert tap(mut h, mut db, mut scene, mut sh, "Sync models")
+    assert publish_models("/board", ModelRequest { agent: CLAUDE, id: h.s.view.model_requests[CLAUDE].clone() }, [])
+    check_models(mut h.s)
+    assert h.s.view.sync_status[CLAUDE] == SYNC_FAILED && picked(h.s) == "nova#low"
+    assert tap(mut h, mut db, mut scene, mut sh, "Model") && offered(h.s).contains("nova")
+    assert tap(mut h, mut db, mut scene, mut sh, "nova") && tap(mut h, mut db, mut scene, mut sh, "Cancel")
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Chat") && tap(mut h, mut db, mut scene, mut sh, "To") && write(mut h, mut db, mut scene, mut sh, "Who do you want to talk to?", name) && tap(mut h, mut db, mut scene, mut sh, name)
     assert write(mut h, mut db, mut scene, mut sh, "Message $name…", "Any bugs?") && tap(mut h, mut db, mut scene, mut sh, "Send")
     let asked = h.s.projects[0].runs[h.s.projects[0].runs.len() - 1]
-    assert asked.role == name && asked.agent == "Claude" && asked.model == "opus#low"
-    assert tap(mut h, mut db, mut scene, mut sh, "To") && write(mut h, mut db, mut scene, mut sh, "Who do you want to talk to?", "Claude") && tap(mut h, mut db, mut scene, mut sh, "Claude") && h.s.view.role.is_empty() && picked(h.s).is_empty()
+    assert asked.role == name && asked.agent == "Claude" && asked.model == "nova#low"
+    assert tap(mut h, mut db, mut scene, mut sh, "To") && write(mut h, mut db, mut scene, mut sh, "Who do you want to talk to?", "Claude") && offered(h.s).is_empty()
+    look(h, mut scene, mut sh)
+    send(mut h, mut scene, .Key { key: .Escape })
+    handle(mut h, mut db)
+    // The member has a model and an effort already, so Chat asks for neither.
+    assert !tap(mut h, mut db, mut scene, mut sh, "Model") && !tap(mut h, mut db, mut scene, mut sh, "Effort")
     assert tap(mut h, mut db, mut scene, mut sh, "Team") && tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.team.len() == STARTERS.len() - 1
     // Choose where tasks start, then change a task, archive it, bring it back and delete it.
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "New task")
@@ -222,10 +275,16 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     on(mut h.s, .Task(k), mut ui.Cmds.new<Msg>())
     assert tap(mut h, mut db, mut scene, mut sh, "Delete") && away(h.s.projects[0], k) == DELETED
     // The remaining pages and a second folder.
+    assert tap(mut h, mut db, mut scene, mut sh, "Home") && h.s.view.page == .Home
+    assert tap(mut h, mut db, mut scene, mut sh, "Pull requests") && h.s.view.page == .Pulls
+    assert tap(mut h, mut db, mut scene, mut sh, "Usage") && h.s.view.page == .Usage
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Run history") && h.s.view.page == .History
-    assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.view.page == .Machines && tap(mut h, mut db, mut scene, mut sh, "Settings") && tap(mut h, mut db, mut scene, mut sh, "Turn on")
-    assert tap(mut h, mut db, mut scene, mut sh, "Open folder") && write(mut h, mut db, mut scene, mut sh, "/absolute/path/to/repository", "/other")
-    assert tap(mut h, mut db, mut scene, mut sh, "Open folder") && h.s.projects.len() == 2 && h.s.workspace == "/other"
+    assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.view.page == .Machines && tap(mut h, mut db, mut scene, mut sh, "Settings") && tap(mut h, mut db, mut scene, mut sh, "Start at login")
+    for name in SETTINGS_TABS { assert tap(mut h, mut db, mut scene, mut sh, name) }
+    // The dialog leaves the page behind it as it is.
+    assert tap(mut h, mut db, mut scene, mut sh, "New project") && h.s.view.page == .Settings && write(mut h, mut db, mut scene, mut sh, "Project name", "Shop")
+    assert write(mut h, mut db, mut scene, mut sh, "/absolute/path/to/repository", "/other") && tap(mut h, mut db, mut scene, mut sh, "Add") && h.s.view.folders == ["/other"]
+    assert tap(mut h, mut db, mut scene, mut sh, "Create project") && h.s.projects.len() == 2 && h.s.workspace == "/other" && project_name(h.s.projects[1]) == "Shop" && !h.s.view.adding
 }
 
 test "deleting a project takes a second press, and an archived one offers no new work" {
@@ -251,6 +310,108 @@ test "deleting a project takes a second press, and an archived one offers no new
     }
 }
 
+test "the project settings open over the page with the name filled in, and close without a change" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let h = Hand { s: State { projects: [], home: "/board" }, high: 580.0 }
+        add_project(mut db, "/code")?
+        let _ = sync(mut db, mut h.s)?
+        assert select_folder(mut h.s, "/code")
+        let sh = ui.Window.open(860.0, 580.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 860.0, 580.0)
+        // Escape, a click beside the dialog and Cancel each close it. A click on its own edge does not.
+        for way in 0..3u64 {
+            assert tap(mut h, mut db, mut scene, mut sh, "Project settings") && h.s.view.managing && h.s.view.project_text == "code"
+            look(h, mut scene, mut sh)
+            send(mut h, mut scene, .Down { x: 430.0, y: 86.0 })
+            send(mut h, mut scene, .Up { x: 430.0, y: 86.0 })
+            handle(mut h, mut db)
+            assert h.s.view.managing
+            on(mut h.s, .ProjectText("Other"), mut ui.Cmds.new<Msg>())
+            if way == 0 { send(mut h, mut scene, .Key { key: .Escape }) }
+            else if way == 1 { send(mut h, mut scene, .Down { x: 110.0, y: 96.0 }); send(mut h, mut scene, .Up { x: 110.0, y: 96.0 }) }
+            else { assert tap(mut h, mut db, mut scene, mut sh, "Cancel") }
+            handle(mut h, mut db)
+            assert !h.s.view.managing && h.s.view.page == .Tasks
+        }
+        // The name that was there already is not saved as one of its own.
+        assert tap(mut h, mut db, mut scene, mut sh, "Project settings") && tap(mut h, mut db, mut scene, mut sh, "Save") && !h.s.view.managing
+        let _ = sync(mut db, mut h.s)?
+        assert h.s.projects[0].name.is_empty() && tap(mut h, mut db, mut scene, mut sh, "Project settings")
+        on(mut h.s, .ProjectText("Shop"), mut ui.Cmds.new<Msg>())
+        assert tap(mut h, mut db, mut scene, mut sh, "Save") && !h.s.view.managing
+        let _ = sync(mut db, mut h.s)?
+        assert project_name(h.s.projects[0]) == "Shop"
+        assert tap(mut h, mut db, mut scene, mut sh, "Project settings") && h.s.view.project_text == "Shop"
+        on(mut h.s, .ProjectText("x".repeat(81)), mut ui.Cmds.new<Msg>())
+        assert tap(mut h, mut db, mut scene, mut sh, "Save") && h.s.view.managing && !h.s.view.notice.is_empty()
+        // Who leads it is kept with Save.
+        on(mut h.s, .Manage, mut ui.Cmds.new<Msg>())
+        assert !tap(mut h, mut db, mut scene, mut sh, "Project lead")
+        for name in [LEAD, "Boss"] { assert save_member(mut db, [], Member { name: name.clone() })?.is_empty() }
+        let _ = sync(mut db, mut h.s)?
+        assert tap(mut h, mut db, mut scene, mut sh, "Project settings") && h.s.view.project_lead == LEAD && tap(mut h, mut db, mut scene, mut sh, "Project lead")
+        assert write(mut h, mut db, mut scene, mut sh, "Who leads this project?", "boss") && tap(mut h, mut db, mut scene, mut sh, "Boss") && h.s.view.managing
+        assert tap(mut h, mut db, mut scene, mut sh, "Save") && !h.s.view.managing && lead_choice(h.s, h.s.projects[0]) == "Boss"
+        on(mut h.s, .Manage, mut ui.Cmds.new<Msg>())
+        // Archived from somewhere else, the project takes its dialog along.
+        assert put_project(mut db, h.s.projects[0], ARCHIVED)?.is_empty()
+        let _ = sync(mut db, mut h.s)?
+        assert !h.s.view.managing
+    }
+}
+
+test "an agent is added and changed in a dialog, whose open list closes before it does" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let h = Hand { s: State { projects: [], home: "/board" }, high: 760.0 }
+        add_project(mut db, "/code")?
+        let _ = sync(mut db, mut h.s)?
+        assert save_projects("/board/models.json", "[[{\"id\":\"gpt-6\",\"efforts\":[\"low\"]}]]")
+        navigate(mut h.s, .Team)
+        let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
+        // A name that cannot be used is explained in the dialog, and nothing is saved.
+        assert tap(mut h, mut db, mut scene, mut sh, "Add your own") && h.s.view.member_open
+        assert tap(mut h, mut db, mut scene, mut sh, "Add agent") && h.s.view.member_open && !h.s.view.notice.is_empty() && h.s.team.is_empty()
+        assert write(mut h, mut db, mut scene, mut sh, "A name, such as Reviewer", "Tester") && h.s.view.notice.is_empty()
+        // A click on a blank part of the dialog, then Escape, close only the list.
+        for key in [false, true] {
+            assert tap(mut h, mut db, mut scene, mut sh, "Model") && h.s.view.menu.kind == MODEL
+            look(h, mut scene, mut sh)
+            if key { send(mut h, mut scene, .Key { key: .Escape }) }
+            else { send(mut h, mut scene, .Down { x: 340.0, y: 330.0 }); send(mut h, mut scene, .Up { x: 340.0, y: 330.0 }) }
+            handle(mut h, mut db)
+            assert h.s.view.menu.kind == 0 && h.s.view.member_open
+        }
+        assert tap(mut h, mut db, mut scene, mut sh, "Model") && tap(mut h, mut db, mut scene, mut sh, "gpt-6") && picked(h.s) == "gpt-6" && h.s.view.member_open
+        // What is not touched keeps its default.
+        assert tap(mut h, mut db, mut scene, mut sh, "Add agent") && !h.s.view.member_open
+        let _ = sync(mut db, mut h.s)?
+        let m = find_member(h.s.team, "Tester") ?? Member {}
+        assert m.agent == "Codex" && m.model == "gpt-6" && m.backup.is_empty() && m.mode == 3 && m.most == 0
+        for (label, mode) in [("Ask every start", 0u64), ("Ask before tools", 1), ("Auto", 3), ("Trust", 2)] {
+            assert tap(mut h, mut db, mut scene, mut sh, "Edit") && tap(mut h, mut db, mut scene, mut sh, label) && tap(mut h, mut db, mut scene, mut sh, "3") && tap(mut h, mut db, mut scene, mut sh, "Save")
+            let _ = sync(mut db, mut h.s)?
+            assert h.s.team.len() == 1 && h.s.team[0].mode == mode && h.s.team[0].most == 3
+        }
+        // Escape and Cancel leave it as it was.
+        for key in [false, true] {
+            assert tap(mut h, mut db, mut scene, mut sh, "Edit") && tap(mut h, mut db, mut scene, mut sh, "Auto")
+            look(h, mut scene, mut sh)
+            if key { send(mut h, mut scene, .Key { key: .Escape }); handle(mut h, mut db) } else { assert tap(mut h, mut db, mut scene, mut sh, "Cancel") }
+            let _ = sync(mut db, mut h.s)?
+            assert !h.s.view.member_open && h.s.team[0].mode == 2
+        }
+    }
+}
+
 test "deleting a space first says what will be lost" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
@@ -261,18 +422,20 @@ test "deleting a space first says what will be lost" {
         let other = open_store("$root/spaces/Acme")?
         defer bsqlite.Database.close(move other)
         add_project(mut other, "/client")?
-        let h = Hand { s: State { view: View { page: .Settings }, projects: [Project { directory: "/code" }], home: "/board", spaces: [Space { name: MAIN }, Space { name: "Acme" }] }, high: 1500.0 }
+        let h = Hand { s: State { view: View { page: .Settings, settings_tab: 4 }, projects: [Project { directory: "/code" }], home: "/board", spaces: [Space { name: MAIN }, Space { name: "Acme" }] }, high: 1500.0 }
         let sh = ui.Window.open(1240.0, 1500.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 1240.0, 1500.0)
         assert !tap(mut h, mut db, mut scene, mut sh, "Delete Main") && !tap(mut h, mut db, mut scene, mut sh, "Delete for good")
         assert tap(mut h, mut db, mut scene, mut sh, "Delete Acme") && h.s.view.space_sure == "Acme" && h.s.view.space_loss == "1 project"
         assert tap(mut h, mut db, mut scene, mut sh, "Keep space") && h.s.view.space_sure.is_empty() && !tap(mut h, mut db, mut scene, mut sh, "Delete for good")
+        assert tap(mut h, mut db, mut scene, mut sh, "Saved messages") && h.s.view.settings_tab == 3
         // A message that is used often is saved by typing it with its name.
         assert write(mut h, mut db, mut scene, mut sh, "/ship Run all tests, then open a draft pull request", "/ship Run all tests") && tap(mut h, mut db, mut scene, mut sh, "Save /ship")
         assert h.s.view.saved_text.is_empty() && num_at(db.query("SELECT COUNT(*) FROM options WHERE name = 'saved:ship' AND value = 'Run all tests'")?, 0, 0) == 1
         // A board on another computer is only unlinked, and nothing can be pressed while a click waits for it.
         h.s.spaces.push(Space { name: "Desk", host: "my-mac" })
+        assert tap(mut h, mut db, mut scene, mut sh, "Spaces")
         h.s.view.space_sure = "Desk"
         assert !tap(mut h, mut db, mut scene, mut sh, "Delete for good") && !tap(mut h, mut db, mut scene, mut sh, "Export Desk")
         h.s.asked = .Some(Asked { id: "", host: "my-mac", until: 0, msg: .Tick })
@@ -352,5 +515,34 @@ test "the window's loop scrolls Chat to its end" {
         let end = w.session.scene.eph.scroll_of(chat_column().child("talk").child("thread"))
         r.restore_slot(0, move w)
         assert !s.view.jump && end > 1000.0 && end < 100000.0
+    }
+}
+
+test "project approval switches persist independently and the space maximum limits Auto" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let h = Hand { s: State { projects: [], home: "/board" }, high: 1400.0 }
+        let _ = sync(mut db, mut h.s)?
+        h.s.view.page = .Approvals
+        let sh = ui.Window.open(1000.0, h.high, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1000.0, h.high)
+        for i in 0..AUTO_FEATURES.len() {
+            assert auto_enabled(h.s, 1, AUTO_FEATURES[i])
+            assert tap(mut h, mut db, mut scene, mut sh, AUTO_LABELS[i])
+            let _ = sync(mut db, mut h.s)?
+            assert !auto_enabled(h.s, 1, AUTO_FEATURES[i])
+        }
+        h.s.view.page = .Settings
+        assert tap(mut h, mut db, mut scene, mut sh, "Agents") && tap(mut h, mut db, mut scene, mut sh, "Start")
+        let _ = sync(mut db, mut h.s)?
+        assert h.s.projects[0].mode == 3 && h.s.projects[0].ceiling == 1
+        // The project says what limits it, and leads to where that is set.
+        h.s.view.page = .Approvals
+        h.s.view.settings_tab = 0
+        assert tap(mut h, mut db, mut scene, mut sh, "Change maximum") && h.s.view.page == .Settings && h.s.view.settings_tab == 1
     }
 }

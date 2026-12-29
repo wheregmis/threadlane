@@ -13,7 +13,7 @@ fn topic(p: Project, k: u64) -> str {
     if p.tasks[k].kind == CHAT {
         for n in 0..p.runs.len() {
             let r = p.runs[p.runs.len() - 1 - n]
-            if r.task == k && !r.auto && !r.publish && !taken_back(r) { return r.prompt.clone() }
+            if r.task == k && !r.auto && !r.publish && r.status != NEXT && !taken_back(r) { return r.prompt.clone() }
         }
     }
     p.tasks[k].text.clone()
@@ -26,12 +26,47 @@ fn made_by(r: Run) -> Vec<u64> {
     plan.made.clone()
 }
 
-/// The conversation with whoever is chosen, on the chosen machine.
+/// Who can be talked to here: the team, whose members already have a model and an effort. Without a team, the CLIs.
+fn talkers(s: State) -> Vec<str> {
+    let off = s.projects[s.project].off.clone()
+    let names: Vec<str> = []
+    for m in s.team { if !off.contains(m.name) && !off.contains(m.agent) { names.push(m.name.clone()) } }
+    if names.is_empty() { for a in AGENTS { if !off.contains(a) { names.push(a.clone()) } } }
+    move names
+}
+
+/// Choose who the conversation goes on with: the project's lead, unless another member still has an answer to give there.
+/// Without a lead it is whoever it was with last, or the first who can be talked to.
+/// `keep` leaves the choice alone if that one can still be talked to.
+fn meet(mut s: State, keep: bool) {
+    let names = talkers(s)
+    if names.is_empty() { return }
+    let who = chosen(s)
+    if keep && names.contains(who) { pick_agent(mut s, who); return }
+    let p = s.projects[s.project].clone()
+    let led = false
+    if lead_of(s, p) is .Some(m) { who = m.name.clone(); led = true } else if !names.contains(who) { who = names[0].clone() }
+    for n in 0..p.runs.len() {
+        let r = p.runs[p.runs.len() - 1 - n]
+        let name = if r.role.is_empty() { r.agent.clone() } else { r.role.clone() }
+        if !in_talk(p, r) || r.publish || !names.contains(name) { continue }
+        if !led || (r.live && !waits_only(r)) { who = move name }
+        break
+    }
+    // Also when the choice stays, because the Team page may have changed the member's CLI or model.
+    pick_agent(mut s, who)
+}
+
+/// The model for a message from the window: the team member's own, or the default of a plain CLI.
+/// Not `picked`, which may hold a choice made for a task.
+fn talk_model(s: State) -> str { if find_member(s.team, s.view.role) is .Some(m) { m.model.clone() } else { "" } }
+
+/// The conversation with whoever is chosen, on the chosen machine. A member keeps it on another CLI too.
 fn talk_with(s: State) -> Option<u64> {
     let p = s.projects[s.project]
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.node == s.nodes[s.target] && r.agent == AGENTS[s.view.agent] && r.role == s.view.role && p.tasks[r.task].kind == CHAT && away(p, r.task) == 0 { return .Some(r.task) }
+        if r.node == s.nodes[s.target] && (!r.role.is_empty() || r.agent == AGENTS[s.view.agent]) && r.role == s.view.role && p.tasks[r.task].kind == CHAT && away(p, r.task) == 0 { return .Some(r.task) }
     }
     .None
 }
@@ -102,15 +137,26 @@ priv fn message_box(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     if p.gone_as > 0 { return }
     let k = talk_with(s)
-    let asked = k is .Some(at) && last_run(p, at) is .Some(j) && p.runs[j].request == ASK_REQUEST
+    let asked = k is .Some(at) && p.runs.any(|r| r.task == at && r.live && r.request == ASK_REQUEST)
     let small = narrow(mut v)
     let box = framed(mut v, 10.0)
     v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
         waiting_pictures(s, text_room(mut v, CHAT_WIDE, 20.0), mut v)
+        // Keep the editable line in view even when a paste spans many screens.
+        let (start, end) = chat_line(p.draft, chat_field(s, p.draft).selection.caret)
+        let line = body(mut v)
+        if start > 0 {
+            let (prev, _) = chat_line(p.draft, start - 1)
+            v.text_box("previous", p.draft[prev..start - 1], .Fill, .Fixed(20.0), line)
+        }
         talk(s, mut v, "chat-entry", CHAT_BOX, if asked { "Answer ${chosen(s)}…" } else { "Message ${chosen(s)}…" }, p.draft, .Submit) { move value => .Edit(move value) }
+        if end < p.draft.len() {
+            let (_, next) = chat_line(p.draft, end + 1)
+            v.text_box("next", p.draft[end + 1..next], .Fill, .Fixed(20.0), line)
+        }
         v.row("foot", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             who_menu(s, mut v)
-            model_menu(s, mut v)
+            push(mut v)
             if k is .Some(at) && !active(s, at) { ui.kit.icon_button(mut v, "fresh", "Start over with ${chosen(s)}", "plus", .Sm, .Ghost, theme(v), .PutAway(p.tasks[at].id, ARCHIVED)) }
             if small { ui.kit.icon_button(mut v, "attach", "Attach", "photo", .Sm, .Ghost, theme(v), .AddPics) } else { button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics) }
             button(mut v, "Send", "arrow.up", "Send", .Primary, .Submit)
@@ -146,7 +192,11 @@ priv fn exchange(s: State, i: u64, mut v: ui.View<Msg>) {
         if !spoken(r).is_empty() { prose(mut v, "output", spoken(r), text_room(mut v, CHAT_WIDE, 0.0)) }
         if at is .Some(n) { request_card(s, n, 0, mut v) }
         else if r.live { busy_line(r, mut v) }
-        for id in made_by(r) { handed(s, id, mut v) }
+        let made = made_by(r)
+        for id in made { handed(s, id, mut v) }
+        if s.projects.any(|q| !under_way(q, made).is_empty()) {
+            v.row("all", ui.Box { justify: .End }) { mut v => row_button(mut v, "stop-all", "Stop all", "Stop all tasks from this message", .StopAll(r.id)) }
+        }
     }
 }
 

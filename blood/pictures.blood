@@ -81,7 +81,10 @@ fn bring_back(mut s: State, images: Vec<Paper>) needs { std.sys.Fs, std.sys.Cloc
 /// Store the images of a run. Call this in the transaction that adds the run, or its agent may start without them.
 fn store_pictures(mut db: bsqlite.Database, run: u64, images: Vec<Paper>) needs { std.sys.Fs } fails { bsqlite.Error } {
     if images.is_empty() { return }
+    // A queued message may gather several attachments. Keep existing blobs in place and read names only.
     let names: Vec<str> = []
+    let rows = read_sql(mut db, "SELECT name FROM images WHERE run = ? ORDER BY id", [num(run)])?
+    for j in 0..rows.len() { names.push(text_at(rows, j, 0)) }
     for i in images {
         names.push(i.path.clone())
         let _ = run_sql(mut db, "INSERT INTO images(run, name, data) VALUES(?, ?, ?)", [num(run), txt(i.path), txt(i.text)])?
@@ -180,5 +183,32 @@ test "images wait for a message, are kept with it, and lie on the agent's shelf"
         assert s.pics.len() == 1 && s.pics[0].name == "a.png"
         drop_picture(mut s, 0)
         assert s.pics.is_empty()
+    }
+}
+
+
+test "queued chat attachments append without rewriting earlier image rows" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let chat = add_task(mut db, 1, "Chat", CHAT, [])?
+        let other = add_task(mut db, 1, "Other", CHAT, [])?
+        let image = Paper { path: "a.png", text: "first", coded: true }
+        let job = Run { task: 0, agent: "Codex", status: "", prompt: "Ask", images: [image] }
+        line_up(mut db, chat, job)?
+        let first = num_at(db.query("SELECT id FROM images WHERE run = 1")?, 0, 0)
+        assert first > 0
+        // An unrelated image prevents deleted row IDs being reused by a rewrite.
+        let _ = enqueue(mut db, other, job)?
+        line_up(mut db, chat, Run { task: 0, agent: "Codex", status: "", prompt: "More" })?
+        line_up(mut db, chat, Run { task: 0, agent: "Codex", status: "", prompt: "Two", images: [Paper { path: "a.png", text: "second", coded: true }] })?
+        let rows = db.query("SELECT id FROM images WHERE run = 1 ORDER BY id")?
+        assert rows.len() == 2 && num_at(rows, 0, 0) == first
+        let stored = pictures_of(mut db, 1)?
+        assert stored.len() == 2 && stored[0].text == "first" && stored[1].text == "second"
+        assert text_at(db.query("SELECT images FROM runs WHERE id = 1")?, 0, 0) == std.json.encode(["a.png", "a.png"].to_vec())
+        assert text_at(db.query("SELECT prompt FROM runs WHERE id = 1")?, 0, 0) == "Ask\n\nMore\n\nTwo"
     }
 }

@@ -15,7 +15,7 @@ priv fn acts(s: State) -> Vec<Act> {
     let all: Vec<Act> = []
     let i = s.project
     let here = project_name(s.projects[i])
-    if s.task is .Some(k) && k < s.projects[i].tasks.len() && s.view.page == .Tasks && !s.view.creating && !s.view.adding {
+    if s.task is .Some(k) && k < s.projects[i].tasks.len() && s.view.page == .Tasks && !s.view.creating {
         let last = last_run(s.projects[i], k)
         if active(s, k) { if last is .Some(j) { all.push(Act { symbol: "stop.fill", label: "Stop this task", detail: tag(s.projects[i], k), msg: .Stop(s.projects[i].runs[j].id) }) } }
         else if away(s.projects[i], k) == 0 { all.push(Act { symbol: "play.fill", label: "Run this task", detail: tag(s.projects[i], k), msg: .Run }) }
@@ -29,32 +29,42 @@ priv fn acts(s: State) -> Vec<Act> {
     }
     for page in PROJECT_PAGES { let (name, symbol) = page_words(page); all.push(Act { symbol, label: name, detail: here.clone(), msg: .Go(page) }) }
     for n in 0..s.projects.len() { if n != i && s.projects[n].gone_as != DELETED { all.push(Act { symbol: "folder", label: project_name(s.projects[n]), detail: if s.projects[n].gone_as > 0 { "Archived project" } else { "Project" }, msg: .Pick(n) }) } }
-    all.push(Act { symbol: "folder.badge.plus", label: "Open a project folder", keys: "⌘O", msg: .AddFolder })
-    // The newest tasks come first, this project's before the others'.
-    for turn in 0..s.projects.len() {
-        let n = if turn == 0 { i } else if turn <= i { turn - 1 } else { turn }
-        let p = s.projects[n]
-        if p.gone_as > 0 { continue }
-        for m in 0..p.tasks.len() {
-            let k = p.tasks.len() - 1 - m
-            if away(p, k) > 0 || p.tasks[k].kind == CHAT { continue }
-            all.push(Act { symbol: "checklist", label: headline(p.tasks[k].text, 90), detail: "${project_name(p)} · ${tag(p, k)} · ${state(p, k)}", msg: .Open(n, k) })
-        }
-    }
+    all.push(Act { symbol: "folder.badge.plus", label: "New project", keys: "⌘O", msg: .AddFolder })
     let words = std.text.split(s.view.menu.text.trim().lower(), " ")
     let out: Vec<Act> = []
     for a in all {
-        let row = "${a.label} ${a.detail}".lower()
-        if words.all(|w| row.contains(w)) { out.push(a.clone()) }
-        // shortcut: 200 rows, type more to narrow a longer list.
+        if act_matches(a, words) { out.push(a.clone()) }
         if out.len() == 200 { break }
     }
+    // The newest tasks come first, this project's before the others'. Only build rows until the cap.
+    for turn in 0..s.projects.len() {
+        if out.len() == 200 { break }
+        let n = if turn == 0 { i } else if turn <= i { turn - 1 } else { turn }
+        let p = s.projects[n]
+        if p.gone_as > 0 { continue }
+        let name = project_name(p)
+        for m in 0..p.tasks.len() {
+            let k = p.tasks.len() - 1 - m
+            if p.tasks[k].kind == CHAT || away(p, k) > 0 { continue }
+            let a = Act { symbol: "checklist", label: headline(p.tasks[k].text, 90), detail: "$name · ${tag(p, k)} · ${state(p, k)}", msg: .Open(n, k) }
+            if act_matches(a, words) { out.push(a.clone()) }
+            // Shortcut: 200 rows, type more to narrow a longer list.
+            if out.len() == 200 { break }
+        }
+    }
+    // The palette may have been reopened with an empty query after a previous search.
+    if s.view.menu.text.trim().len() < 3 { return move out }
     for f in s.view.found {
         // The state can have changed since the search. A task already in the list by its name is not repeated.
-        if f.project >= s.projects.len() || f.task >= s.projects[f.project].tasks.len() || out.any(|a| a.msg is .Open(n, k) && n == f.project && k == f.task) { continue }
+        if f.project >= s.projects.len() || f.task >= s.projects[f.project].tasks.len() || s.projects[f.project].gone_as == DELETED || away(s.projects[f.project], f.task) == DELETED || out.any(|a| a.msg is .Open(n, k) && n == f.project && k == f.task) { continue }
         out.push(Act { symbol: "text.magnifyingglass", label: f.line.clone(), detail: "${project_name(s.projects[f.project])} · ${called(s.projects[f.project], f.task)}", msg: .Open(f.project, f.task) })
     }
     move out
+}
+
+priv fn act_matches(a: Act, words: Vec<str>) -> bool {
+    let row = "${a.label} ${a.detail}".lower()
+    words.all(|w| row.contains(w))
 }
 
 /// A page's name and symbol.
@@ -86,51 +96,63 @@ fn menu_rows(s: State) -> u64 { if s.view.menu.kind == PALETTE { acts(s).len() }
 fn shortcuts(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 107 }, CMD, .Palette)
     v.key(.Char { ch: 110 }, CMD, .NewTask)
-    v.key(.Char { ch: 111 }, CMD, .AddFolder)
+    // Pressed again, it would drop what the dialog holds.
+    if !s.view.adding { v.key(.Char { ch: 111 }, CMD, .AddFolder) }
     for n in 0..PLACES.len() { v.key(.Char { ch: if PLACES[n] == .Settings { 44u32 } else { 49 + n.to_u32() } }, CMD, .Go(PLACES[n])) }
-    if s.view.menu.kind != 0 { return }
+    // A dialog has its own Escape.
+    if s.view.menu.kind != 0 || s.view.adding || s.view.managing { return }
     if s.view.review.open { v.key(.Escape, ui.Mods {}, .CloseReview) }
-    else if s.view.creating || s.view.adding { v.key(.Escape, ui.Mods {}, .Go(s.view.page)) }
+    else if s.view.creating { v.key(.Escape, ui.Mods {}, .Go(s.view.page)) }
     // Leaving a task drops the reply being written, so Escape does not do that.
     else if s.view.page == .Tasks && s.task.is_some() && s.view.rewrite.is_empty() && s.view.follow.trim().is_empty() { v.key(.Escape, ui.Mods {}, .Go(.Tasks)) }
 }
 
 fn palette(s: State, mut v: ui.View<Msg>) {
     if s.view.menu.kind != PALETTE { return }
-    let (w, h) = (v.width(), v.height())
+    let h = v.height()
     let rows = acts(s)
     let seen = room(rows.len(), h)
     let top = scrolled(s, rows.len(), h)
+    sheet(mut v, "palette", 600.0, 6.0, .MenuShut) { mut v =>
+        entry(mut v, "search", "Search tasks, results, projects and commands", s.view.menu.text) { move text => .MenuText(move text) }
+        v.on_key(.Down, ui.Mods {}, .MenuStep(1, h))
+        v.on_key(.Up, ui.Mods {}, .MenuStep(-1, h))
+        v.on_key(.Escape, ui.Mods {}, .MenuShut)
+        if s.view.menu.at < rows.len() { v.on_key(.Enter, ui.Mods {}, rows[s.view.menu.at].msg.clone()) }
+        rule(mut v, "rule")
+        v.spacer("gap", .Fixed(1.0), .Fixed(5.0))
+        if rows.is_empty() {
+            let quiet = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(v, MUTED)), pad: ui.Insets.xy(10.0, 7.0) })
+            v.text("none", "Nothing matches.", quiet)
+            return
+        }
+        let first = (top / ROW).to_u64()
+        let last = first + (seen / ROW).to_u64() + 2
+        let end = if last > rows.len() { rows.len() } else { last }
+        v.list("rows", ui.Box { h: .Fixed(seen) }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW - top, sticky: .None, count: rows.len() }) { mut v =>
+            for n in first..end { act_row(mut v, "row$n", rows[n], n == s.view.menu.at) }
+        }
+        v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise } => .Send(.MenuScroll(top + if precise { dy } else { dy * ROW })), _ => .Pass } }
+    }
+}
+
+/// A panel over the dimmed window. Escape and a click beside it send `close`.
+fn sheet(mut v: ui.View<Msg>, key: str, wide: f32, pad: f32, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let (w, h) = (v.width(), v.height())
     // Covering the window keeps the keyboard and the mouse in here.
     let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0, 0.45)) })
-    v.stack("palette", ui.Box { w: .Fixed(0.0), h: .Fill }) { mut v =>
+    v.stack(key, ui.Box { w: .Fixed(0.0), h: .Fill }) { mut v =>
         v.col("back", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, pad: ui.Insets { top: h * 0.14 }, style: back }) { mut v =>
-            let st = v.style(ui.Style { bg: .Some(rgb(v, SHEET)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 12.0, pad: ui.Insets.all(6.0), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.5 })
-            v.col("find", ui.Box { w: .Fixed(600.0), style: st }) { mut v =>
-                entry(mut v, "search", "Search tasks, results, projects and commands", s.view.menu.text) { move text => .MenuText(move text) }
-                v.on_key(.Down, ui.Mods {}, .MenuStep(1, h))
-                v.on_key(.Up, ui.Mods {}, .MenuStep(-1, h))
-                v.on_key(.Escape, ui.Mods {}, .MenuShut)
-                if s.view.menu.at < rows.len() { v.on_key(.Enter, ui.Mods {}, rows[s.view.menu.at].msg.clone()) }
-                rule(mut v, "rule")
-                v.spacer("gap", .Fixed(1.0), .Fixed(5.0))
-                if rows.is_empty() {
-                    let quiet = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(v, MUTED)), pad: ui.Insets.xy(10.0, 7.0) })
-                    v.text("none", "Nothing matches.", quiet)
-                    return
-                }
-                let first = (top / ROW).to_u64()
-                let last = first + (seen / ROW).to_u64() + 2
-                let end = if last > rows.len() { rows.len() } else { last }
-                v.list("rows", ui.Box { h: .Fixed(seen) }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW - top, sticky: .None, count: rows.len() }) { mut v =>
-                    for n in first..end { act_row(mut v, "row$n", rows[n], n == s.view.menu.at) }
-                }
-                v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise } => .Send(.MenuScroll(top + if precise { dy } else { dy * ROW })), _ => .Pass } }
+            let st = v.style(ui.Style { bg: .Some(rgb(v, SHEET)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 12.0, pad: ui.Insets.all(pad), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.5 })
+            v.col("panel", ui.Box { w: .Fixed(wide), style: st }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, close.clone())
+                body(mut v)
             }
             // A click on the panel stays in it.
             v.on_input { move e => match e.kind { .Down { button: _, clicks: _ } => .Take, _ => .Pass } }
         }
-        v.on_input { move e => match e.kind { .Down { button: _, clicks: _ } => .Send(.MenuShut), _ => .Pass } }
+        v.on_input { move e => match e.kind { .Down { button: _, clicks: _ } => .Send(close.clone()), _ => .Pass } }
     }
 }
 
@@ -214,4 +236,28 @@ fn ask_keys(s: State, mut v: ui.View<Msg>) {
     }
     if approval(s, job) is .Some(yes) { v.key(.Enter, CMD, yes.clone()) }
     v.key(.Backspace, CMD, .Answer(r.id, job.request.clone(), false))
+}
+
+test "Palette caps task rows but finds older matching tasks when filtered" {
+    let s = State {}
+    s.projects = [Project {}]
+    for n in 0..300u64 { s.projects[0].tasks.push(Task { text: "task $n", id: n + 1 }) }
+    assert acts(s).len() == 200
+    s.projects[0].tasks[0].text = "needle"
+    s.view.menu.text = "needle"
+    let rows = acts(s)
+    assert rows.len() == 1 && rows[0].msg is .Open(0, 0)
+    s.view.menu.text = "not started"
+    assert acts(s).len() == 200
+}
+
+test "reopening the palette hides stale result hits and deleted work stays hidden" {
+    let s = State {}
+    s.projects = [Project { tasks: [Task { text: "Something else" }, Task { text: "Gone task", gone: DELETED }, Task { text: "Archived task", gone: ARCHIVED }] }, Project { gone_as: DELETED, tasks: [Task { text: "Gone project" }] }]
+    s.view.found = [Found { project: 0, task: 0, line: "needle" }, Found { project: 0, task: 1, line: "needle deleted" }, Found { project: 0, task: 2, line: "needle archive" }, Found { project: 1, task: 0, line: "needle project" }]
+    s.view.menu.text = "needle"
+    let hits = acts(s)
+    assert hits.len() == 2 && hits[0].label == "needle" && hits[1].label == "needle archive"
+    s.view.menu = Menu { kind: PALETTE }
+    assert !acts(s).any(|a| a.symbol == "text.magnifyingglass")
 }

@@ -129,7 +129,12 @@ fn save_models() -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.
 }
 
 fn stored_models(home: str) -> Vec<Vec<Model>> needs { std.sys.Fs } {
-    std.json.decode<Vec<Vec<Model>>>(std.sys.Fs.read_text("$home/models.json") ?? "[]") ?? []
+    let all = std.json.decode<Vec<Vec<Model>>>(std.sys.Fs.read_text("$home/models.json") ?? "[]") ?? []
+    while all.len() < AGENTS.len() { all.push([]) }
+    for a in 0..AGENTS.len() {
+        if model_reply(home, a) is .Some(reply) && !reply.models.is_empty() { all[a] = reply.models.clone() }
+    }
+    move all
 }
 
 /// The model picked for the chosen agent, or empty for the CLI's own default.
@@ -202,4 +207,83 @@ test "model lists are read and narrowed while typing" {
     s.view.menu.kind = MODEL
     pick_row(mut s, "gpt-5", mut cmds)
     assert picked(s) == "gpt-5"
+}
+
+@derive(std.Json) struct ModelRequest { agent: u64, id: str }
+@derive(std.Json) struct ModelReply { id: str, failed: bool, models: Vec<Model> }
+const SYNC_FAILED: str = "Couldn’t list models. Check the connection and try Sync models again."
+
+fn model_reply(home: str, a: u64) -> Option<ModelReply> needs { std.sys.Fs } {
+    return .Some(std.json.decode<ModelReply>(std.sys.Fs.read_text("$home/models-$a.json") ?? return .None) ?? return .None)
+}
+
+fn publish_models(home: str, request: ModelRequest, models: Vec<Model>) -> bool needs { std.sys.Fs } {
+    let a = request.agent
+    // A failed refresh still carries the last usable list across a linked board.
+    let reply = ModelReply {
+        id: request.id.clone(),
+        failed: models.is_empty(),
+        models: if models.is_empty() { stored_models(home)[a].clone() } else { models.clone() }
+    }
+    save_projects("$home/models-$a.json", std.json.encode(reply))
+}
+
+const MODEL_WAIT: u64 = 45000000000
+
+fn await_models(mut s: State, request: ModelRequest) needs { std.sys.Clock } {
+    let a = request.agent
+    s.view.model_requests[a] = request.id.clone()
+    s.view.sync_status[a] = ""
+    s.sync_until[a] = std.sys.Clock.now() + MODEL_WAIT
+}
+
+fn check_models(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    for a in 0..AGENTS.len() {
+        if !s.view.model_requests[a].is_empty() { check_provider(mut s, a) }
+    }
+}
+
+priv fn check_provider(mut s: State, a: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if s.catalog.is_empty() { s.catalog = stored_models(s.home) }
+    let reply = model_reply(s.home, a) ?? ModelReply { id: "", failed: true, models: [] }
+    if reply.id != s.view.model_requests[a] {
+        if std.sys.Clock.now() < s.sync_until[a] { return }
+    } else if !reply.failed && !reply.models.is_empty() {
+        let added = 0u64
+        for m in reply.models {
+            if !s.catalog[a].any(|old| old.id == m.id) { added += 1 }
+        }
+        s.catalog[a] = reply.models.clone()
+        s.view.sync_status[a] = if added == 0 { "Models are up to date." } else if added == 1 { "1 new model found." } else { "$added new models found." }
+        s.view.model_requests[a] = ""
+        return
+    }
+    s.view.sync_status[a] = SYNC_FAILED
+    s.view.model_requests[a] = ""
+}
+
+test "model replies follow their provider and preserve custom picks on retry" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/sync") ?? { assert false; return }
+        let s = State { home: "/sync", catalog: [[Model { id: "old" }], [Model { id: "opus" }], [], []] }
+        s.view.agent = CLAUDE
+        s.view.picks[CLAUDE] = "custom#high"
+        let first = ModelRequest { agent: CLAUDE, id: "first" }
+        let other = ModelRequest { agent: CODEX, id: "other" }
+        await_models(mut s, first)
+        await_models(mut s, other)
+        assert publish_models(s.home, first, [Model { id: "opus", efforts: ["high"] }])
+        check_models(mut s)
+        assert s.view.sync_status[CLAUDE] == "Models are up to date." && picked(s) == "custom#high"
+        assert s.view.model_requests[CODEX] == "other" && s.catalog[CLAUDE][0].efforts == ["high"]
+        let retry = ModelRequest { agent: CLAUDE, id: "retry" }
+        await_models(mut s, retry)
+        assert publish_models(s.home, other, [Model { id: "new" }])
+        check_models(mut s)
+        assert s.catalog[CODEX][0].id == "new" && s.view.model_requests[CLAUDE] == "retry"
+        assert publish_models(s.home, retry, [])
+        check_models(mut s)
+        assert s.view.sync_status[CLAUDE] == SYNC_FAILED && picked(s) == "custom#high"
+        assert stored_models(s.home)[CLAUDE][0].id == "opus"
+    }
 }

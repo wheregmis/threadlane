@@ -4,9 +4,10 @@ namespace threadlane
 // each kind of machine.
 
 /// Must match package.blood, which scripts/bundle-blood.sh checks.
-const VERSION: str = "0.1.0"
-const RELEASES: str = "https://github.com/wheregmis/threadlane/releases/download/blood"
-const MANIFEST: str = "threadlane-blood-update.json"
+const VERSION: str = "0.2.1"
+const RELEASES: str = "https://github.com/wheregmis/threadlane/releases"
+// The Rust app has threadlane-update.json. Version 0.2.0 and earlier read threadlane-blood-update.json, see scripts/pack-blood.sh.
+const MANIFEST: str = "threadlane-release.json"
 // The second line of the project's minisign public key.
 const UPDATE_KEY: str = "RWSDk5EwwaixrUQu9MK9dROF9fgaROspv2Fa6HGOtxM9iSYk4uAed7wM"
 
@@ -70,6 +71,7 @@ fn own_bundle() -> str needs { std.sys.Fs, std.sys.Process } {
 }
 
 /// What an update replaces: the app, or on Linux the program that install.sh put in place. Empty for any other build.
+/// That program is `threadlane-blood`, see WORKER_PROGRAM, and `threadlane` is a link to it.
 fn installed_as() -> str needs { std.sys.Fs, std.sys.Process } {
     let app = own_bundle()
     if !app.is_empty() || on_mac() { return move app }
@@ -79,16 +81,16 @@ fn installed_as() -> str needs { std.sys.Fs, std.sys.Process } {
 
 /// The archive for this machine: its name in the release and its checksum, or empty.
 fn archive(m: Manifest, mac: bool, machine: str) -> (str, str) {
-    if mac { return ("Threadlane-Blood-${m.version}-macos-arm64.zip", m.macos_arm64.clone()) }
-    if machine == "x86_64" { return ("Threadlane-Blood-${m.version}-linux-x86_64.tar.gz", m.linux_x86_64.clone()) }
-    if machine == "aarch64" { return ("Threadlane-Blood-${m.version}-linux-arm64.tar.gz", m.linux_arm64.clone()) }
+    if mac { return ("Threadlane-${m.version}-macos-arm64.zip", m.macos_arm64.clone()) }
+    if machine == "x86_64" { return ("Threadlane-${m.version}-linux-x86_64.tar.gz", m.linux_x86_64.clone()) }
+    if machine == "aarch64" { return ("Threadlane-${m.version}-linux-arm64.tar.gz", m.linux_arm64.clone()) }
     ("", "")
 }
 
 /// Read the newest release's manifest into a private folder. Fails with words for the person.
 fn newest_release(dir: str) -> Result<Manifest, str> needs { std.sys.Fs, std.sys.Process } {
     let file = "$dir/$MANIFEST"
-    if !download("$RELEASES/$MANIFEST", file, 20) || !download("$RELEASES/$MANIFEST.sig", "$file.sig", 20) { return .Err("Cannot reach the Threadlane releases, or none is published yet.") }
+    if !download("$RELEASES/latest/download/$MANIFEST", file, 20) || !download("$RELEASES/latest/download/$MANIFEST.sig", "$file.sig", 20) { return .Err("Cannot reach the Threadlane releases, or none is published yet.") }
     let data = std.sys.Fs.read_regular_bounded(file, 65536) ?? return .Err("Cannot read the release.")
     let signature = std.sys.Fs.read_text("$file.sig") ?? return .Err("Cannot read the release's signature.")
     if !signed(data.view_of(), signature, UPDATE_KEY) { return .Err("The release's signature is wrong, so nothing was installed.") }
@@ -107,18 +109,19 @@ fn replace_app(app: str, dir: str) -> Result<str, str> needs { std.sys.Fs, std.s
     let (name, want) = archive(m, mac, execute(machine).output.trim())
     if want.is_empty() { return .Err("Version ${m.version} has no package for this machine.") }
     let zip = "$dir/package"
-    if !download("$RELEASES/$name", zip, 600) { return .Err("Cannot download version ${m.version}.") }
+    // By version, because another release can become the latest one meanwhile.
+    if !download("$RELEASES/download/v${m.version}/$name", zip, 600) { return .Err("Cannot download version ${m.version}.") }
     let bytes = std.sys.Fs.read(zip) ?? return .Err("Cannot read the download.")
     if std.enc.hex_str(std.crypto.sha256(bytes.view_of())) != want { return .Err("The download does not match the signed release, so nothing was installed.") }
     if !mac {
-        if execute(std.sys.argv_command(["tar", "-xzf", zip.clone(), "-C", dir.clone(), "threadlane-blood"])).status != DONE { return .Err("Cannot unpack version ${m.version}.") }
+        if execute(std.sys.argv_command(["tar", "-xzf", zip.clone(), "-C", dir.clone(), "threadlane"])).status != DONE { return .Err("Cannot unpack version ${m.version}.") }
         // It also fails here if this system lacks a library that the new version needs.
-        if execute(std.sys.argv_command(["$dir/threadlane-blood", "--version"])).status != DONE { return .Err("Version ${m.version} does not start on this machine, so nothing was installed.") }
-        std.sys.Fs.rename("$dir/threadlane-blood", app) ?? return .Err("Cannot replace $app.")
+        if execute(std.sys.argv_command(["$dir/threadlane", "--version"])).status != DONE { return .Err("Version ${m.version} does not start on this machine, so nothing was installed.") }
+        std.sys.Fs.rename("$dir/threadlane", app) ?? return .Err("Cannot replace $app.")
         return .Ok(m.version.clone())
     }
     if execute(std.sys.argv_command(["/usr/bin/ditto", "-x", "-k", zip.clone(), "$dir/new"])).status != DONE { return .Err("Cannot unpack version ${m.version}.") }
-    let fresh = "$dir/new/Threadlane Blood.app"
+    let fresh = "$dir/new/Threadlane.app"
     if execute(std.sys.argv_command(["/usr/bin/codesign", "--verify", "--strict", fresh.clone()])).status != DONE { return .Err("The new app is damaged, so nothing was installed.") }
     std.sys.Fs.exchange(fresh, app) ?? return .Err("Cannot replace $app.")
     .Ok(m.version.clone())
@@ -177,8 +180,8 @@ test "only a release signed with the project's key is accepted" {
 
 test "each kind of machine gets its own archive" {
     let m = Manifest { version: "1.2.3", macos_arm64: "a", linux_x86_64: "b", linux_arm64: "" }
-    assert archive(m, true, "arm64") == ("Threadlane-Blood-1.2.3-macos-arm64.zip", "a")
-    assert archive(m, false, "x86_64") == ("Threadlane-Blood-1.2.3-linux-x86_64.tar.gz", "b")
+    assert archive(m, true, "arm64") == ("Threadlane-1.2.3-macos-arm64.zip", "a")
+    assert archive(m, false, "x86_64") == ("Threadlane-1.2.3-linux-x86_64.tar.gz", "b")
     // This release has none for these two.
     assert archive(m, false, "aarch64").1.is_empty() && archive(m, false, "riscv64").1.is_empty()
 }

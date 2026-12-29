@@ -1,6 +1,6 @@
 Package {
     name: "threadlane"
-    version: "0.1.0"
+    version: "0.2.1"
     entry: "threadlane.main"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }

@@ -117,7 +117,7 @@ fn guess(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.Fs,
 }
 
 fn load_guesses(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT g.run, g.choice, g.own, g.why, g.options, COALESCE(d.question, ''), COALESCE(d.answer, '') FROM guesses g LEFT JOIN decisions d ON d.run = g.run AND d.request = '$ASK_REQUEST' ORDER BY g.run DESC LIMIT $GUESSES_KEPT")?
+    let rows = db.query("SELECT g.run, g.choice, g.own, g.why, g.options, COALESCE(d.question, ''), COALESCE(d.answer, '') FROM guesses g LEFT JOIN decisions d ON d.run = g.run AND d.request = '$ASK_REQUEST' AND d.auto = 0 ORDER BY g.run DESC LIMIT $GUESSES_KEPT")?
     let found: Vec<Guess> = []
     for i in 0..rows.len() { found.push(Guess { run: num_at(rows, i, 0), choice: text_at(rows, i, 1), own: text_at(rows, i, 2), why: text_at(rows, i, 3), options: std.json.decode<Vec<str>>(text_at(rows, i, 4)) ?? [], question: headline(text_at(rows, i, 5), 120), answer: text_at(rows, i, 6) }) }
     if std.json.encode(found) == std.json.encode(s.guesses) { return false }
@@ -147,7 +147,7 @@ fn score_words(s: State) -> str {
 fn guess_line(g: Guess) -> str { "${g.question.split("\n")[0]} You: ${headline(g.answer, 60)}. ${if g.choice == g.answer { "It guessed that" } else { "It guessed ${headline(g.choice, 60)}" }}${if g.why.is_empty() { "." } else { ": ${g.why}" }}" }
 
 fn judge_card(s: State, mut v: ui.View<Msg>) {
-    section(mut v, JUDGE, "Practice judge", 0) { mut v =>
+    group(mut v, JUDGE, "Practice judge", "") { mut v =>
         option(mut v, "who", "Guess my answers", "When an agent asks you something with choices, a second agent guesses what you will say. It never answers for you. Each guess uses that agent's plan.") { mut _v => }
         // Under the words, because five choices leave them no room in a small window.
         v.row("agents", ui.Box { gap: 2.0, align: .Center, pad: ui.Insets { left: 2.0, bottom: 8.0 } }) { mut v =>

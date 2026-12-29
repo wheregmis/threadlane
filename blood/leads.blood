@@ -1,0 +1,435 @@
+namespace threadlane
+
+// The member of the team who leads a project: Chat opens on it, and GitHub news without an agent goes to it.
+// Every space gets one called Lead, once. Someone who removes it does not want it back.
+const LEAD: str = "Lead"
+// The value of a project's "lead" option when nobody leads it. No member can have this name.
+const NO_LEAD: str = "."
+const LEAD_MADE: str = "lead-made"
+const LEAD_ABOUT: str = "You are the person's contact for the whole project. Answer their questions, split work into the fewest tasks that make sense, and give each to the agent that fits it best. Do not do the work yourself. When it is finished, say in a few sentences what was done, what failed and what they should check."
+
+/// The member who leads this project, if there is one who works here.
+fn lead_of(s: State, p: Project) -> Option<Member> {
+    let name = option_of(s, "lead:${p.id}")
+    if name == NO_LEAD { return .None }
+    // One who left the team is replaced by the usual one.
+    let m = find_member(s.team, name) ?? find_member(s.team, LEAD) ?? return .None
+    if switched_off(p, m.agent, m.name).is_empty() { .Some(m) } else { .None }
+}
+
+/// The names that a project's settings offer, and what stands for nobody.
+fn lead_choices(s: State) -> Vec<str> {
+    let rows: Vec<str> = []
+    for m in s.team { rows.push(m.name.clone()) }
+    rows.push(NO_LEAD.clone())
+    move rows
+}
+
+fn lead_label(name: str) -> str { if name == NO_LEAD { "No lead" } else { name.clone() } }
+
+/// What the settings show as chosen now, also when that member is switched off here.
+fn lead_choice(s: State, p: Project) -> str {
+    let name = option_of(s, "lead:${p.id}")
+    if name == NO_LEAD { return NO_LEAD }
+    let m = find_member(s.team, name) ?? find_member(s.team, LEAD) ?? return NO_LEAD
+    m.name.clone()
+}
+
+fn choose_lead(mut db: bsqlite.Database, s: State, p: Project, name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // An untouched choice stays open, so that a Lead who joins the team later still counts.
+    if name.is_empty() || name == lead_choice(s, p) { return }
+    set_option(mut db, "lead:${p.id}", if name == LEAD { "" } else { name.clone() })?
+}
+
+/// The CLI for a new lead: installed, not known to be signed out, and with a mode that only reads, if there is one.
+fn lead_cli(installed: Vec<str>, clis: Vec<Cli>) -> str {
+    let best = ""
+    let rank = 0u64
+    for a in 0..AGENTS.len() {
+        if !installed.contains(AGENTS[a]) { continue }
+        let n = 1 + if a == ANTIGRAVITY { 0u64 } else { 1 } + if a < clis.len() && clis[a].signed == "no" { 0u64 } else { 2 }
+        if n > rank { rank = n; best = AGENTS[a].clone() }
+    }
+    move best
+}
+
+/// Give the team its lead. A space without any CLI gets one as soon as there is a CLI.
+fn make_lead(mut db: bsqlite.Database, s: State, installed: Vec<str>, clis: Vec<Cli>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !option_of(s, LEAD_MADE).is_empty() { return }
+    if find_member(s.team, LEAD).is_none() {
+        let agent = lead_cli(installed, clis)
+        if agent.is_empty() { return }
+        let m = new_member()
+        m.name = LEAD
+        m.about = LEAD_ABOUT
+        // Another CLI that works keeps the conversation going at a usage limit.
+        let rest: Vec<str> = []
+        for a in 0..AGENTS.len() { if a != ANTIGRAVITY && AGENTS[a] != agent && installed.contains(AGENTS[a]) && !(a < clis.len() && clis[a].signed == "no") { rest.push(AGENTS[a].clone()) } }
+        m.backup = lead_cli(rest, clis)
+        m.agent = move agent
+        let _ = save_member(mut db, s.team, m)?
+    }
+    set_option(mut db, LEAD_MADE, "1")?
+}
+
+/// Chat chooses who it is with. Remember who was picked for tasks, because a lead hands those out.
+fn enter_chat(mut s: State, keep: bool) {
+    s.view.doer = chosen(s)
+    s.view.doer_picks = s.view.picks.clone()
+    if keep && !s.view.talker.is_empty() && cast(s.team, s.view.talker, "").is_some() { pick_agent(mut s, s.view.talker.clone()) }
+}
+
+fn leave_chat(mut s: State) {
+    let was = s.view.doer.clone()
+    s.view.doer = ""
+    s.view.talker = chosen(s)
+    // Someone the person picked there stays.
+    if was.is_empty() || chosen(s) != s.view.greeted || cast(s.team, was, "").is_none() { return }
+    let picks = s.view.doer_picks.clone()
+    pick_agent(mut s, was)
+    s.view.picks = move picks
+}
+
+/// Who a lead can give work to on this machine: the CLIs and the team, without the lead itself.
+fn crew(s: State, p: Project, r: Run) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let found: Vec<str> = []
+    for a in 0..AGENTS.len() { if !p.off.contains(AGENTS[a]) && offers(s, r.node, a) { found.push(AGENTS[a].clone()) } }
+    let names = found.clone()
+    for m in s.team { if m.name != r.role && !p.off.contains(m.name) && found.contains(m.agent) { names.push("${m.name} (${headline(m.about, 200)})") } }
+    move names
+}
+
+/// What the person's contact in Chat knows beside the files.
+fn chat_context(s: State, i: u64, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let rows: Vec<str> = []
+    let who = crew(s, s.projects[i], r)
+    if !who.is_empty() { rows.push("Agents you can give tasks to: ${std.text.join(who, ", ")}. Choose one whose role in parentheses fits, and name it without its role.") }
+    if !r.auto && lead_starts(s, s.projects[i], r) { rows.push("Tasks that you propose in answer to the person's own message start at once, without a yes, and so do \"message\" and \"run\" in a board block. So propose them only when the person wants something done, and say how you split the work. If it is unclear what they want, ask first and leave the block out.") }
+    let more = lead_context(s, i, r.task)
+    if !more.is_empty() { rows.push(move more) }
+    std.text.join(rows, "\n\n")
+}
+
+/// Whether this turn answers a message that the person wrote in Chat, also when the lead first read tasks or corrected
+/// its block. News, reports and timers do not count, and neither does the reason for a no.
+fn answers_person(p: Project, r: Run) -> bool {
+    if r.task >= p.tasks.len() || p.tasks[r.task].kind != CHAT || r.publish { return false }
+    let root = root_of(p, r)
+    !root.auto && !root.prompt.starts_with(DECLINED_PLAN)
+}
+
+/// Whether the project's lead may start what the person asks for in Chat.
+fn lead_starts(s: State, p: Project, r: Run) -> bool {
+    if lead_of(s, p) is .Some(m) { m.name == r.role && mode_for(s.team, p, r.role) == 3 && auto_enabled(s, p.id, "lead") && !p.paused && p.gone_as == 0 } else { false }
+}
+
+/// Why this run may not start by itself.
+fn blocked_words(s: State, p: Project, by: Run) -> str {
+    if (by.agent != "Codex" || by.node != "Local") && !auto_enabled(s, p.id, "workers") { return "${run_name(by)} may not work alone here. To allow it, switch on \"${AUTO_LABELS[3]}\" in Approvals" }
+    "the settings for ${run_name(by)} or for ${if by.node == "Local" { "this computer" } else { by.node }} do not let it work alone here"
+}
+
+/// Why a plan of a lead that may start work still waits for a yes, or empty.
+priv fn held_back(s: State, p: Project, r: Run, plan: Plan) -> str {
+    if !plan.board.is_empty() { return "it also changes tasks that are already on the board" }
+    let all: Vec<Run> = [r.clone()]
+    for t in plan.tasks {
+        if !t.project.is_empty() { return "it gives a goal to another project" }
+        let by = step_run(t, r, s.team)
+        by.node = r.node.clone()
+        by.task = r.task
+        by.delegated = "work"
+        all.push(move by)
+    }
+    for by in all {
+        if !can_delegate(s, p, by) { return blocked_words(s, p, by) }
+    }
+    ""
+}
+
+/// In Auto, start the tasks with which the lead answers the person's own message. The answer and the tasks land together,
+/// so a replay cannot start them twice. Returns false when the plan has to wait for a yes, and says why if that is news.
+fn start_asked(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut a: Answer) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let i = project_of(s, r.id) ?? return false
+    let p = s.projects[i]
+    let plan = a.plan.clone()
+    if plan.tasks.is_empty() || plan.tasks.len() > PLAN_LIMIT || !plan.ask.trim().is_empty() || !answers_person(p, r) || !lead_starts(s, p, r) { return false }
+    let why = held_back(s, p, r, plan)
+    if !why.is_empty() { a.message = "${a.message}\n\nThis waits for your yes, because $why.".trim(); return false }
+    let chat = p.tasks[r.task].id
+    db.transaction_immediate { mut tx =>
+        if run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto, delivered) SELECT id, '$PLAN_REQUEST', ?, 'allow', ?, 1, 1 FROM runs WHERE id = ? AND live = 1 AND stop = 0", [txt(plan_question(plan, r, s.team)), num(unix_now().to_u64()), num(r.id)])? != 1 { return false }
+        let done = reply.clone()
+        done.output = a.message.clone()
+        finish(mut tx, r, done)?
+        let made = start_steps(mut tx, s, p.id, chat, r, plan)?
+        let _ = run_sql(mut tx, "UPDATE runs SET plan = ? WHERE id = ?", [txt(std.json.encode(Plan { made })), num(r.id)])?
+        true
+    }?
+}
+
+/// The runs under way for the tasks that a chat message led to, with the reviews of those tasks.
+fn under_way(p: Project, made: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in p.runs {
+        if !r.live || r.stop || r.task >= p.tasks.len() { continue }
+        let t = p.tasks[r.task]
+        if made.contains(t.id) || (r.delegated == "review" && t.after.any(|id| made.contains(id))) { out.push(r.id) }
+    }
+    move out
+}
+
+/// Stop everything that came of a chat message. The lead does not report on it, since the person knows.
+fn stop_all(mut db: bsqlite.Database, s: State, run: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let i = project_of(s, run) ?? return
+    let j = run_in(s.projects[i], run) ?? return
+    let made = made_by(s.projects[i].runs[j])
+    for id in made { let _ = run_sql(mut db, "UPDATE tasks SET reported = $STAYS_STOPPED WHERE id = ?", [num(id)])? }
+    // The last ones first, so that none starts when the one before it stops. A goal in another project counts too.
+    for p in s.projects {
+        let ids = under_way(p, made)
+        for n in 0..ids.len() { let _ = stop_run(mut db, ids[ids.len() - 1 - n])? }
+        // What had already happened is no news anymore either.
+        for r in p.runs { if r.task < p.tasks.len() && (made.contains(p.tasks[r.task].id) || (r.delegated == "review" && p.tasks[r.task].after.any(|id| made.contains(id)))) { mark_told(mut db, [r.id])? } }
+    }
+}
+
+test "a space gets one lead on a CLI that works, and never again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let s = State { projects: [], home: "/board" }
+        make_lead(mut db, s, [], [])?
+        assert load_team(mut db)?.is_empty() && !load_options(mut db, mut s)?
+        assert lead_cli(["Antigravity"], []) == "Antigravity" && lead_cli(["Codex", "Claude"], [Cli { signed: "no" }, Cli { signed: "yes" }]) == "Claude" && lead_cli(["Antigravity", "Codex"], []) == "Codex"
+        make_lead(mut db, s, ["Claude"], [])?
+        s.team = load_team(mut db)?
+        assert s.team.len() == 1 && s.team[0].name == LEAD && s.team[0].agent == "Claude" && s.team[0].mode == 3 && load_options(mut db, mut s)?
+        assert s.team[0].backup.is_empty()
+        // Removed for good.
+        assert drop_member(mut db, LEAD)?
+        s.team = []
+        make_lead(mut db, s, ["Claude"], [])?
+        assert load_team(mut db)?.is_empty()
+        set_option(mut db, LEAD_MADE, "")?
+        let _ = load_options(mut db, mut s)?
+        make_lead(mut db, s, ["Codex", "Claude", "Antigravity"], [Cli { signed: "no" }, Cli { signed: "yes" }])?
+        assert load_team(mut db)?[0].backup.is_empty() && drop_member(mut db, LEAD)?
+        set_option(mut db, LEAD_MADE, "")?
+        let _ = load_options(mut db, mut s)?
+        make_lead(mut db, s, ["Codex", "Claude"], [])?
+        assert load_team(mut db)?[0].agent == "Codex" && load_team(mut db)?[0].backup == "Claude"
+    }
+}
+
+test "a member who was called Lead before stays as it is" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        assert save_member(mut db, [], Member { name: "lead", about: "Plan.", agent: "OpenCode", mode: 0 })?.is_empty()
+        let s = State { projects: [], home: "/board", team: load_team(mut db)? }
+        make_lead(mut db, s, ["Codex"], [])?
+        let team = load_team(mut db)?
+        assert team.len() == 1 && team[0].about == "Plan." && team[0].agent == "OpenCode" && load_options(mut db, mut s)?
+    }
+}
+
+test "a project's lead can be another member or nobody, and Chat opens on it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let talk = Task { id: 1, text: "Hi", kind: CHAT }
+        let s = State { projects: [Project { id: 1, tasks: [talk], runs: [Run { task: 0, agent: "Codex", role: "Boss", status: DONE }] }], team: [Member { name: LEAD, agent: "Claude", model: "opus" }, Member { name: "Boss" }] }
+        s.view.picks[0] = "gpt"
+        open_chat(mut s)
+        assert chosen(s) == LEAD && picked(s) == "opus"
+        // The next task goes to whoever was picked before.
+        navigate(mut s, .Tasks)
+        assert chosen(s) == "Codex" && picked(s) == "gpt"
+        // A message that was begun stays with whom it was for.
+        open_chat(mut s)
+        pick_agent(mut s, "Boss")
+        s.projects[0].draft = "Hi"
+        navigate(mut s, .Tasks)
+        pick_agent(mut s, "Codex")
+        open_chat(mut s)
+        assert chosen(s) == "Boss"
+        s.projects[0].draft = ""
+        // An answer that is still coming keeps its conversation in view.
+        s.projects[0].runs[0].live = true
+        open_chat(mut s)
+        assert chosen(s) == "Boss"
+        s.projects[0].runs[0].live = false
+        choose_lead(mut db, s, s.projects[0], LEAD)?
+        assert !load_options(mut db, mut s)?
+        choose_lead(mut db, s, s.projects[0], "Boss")?
+        assert load_options(mut db, mut s)? && lead_choice(s, s.projects[0]) == "Boss"
+        open_chat(mut s)
+        assert chosen(s) == "Boss"
+        s.projects[0].off = ["Boss"]
+        assert lead_of(s, s.projects[0]).is_none()
+        s.projects[0].off = []
+        choose_lead(mut db, s, s.projects[0], NO_LEAD)?
+        let _ = load_options(mut db, mut s)?
+        assert lead_of(s, s.projects[0]).is_none() && lead_choice(s, s.projects[0]) == NO_LEAD
+        open_chat(mut s)
+        assert chosen(s) == "Boss"
+    }
+}
+
+test "messages sent during an answer go in together after it, in the same session" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: LEAD, agent: "Codex", mode: 3 })?.is_empty()
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        open_chat(mut s)
+        s.projects[0].draft = "Add export"
+        send_chat(mut db, mut s, true)?
+        let _ = sync(mut db, mut s)?
+        let first = s.projects[0].runs[0].clone()
+        assert first.role == LEAD && first.status == QUEUED
+        let _ = run_sql(mut db, "UPDATE runs SET job = '/j', status = '$RUNNING' WHERE id = ?", [num(first.id)])?
+        for text in ["As CSV", "And test it"] {
+            let _ = sync(mut db, mut s)?
+            s.projects[0].draft = text.clone()
+            send_chat(mut db, mut s, true)?
+            assert s.projects[0].draft.is_empty() && s.view.notice.is_empty()
+        }
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 1 && s.projects[0].runs.len() == 2
+        let next = s.projects[0].runs[1].clone()
+        assert next.status == NEXT && next.prompt == "As CSV\n\nAnd test it" && unread(next)
+        // Everywhere else it is part of the answer under way, not work of its own.
+        assert going(s).len() == 1 && topic(s.projects[0], 0) == "Add export" && latest(s.projects[0], 0) == RUNNING
+        // It waits, also while the agent goes on by itself.
+        assert !take_turns(mut db, s)?
+        finish(mut db, first, Reply { status: DONE, output: "Reading", session: "s-1" })?
+        let more = enqueue(mut db, 1, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", session: "s-1", prompt: "Here it is", auto: true })?
+        let _ = sync(mut db, mut s)?
+        assert more > 0 && !take_turns(mut db, s)?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE' WHERE id = ?", [num(more)])?
+        let _ = sync(mut db, mut s)?
+        assert take_turns(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs[1].status == QUEUED && s.projects[0].runs[1].session == "s-1" && s.projects[0].runs[1].waiting.is_empty()
+    }
+}
+
+test "a message that waits its turn can be taken back, and does not wait for a timer" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let talk = add_task(mut db, 1, "Hi", CHAT, [])?
+        let s = State { projects: [], home: "/board" }
+        let by = Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s", prompt: "Look later", auto: true, due: 9999999999 }
+        let _ = enqueue(mut db, talk, by)?
+        by.auto = false
+        by.prompt = "One more thing"
+        for back in [true, false] {
+            by.images = [Paper { path: "one.png", text: "x", coded: true }]
+            line_up(mut db, talk, by)?
+            by.images = [Paper { path: "two.png", text: "y", coded: true }]
+            line_up(mut db, talk, by)?
+            let _ = sync(mut db, mut s)?
+            let r = s.projects[0].runs[s.projects[0].runs.len() - 1].clone()
+            assert r.status == NEXT && r.due == 0 && r.waiting == LINED_UP && r.names == ["one.png", "two.png"]
+            if back { assert take_back(mut db, r)? } else { assert take_turns(mut db, s)? }
+        }
+        let _ = sync(mut db, mut s)?
+        assert !s.projects[0].runs[0].live && s.projects[0].runs[2].status == QUEUED && s.projects[0].runs[2].live
+    }
+}
+
+test "in Auto a message to the lead starts its tasks, one report comes back, and all of it can be stopped" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        for name in [LEAD, "Engineer"] { assert save_member(mut db, [], Member { name: name.clone(), agent: "Codex", mode: 3 })?.is_empty() }
+        let talk = add_task(mut db, 1, "Add export", CHAT, [])?
+        let ask = Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", prompt: "Add export" }
+        let first = enqueue(mut db, talk, ask)?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let r = s.projects[0].runs[0].clone()
+        let block = "On it.\n```threadlane\n{\"tasks\":[{\"title\":\"Build\",\"agent\":\"Engineer\"},{\"title\":\"Test\",\"after\":[1]}]}\n```"
+        let done = Reply { status: DONE, output: block, session: "s" }
+        assert chat_context(s, 0, r).contains("start at once")
+        settle_turn(mut db, s, r, "/none", done.clone())?
+        settle_turn(mut db, s, r, "/none", done.clone())?
+        let _ = sync(mut db, mut s)?
+        let p = s.projects[0].clone()
+        assert p.tasks.len() == 3 && p.tasks[1].goal == talk && p.tasks[2].after == [p.tasks[1].id] && p.runs.len() == 3
+        assert p.runs[0].status == DONE && !p.runs[0].live && p.runs[0].output == "On it." && made_by(p.runs[0]) == [p.tasks[1].id, p.tasks[2].id]
+        assert p.runs[1].role == "Engineer" && p.runs[1].delegated == "work" && p.runs[1].live && can_delegate(s, p, p.runs[1])
+        // The switch holds for tasks that have not started yet too, and is not the one for goals.
+        set_option(mut db, "auto-plans:1", "0")?
+        let _ = sync(mut db, mut s)?
+        assert can_delegate(s, p, p.runs[1])
+        set_option(mut db, "auto-lead:1", "0")?
+        let _ = sync(mut db, mut s)?
+        assert !can_delegate(s, p, p.runs[1]) && !chat_context(s, 0, r).contains("start at once")
+        set_option(mut db, "auto-lead:1", "1")?
+        // One report once both have ended. More work from that waits for a yes.
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE', output = 'ok' WHERE id <> ?", [num(first)])?
+        let _ = sync(mut db, mut s)?
+        report_goals(mut db, s)?
+        report_goals(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 4 && s.projects[0].runs[3].auto && s.projects[0].runs[3].role == LEAD && !answers_person(s.projects[0], s.projects[0].runs[3])
+        settle_turn(mut db, s, s.projects[0].runs[3].clone(), "/none", done.clone())?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 3 && s.projects[0].runs[3].request == PLAN_REQUEST
+        assert answer(mut db, s.projects[0].runs[3].id, PLAN_REQUEST, true)?
+        deliver(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        // Everything from that message stops, and the lead does not report it.
+        let made = made_by(s.projects[0].runs[3])
+        assert s.projects[0].tasks.len() == 5 && under_way(s.projects[0], made).len() == 2
+        stop_all(mut db, s, s.projects[0].runs[3].id)?
+        let _ = sync(mut db, mut s)?
+        assert under_way(s.projects[0], made).is_empty() && s.projects[0].runs[4].status == CANCELLED
+        report_goals(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 6
+    }
+}
+
+test "a plan from Chat asks unless the project's lead answers the person within the limits" {
+    let team: Vec<Member> = [Member { name: LEAD, agent: "Codex", mode: 3 }, Member { name: "Engineer", agent: "Claude", mode: 3 }, Member { name: "Careful", agent: "Codex", mode: 1 }]
+    let r = Run { id: 5, task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", prompt: "Go" }
+    let p = Project { id: 1, mode: 3, ceiling: 3, tasks: [Task { id: 1, text: "Go", kind: CHAT }], runs: [r.clone()] }
+    let s = State { team }
+    assert lead_starts(s, p, r) && answers_person(p, r) && held_back(s, p, r, Plan { tasks: [Step { title: "A" }] }).is_empty()
+    assert held_back(s, p, r, Plan { tasks: [Step { title: "A", agent: "Engineer" }] }).contains("Engineer (Claude) may not work alone")
+    assert held_back(s, p, r, Plan { tasks: [Step { title: "A", agent: "Careful" }] }).contains("settings for Careful")
+    assert held_back(s, p, r, Plan { tasks: [Step { title: "A", project: "Other" }] }).contains("another project")
+    assert held_back(s, p, r, Plan { tasks: [Step { title: "A" }], board: [Change { act: "stop", task: 2 }] }).contains("on the board")
+    let other = r.clone()
+    other.role = "Careful"
+    assert !lead_starts(s, p, other)
+    let low = p.clone()
+    low.mode = 2
+    assert !lead_starts(s, low, r)
+    // Reading tasks first still answers the person. A timer, a report and a no do not.
+    let next = Run { id: 6, task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", auto: true, prompt: "$READ_BACK\n\n## T-2" }
+    p.runs.push(next.clone())
+    assert answers_person(p, next)
+    next.prompt = "The tasks from your plan have ended."
+    p.runs[1] = next.clone()
+    assert !answers_person(p, next)
+    p.runs.push(Run { id: 7, task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", auto: true, prompt: "${SENT_BACK}Fix it" })
+    assert !answers_person(p, p.runs[2])
+    r.prompt = "${DECLINED_PLAN}Too much"
+    assert !answers_person(p, r)
+}

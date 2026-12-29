@@ -167,7 +167,7 @@ priv fn routine_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
     if !model_ready(mut s) { return problem(s.view.notice) }
     if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
     if !enter_or_add(mut db, mut s, cwd)? { return problem("Cannot add $cwd.") }
-    let wrong = add_routine(mut db, Routine { project: s.projects[s.project].id, rule: args[1].clone(), agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), node: if node.is_empty() { "Local" } else { node.clone() } }, args[3])?
+    let wrong = add_routine(mut db, Routine { project: s.projects[s.project].id, rule: args[1].clone(), agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: model.clone(), node: if node.is_empty() { "Local" } else { node.clone() } }, args[3])?
     if !wrong.is_empty() { return problem(wrong) }
     let _ = sync(mut db, mut s)?
     let r = s.routines[s.routines.len() - 1]
@@ -217,7 +217,7 @@ priv fn team_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>
     }
     if n != 5 || args[1] != "add" { return problem(usage) }
     // Left out, a member keeps its limit, so another change never loosens it.
-    let old = find_member(s.team, args[2]) ?? Member {}
+    let old = find_member(s.team, args[2]) ?? new_member()
     let mode = old.mode
     let at_once = if most.is_empty() { old.most } else { std.json.decode<u64>(most) ?? return problem(usage) }
     if !limit.is_empty() {
@@ -259,7 +259,7 @@ priv fn notes_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str
         return 0u8
     } else if n == 3 && args[1] == "nightly" {
         let who = cast(s.team, args[2], model) ?? return problem("There is no agent ${args[2]}.")
-        let wrong = set_dream(mut db, s, Routine { project, rule: "", agent: who.agent.clone(), role: who.role.clone(), model: who.model.clone(), node: "Local" }, true)?
+        let wrong = set_dream(mut db, s, Routine { project, rule: "", agent: who.agent.clone(), role: who.role.clone(), model: model.clone(), node: "Local" }, true)?
         if !wrong.is_empty() { return problem(wrong) }
         say("${args[2]} tidies the notes, $DREAM_RULE. See threadlane routines to change the time.")
         return if ensure_hub(s.home) { 0u8 } else { problem("Saved, but the hub could not start.") }
@@ -332,20 +332,21 @@ priv fn approvals_command(mut db: bsqlite.Database, mut s: State, move args: Vec
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { bsqlite.Error } {
     let n = args.len()
     let usage = usage_of("approvals")
-    if n == 3 && args[1] == "ceiling" {
+    if n == 3 && (args[1] == "ceiling" || args[1] == "default") {
         let valid = false
         for name in MODES { if name == args[2] { valid = true } }
         if !valid { return problem(usage) }
-        set_option(mut db, "ceiling", args[2])?
-        say("Space approval ceiling set to ${args[2]}.")
+        let ceiling = args[1] == "ceiling"
+        set_option(mut db, if ceiling { "ceiling" } else { "default-mode" }, args[2])?
+        say(if ceiling { "Space approval ceiling set to ${args[2]}." } else { "New projects will use ${args[2]}." })
         return 0u8
     }
     if n > 3 { return problem(usage) }
     if !enter(mut s, cwd) { return no_folder(cwd) }
     let id = s.projects[s.project].id
-    if n == 3 && (args[1] == "workers" || args[1] == "news") {
+    if n == 3 && listed(AUTO_FEATURES, args[1]) {
         if args[2] != "on" && args[2] != "off" { return problem(usage) }
-        set_option(mut db, "auto-${args[1]}:$id", if args[2] == "on" { "1" } else { "" })?
+        set_option(mut db, "auto-${args[1]}:$id", if args[2] == "on" { "1" } else { "0" })?
     } else if n == 3 {
         if args[1] != "remove" || !drop_rule(mut db, id, std.json.decode<u64>(args[2]) ?? 0)? { return problem("There is no rule ${args[2]}.") }
     } else if n == 2 {
@@ -357,7 +358,9 @@ priv fn approvals_command(mut db: bsqlite.Database, mut s: State, move args: Vec
     let _ = sync(mut db, mut s)?
     let mode = s.projects[s.project].mode
     say("${MODE_NAMES[mode]}. Space ceiling: ${MODES[approval_ceiling(s)]}. ${MODE_WORDS[mode]}")
-    for key in ["workers", "news"] { say("Auto $key: ${if option_of(s, "auto-$key:$id") == "1" { "on" } else { "off" }}") }
+    say("New projects: ${MODES[approval_setting(option_of(s, "default-mode"))]}")
+    if mode_for(s.team, s.projects[s.project], "") != 3 || s.projects[s.project].paused { say("Automatic work is inactive for this project.") }
+    for key in AUTO_FEATURES { say("Auto $key: ${if auto_enabled(s, id, key) { "on" } else { "off" }}") }
     for r in s.rules { if r.project == id { say("${r.id}  ${rule_label(r.text)}") } }
     0u8
 }
@@ -459,7 +462,7 @@ priv fn chat_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>
     send_chat(mut db, mut s, false)?
     if !s.view.notice.is_empty() { return problem(s.view.notice) }
     let _ = sync(mut db, mut s)?
-    for job in s.live { if job.project == i && s.projects[i].tasks[s.projects[i].runs[job.index].task].kind == CHAT { say(tag(s.projects[i], s.projects[i].runs[job.index].task)) } }
+    for job in s.live { if job.project == i && s.projects[i].runs[job.index].status != NEXT && s.projects[i].tasks[s.projects[i].runs[job.index].task].kind == CHAT { say(tag(s.projects[i], s.projects[i].runs[job.index].task)) } }
     if ensure_hub(s.home) { 0u8 } else { problem("Queued, but the hub could not start.") }
 }
 
@@ -516,7 +519,7 @@ priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
     for job in s.live {
         let p = s.projects[job.project]
         let r = p.runs[job.index]
-        if verb == "inbox" && job.request.is_empty() { continue }
+        if r.status == NEXT || (verb == "inbox" && job.request.is_empty()) { continue }
         count += 1
         say(describe(p, r.task))
         if !job.question.is_empty() { say("    ${job.question.replace("\n", "\n    ")}") }
@@ -559,7 +562,7 @@ priv fn project_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
     let n = args.len()
     let usage = usage_of("project")
     if n == 1 {
-        for p in s.projects { if p.gone_as != DELETED { say("${project_name(p)}  ${p.directory}${if p.gone_as > 0 { "  archived" } else if p.paused { "  paused" } else { "" }}${if p.off.is_empty() { "" } else { "  off: ${std.text.join(p.off, ", ")}" }}") ; for b in besides(s, p) { say("  with ${b.name}  ${b.dir}") } } }
+        for p in s.projects { if p.gone_as != DELETED { say("${project_name(p)}  ${p.directory}${if p.gone_as > 0 { "  archived" } else if p.paused { "  paused" } else { "" }}${if p.off.is_empty() { "" } else { "  off: ${std.text.join(p.off, ", ")}" }}${if lead_of(s, p) is .Some(m) && p.gone_as == 0 { "  lead: ${m.name}" } else { "" }}") ; for b in besides(s, p) { say("  with ${b.name}  ${b.dir}") } } }
         return 0u8
     }
     if !enter(mut s, cwd) { return no_folder(cwd) }
@@ -568,6 +571,11 @@ priv fn project_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
         else if n == 3 && args[1] == "with" { link_folder(mut db, p, if args[2].starts_with("/") { args[2].clone() } else { std.path.normalize("$cwd/${args[2]}") })? }
         else if n == 3 && args[1] == "without" { unlink_folder(mut db, s, p, args[2])? }
         else if n == 3 && (args[1] == "off" || args[1] == "on") { switch_agent(mut db, s, p, args[2], args[1] == "on")? }
+        else if n == 3 && args[1] == "lead" {
+            let name = if args[2] == "none" { NO_LEAD } else if find_member(s.team, args[2]) is .Some(m) { m.name.clone() } else { "" }
+            choose_lead(mut db, s, p, name)?
+            if name.is_empty() { "Choose a name from: threadlane team, or none." } else { "" }
+        }
         else if n == 2 && args[1] == "archive" { put_project(mut db, p, ARCHIVED)? }
         else if n == 2 && args[1] == "restore" { put_project(mut db, p, 0)? }
         else if n == 2 && args[1] == "delete" { put_project(mut db, p, DELETED)? }
