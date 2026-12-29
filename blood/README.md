@@ -732,6 +732,19 @@ the diff still has only the task's own changes.
 and opens a draft with `gh`, or updates the pull request the branch already
 has. `gh` must be signed in on the machine that ran the task.
 
+When a task moves to another worker, the original draft stays attached to
+its first publishing branch. Check the PR address, branch, old and new commits
+and base in the Inbox. The worker verifies the checkout, GitHub access and
+remote revisions again after approval. Recover any unpublished work on the
+previous worker first. If several drafts could match, publication stops.
+
+If the branches have diverged, merge the original head into the new copy
+and request an update again. To propose a separate draft instead, the agent
+can include `"replace": 7` in a standalone `pull_request` request, using
+the original PR number. The Inbox identifies the draft that will stay open.
+This requires a fresh destination branch and separate approval. Upgrade the
+hub and workers together for worker protocol 31.
+
 | Agent | In a worktree |
 |---|---|
 | Codex | `workspace-write` sandbox |

@@ -15,6 +15,7 @@ namespace threadlane
     // A handoff must reuse the original copy, never create or substitute a checkout.
     existing: bool = false
     publish: bool = false
+    @std.Json(omit_empty) drafts: Vec<PriorDraft> = []
     // What an agent asked for on GitHub. A publish ticket without any opens a draft pull request.
     @std.Json(omit_empty) deeds: Vec<Deed> = []
     @std.Json(omit_empty) model: str = ""
@@ -228,9 +229,19 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if !wanted.problem.is_empty() {
         return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "${wanted.problem} Nothing was done." })) { 0u8 } else { 2u8 }
     }
+    if t.drafts.is_empty() && t.deeds.any(|d| d.replace > 0) {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "No original draft is known for this replacement." })) { 0u8 } else { 2u8 }
+    }
+    if !t.drafts.is_empty() && t.publish {
+        wanted.update = check_update(home, t, copies)
+        if !wanted.update.problem.is_empty() {
+            let status = if t.deeds.is_empty() { "Publish failed" } else { DEED_FAILED }
+            return if save_projects("$dir/result", std.json.encode(Reply { status, output: wanted.update.problem.clone() })) { 0u8 } else { 2u8 }
+        }
+    }
     // Pushing always needs an answer, whoever wrote the ticket.
     let place = if t.tree.is_empty() { cwd.clone() } else { "a worktree of $cwd" }
-    let question = if !t.deeds.is_empty() { "${wanted.question}${if t.deeds.any(|d| d.act == "pull_request") { push_note(copies) } else { "" }}" } else if t.publish { "Push ${branch(t.tree)} from $node to origin and open a draft pull request, or update the one it has?\n${t.prompt}${push_note(copies)}" }
+    let question = if !wanted.update.url.is_empty() { "${wanted.update.note}\n${if t.deeds.is_empty() { t.prompt } else { wanted.question }}${push_note(copies)}" } else if !t.deeds.is_empty() { "${wanted.question}${if t.deeds.any(|d| d.act == "pull_request") { push_note(copies) } else { "" }}" } else if t.publish { "Push ${branch(t.tree)} from $node to origin and open a draft pull request, or update the one it has?\n${t.prompt}${push_note(copies)}" }
         else { "$mode ${agent_words(AGENTS[t.agent], t.model)} on $node in $place?\n${if t.asked.is_empty() { t.prompt } else { t.asked }}" }
     let said = if t.review || t.publish || !t.deeds.is_empty() { ask(dir, question, 86400, "", .Some(t.owner_at)) } else { "allow" }
     if said != "allow" {
@@ -240,7 +251,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         return 2u8
     }
     if t.publish || !t.deeds.is_empty() {
-        let done = if t.deeds.is_empty() { publish(home, t, t.prompt, t.prompt, copies) } else { perform(home, t, wanted, copies) }
+        let done = if t.deeds.is_empty() && !t.drafts.is_empty() { send_update(home, t, copies, wanted.update) } else if t.deeds.is_empty() { publish(home, t, t.prompt, t.prompt, copies) } else { perform(home, t, wanted, copies) }
         return if save_projects("$dir/result", std.json.encode(done)) { 0u8 } else { 2u8 }
     }
     let account = account_choice(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64())

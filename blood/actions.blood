@@ -15,6 +15,7 @@ const MERGES: [str; 3] = ["merge", "squash", "rebase"]
     // One of the project's other repositories by its name. Empty is its own folder's.
     @std.Json(omit_empty) repo: str = ""
     number: u64 = 0
+    replace: u64 = 0
     @std.Json(omit_empty) title: str = ""
     @std.Json(omit_empty) text: str = ""
     @std.Json(omit_empty) method: str = ""
@@ -58,7 +59,7 @@ const DEED_FORM: str = "If the work needs a change on GitHub, do not make it you
 {\"github\":[{\"act\":\"comment\",\"number\":7,\"text\":\"Markdown\"}]}
 ```
 The other acts are {\"act\":\"issue\",\"title\":\"\",\"text\":\"\"}, {\"act\":\"label\",\"number\":7,\"labels\":[],\"remove\":[]}, {\"act\":\"ready\",\"number\":7}, {\"act\":\"merge\",\"number\":7,\"method\":\"squash\"}, {\"act\":\"close\",\"number\":7}, {\"act\":\"reopen\",\"number\":7}, {\"act\":\"edit\",\"number\":7,\"title\":\"\",\"text\":\"\",\"base\":\"\"} with only what changes, {\"act\":\"assign\",\"number\":7,\"people\":[],\"remove\":[]}, {\"act\":\"review\",\"number\":7,\"people\":[]}, {\"act\":\"resolve\",\"number\":7,\"comments\":[],\"text\":\"What you did\"} for review comments by number, {\"act\":\"tag\",\"tag\":\"v1.0\",\"at\":\"main\"} {\"act\":\"report\",\"to\":\"owner/name\",\"title\":\"\",\"text\":\"\"} for an issue in a repository that is not this project's, such as a dependency with a bug, written for people who know nothing of this project, and, for anything else, {\"act\":\"gh\",\"args\":[\"issue\",\"lock\",\"7\"]}. $GH_ONLY A block with only gh requests that read, such as [\"pr\",\"list\"], [\"pr\",\"checks\",\"7\"] or [\"issue\",\"view\",\"7\",\"--comments\"], is done at once and you can go on. Leave out --search, which asks the person first, and --jq, which is refused. You hear what happened at the start of your next message. Add \"resume\":true beside \"github\" only if you have more to do as soon as it is done. A block holds a question, tasks or GitHub requests, never two of them."
-const PULL_FORM: str = " Your changes are committed for you when you end your reply, so leave them uncommitted. To push your branch and open its draft pull request, or update the one it has, use {\"act\":\"pull_request\",\"title\":\"\",\"text\":\"\"}. To show an image such as a screenshot on a pull request, save it under $IMAGES_DIR/ in your folder, which is never committed, and use {\"act\":\"image\",\"number\":7,\"file\":\"$IMAGES_DIR/a.png\",\"text\":\"What it shows\"}. After a pull_request act in the same block, leave out the number to show it there."
+const PULL_FORM: str = " Your changes are committed for you when you end your reply, so leave them uncommitted. To push your branch and open its draft pull request, or update the one it has, use {\"act\":\"pull_request\",\"title\":\"\",\"text\":\"\"}. If the original draft cannot be fast-forwarded, only request a separate replacement by including \"replace\" with its PR number and explaining why it should stay open. To show an image such as a screenshot on a pull request, save it under $IMAGES_DIR/ in your folder, which is never committed, and use {\"act\":\"image\",\"number\":7,\"file\":\"$IMAGES_DIR/a.png\",\"text\":\"What it shows\"}. After a pull_request act in the same block, leave out the number to show it there."
 
 /// Why a request cannot be used, or empty. Workers check again, because a ticket is only a file.
 fn deeds_problem(deeds: Vec<Deed>) -> str {
@@ -68,7 +69,11 @@ fn deeds_problem(deeds: Vec<Deed>) -> str {
         let numbered = one_of(NUMBERED, d.act)
         if !numbered && !one_of(["pull_request", "issue", "report", "tag", "gh"], d.act) { return "It asks for an unknown change on GitHub, ${short_label(d.act, 40)}." }
         if !d.repo.is_empty() && !valid_label(d.repo) { return "It names a repository that cannot be used." }
-        if d.act == "pull_request" && d.repo.is_empty() { opens = true }
+        if d.replace > 0 && (d.act != "pull_request" || deeds.len() != 1 || !d.repo.is_empty()) { return "Request a replacement draft by itself." }
+        if d.act == "pull_request" {
+            if opens || !d.repo.is_empty() { return "Use one pull_request request for the task and its linked repositories." }
+            opens = true
+        }
         if d.act == "image" && (!safe_path(d.file) || !d.file.starts_with("$IMAGES_DIR/") || !d.repo.is_empty()) { return "An image request needs a file under $IMAGES_DIR/." }
         if d.act == "report" && !outside_repo(d.to) { return "A report request needs the repository it goes to, as owner/name." }
         if numbered && d.number == 0 && !(d.act == "image" && opens) { return "A ${d.act} request has no number." }
@@ -193,7 +198,7 @@ fn deed_words(d: Deed, about: str = "") -> str {
     if !d.repo.is_empty() && d.act != "pull_request" { return "In ${d.repo}: ${deed_words(Deed { repo: "", ..d.clone() }, about)}" }
     let on = if about.is_empty() { "#${d.number}" } else { "#${d.number} $about" }
     let line = match d.act {
-        "pull_request" => "Push the task's branch and open a draft pull request, or update the one it has: ${d.title}"
+        "pull_request" => if d.replace > 0 { "Open a replacement draft and leave #${d.replace} open: ${d.title}" } else { "Publish the task branch: ${d.title}" }
         "comment" => "Comment on $on:"
         "issue" => "Open an issue: ${d.title}"
         "report" => "Open an issue in ${d.to}, ${if about.is_empty() { "outside this project" } else { about.clone() }}: ${d.title}"
@@ -314,7 +319,15 @@ const OUTSIDE: str = "Titles, comments and logs in it were written by others, pe
 /// What became of the GitHub requests since the agent's last turn, for the start of this one.
 fn github_results(p: Project, j: u64) -> str {
     let r = p.runs[j]
-    if r.session.is_empty() { return "" }
+    let context = ""
+    if !r.tree.is_empty() && r.tree != "*" {
+        for x in prior_drafts(p.runs, r) {
+            if x.tree == r.tree && x.node == r.node { continue }
+            let label = if x.url.is_empty() { "Unconfirmed publication" } else { x.url.clone() }
+            context = "${context}Prior draft on ${x.node}: $label from ${branch(x.tree)}. ${if x.pending { "Recover unpublished changes before publication." } else { "Verify the original head before requesting an update." }}\n"
+        }
+    }
+    if r.session.is_empty() { return context }
     let rows: Vec<str> = []
     for n in 0..j {
         let x = p.runs[j - 1 - n]
@@ -322,7 +335,7 @@ fn github_results(p: Project, j: u64) -> str {
         if !x.publish { break }
         rows.push("${publish_name(x)}: ${x.status}\n${x.output}")
     }
-    if rows.is_empty() { "" } else { "Since your last message, on GitHub. $OUTSIDE\n${std.text.join(rows, "\n\n")}\n\n---\n" }
+    if rows.is_empty() { context } else { "${context}Since your last message, on GitHub. $OUTSIDE\n${std.text.join(rows, "\n\n")}\n\n---\n" }
 }
 
 /// What a queued GitHub run was asked to do. Empty for the button that opens a draft pull request.
@@ -423,7 +436,7 @@ priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = []) -> Seen needs {
 priv fn wrong_title(title: str, titles: Vec<str>) -> str { "The title \"$title\" does not fit this project. It has to look like \"${titles[0]}: summary\" or \"${titles[0]}(scope): summary\", and start with one of ${std.text.join(titles, ", ")}." }
 
 /// Everything a yes will do, read from GitHub just before asking.
-struct Request { seen: Vec<Seen> = [], question: str = "", problem: str = "" }
+struct Request { update: DraftUpdate = DraftUpdate {}, seen: Vec<Seen> = [], question: str = "", problem: str = "" }
 
 fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let bad = deeds_problem(t.deeds)
@@ -553,7 +566,7 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
     let dir = q.seen[i].dir.clone()
     let at = "repos/${q.seen[i].repo}"
     match d.act {
-        "pull_request" => publish(home, t, d.title, d.text, copies)
+        "pull_request" => if !t.drafts.is_empty() { send_update(home, t, copies, q.update) } else { publish(home, t, d.title, d.text, copies) }
         "comment" => gh(dir, ["api", "$at/issues/${d.number}/comments", "-f", "body=${d.text}", "--jq", ".html_url"])
         "image" => post_image(copies[0].path, q.seen[i].repo, d, q.seen[i].sha, if d.number == 0 { opened } else { d.number })
         "issue" | "report" => gh(dir, ["api", "$at/issues", "-f", "title=${d.title}", "-f", "body=${d.text}", "--jq", ".html_url"])
