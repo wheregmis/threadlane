@@ -273,6 +273,15 @@ fn accept_management(mut db: bsqlite.Database,decision: u64,run: u64,said: str) 
             else { result = apply_management(mut tx,team,project,run,m)? }
         }
         let _ = run_sql(mut tx,"UPDATE runs SET output=trim(output || ?),status='$DONE',live=0,plan='',request='',question='' WHERE id=? AND live=1", [txt("\n\nThreadlane: $result"),num(run)])?
+        // A person's decline note is a reply to the same session, just as with
+        // task plans. Keep the original delegated/review authority and never
+        // retry a stale or failed change without a new decision.
+        if project > 0 && text_at(rows,0,2)==said && text_at(rows,0,5)==DECLINING && num_at(rows,0,3)==0 && !refusal(said).is_empty() {
+            let old = read_sql(mut tx,"SELECT task,agent,node,model,session,tree,role,delegated FROM runs WHERE id=?", [num(run)])?
+            if !text_at(old,0,4).is_empty() {
+                let _ = enqueue(mut tx,num_at(old,0,0),Run {task:0,agent:text_at(old,0,1),node:text_at(old,0,2),model:text_at(old,0,3),session:text_at(old,0,4),tree:text_at(old,0,5),role:text_at(old,0,6),delegated:text_at(old,0,7),status:"",approved:true,prompt:"I declined the requested settings change. ${refusal(said)}"})?
+            }
+        }
         true
     }?
 }
@@ -363,6 +372,12 @@ test "lead management validates scope, revision, live work, duplicates and appro
         let denied = request_management(mut db,mut s,1,m)?
         confirm_management(mut db,mut s,denied,false)?
         assert s.routines.is_empty()
+        let declined = request_management(mut db,mut s,1,m)?
+        assert answer(mut db,declined,PLAN_REQUEST,false,"Use weekdays instead")?
+        deliver(mut db,s)?
+        deliver(mut db,s)?
+        let _ = sync(mut db,mut s)?
+        assert s.routines.is_empty() && s.projects[0].runs.any(|r| r.live && r.session=="session" && r.prompt=="I declined the requested settings change. Use weekdays instead")
         let person = request_management(mut db,mut s,1,m,"Engineer")?
         assert s.routines.is_empty()
         confirm_management(mut db,mut s,person,false)?
