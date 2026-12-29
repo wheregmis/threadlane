@@ -140,6 +140,9 @@ jobs:
           ./threadlane add "Check the build"
           ./threadlane tasks | grep "Check the build"
 
+      - name: Check bounded benchmark measurement lease
+        run: bash scripts/benchmark-blood.sh
+
       - name: Check pinned SSH relay and rejected peers
         if: runner.os == 'Linux'
         run: bash scripts/ssh-blood.sh
