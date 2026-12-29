@@ -316,10 +316,24 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
     }
 }
 
+// Match terminal failures across sessions by category. Exit codes, prompts and
+// diagnostic text can vary even for the same unknown, unsafe-to-retry error.
+fn lead_failure(reply: Reply) -> str {
+    if reply.status.starts_with("Failed") {
+        if reply.limit { return "usage limit" }
+        if reply.wait > 0 { return "temporary service error" }
+        return "unknown"
+    }
+    for kind in [NO_START, TIMED_OUT, "Worker failed", "Worker stopped", "Disconnected", "Session changed", "Too much output", "Plan unreadable", DEED_FAILED] {
+        if reply.status == kind { return kind.clone() }
+    }
+    ""
+}
+
 fn finish(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
     let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
-    let _ = run_sql(mut db, "UPDATE runs SET status = ?, output = ?, session = ?, changes = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
-        [txt(reply.status), txt(reply.output), txt(session), txt(reply.changes), num(r.id)])?
+    let _ = run_sql(mut db, "UPDATE runs SET failure = ?, status = ?, output = ?, session = ?, changes = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
+        [txt(lead_failure(reply)), txt(reply.status), txt(reply.output), txt(session), txt(reply.changes), num(r.id)])?
 }
 
 /// Store a result, then drop the job folder. The folder stays if the store fails.

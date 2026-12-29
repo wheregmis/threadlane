@@ -203,3 +203,50 @@ test "a run that hit a limit waits, then goes on without asking again" {
         assert s.projects[0].runs[0].status == "Failed (exit 1)"
     }
 }
+
+test "a burst of 200 unsafe lead errors pauses once across schedulers and restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let turn = Run { task: 0, agent: "Codex", status: "", node: "Local", auto: true }
+        let goal = 1u64
+        let chat = 2u64
+        {
+            let db = open_store("/burst")?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db, "/code")?
+            assert goal == add_task(mut db, 1, "Lead", GOAL, [])?
+            assert chat == add_task(mut db, 1, "Chat", CHAT, [])?
+
+            let other = open_store("/burst")?
+            defer bsqlite.Database.close(move other)
+            for n in 0..200u64 {
+                let id = enqueue(mut db, goal, turn)?
+                assert enqueue(mut other, goal, turn, true)? == 0
+                if n >= 3 { assert id == 0; continue }
+                assert id > 0
+                let run = Run { id, task: 0, agent: "Codex", status: "", node: "Local" }
+                let bad = Reply { status: "Failed (exit $n)", output: "Error $n" }
+                judge(mut bad)
+                assert bad.wait == 0 && lead_failure(bad) == "unknown"
+                finish(mut db, run, bad)?
+                finish(mut other, run, bad)?
+            }
+        }
+        let fresh = open_store("/burst")?
+        defer bsqlite.Database.close(move fresh)
+        assert enqueue(mut fresh, goal, turn, true)? == 0
+        assert num_at(fresh.query("SELECT COUNT(*) FROM runs")?, 0, 0) == 3
+        let flags = fresh.query("SELECT text FROM flags")?
+        let alert = text_at(flags, 0, 0)
+        assert flags.len() == 1 && alert.contains("3 consecutive") && alert.contains("unknown") && alert.contains("First:") && alert.contains("Last:") && alert.contains("resume")
+        assert enqueue(mut fresh, chat, turn)? > 0
+        turn.auto = false
+        for status in [DONE, "Failed", "Failed", NO_START, "Failed", "Failed", DONE, "Failed", "Failed", "Failed"] {
+            let id = enqueue(mut fresh, goal, turn)?
+            assert id > 0
+            finish(mut fresh, Run { id, task: 0, agent: "Codex", status: "", node: "Local" }, Reply { status: status.clone(), output: "" })?
+            turn.auto = true
+        }
+        assert enqueue(mut fresh, goal, turn)? == 0
+        assert fresh.query("SELECT id FROM flags")?.len() == 2
+    }
+}
