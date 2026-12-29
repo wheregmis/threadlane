@@ -2,6 +2,15 @@
 #import <UIKit/UIKit.h>
 #import "BloodViewController.h"
 
+// Pairing.swift
+@interface PhoneRelay : NSObject
+@property(class, readonly) PhoneRelay *shared;
+- (void)start;
+- (void)stop;
+- (void)forget;
+- (void)pair:(UIViewController *)screen;
+@end
+
 // The view inside Blood's controller. It takes the same events there.
 @interface BloodSurface : UIView
 - (BOOL)send:(uint32_t)kind mods:(uint32_t)mods a:(int32_t)a b:(int32_t)b text:(NSData *)text;
@@ -36,11 +45,15 @@
         [self openLink];
     }];
 }
-// phone.blood leaves the address of a pressed link in a file.
+- (void)sceneWillEnterForeground:(UIScene *)scene { (void)scene; [PhoneRelay.shared start]; }
+- (void)sceneDidEnterBackground:(UIScene *)scene { (void)scene; [PhoneRelay.shared stop]; }
+// phone.blood leaves the address of a pressed link in a file, or what the relay part has to do.
 - (void)openLink {
     NSString *text = [NSString stringWithContentsOfURL:self.link encoding:NSUTF8StringEncoding error:nil];
     if (!text) return;
     [NSFileManager.defaultManager removeItemAtURL:self.link error:nil];
+    if ([text isEqualToString:@"threadlane:pair"]) { [PhoneRelay.shared pair:self.window.rootViewController]; return; }
+    if ([text isEqualToString:@"threadlane:forget"]) { [PhoneRelay.shared forget]; return; }
     NSURL *url = [NSURL URLWithString:text];
     if ([@[@"https", @"http"] containsObject:url.scheme.lowercaseString ?: @""]) [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
 }

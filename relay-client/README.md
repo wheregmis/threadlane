@@ -15,6 +15,17 @@ This needs a relay with [sign-in set up](../relay/README.md#sign-in-by-email).
 
 Each device makes its own token and key pair. The relay passes on the public keys, and the code shows that it did not change them, so it still cannot read anything. `threadlane-relay revoke OfficeLinux` also removes a device that was not accepted yet. A sign-in in the browser ends by itself, and paired devices stay connected until you revoke them.
 
+## Pair an iPhone
+
+This needs a relay with sign-in, and the hub signed in to it as in step 1 above.
+
+1. In Threadlane on the Mac, turn on **Settings → General → Let a phone connect to this space**.
+2. In the app on the iPhone, press **Connect through a relay**, type the address of the relay, sign in and press Approve.
+3. On the Mac, run `threadlane-relay devices` and type the code that it shows into the iPhone. If the codes differ, the iPhone stores nothing.
+4. On the Mac, run `threadlane-relay phone iPhone-1a2b` with the name shown, and leave it running.
+
+This command connects that iPhone to the phone switch of the main space at 127.0.0.1 and to nothing else: no other port, no shell. It works only while the switch is on and the window is open. The iPhone does not type the code of the switch, the command reads it on the Mac. In its place stands the key of that iPhone, which you compared in step 3 and which is kept in its Keychain. An iPhone cannot be used as a worker, nor a worker as an iPhone. `threadlane-relay revoke iPhone-1a2b` shuts it out.
+
 ## Pair by invitation
 
 1. Deploy the Worker in `../relay` to your own Cloudflare account. Set a random 32-byte hex bootstrap secret with Wrangler secrets. Use HTTPS for any non-loopback endpoint. Do not commit the secret. Without sign-in, only a person with the deployment bootstrap secret can create spaces.
@@ -25,7 +36,7 @@ Each device makes its own token and key pair. The relay passes on the public key
 
 Config files are created with owner-only permissions. Bootstrap and bearer tokens are not URLs. Relay authentication and end-to-end encryption use separate secrets; the Worker stores only access-token hashes and short-lived invite metadata. The two endpoints exchange fresh 32-byte challenges and ephemeral X25519 public keys, derive direction-specific keys with HKDF-SHA256 (space, peer and direction bound, invitation PSK + ephemeral shared secret), mutually confirm with AES-256-GCM, then send authenticated ordered chunks with a monotonically increasing 64-bit nonce counter under each fresh key. This gives session forward secrecy against later invitation-key compromise as well as replay rejection. No ciphertext or plaintext is stored in the relay. Lost connections discard the byte stream; existing Threadlane tickets/acknowledgements are the retry boundary. The relay can observe metadata and interrupt traffic, but cannot decrypt/inject valid data without the invitation key.
 
-This milestone is CLI enrollment and transport, not a hosted account service, Mobile app, push notification service, or public production deployment. Mobile requires explicit hub-bound, scoped device capabilities and a separately reviewed board API; do not give a phone a worker pairing or owner token as a substitute. The local hub must be running for scheduling/approvals, and a worker must be awake to execute. Existing SSH and local execution continue to work. Keep exact matching Threadlane versions on both ends. The local Worker can be used for development with HTTP loopback only.
+This milestone is CLI enrollment and transport, not a hosted account service, push notification service, or public production deployment. A paired iPhone can do what the window on the Mac lets a phone do, including starting agents; it has no narrower rights yet. Do not give a phone a worker pairing or owner token. The local hub must be running for scheduling/approvals, and a worker must be awake to execute. Existing SSH and local execution continue to work. Keep exact matching Threadlane versions on both ends. The local Worker can be used for development with HTTP loopback only.
 
 ### Endpoint protocol for future clients
 

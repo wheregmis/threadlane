@@ -2,6 +2,7 @@ namespace threadlane
 
 // Threadlane for iPhone. It keeps a copy of a space's board like a linked computer does, see far.blood, and reads it
 // from the window on the Mac, see phones.blood. ios/main.m is the app around it, and Blood's UIKit host draws.
+// Another way there leads through a relay. ios/Relay.swift encrypts it and passes on the same lines.
 
 // What the phone calls the other end.
 const THE_MAC: str = "your Mac"
@@ -12,6 +13,21 @@ const FIELD_BYTES: u32 = 60000u32
 /// The code the person typed, and the folder of the copy that belongs to it.
 // shortcut: the code is a plain file in the app's own folder. A real phone keeps it in the Keychain.
 @derive(std.Json) priv struct Tie { code: str = "", board: str = "" }
+
+// Stands for the code of a phone that was paired through a relay. Its keys are in the Keychain, see ios/Pairing.swift.
+const RELAY: str = "relay"
+// What ask_app() can say besides an address, see ios/main.m.
+const PAIR: str = "threadlane:pair"
+const FORGET: str = "threadlane:forget"
+
+/// Where the app listens for this file while it is paired through a relay, and what to say there first.
+@derive(std.Json) priv struct RelayDoor { port: u64 = 0, code: str = "" }
+
+priv fn relay_door() -> RelayDoor needs { std.sys.Fs, std.sys.Env } { std.json.decode<RelayDoor>(std.sys.Fs.read_text(relay_file()) ?? "{}") ?? RelayDoor {} }
+priv fn relay_file() -> str needs { std.sys.Env } { "${std.os.env("THREADLANE_BLOOD_HOME") ?? ""}/relay" }
+
+/// Leave something for the app around this, which looks for it.
+priv fn ask_app(text: str) needs { std.sys.Fs, std.sys.Env } { let _ = save_projects("${std.os.env("THREADLANE_BLOOD_HOME") ?? ""}/open", text) }
 
 /// What the scene works on. A press that needs more than the scene waits in `later` until that is done.
 priv struct Hands { s: State, later: Vec<Msg> = [] }
@@ -76,6 +92,14 @@ priv fn retie(mut p: Phone, move tie: Tie) -> bool needs { std.sys.Fs, std.sys.E
     true
 }
 
+/// Take a code and wait for the first copy.
+priv fn begin_tie(mut p: Phone, code: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net } {
+    if !retie(mut p, Tie { code: code.clone(), board: "board-${std.sys.Clock.wall().ns}" }) { return false }
+    p.a.s.spaces = []
+    p.a.s.linking = MAIN
+    true
+}
+
 /// Forget the code and go back to the screen that asks for one.
 priv fn untie(mut p: Phone, why: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net } {
     let typed = p.a.s.space_host.clone()
@@ -101,30 +125,39 @@ priv fn hang_up(mut p: Phone, why: str) needs { std.sys.Net, std.sys.Clock } {
 
 const NO_MAC: str = "Cannot reach Threadlane on your Mac. Its window has to be open, with the phone switched on in Settings."
 
+priv fn no_mac(tie: Tie) -> str { if tie.code == RELAY { "$NO_MAC “threadlane-relay phone” has to run there too." } else { NO_MAC } }
+
+/// End the connection. A code that never worked is not kept, but a paired phone waits until the Mac is there.
+priv fn lose(mut p: Phone, why: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net } {
+    hang_up(mut p, why)
+    if p.a.s.linking.is_empty() { return }
+    if p.tie.code == RELAY { p.a.s.view.notice = why.clone() } else { untie(mut p, why) }
+}
+
 /// Go on with the connection as far as that works without waiting. True when there is something new to show.
 priv fn beat(mut p: Phone) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process } {
-    if p.tie.code.is_empty() { return false }
     let now = std.sys.Clock.now()
-    let linking = !p.a.s.linking.is_empty()
+    if p.tie.code.is_empty() { return now >= p.next_call && relay_door().port > 0 && begin_tie(mut p, RELAY) }
     if p.wire is .None {
         if now < p.next_call { return false }
-        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(code_port(p.tie.code).to_u16()), .Some(std.os.Timespec { sec: 1, nsec: 0 })) ?? {
-            hang_up(mut p, NO_MAC)
-            if linking { untie(mut p, NO_MAC) }
+        let door = if p.tie.code == RELAY { relay_door() } else { RelayDoor { port: code_port(p.tie.code), code: p.tie.code.clone() } }
+        // The app is still opening it.
+        if door.port == 0 { return false }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(door.port.to_u16()), .Some(std.os.Timespec { sec: 1, nsec: 0 })) ?? {
+            lose(mut p, no_mac(p.tie))
             return true
         }
         let open = true
         std.sys.Net.set_nonblocking(fd, true) ?? { open = false }
-        open = open && tell(fd, p.tie.code, 1)
+        open = open && tell(fd, door.code, 1)
         if std.mem.replace(mut p.wire, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
         p.since = now
-        if !open { hang_up(mut p, NO_MAC); return true }
+        if !open { hang_up(mut p, no_mac(p.tie)); return true }
     }
     let open = match p.wire { .Some(fd) => hear(fd, mut p.heard, PART_MOST), .None => false }
     if whole_line(mut p.heard) is .Some(line) { return take_line(mut p, line) }
     if !open || (p.out || !p.greeted) && now > p.since + FAR_WAIT * 1000000000 {
-        hang_up(mut p, NO_MAC)
-        if linking { untie(mut p, NO_MAC) }
+        lose(mut p, no_mac(p.tie))
         return true
     }
     if !p.greeted || p.out || (now < p.next_call && p.wish.is_empty()) { return false }
@@ -134,12 +167,13 @@ priv fn beat(mut p: Phone) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Cloc
     p.call.wish = ""
     p.out = true
     p.since = now
-    if !gone { hang_up(mut p, NO_MAC) }
+    if !gone { hang_up(mut p, no_mac(p.tie)) }
     !gone
 }
 
 priv fn take_line(mut p: Phone, line: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process } {
     if !p.greeted {
+        if line != "ok" && p.tie.code == RELAY { lose(mut p, no_mac(p.tie)); return true }
         if line != "ok" { untie(mut p, "Your Mac does not take this code. Look for the current one in Settings there."); return true }
         p.greeted = true
         return false
@@ -149,8 +183,7 @@ priv fn take_line(mut p: Phone, line: str) -> bool needs { std.sys.Fs, std.sys.E
     let part = std.json.decode<Parcel>(line) ?? {
         let code = if line.starts_with("!") { std.json.decode<i64>(line[1..line.len()]) ?? 0 } else { 0 }
         let why = far_trouble(Far { host: THE_MAC }, code)
-        hang_up(mut p, why)
-        if linking { untie(mut p, why) }
+        lose(mut p, why)
         return true
     }
     try {
@@ -196,21 +229,22 @@ priv fn do_later(mut p: Phone, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sy
         let code = plain_code(p.a.s.space_host)
         let typed = p.a.s.space_host.clone()
         if code.is_empty() { p.a.s.view.notice = "A code has 16 letters and digits, such as ABCD-EFGH-JKMN-2345."; return }
-        if !retie(mut p, Tie { code, board: "board-${std.sys.Clock.wall().ns}" }) { return }
-        p.a.s.spaces = []
-        p.a.s.linking = MAIN
-        p.a.s.space_host = move typed
+        if begin_tie(mut p, code) { p.a.s.space_host = move typed }
         return
     }
-    if msg is .DropSpace(_) { untie(mut p, ""); return }
+    if msg is .DropSpace(_) {
+        if p.tie.code == RELAY { ask_app(FORGET); std.sys.Fs.remove(relay_file()) ?? {} }
+        untie(mut p, "")
+        return
+    }
     if msg is .WorkflowCreate || msg is .WorkflowStart(_) || msg is .WorkflowReview(_) || msg is .SignIn(_) { p.a.s.view.notice = "Do that on your Mac."; return }
     if msg is .Link(url) {
         // The app around this opens it.
-        if url.starts_with("https://") || url.starts_with("http://") { let _ = save_projects("${std.os.env("THREADLANE_BLOOD_HOME") ?? ""}/open", url) }
+        if url.starts_with("https://") || url.starts_with("http://") || url == PAIR && p.tie.code.is_empty() { ask_app(url) }
         return
     }
     if !for_board(msg) { act(mut p.db, mut p.a.s, msg) catch { e => p.a.s.view.notice = bsqlite.error_text(e) }; return }
-    if !p.greeted { p.a.s.view.notice = "$NO_MAC Nothing was done."; return }
+    if !p.greeted { p.a.s.view.notice = "${no_mac(p.tie)} Nothing was done."; return }
     let now = std.sys.Clock.now()
     p.wish = std.json.encode(wish_of(p.a.s, msg))
     p.sent = false
@@ -327,18 +361,22 @@ priv fn connect_page(s: State, mut v: ui.View<Msg>) {
         mark(mut v)
         para(mut v, "title", "Connect to your Mac", face(mut v, 24.0, ui.FACE_BOLD, INK))
         v.describe_heading()
-        para(mut v, "how", "Open Threadlane on your Mac, go to Settings and turn on “Let a phone connect to this space”. Then type the code it shows.", muted(mut v))
-        let field = inset(mut v)
-        v.row("code", ui.Box { style: field, h: .Fixed(44.0), align: .Center }) { mut v =>
-            entry(mut v, "text", "ABCD-EFGH-JKMN-2345", s.space_host) { move text => .SpaceHost(move text) }
-            v.on_key(.Enter, ui.Mods {}, .LinkSpace)
-        }
-        if s.linking.is_empty() { button_sized(mut v, "go", "", "Connect", .Accent, .Fill, .LinkSpace) }
-        else {
+        if s.linking.is_empty() {
+            para(mut v, "how", "Open Threadlane on your Mac, go to Settings and turn on “Let a phone connect to this space”.", muted(mut v))
+            button_sized(mut v, "relay", "", "Connect through a relay", .Accent, .Fill, .Link(PAIR))
+            para(mut v, "or", "In the iOS Simulator on that Mac you can type the code it shows instead.", muted(mut v))
+            let field = inset(mut v)
+            v.row("code", ui.Box { style: field, h: .Fixed(44.0), align: .Center }) { mut v =>
+                entry(mut v, "text", "ABCD-EFGH-JKMN-2345", s.space_host) { move text => .SpaceHost(move text) }
+                v.on_key(.Enter, ui.Mods {}, .LinkSpace)
+            }
+            button_sized(mut v, "go", "", "Connect", .Secondary, .Fill, .LinkSpace)
+        } else {
             v.row("busy", ui.Box { align: .Center, gap: 9.0, h: .Fixed(40.0) }) { mut v =>
                 ui.kit.spinner(mut v, "spin", 13.0, rgb(v, BLUE))
                 v.text("words", "Connecting…", muted(mut v))
             }
+            button_sized(mut v, "drop", "", "Cancel", .Secondary, .Fill, .DropSpace(MAIN))
         }
         if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     }

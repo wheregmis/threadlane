@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync, mkdirSync, lstatSync, realpathSync, rename
 import { homedir, hostname } from 'node:os'
 import { join, isAbsolute } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
+import { connect as dial } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { createInterface } from 'node:readline/promises'
 import { connect } from './channel.mjs'
@@ -93,6 +94,47 @@ async function devices(c) {
   return list.filter(d => isId(d.id) && typeof d.pub === 'string').map(d => ({ id: d.id, name: name(d.name), pub: d.pub }))
 }
 function accepted(d) { return exists(`hub-${d.name}.json`) && machineConfig(d.name).peer === d.id }
+// A phone gets the board and a worker gets tickets, so neither may be used as the other.
+function onlyWorker(c) { if (c.phone) throw Error('This device is a phone, not a worker'); return c }
+async function accept(node, extra = {}) {
+  const c = signedInConfig()
+  const waiting = (await devices(c)).filter(d => d.name === name(node) && !accepted(d))
+  if (waiting.length !== 1) throw Error(waiting.length ? 'Several devices wait under that name. Revoke it and join again' : 'No device waits under that name')
+  const d = waiting[0]
+  save(`hub-${node}.json`, { url: c.url, space: c.space, token: c.token, peer: d.id, key: sharedKey(c.keys.priv, d.pub, c.space, d.id), ...extra })
+}
+// The way in for a phone while it is switched on in Threadlane: a port that blood/phones.blood picks, and its code.
+// shortcut: only the main space, not those under spaces/. Take the space's name once a phone should show another one.
+function phoneDoor() {
+  let door
+  try { door = JSON.parse(readFileSync(join(process.env.THREADLANE_BLOOD_HOME || join(home, '.threadlane-blood'), 'phone.json'), 'utf8')) } catch { return }
+  if (door.on !== true || typeof door.code !== 'string' || !/^[A-HJ-NP-Z2-9]{16}$/.test(door.code)) return
+  return { port: 47264 + 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'.indexOf(door.code[0]) % 16, code: door.code }
+}
+function openPhoneDoor() {
+  const door = phoneDoor()
+  if (!door) throw Error('The phone is switched off')
+  const socket = dial(door.port, '127.0.0.1')
+  socket.write(`${door.code}\n`)
+  return { source: socket, sink: socket }
+}
+// Stay reachable until the relay refuses this device or the person stops it.
+async function serve(c, role, streams, ready = () => true) {
+  process.once('SIGTERM', () => process.exit(0))
+  process.once('SIGINT', () => process.exit(0))
+  let delay = 1000
+  for (;;) {
+    if (!ready()) { await sleep(2000); continue }
+    try { await connect(c, role, () => { delay = 1000; return streams() }) }
+    catch (e) {
+      // A phone is away most of the time, so waiting for it in vain is no reason to wait longer the next time.
+      if (role === 'hub' && e.message === 'Peer pairing timed out') { delay = 1000 } else console.error(e.message)
+      if (/\(401\)|\(403\)|\(404\)/.test(e.message)) return 2
+    }
+    await sleep(delay + randomBytes(2).readUInt16BE() % 1000)
+    delay = Math.min(30000, delay * 2)
+  }
+}
 function signedInConfig() {
   const c = readConfig('owner.json', false)
   if (!c.keys) throw Error('This computer has a space without a sign-in. Use invite instead')
@@ -135,11 +177,7 @@ async function main() {
     if (!list.length) console.log('No device has joined yet.')
     for (const d of list) console.log(accepted(d) ? `${d.name}  Accepted` : `${d.name}  Waiting  ${compareCode(c.space, d.id, c.keys.pub, d.pub)}`)
   } else if (verb === 'accept') {
-    const c = signedInConfig()
-    const waiting = (await devices(c)).filter(d => d.name === name(node) && !accepted(d))
-    if (waiting.length !== 1) throw Error(waiting.length ? 'Several devices wait under that name. Revoke it and join again' : 'No device waits under that name')
-    const d = waiting[0]
-    save(`hub-${node}.json`, { url: c.url, space: c.space, token: c.token, peer: d.id, key: sharedKey(c.keys.priv, d.pub, c.space, d.id) })
+    await accept(node)
     console.log(`Accepted ${node}. Next, run: threadlane machines relay ${node}`)
   } else if (verb === 'invite') {
     const { url, space, token: owner } = readConfig('owner.json', false)
@@ -172,7 +210,7 @@ async function main() {
     }
     console.log('Device revoked. Existing remote jobs are not canceled by revocation.')
   } else if (verb === 'check') {
-    machineConfig(node)
+    onlyWorker(machineConfig(node))
     console.log('Relay pairing is configured.')
   } else if (verb === 'map') {
     workerConfig(node)
@@ -211,21 +249,18 @@ async function main() {
       try { if (tmp) unlinkSync(tmp) } catch (error) { if (error.code !== 'ENOENT') throw error } finally { rmdirSync(lock) }
     }
   } else if (verb === 'hub') {
-    await connect(machineConfig(node), 'hub', () => ({ source: process.stdin, sink: process.stdout }))
+    await connect(onlyWorker(machineConfig(node)), 'hub', () => ({ source: process.stdin, sink: process.stdout }))
+  } else if (verb === 'phone') {
+    if (!exists(`hub-${name(node)}.json`)) await accept(node, { phone: true })
+    const c = machineConfig(node)
+    if (!c.phone) throw Error('This device was accepted as a worker, not as a phone')
+    console.log(`${node} can connect while this runs and Settings lets a phone connect.`)
+    return serve(c, 'hub', openPhoneDoor, phoneDoor)
   } else if (verb === 'worker') {
     const c = workerConfig(node)
     station(node, true)
-    let stopping = false
-    process.once('SIGTERM', () => { stopping = true; process.exit(0) })
-    process.once('SIGINT', () => { stopping = true; process.exit(0) })
-    let delay = 1000
-    while (!stopping) {
-      try { await connect(c, 'peer', () => { delay = 1000; return startWorker(node) }) }
-      catch (e) { console.error(e.message); if (/\(401\)|\(403\)|\(404\)/.test(e.message)) return 2 }
-      await sleep(delay + randomBytes(2).readUInt16BE() % 1000)
-      delay = Math.min(30000, delay * 2)
-    }
-  } else throw Error('Usage: threadlane-relay login URL [NAME] | join URL NAME | devices | accept NAME | init URL | invite NAME | claim | map NAME PATH | revoke NAME | worker NAME')
+    return serve(c, 'peer', () => startWorker(node))
+  } else throw Error('Usage: threadlane-relay login URL [NAME] | join URL NAME | devices | accept NAME | phone NAME | init URL | invite NAME | claim | map NAME PATH | revoke NAME | worker NAME')
   return 0
 }
 try { process.exitCode = await main() } catch (e) { console.error(e.message); process.exitCode = 2 }
