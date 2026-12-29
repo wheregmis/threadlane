@@ -148,18 +148,24 @@ priv fn run_columns(mut v: ui.View<Msg>, who: str, when: str, status: str, tight
     v.row("slot", ui.Box { w: .Fixed(116.0) }) { mut v => chip(mut v, "state", status) }
 }
 
-fn board(s: State, mut v: ui.View<Msg>) {
-    let p = s.projects[s.project]
+priv fn board_tasks(p: Project) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
     let open: Vec<u64> = []
     let old: Vec<u64> = []
     let later: Vec<u64> = []
-    // An unsaid chat is excluded regardless; explicit archived/later chats still belong in the list.
     for k in 0..p.tasks.len() {
-        let t = p.tasks[k]
-        if t.gone == 0 && t.kind != CHAT { open.push(k) }
-        else if t.gone == LATER { later.push(k) }
-        else if t.gone == ARCHIVED { old.push(k) }
+        // An ordinary or unsaid chat never appears in the board; skip its run-history scan.
+        if p.tasks[k].kind == CHAT && p.tasks[k].gone == 0 { continue }
+        let gone = away(p, k)
+        if gone == 0 { open.push(k) }
+        else if gone == LATER { later.push(k) }
+        else if gone == ARCHIVED { old.push(k) }
     }
+    (move open, move old, move later)
+}
+
+fn board(s: State, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    let (open, old, later) = board_tasks(p)
     if open.is_empty() && old.is_empty() && later.is_empty() {
         nothing(mut v, "checklist", "No tasks yet", if p.gone_as > 0 { "Restore the project to add one." } else { "Describe a piece of work. An agent does it on its own branch, and you review the result." }) { mut v =>
             if p.gone_as == 0 { button(mut v, "create", "plus", "Create first task", .Accent, .NewTask) }
@@ -183,16 +189,16 @@ fn board(s: State, mut v: ui.View<Msg>) {
     let info = task_displays(p, s.now)
     if s.view.layout == 1 {
         v.scroll("list", ui.Box { h: .Fill, w: .Fill }) { mut v =>
-            for n in 0..open.len() { { let k = open[open.len() - 1 - n]; task_row_with(p, k, info[k], mut v) } }
+            for n in 0..open.len() { let k = open[open.len() - 1 - n]; task_row_with(p, k, info[k], mut v) }
             if !later.is_empty() {
                 let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
                 v.row("later", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("label", "Later", quiet) }
-                for n in 0..later.len() { { let k = later[later.len() - 1 - n]; task_row_with(p, k, info[k], mut v) } }
+                for n in 0..later.len() { let k = later[later.len() - 1 - n]; task_row_with(p, k, info[k], mut v) }
             }
             if !old.is_empty() {
                 let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
                 v.row("archived", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("label", "Archived", quiet) }
-                for n in 0..old.len() { { let k = old[old.len() - 1 - n]; task_row_with(p, k, info[k], mut v) } }
+                for n in 0..old.len() { let k = old[old.len() - 1 - n]; task_row_with(p, k, info[k], mut v) }
             }
         }
         return
@@ -862,4 +868,26 @@ test "indexed board metadata matches the task detail helpers" {
         assert info[k].status == state(p, k) && info[k].who == worker_line(p, k) && info[k].when == ended_ago(p, k, 200)
     }
     assert info[0].status == RUNNING && info[3].status == DONE && info[2].status == "Not started" && info[4].status == QUEUED && info[6].status == DONE
+}
+
+test "indexed board task groups preserve archived, hidden and unsaid chat behavior" {
+    let p = Project { tasks: [
+        Task { id: 1 }, Task { id: 2, gone: ARCHIVED }, Task { id: 3, gone: LATER }, Task { id: 4, gone: DELETED },
+        Task { id: 5, kind: CHAT }, Task { id: 6, kind: CHAT }, Task { id: 7, kind: CHAT, gone: ARCHIVED },
+        Task { id: 8, kind: CHAT, gone: LATER }, Task { id: 9, kind: CHAT, gone: DELETED }
+    ], runs: [Run { task: 4, status: CANCELLED, output: TAKEN, agent: "Codex" }, Run { task: 5, status: DONE, agent: "Codex" }] }
+    for project_status in [0u64, ARCHIVED, DELETED] {
+        p.gone_as = project_status
+        let (open, old, later) = board_tasks(p)
+        let expected_open: Vec<u64> = []
+        let expected_old: Vec<u64> = []
+        let expected_later: Vec<u64> = []
+        for k in 0..p.tasks.len() {
+            if away(p, k) == 0 && p.tasks[k].kind != CHAT { expected_open.push(k) }
+            else if away(p, k) == ARCHIVED { expected_old.push(k) }
+            else if away(p, k) == LATER { expected_later.push(k) }
+        }
+        assert open == expected_open && old == expected_old && later == expected_later
+        assert open == [0u64] && old == [1u64, 6] && later == [2u64, 7]
+    }
 }
