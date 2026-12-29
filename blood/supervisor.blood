@@ -69,7 +69,7 @@ fn recovery_cause(s: State, p: Project, r: Run) -> str needs { std.sys.Fs, std.s
         if finished(p, k) { continue }
         if last_work(p, k) is .Some(j) && !p.runs[j].live { return "Dependency T-$id did not complete" }
     }
-    if !unmet(p, r.task).is_empty() || r.waiting.starts_with("Waits for ") || r.waiting.is_empty() || r.waiting.contains(" is busy") || r.waiting.contains(" already has ") || r.waiting.contains(" is paused") || r.waiting.contains(" is updating") || r.waiting == "This computer is paused" { return "" }
+    if !unmet(p, r.task).is_empty() || r.waiting.starts_with("Waits for ") || r.waiting.is_empty() || r.waiting.contains(" is busy") || r.waiting.starts_with("Resource pressure: ") || r.waiting.starts_with("Benchmark ") || r.waiting.contains(" already has ") || r.waiting.contains(" is paused") || r.waiting.contains(" is updating") || r.waiting == "This computer is paused" { return "" }
     if r.waiting.contains("not available on") { return "Agent unavailable: ${r.waiting}" }
     if r.waiting.contains("not set up on") { return "Project checkout unavailable: ${r.node}" }
     if r.waiting.contains("quota") || r.waiting.contains("usage limit") { return "Provider quota: ${r.agent} on ${r.node}" }
@@ -294,6 +294,10 @@ test "supervisor separates expired login, quota, genuine failure and failed depe
         failed.output = "Unexpected exit"
         assert recovery_cause(s, p, failed).starts_with("Task failed")
         p.runs[0].status = DONE
+        assert recovery_cause(s, p, queued).is_empty()
+        queued.waiting = "Resource pressure: local worker"
+        assert recovery_cause(s, p, queued).is_empty()
+        queued.waiting = "Benchmark measurement reserved"
         assert recovery_cause(s, p, queued).is_empty()
         // An already answered/approved card belongs to ordinary durable delivery, not
         // a second recovery card, even when the old task is past the time threshold.
