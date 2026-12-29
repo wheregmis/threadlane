@@ -427,6 +427,25 @@ fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.ta
 // How many agents run at once on this machine, unless the person chose another number.
 const LOCAL_SLOTS: u64 = 2
 
+// Callers hold the admission gate while probing slot locks. Only live locks count.
+fn occupied_slots(turns: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let occupied = 0u64
+    for i in 0..MAX_WORKER_SLOTS {
+        let free = std.sys.Fs.try_lock_path("$turns/slot-$i")?
+        if move free is .Some(held) { held.release() } else { occupied += 1 }
+    }
+    occupied
+}
+
+// A routing hint only. Workers still acquire the gate and a slot before starting.
+fn local_slots_full(limit: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let turns = physical_slots()
+    if turns.is_empty() || !(std.sys.Fs.exists(turns) ?? false) { return false }
+    let .Some(gate) = (std.sys.Fs.try_lock_path("$turns/admission") ?? return false) else { return false }
+    defer gate.release()
+    (occupied_slots(turns) ?? return false) >= limit
+}
+
 /// Wait for a turn to use this machine. Questions come first, so the queue never hides one.
 fn take_slot(dir: str, node: str = "Local", seats: u64 = 1, owner_at: u64 = 0) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let pool = std.path.parent(dir) ?? return .None
@@ -444,11 +463,7 @@ fn take_slot(dir: str, node: str = "Local", seats: u64 = 1, owner_at: u64 = 0) -
             defer gate.release()
             let max = if node == "Local" { told_slots(pool) } else { if seats > MAX_WORKER_SLOTS { MAX_WORKER_SLOTS } else { if seats == 0 { 1 } else { seats } } }
             let limit = if node == "Local" { fresh_capacity(pool, "Local", unix_now()).slots } else { max }
-            let occupied = 0u64
-            for i in 0..MAX_WORKER_SLOTS {
-                let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
-                if move free is .Some(held) { held.release() } else { occupied += 1 }
-            }
+            let occupied = occupied_slots(turns) ?? return .None
             if !measurement_waiting(turns) && occupied < limit && occupied < max {
                 for i in 0..MAX_WORKER_SLOTS {
                     let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None

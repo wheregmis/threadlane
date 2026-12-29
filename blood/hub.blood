@@ -249,6 +249,7 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
         }
         if !dependency_node.is_empty() && !only.is_empty() && only != dependency_node { return Choice { reason: "Earlier work is on $dependency_node. Run there, or create a new task from the merged base." } }
     }
+    let portable = only.is_empty() && dependency_node.is_empty() && r.session.is_empty() && (r.tree.is_empty() || r.tree == "*")
     for node in order {
         if !dependency_node.is_empty() && node != dependency_node { continue }
         if !s.nodes.contains(node) || (!only.is_empty() && only != node) { continue }
@@ -268,8 +269,11 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
         let cap = effective_slots(s, node)
         if !r.publish && cap.slots == 0 { pressure = "Resource pressure: ${worker_name(s, node)}: ${cap.reason}"; continue }
         if !awake_to_start(s.sleep, node, owner_started(r), born, r.id) { sleeping = true; continue }
-        // Local workers share slots after their question is answered.
-        if r.publish || taken(s, node, "") < cap.slots { return Choice { node: node.clone() } }
+        // A Local ticket count only covers this Space. The slot locks also cover
+        // admitted work from other Spaces on this computer.
+        if r.publish || (taken(s, node, "") < cap.slots && (!portable || node != "Local" || !local_slots_full(cap.slots))) {
+            return Choice { node: node.clone() }
+        }
         if node == "Local" { local_wait = true }
         full = true
     }
@@ -754,6 +758,91 @@ test "a legacy run can still be opened without a worker or session" {
     let run = std.json.decode<Run>(raw) ?? Run { task: 1, agent: "", status: "" }
     assert run.output == "ok"
     assert run.session.is_empty() && run.job.is_empty()
+}
+
+test "portable dispatch sees occupied Local slots from another Space" {
+    provide { std.sys.Host, std.sys.Env.Test, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.new_in("/tmp", "threadlane-two-spaces-") ?? { assert false; return }
+        defer temp.close_quiet()
+        let root = temp.path()
+        let a = space_home(root, "A")
+        let b = space_home(root, "B")
+        let job = "$a/jobs/.job-active"
+        let pool = "$b/links/linux"
+        std.sys.Fs.make_dir_all(job) ?? { assert false; return }
+        std.sys.Fs.make_dir_all(pool) ?? { assert false; return }
+        assert save_projects("$root/codex", "#!/bin/sh\nexit 1\n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", "$root/codex"])).status == DONE
+        std.sys.Env.Test.set("PATH", root)
+        std.sys.Env.Test.set("THREADLANE_SPACES", root)
+        std.sys.Env.Test.set("THREADLANE_RELAY_HOME", "")
+        std.sys.Env.Test.set("THREADLANE_BLOOD_HOME", a)
+        assert save_projects("$a/jobs/slots", "1")
+        let .Some(active) = take_slot(job) else { assert false; return }
+
+        // B owns its own queue and worker mapping, but Local shares A's physical slots.
+        std.sys.Env.Test.set("THREADLANE_BLOOD_HOME", b)
+        assert save_projects(stamp_path(pool, "linux"), std.json.encode(["Codex"].to_vec()))
+        let resources = Resources { cpu: 5, cores: 2, memory: 8000000, disk: 80000000 }
+        save_capacity("$b/jobs", "Local", resources, unix_now())
+        save_capacity(pool, "linux", resources, unix_now())
+        let s = State {
+            home: b.clone(), links: "$b/links", nodes: ["Local", "linux"], ssh: ["linux"],
+            options: [Choose { name: "place:linux:1", value: "fixture" }, Choose { name: "prefer:1", value: "Local" }],
+            projects: [Project { id: 1, directory: b.clone(), tasks: [Task { id: 1 }], runs: [Run { task: 0, agent: "Codex", status: QUEUED }] }]
+        }
+        assert offers(s, "Local", CODEX) && offers(s, "linux", CODEX)
+        assert taken(s, "Local", "") == 0
+        assert choose(s, 0, 0).node == "linux"
+        s.options.push(Choose { name: "machine:1", value: "Local" })
+        assert choose(s, 0, 0).node == "Local"
+        s.options[2].value = ""
+        s.options.push(Choose { name: role_key(1, "reviewer"), value: "Local" })
+        s.projects[0].runs[0].role = "reviewer"
+        assert choose(s, 0, 0).node == "Local"
+        s.options[3].value = ""
+        s.projects[0].runs[0].node = "Local"
+        s.projects[0].runs[0].session = "fixture-session"
+        assert choose(s, 0, 0).node == "Local"
+        s.projects[0].runs[0].node = ""
+        assert choose(s, 0, 0).node == "Local"
+        s.projects[0].runs[0].session = ""
+        s.projects[0].runs[0].tree = "T-1-existing"
+        assert choose(s, 0, 0).node == "Local"
+        s.projects[0].runs[0].tree = "*"
+
+        // B can still get a pinned ticket for approval. An approved contender
+        // may wait concurrently, but it cannot acquire A's physical slot.
+        let contender = "$b/jobs/.job-contender"
+        std.sys.Fs.make_dir_all(contender) ?? { assert false; return }
+        assert save_projects("$b/jobs/slots", "1")
+        let waiting_dir = contender.clone()
+        let admitted = scope {
+            let worker = fork {
+                let next = take_slot(waiting_dir)
+                if move next is .Some(held) { held.release(); true } else { false }
+            }
+            let waiting = for _ in 0..40u64 {
+                if std.sys.Fs.exists("$contender/holding") ?? false { break true }
+                std.sys.Clock.sleep(std.time.millis(25))
+            } else { false }
+            std.sys.Clock.sleep(std.time.millis(550))
+            assert save_projects("$contender/stop", "")
+            let got_slot = std.tasks.Task.join_ok(move worker)
+            assert waiting
+            got_slot
+        }
+        assert !admitted
+
+        // Stale Local resource readings still allow one slot, which is occupied.
+        save_capacity("$b/jobs", "Local", resources, unix_now() - PRESSURE_AGE - 1)
+        assert effective_slots(s, "Local").sampled == 0 && local_slots_full(1)
+        assert choose(s, 0, 0).node == "linux"
+        active.release()
+        // An old lock file on disk is harmless once the OS releases its lock.
+        save_capacity("$b/jobs", "Local", resources, unix_now())
+        assert !local_slots_full(1) && choose(s, 0, 0).node == "Local"
+    }
 }
 
 test "the hub fills slots in order, holds dependent tasks and passes on one answer" {
