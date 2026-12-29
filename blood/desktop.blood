@@ -152,9 +152,26 @@ priv fn load_settings(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Pro
 
 /// Apply the messages that change shared work. Everything else only moves around the window.
 fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    let i = s.project
+    let before = draft_text(s.projects[i])
+    board_action(mut db, mut s, msg)?
+    save_drafts(mut db, before, s.projects[i])?
+}
+
+priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
     tell_time(mut db)
     let i = s.project
     match msg {
+        .SyncModels => {
+            let a = s.view.agent
+            if !s.view.model_requests[a].is_empty() { return }
+            if s.catalog.is_empty() { s.catalog = stored_models(s.home) }
+            let request = ModelRequest { agent: a, id: "${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}" }
+            if own_process("--sync-models", std.json.encode(request)) {
+                await_models(mut s, request)
+            } else { s.view.sync_status[a] = SYNC_FAILED }
+            return
+        }
         .Run => start(mut db, mut s, s.nodes[s.target].clone())?
         .RunTeam => start_team(mut db, mut s, s.nodes[s.target].clone())?
         .Auto => start(mut db, mut s, "")?
@@ -460,8 +477,21 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         .Why(_) | .WhyText(_) | .Include(_) | .BaseText(_) | .Rewrite | .RewriteLine(_, _) | .MenuText(_) | .MenuStep(_, _) | .MenuPick(_) | .MenuScroll(_) | .MenuShut | .Palette | .AskStep(_) | .AskOpen(_) | .MentionStep(_) | .MentionPick(_, _) | .MentionShut => { return }
         _ => {}
     }
-    save_drafts(mut db, s.projects[i])?
     let _ = sync(mut db, mut s)?
+}
+
+priv fn window_input(mut db: bsqlite.Database, mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let i = s.project
+    let before = draft_text(s.projects[i])
+    on(mut s, move msg, mut cmds)
+    persist_input(mut db, mut s, i, before)
+}
+
+priv fn persist_input(mut db: bsqlite.Database, mut s: State, i: u64, before: DraftText) needs { std.sys.Fs } {
+    save_drafts(mut db, before, s.projects[i]) catch { e => {
+        s.view.save_error = true
+        s.view.notice = bsqlite.error_text(e)
+    } }
 }
 
 /// Open the shared database, take in an earlier board, and load everything.
@@ -768,6 +798,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                     msg = q.msg.clone()
                 } else if !(msg is .Tick || msg is .Scan) { return }
             }
+            if msg is .Tick { check_models(mut state) }
             let waited = state.asked is .Some(_)
             if msg is .Scan { state.view.scanning = false }
             state.view.save_error = false
@@ -778,6 +809,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             }
             // Linking a folder starts with choosing it, which only this window can show.
             let away = far_of(state.home)
+            if msg is .SyncModels && away is .Some(_) { state.sync_until[state.view.agent] = std.sys.Clock.now() + MODEL_WAIT }
             let picks = if msg is .AddRepos(paths) { paths.is_empty() && away is .None } else { false }
             let wish = if msg is .LinkFolder(_) && away is .None { Msg.LinkFolder(pick_folder()) } else if picks { Msg.AddRepos(pick_folders(mut state)) } else { msg.clone() }
             if !answered { try { if away is .Some(f) { act_far(mut db, mut state, f, wish)? } else { act(mut db, mut state, wish)? } } catch { e => {
@@ -854,7 +886,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             // What was on screen when the person did something, and what is there now.
             let theirs = !(msg is .Tick || msg is .Scan || msg is .Asked)
             if theirs { read_shown(mut state) }
-            on(mut state, move msg, mut cmds)
+            window_input(mut db, mut state, move msg, mut cmds)
             if theirs { read_shown(mut state) }
             state.fresh = count_new(state)
             if late { state.view.notice = "This question was already answered, or it changed since that notification." }
@@ -892,13 +924,45 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 r.restore_slot(ix, move slot)
                 s.view.notice = ""
                 if text.is_empty() { paste_picture(mut s) }
-                else { insert_chat(mut s, text, mut ui.Cmds.new<Msg>()) }
+                else {
+                    let i = s.project
+                    let before = draft_text(s.projects[i])
+                    insert_chat(mut s, text, mut ui.Cmds.new<Msg>())
+                    persist_input(mut db, mut s, i, before)
+                }
                 r.wake_now()
             }
         }
         follow_talk(mut s, mut r)
     }
     0u8
+}
+
+test "two windows keep chat and new task edits through immediate restart" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let cmds = ui.Cmds.new<Msg>()
+        let a = State { projects: [], home: "/board" }
+        let b = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut a)?
+        let _ = sync(mut db, mut b)?
+        window_input(mut db, mut a, .Go(.Chat), mut cmds)
+        window_input(mut db, mut b, .NewTask, mut cmds)
+        window_input(mut db, mut a, .Edit("Hello"), mut cmds)
+        window_input(mut db, mut b, .Edit("Fix export"), mut cmds)
+        window_input(mut db, mut a, .ChatBreak, mut cmds)
+        let fresh = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut fresh)?
+        assert fresh.projects[0].draft == "Hello\n"
+        assert fresh.projects[0].task_draft == "Fix export"
+        window_input(mut db, mut b, .Edit(""), mut cmds)
+        act(mut db, mut a, .Tick)?
+        let again = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut again)?
+        assert again.projects[0].draft == "Hello\n" && again.projects[0].task_draft.is_empty()
+    }
 }
 
 test "the window queues work, keeps one chat session and orders tasks" {

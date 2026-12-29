@@ -309,7 +309,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                     let who = if p.runs[j].role.is_empty() { p.runs[j].agent.clone() } else { p.runs[j].role.clone() }
                     talk(s, mut v, "follow", REPLY_BOX, if asked { "Answer $who…" } else { "Ask $who for a change…" }, s.view.follow, .Resume(p.runs[j].id)) { move text => .Follow(move text) }
                     button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics)
-                    button(mut v, "send", "arrow.up", if asked { "Answer" } else { "Resume" }, .Primary, .Resume(p.runs[j].id))
+                    button(mut v, "send", "arrow.up", if asked { "Answer" } else { "Resume ${short_label(who, 14)}" }, .Primary, .Resume(p.runs[j].id))
                 }
             }
             // Where the reply was written, because the cards below can be long.
@@ -347,12 +347,17 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
         v.col("options", ui.Box { w: .Fixed(if narrow(mut v) { 206.0 } else { 236.0 }), h: .Fill, gap: 16.0, style: side }) { mut v =>
             // The choices scroll, so the button below them is always in reach.
             v.scroll("choices", ui.Box { h: .Fill, w: .Fill, gap: 16.0 }) { mut v =>
-                pickers(s, mut v)
+                let who = chosen(s)
+                let detail = picked(s).replace("#", " · ")
+                let quiet = muted(mut v)
+                para(mut v, "next-agent", if detail.is_empty() { "New run with $who" } else { "New run with $who · $detail" }, quiet)
+                button_sized(mut v, "customize", "", if s.view.customizing { "Hide run options" } else { "Customize this run" }, .Secondary, .Fill, .CustomizeRun)
+                if s.view.customizing { pickers(s, mut v) }
                 if p.tasks[k].kind != CHAT && !lead { order(s, k, mut v) }
                 if narrow(mut v) { run_policy(s, lead, mut v) }
             }
             rule(mut v, "foot")
-            model_menu(s, mut v, true)
+            if s.view.customizing { model_menu(s, mut v, true) }
             if running {
                 v.row("busy", ui.Box { align: .Center, gap: 8.0, h: .Fixed(30.0) }) { mut v =>
                     ui.kit.spinner(mut v, "spin", 12.0, rgb(v, BLUE))
@@ -369,7 +374,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             } else {
                 // The reply box has its own button for them.
                 if !p.runs.any(|r| r.task == k && !r.session.is_empty() && !taken_back(r)) { button_sized(mut v, "attach", "photo", "Attach images", .Quiet, .Fill, .AddPics) }
-                button_sized(mut v, "Run task", "play.fill", if last_run(p, k) is .None { "Run task" } else if lead { "Plan again" } else { "Run again" }, .Primary, .Fill, .Run)
+                button_sized(mut v, "Run task", "play.fill", if last_run(p, k) is .None { "Run task" } else if lead { "Plan again" } else { "Run again · ${short_label(chosen(s), 12)}" }, .Primary, .Fill, .Run)
                 if !lead && !s.team.is_empty() { button_sized(mut v, "all", "", "Run with whole team", .Secondary, .Fill, .RunTeam) }
                 if s.nodes.len() > 1 { button_sized(mut v, "auto", "", if narrow(mut v) { "First free machine" } else { "Run on first free machine" }, .Secondary, .Fill, .Auto) }
             }
