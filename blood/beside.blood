@@ -33,7 +33,7 @@ fn besides(s: State, p: Project) -> Vec<Beside> {
 }
 
 /// Where the copies of a linked repository are, as the `home` that tree_path() and prepare() take.
-fn annex(home: str, b: Beside) -> str { "$home/.threadlane-worktrees/.also/${b.name}-${std.hash.wyhash(std.bytes.of_str(b.dir).view_of(), 0) % 1000000}" }
+fn annex(home: str, b: Beside) -> str { "$home/.threadlane-worktrees/.also/${b.name}-${identity_hash(b.dir) % 1000000}" }
 
 /// The task's copies that exist.
 fn parts_of(home: str, t: Ticket, cwd: str, path: str) -> Vec<Part> needs { std.sys.Fs } {

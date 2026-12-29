@@ -19,7 +19,7 @@ concurrency:
 
 env:
   # Keep in step with `toolchain` in blood/package.blood.
-  BLOOD_VERSION: 0.0.25
+  BLOOD_VERSION: 0.0.26
   BLOOD_CC: /usr/bin/clang
   WGPU_VERSION: 29.0.1.1
 
@@ -32,17 +32,17 @@ jobs:
         include:
           - runner: macos-15
             platform: macos-arm64
-            sha256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+            sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
           - runner: ubuntu-24.04
             platform: linux-x86_64
             wgpu: x86_64
             wgpu_sha256: 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
-            sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
           - runner: ubuntu-24.04-arm
             platform: linux-arm64
             wgpu: aarch64
             wgpu_sha256: 015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a
-            sha256: 68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+            sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:

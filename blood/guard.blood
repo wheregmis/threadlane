@@ -182,7 +182,7 @@ fn cache_for(cwd: str) -> str needs { std.sys.Env, std.sys.Process } {
     let key = if shared.status == DONE { shared.output.clone() } else { real_path(cwd) }
     let home = real_path(std.os.env("HOME") ?? "/")
     let base = if std.os.macos() { "$home/Library/Caches" } else { real_path(std.os.env("XDG_CACHE_HOME") ?? "$home/.cache") }
-    "$base/threadlane-blood/${std.hash.wyhash(std.bytes.of_str(key).view_of(), 0)}"
+    "$base/threadlane-blood/${identity_hash(key)}"
 }
 
 /// `also` has copies of other repositories. If the run may only read (`edit` is false), `root` and `also` are the person's own folders.
