@@ -118,6 +118,9 @@ fn framed(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
     v.style(ui.Style { bg: .Some(rgb(v, CARD)), border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 10.0, pad: ui.Insets.all(pad) })
 }
 
+/// The height of a button or a choice. A finger needs more than a pointer.
+fn tap_high(mut v: ui.View<Msg>) -> f32 { if phone(mut v) { 40.0 } else { 30.0 } }
+
 fn button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, kind: Kind, move msg: Msg) {
     button_sized(mut v, key, symbol, label, kind, .Hug, move msg)
 }
@@ -125,7 +128,7 @@ fn button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, kind: Kind, mo
 /// A quiet button in a list. `spoken` also names its row, for a screen reader.
 fn row_button(mut v: ui.View<Msg>, key: str, label: str, spoken: str, move msg: Msg) {
     let st = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(v, HOVER)), radius: 7.0, pad: ui.Insets.xy(11.0, 0.0) }
-    press(mut v, key, spoken, 0u8, ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, justify: .Center }, st, move msg) { mut v =>
+    press(mut v, key, spoken, 0u8, ui.Box { w: .Hug, h: .Fixed(tap_high(mut v)), align: .Center, justify: .Center }, st, move msg) { mut v =>
         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, MUTED)
         v.text("label", label, ink)
     }
@@ -142,7 +145,7 @@ fn button_sized(mut v: ui.View<Msg>, key: str, symbol: str, label: str, kind: Ki
         bg: .Some(bg), hover_bg: .Some(hover), border_w: 1.0, border: .Some(edge)
         radius: 7.0, pad: ui.Insets.xy(11.0, 0.0)
     }
-    press(mut v, key, label, 0u8, ui.Box { w, h: .Fixed(30.0), align: .Center, justify: .Center, gap: 6.0 }, st, move msg) { mut v =>
+    press(mut v, key, label, 0u8, ui.Box { w, h: .Fixed(tap_high(mut v)), align: .Center, justify: .Center, gap: 6.0 }, st, move msg) { mut v =>
         if !symbol.is_empty() { icon(mut v, "icon", symbol, 11.0, color) }
         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, color)
         v.text("label", label, ink)
@@ -215,7 +218,7 @@ priv fn choice(mut v: ui.View<Msg>, key: str, label: str, note: str, selected: b
         bg: .Some(if selected { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, HOVER))
         radius: 7.0, pad: ui.Insets.xy(8.0, 0.0)
     }
-    press(mut v, key, label, if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0 }, st, move msg) { mut v =>
+    press(mut v, key, label, if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(tap_high(mut v)), align: .Center, gap: 8.0 }, st, move msg) { mut v =>
         let on = if many { "checkmark.square.fill" } else { "largecircle.fill.circle" }
         let off = if many { "square" } else { "circle" }
         icon(mut v, "icon", if selected { on } else { off }, 12.0, if selected { BLOOD } else { FAINT })
@@ -292,7 +295,7 @@ fn nothing(mut v: ui.View<Msg>, symbol: str, title: str, detail: str, next: |mut
         let head = face(mut v, 16.0, ui.FACE_SEMIBOLD, INK)
         v.text("title", title, head)
         let quiet = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(rgb(v, MUTED)) })
-        v.text_box("detail", detail, .Fixed(400.0), .Hug, quiet)
+        v.text_box("detail", detail, .Fixed(if phone(mut v) { v.width() - 72.0 } else { 400.0 }), .Hug, quiet)
         v.spacer("gap2", .Fixed(1.0), .Fixed(6.0))
         next(mut v)
     }

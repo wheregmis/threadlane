@@ -38,10 +38,10 @@ const MAC_SERVICES: [str; 7] = ["com.apple.system.opendirectoryd.libinfo", "com.
 const TRUST_SERVICE: str = "com.apple.trustd.agent"
 fn trust_open(version: str) -> bool { (std.text.parse_u64(version.trim().split(".")[0]) ?? 0) >= 27 }
 
-/// Close the ports of all proxies except this run's. macOS keeps a port closed after the rule for this computer only when it is written with `tcp` and `*`.
+/// Close the ports of phones and of all proxies except this run's. macOS keeps a port closed after the rule for this computer only when it is written with `tcp` and `*`.
 fn port_rules(port: u64) -> str {
     let all = ""
-    for n in PROXY_PORT..PROXY_PORT + PROXY_PORTS { all = "$all (remote tcp \"*:$n\")" }
+    for n in PROXY_PORT..PHONE_PORT + PHONE_PORTS { all = "$all (remote tcp \"*:$n\")" }
     if port == 0 { "(deny network-outbound$all)" } else { "(deny network-outbound$all)(allow network-outbound (remote tcp \"localhost:$port\"))" }
 }
 
