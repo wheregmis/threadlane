@@ -95,7 +95,7 @@ const TIMED_OUT: str = "Timed out"
     wait: u64 = 0
     // What the turn used, and how full the plan's limits are.
     used: Used = Used {}
-    @std.Json(omit_empty) quota_at: i64 = 0,
+    quota_at: i64 = 0,
     @std.Json(omit_empty) windows: Vec<Window> = []
     @std.Json(omit_empty) todo: Vec<Todo> = []
 }

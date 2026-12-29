@@ -397,6 +397,8 @@ test "a run adds up its turns, and a follow-up counts only its own" {
                 let worker = r.clone()
                 worker.node = "Office-Linux"
                 let denied = Reply { status: "Failed (exit 1)", output: "", error: "Workspace credits exhausted", quota_at: 100, windows: [Window { name: "Week", percent: 40, resets: unix_now() + 3600 }] }
+                let legacy = std.json.decode<Reply>("{\"status\":\"Done\",\"output\":\"\"}") ?? Reply { status: "Invalid", output: "" }
+                assert legacy.status == "Done" && legacy.quota_at == 0
                 let wire = std.json.encode(denied)
                 let received = std.json.decode<Reply>(wire) ?? Reply { status: "Invalid", output: "" }
                 assert workspace_empty(received) && received.windows.len() == 1
