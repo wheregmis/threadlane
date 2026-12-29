@@ -2,8 +2,8 @@ namespace threadlane
 
 // The way in for Threadlane on a phone, see phone.blood. It is off until the person turns it on for a space. A process
 // that ends with the window then answers the same calls as for another computer, see far.blood.
-// shortcut: only programs on this computer can connect, which is enough for the iOS Simulator, and nothing is encrypted.
-// A real phone needs an encrypted connection first.
+// Only programs on this computer can connect, and nothing is encrypted. That is enough for the iOS Simulator. For an
+// iPhone, `threadlane-relay phone` connects here, says the code, and passes on what a paired phone sends encrypted.
 
 // After the ports of the proxies. Agents that could use this computer's own network cannot reach these, see port_rules().
 const PHONE_PORT: u64 = PROXY_PORT + PROXY_PORTS
@@ -162,7 +162,7 @@ priv fn stays_open(home: str, door: PhoneDoor, owner: u64) -> bool needs { std.s
 fn phone_settings(s: State, mut v: ui.View<Msg>) {
     if linked(s) is .Some(_) { return }
     group(mut v, "phone", "iPhone", "") { mut v =>
-        switch_row(mut v, "allow", "Let a phone connect to this space", if s.door.on { "It works while this window is open. Turn this off and on again for a new code." } else { "Threadlane for iPhone then shows this space and works in it. For now it has to run in the iOS Simulator on this Mac." }, s.door.on, .Phone(!s.door.on))
+        switch_row(mut v, "allow", "Let a phone connect to this space", if s.door.on { "It works while this window is open. Turn this off and on again for a new code." } else { "Threadlane for iPhone then shows this space and works in it. An iPhone also needs your relay, and the iOS Simulator only the code." }, s.door.on, .Phone(!s.door.on))
         if !s.door.on { return }
         rule(mut v, "line")
         option(mut v, "code", "Code", "Type it in Threadlane on the phone. Whoever has it can start agents here, so keep it private.") { mut v =>
