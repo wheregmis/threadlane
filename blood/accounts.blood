@@ -149,6 +149,21 @@ fn account_failed(home: str, a: u64, pick: AccountPick, reply: Reply, now: u64) 
     let _ = save_projects(profiles_file(home), std.json.encode(all))
 }
 
+// A workspace may have many users. Read only the authenticated CLI's local
+// user/workspace claims; they are identity pins, not authorization decisions.
+priv fn codex_claims(jwt: str) -> (str, str) {
+    let parts = jwt.split(".")
+    if parts.len() != 3 || parts[1].len() > 65536 { return ("", "") }
+    let encoded = parts[1].replace("-", "+").replace("_", "/")
+    while encoded.len() % 4 != 0 { encoded = "${encoded}=" }
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(encoded).view_of(), .Standard) ?? return ("", "")
+    let claims = std.json.Cursor.new(decoded.view_of())
+    let info = claims.field("https://api.openai.com/auth") ?? return ("", "")
+    let user = value(info, "chatgpt_user_id")
+    if user.is_empty() { user = value(info, "user_id") }
+    (move user, value(info, "chatgpt_account_id"))
+}
+
 // Only hash stable non-secret account identifiers. Never persist authentication output or tokens.
 fn account_id(a: u64, status: str, auth: str) -> str {
     let id = ""
@@ -158,7 +173,12 @@ fn account_id(a: u64, status: str, auth: str) -> str {
         let mode = value(root, "auth_mode")
         if (!mode.is_empty() && mode != "chatgpt") || !value(root, "OPENAI_API_KEY").is_empty() { return "" }
         let tokens = root.field("tokens") ?? return ""
-        id = value(tokens, "account_id")
+        let workspace = value(tokens, "account_id")
+        let (user, token_workspace) = codex_claims(value(tokens, "id_token"))
+        if workspace.is_empty() { workspace = move token_workspace }
+        if user.is_empty() { user = value(tokens, "login_owner_id") }
+        if user.is_empty() || workspace.is_empty() { return "" }
+        id = "$user:$workspace"
     } else {
         let raw = std.bytes.of_str(status)
         let root = std.json.Cursor.new(raw.view_of())
@@ -279,9 +299,9 @@ test "account session binding survives reads and rejects a different account" {
 }
 
 test "only stable hashed account identity persists and replacement differs" {
-    let first = account_id(CODEX, "", "{\"tokens\":{\"account_id\":\"account-A\",\"access_token\":\"secret-one\"}}")
-    let renewed = account_id(CODEX, "", "{\"tokens\":{\"account_id\":\"account-A\",\"access_token\":\"secret-two\"}}")
-    let other = account_id(CODEX, "", "{\"tokens\":{\"account_id\":\"account-B\"}}")
+    let first = account_id(CODEX, "", "{\"tokens\":{\"account_id\":\"account-A\",\"login_owner_id\":\"owner-A\",\"access_token\":\"secret-one\"}}")
+    let renewed = account_id(CODEX, "", "{\"tokens\":{\"account_id\":\"account-A\",\"login_owner_id\":\"owner-A\",\"access_token\":\"secret-two\"}}")
+    let other = account_id(CODEX, "", "{\"tokens\":{\"account_id\":\"account-B\",\"login_owner_id\":\"owner-A\"}}")
     assert first.len() == 64 && first == renewed && first != other && !first.contains("account-A")
     assert account_id(CODEX, "", "{}").is_empty()
     let claude = account_id(CLAUDE, "{\"email\":\"sample@example.invalid\",\"orgId\":\"one\"}", "")
@@ -289,4 +309,10 @@ test "only stable hashed account identity persists and replacement differs" {
     let profile = AccountProfile { agent: CODEX, name: "one", folder: "/a", signed: true, identity: other }
     let binding = AccountBinding { agent: CODEX, session: "s", name: "one", folder: "/a", identity: first }
     assert !select_account([profile], CODEX, "s", .Some(binding), 20).reason.is_empty()
+}
+
+test "different Codex users in the same workspace do not share session identity" {
+    let a = account_id(CODEX, "", "{\"tokens\":{\"account_id\":\"same-workspace\",\"id_token\":\"e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlci1BIiwiY2hhdGdwdF9hY2NvdW50X2lkIjoic2FtZS13b3Jrc3BhY2UifX0.fixture\"}}")
+    let b = account_id(CODEX, "", "{\"tokens\":{\"account_id\":\"same-workspace\",\"id_token\":\"e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlci1CIiwiY2hhdGdwdF9hY2NvdW50X2lkIjoic2FtZS13b3Jrc3BhY2UifX0.fixture\"}}")
+    assert a.len() == 64 && b.len() == 64 && a != b
 }

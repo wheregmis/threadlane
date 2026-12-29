@@ -30,8 +30,8 @@ tl clis accounts codex add alpha 100
 tl clis accounts codex add beta 50
 alpha=( "$home"/.threadlane-cli-accounts/*/codex-alpha )
 beta=( "$home"/.threadlane-cli-accounts/*/codex-beta )
-printf '%s\n' '{"auth_mode":"chatgpt","tokens":{"account_id":"fixture-alpha"}}' >"${alpha[0]}/auth.json"
-printf '%s\n' '{"auth_mode":"chatgpt","tokens":{"account_id":"fixture-beta"}}' >"${beta[0]}/auth.json"
+printf '%s\n' '{"auth_mode":"chatgpt","tokens":{"account_id":"fixture-alpha","login_owner_id":"user-alpha"}}' >"${alpha[0]}/auth.json"
+printf '%s\n' '{"auth_mode":"chatgpt","tokens":{"account_id":"fixture-beta","login_owner_id":"user-beta"}}' >"${beta[0]}/auth.json"
 tl clis accounts codex check alpha | grep -F available
 tl clis accounts codex check beta | grep -F available
 job() {
@@ -59,7 +59,7 @@ job cooldown codex-alpha-session new; expect 'Account waiting' 'cooling down'
 tl clis accounts codex disable alpha
 job disabled codex-alpha-session new; expect 'Account unavailable' 'disabled'
 tl clis accounts codex enable alpha
-printf '%s\n' '{"auth_mode":"chatgpt","tokens":{"account_id":"fixture-other"}}' >"${alpha[0]}/auth.json"
+printf '%s\n' '{"auth_mode":"chatgpt","tokens":{"account_id":"fixture-other","login_owner_id":"user-other"}}' >"${alpha[0]}/auth.json"
 tl clis accounts codex check alpha
 job changed codex-alpha-session new; expect 'Account unavailable' 'original account profile changed'
 test "$(wc -l <"$home/invocations" | tr -d ' ')" = 3
