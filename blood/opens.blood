@@ -58,6 +58,7 @@ priv fn workspace_checks(n: Checks) -> str {
     let parts: Vec<str> = []
     if !n.failingNames.is_empty() { parts.push("failed checks — ${headline(std.text.join(n.failingNames,", "),120)}") }
     if !n.runningNames.is_empty() { parts.push("pending checks — ${headline(std.text.join(n.runningNames,", "),120)}") }
+    if !n.cancelledNames.is_empty() { parts.push("cancelled checks, no result — ${headline(std.text.join(n.cancelledNames,", "),120)}") }
     if parts.is_empty() { check_words(n) } else { std.text.join(parts,", ") }
 }
 
@@ -73,11 +74,12 @@ priv fn read_ways(raw: str) -> Vec<str> {
 }
 
 /// 0 when it can be merged, 1 when it needs work, 2 when it waits for checks, a review or its author.
+// `checks` has names only of failed, pending and cancelled checks, so the word there never comes from a passed one.
 priv fn stage(o: OpenPull) -> u64 {
     if o.state!="OPEN" { 3 }
     else if o.draft { 2 }
     else if o.conflict || o.failed>0 || o.review=="CHANGES_REQUESTED" || (o.detailKnown && o.unresolved>0) { 1 }
-    else if o.busy>0 || o.review=="REVIEW_REQUIRED" || o.mergeability=="UNKNOWN" || (o.metaAt>0 && !o.detailKnown) { 2 } else { 0 }
+    else if o.busy>0 || o.checks.contains("cancelled") || o.review=="REVIEW_REQUIRED" || o.mergeability=="UNKNOWN" || (o.metaAt>0 && !o.detailKnown) { 2 } else { 0 }
 }
 
 /// Its review, checks and conflicts in one line.
@@ -517,6 +519,13 @@ test "workspace filters duplicate repositories, closed and draft rows and refuse
         workspace_work(mut db,mut s,1,open.url,head,base,false)?
         assert s.view.notice.contains("stale") && s.projects[0].tasks.len()==1
     }
+}
+
+test "a cancelled check waits for its result and is not shown as passed or failed" {
+    let m=fixture_merge("/alpha")
+    let raw=fixture_pr(m,"OPEN","UNSTABLE","APPROVED","[{\"name\":\"macos-arm64\",\"status\":\"COMPLETED\",\"conclusion\":\"CANCELLED\"},{\"name\":\"linux\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]")
+    let o=read_opens("[$raw]")[0].clone()
+    assert o.failed==0 && stage(o)==2 && open_words(o)=="Review approved, cancelled checks, no result — macos-arm64"
 }
 
 test "queue guidance separates draft blockers, consent and recorded outcomes" {

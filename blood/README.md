@@ -792,7 +792,8 @@ While its pull request is open, the hub reads it with your `gh` login every two 
 The task shows whether it is a draft and how its checks stand. These things also appear in
 the Inbox, once each:
 
-- checks that failed, after all of them have ended
+- checks that failed, after all of them have ended. A cancelled check has no result, so it counts neither as
+  passed nor as failed, and the line names it
 - a conflict with the base branch
 - reviews and comments from people with write access to the repository. Others, and most
   bots, are left out, because their words would reach your agent.

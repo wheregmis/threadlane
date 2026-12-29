@@ -225,7 +225,7 @@ priv fn merge_preflight(q: MergeIntent, raw: str, now: u64) -> Option<MergeInten
     if review == "CHANGES_REQUESTED" || review == "REVIEW_REQUIRED" || m.requiredReview && review != "APPROVED" { return .Some(retry_merge(q,if review == "CHANGES_REQUESTED" { "Changes requested by a reviewer." } else { "Waiting for required reviews." },now)) }
     // Refuse even if a write-capable token could bypass a repository's rules.
     // Only GitHub's explicitly clean/mergeable state is attempted.
-    if mergeable != "MERGEABLE" || state_status != "CLEAN" { return .Some(retry_merge(q,"GitHub merge state: ${if state_status.is_empty() {"unknown"} else {state_status}}; waiting for repository requirements.",now)) }
+    if mergeable != "MERGEABLE" || state_status != "CLEAN" { return .Some(retry_merge(q,"GitHub merge state: ${if state_status.is_empty() {"unknown"} else {state_status}}; waiting for repository requirements.${cancelled_text(n,head)}",now)) }
     .None
 }
 
@@ -476,6 +476,12 @@ test "merge intent pins head, base and project and blocks uncertain or protected
     assert (merge_preflight(q,fixture_pr(m,"OPEN","DIRTY","APPROVED","[]"),10) ?? q.clone()).status == MERGE_FAILED
     assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED","[{\"name\":\"ci\",\"status\":\"IN_PROGRESS\"}]"),10) ?? q.clone()).status == MERGE_WAITING
     assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED","[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\"}]"),10) ?? q.clone()).reason.contains("Failed checks")
+    // A cancelled check never lets a merge through, and the reason names it with the commit.
+    let lost = "[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"CANCELLED\"}]"
+    for state in ["UNSTABLE","BLOCKED"] {
+        let held = merge_preflight(q,fixture_pr(m,"OPEN",state,"APPROVED",lost),10) ?? MergeIntent {approved:m.clone()}
+        assert held.status == MERGE_WAITING && held.reason.contains(state) && held.reason.contains("for commit ${m.head}") && held.reason.contains("- ci")
+    }
     assert (merge_preflight(q,fixture_pr(m,"CLOSED","CLEAN","APPROVED","[]"),10) ?? q.clone()).status == MERGE_FAILED
     assert (merge_preflight(q,fixture_pr(m,"MERGED","CLEAN","APPROVED","[]"),10) ?? q.clone()).status == MERGED
     assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","","[]"),10) ?? q.clone()).reason.contains("approved check")
