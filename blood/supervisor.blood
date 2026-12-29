@@ -45,8 +45,15 @@ fn recovery_cause(s: State, p: Project, r: Run) -> str needs { std.sys.Fs, std.s
     if !r.live {
         if one_of([DONE, CANCELLED, STOPPED, DECLINED], r.status) || taken_back(r) { return "" }
         if r.at == 0 || r.at + STUCK > unix_now().to_u64() || observed_quiet(s.sleep, "", false) < STUCK { return "" }
-        // The lead may still perform its existing limited, vetted recovery for its own work.
-        if followed(p, r.task) && fixes_left(p, r.task) > 0 && spot(p, p.tasks[r.task].goal) is .Some(k) && last_work(p, k) is .Some(j) && may_follow(s, p, p.runs[j]) { return "" }
+        // Let an active lead handle this exact failure through the existing limited
+        // recovery path. Unused retry budget is not evidence of ongoing recovery.
+        if followed(p, r.task) && fixes_left(p, r.task) > 0 && spot(p, p.tasks[r.task].goal) is .Some(k) && last_work(p, k) is .Some(j) {
+            let lead = p.runs[j]
+            if lead.live && may_follow(s, p, lead) {
+                let root = root_of(p, lead)
+                if root.auto && (root.prompt.starts_with(NEWS) || root.prompt.starts_with(REPORT)) && root.prompt.contains("\n## T-${p.tasks[r.task].id} ") { return "" }
+            }
+        }
         let message = r.output.lower()
         if message.contains("not logged in") || message.contains("authentication") || message.contains("login required") || message.contains("sign in") { return "Provider login needed: ${r.agent} on ${r.node}" }
         if message.contains("quota") || message.contains("usage limit") || message.contains("rate limit") || message.contains("insufficient credit") { return "Provider quota: ${r.agent} on ${r.node}" }
@@ -303,5 +310,33 @@ test "supervisor separates expired login, quota, genuine failure and failed depe
         // a second recovery card, even when the old task is past the time threshold.
         queued.request = PLAN_REQUEST
         assert recovery_cause(s, p, queued).is_empty()
+    }
+}
+
+test "supervisor escalates a delegated terminal failure after its lead stops handling it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let s = State { projects: [], team: [Member { name: LEAD, agent: "Codex", mode: 3 }] }
+        std.sys.Clock.sleep(std.time.seconds(100))
+        sleep_beat(mut s.sleep, std.sys.Clock.now(), std.sys.Clock.wall().ns)
+        let talk = Task { id: 1, text: "Plan", kind: CHAT }
+        let child = Task { id: 2, text: "Implement", kind: TASK, goal: 1 }
+        let lead = Run { id: 2, task: 0, agent: "Codex", role: LEAD, node: "Local", session: "lead", status: RUNNING, live: true, auto: true, prompt: "$NEWS something failed.\n\n## T-2 Implement" }
+        let failure = Run { id: 1, task: 1, agent: "Codex", node: "Local", status: "Failed (exit 1)", output: "Unexpected failure", delegated: "work", at: 100, told: true }
+        let p = Project { id: 1, mode: 3, tasks: [talk, child], runs: [failure.clone(), lead.clone()] }
+        for _ in 0..46u64 {
+            std.sys.Clock.sleep(std.time.seconds(60))
+            sleep_beat(mut s.sleep, std.sys.Clock.now(), std.sys.Clock.wall().ns)
+        }
+        assert followed(p, 1) && fixes_left(p, 1) == FIX_LIMIT && may_follow(s, p, lead)
+        assert recovery_cause(s, p, failure).is_empty()
+        // The lead reported but took no action: its unspent budget must not park the failure forever.
+        p.runs[1].live = false
+        p.runs[1].status = DONE
+        assert recovery_cause(s, p, failure).starts_with("Task failed")
+        // An unrelated active lead turn is not recovery of this task either.
+        p.runs[1].live = true
+        p.runs[1].status = RUNNING
+        p.runs[1].prompt = "$NEWS different task.\n\n## T-3 Other"
+        assert recovery_cause(s, p, failure).starts_with("Task failed")
     }
 }
