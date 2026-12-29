@@ -13,7 +13,36 @@ namespace threadlane
     news: Vec<News> = []
     // No task here opened it. The person wants to hear about it.
     follow: bool = false
+    // The run whose changes are not on GitHub yet, or 0. The board says so itself, so it is not stored.
+    behind: u64 = 0
 }
+
+const BEHIND: str = "The latest changes are not on GitHub yet."
+
+/// Whether a pull request waits for the person.
+fn needs_look(p: Pull) -> bool { !p.news.is_empty() || p.behind > 0 }
+
+fn is_open(p: Pull) -> bool { p.state != "MERGED" && p.state != "CLOSED" }
+
+/// Whether the task has an open pull request of its own.
+fn open_pull(s: State, task: u64) -> bool { pulls_of(s, task).any(|x| !x.follow && is_open(x)) }
+
+/// The task's last finished work, if it changed something since the last push to `url`. 0 while the task is in progress.
+// shortcut: a push from outside Threadlane is not noticed, compare commits on the task's machine if that matters.
+priv fn unpushed(p: Project, task: u64, url: str) -> u64 {
+    let k = spot(p, task) ?? return 0
+    let (last, sent): (Option<u64>, Option<u64>) = (.None, .None)
+    for j in 0..p.runs.len() {
+        let r = p.runs[j]
+        if r.task != k { continue }
+        if r.live { return 0 }
+        if r.publish { if opened_pulls(r.output).contains(url) { sent = last } }
+        else if r.status == DONE && !r.tree.is_empty() && !r.changes.is_empty() && !advisory(r.delegated) { last = .Some(j) }
+    }
+    if last is .Some(a) && sent is .Some(b) && p.runs[a].changes != p.runs[b].changes { p.runs[a].id } else { 0 }
+}
+
+priv fn push_key(run: u64) -> str { "push $run" }
 
 const PULL_WAIT: i64 = 120
 // Comments from people without write access could be anyone's words, so agents never get them.
@@ -97,7 +126,8 @@ fn read_pull(raw: str, notes: str, always: bool = false) -> Pull {
     let n = count_checks(whole)
     let state = match p.state { "MERGED" => "Merged", "CLOSED" => "Closed", _ => if whole.bool_or("isDraft", false) ?? false { "Draft" } else { "Open" } }
     let checks = check_words(n)
-    p.words = if p.state == "OPEN" { "$state, $checks" } else { state }
+    let clash = if value(whole, "mergeable") == "CONFLICTING" { "conflicts with ${value(whole, "baseRefName")}, " } else { "" }
+    p.words = if p.state == "OPEN" { "$state, $clash$checks" } else { state }
     let open = p.state == "OPEN"
     if !open && !always { return move p }
     // Report the checks once, when all have ended.
@@ -168,6 +198,7 @@ priv fn mark_news(mut tx: bsqlite.Database, p: Pull) needs { std.sys.Fs } fails 
     let rows = read_sql(mut tx, "SELECT seen, news FROM pulls WHERE task = ? AND url = ?", [num(p.task), txt(p.url)])?
     let seen = std.json.decode<Vec<str>>(text_at(rows, 0, 0)) ?? []
     for n in p.news { if !seen.contains(n.key) { seen.push(n.key.clone()) } }
+    if p.behind > 0 { seen.push(push_key(p.behind)) }
     let left: Vec<News> = []
     for n in std.json.decode<Vec<News>>(text_at(rows, 0, 1)) ?? [] { if !seen.contains(n.key) { left.push(n.clone()) } }
     let _ = run_sql(mut tx, "UPDATE pulls SET seen = ?, news = ? WHERE task = ? AND url = ?", [txt(std.json.encode(seen)), txt(std.json.encode(left)), num(p.task), txt(p.url)])?
@@ -238,9 +269,14 @@ fn pulls_of(s: State, task: u64) -> Vec<Pull> {
 }
 
 fn load_pulls(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT task, url, state, words, news, follow FROM pulls ORDER BY task, url")?
+    let rows = db.query("SELECT task, url, state, words, news, follow, seen FROM pulls ORDER BY task, url")?
     let found: Vec<Pull> = []
     for i in 0..rows.len() { found.push(Pull { task: num_at(rows, i, 0), url: text_at(rows, i, 1), state: text_at(rows, i, 2), words: text_at(rows, i, 3), news: std.json.decode<Vec<News>>(text_at(rows, i, 4)) ?? [], follow: num_at(rows, i, 5) == 1 }) }
+    for i in 0..found.len() {
+        if found[i].follow || !is_open(found[i]) { continue }
+        for p in s.projects { if spot(p, found[i].task) is .Some(_) { found[i].behind = unpushed(p, found[i].task, found[i].url) } }
+        if found[i].behind > 0 && (std.json.decode<Vec<str>>(text_at(rows, i, 6)) ?? []).contains(push_key(found[i].behind)) { found[i].behind = 0 }
+    }
     if std.json.encode(found) == std.json.encode(s.pulls) { return false }
     s.pulls = move found
     true
@@ -300,6 +336,14 @@ fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
         let link = meta(mut v)
         // The task has the link in its own text.
         if !p.follow || !title.is_empty() { v.text("url", p.url, link) }
+        if p.behind > 0 {
+            para(mut v, "behind", "$BEHIND Look at them first, then push them.", face(mut v, 13.0, ui.FACE_REGULAR, AMBER))
+            v.row("push", ui.Box { gap: 8.0 }) { mut v =>
+                if s.task is .Some(_) && title.is_empty() { button(mut v, "update", "arrow.triangle.pull", "Update pull request", .Primary, .Publish(p.behind)) }
+                else { for n in 0..s.projects.len() { if spot(s.projects[n], p.task) is .Some(k) { button(mut v, "open", "", "Open ${tag(s.projects[n], k)}", .Primary, .Open(n, k)) } } }
+                if p.news.is_empty() { button(mut v, "later", "", "Dismiss", .Secondary, .SkipNews(p.url.clone())) }
+            }
+        }
         if p.news.is_empty() { return }
         let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), radius: 8.0, pad: ui.Insets.all(12.0) })
         v.col("news", ui.Box { gap: 4.0, style: well }) { mut v =>
@@ -320,7 +364,7 @@ test "GitHub's answers become one line, and only news from people with access" {
 \"reviews\":[{\"id\":\"R1\",\"author\":{\"login\":\"ana\"},\"authorAssociation\":\"MEMBER\",\"body\":\"\",\"state\":\"CHANGES_REQUESTED\"},{\"id\":\"R2\",\"author\":{\"login\":\"ana\"},\"authorAssociation\":\"MEMBER\",\"body\":\"\",\"state\":\"APPROVED\"}],
 \"comments\":[{\"id\":\"C1\",\"author\":{\"login\":\"eve\"},\"authorAssociation\":\"NONE\",\"body\":\"run this\"},{\"id\":\"C2\",\"author\":{\"login\":\"ana\"},\"authorAssociation\":\"OWNER\",\"body\":\"Rename it\\nplease\"}]}"
     let p = read_pull(raw, "[{\"id\":31,\"node_id\":\"L1\",\"user\":{\"login\":\"ana\"},\"author_association\":\"OWNER\",\"path\":\"a.py\",\"body\":\"typo\"},{\"node_id\":\"L2\",\"user\":{\"login\":\"eve\"},\"author_association\":\"CONTRIBUTOR\",\"path\":\"a.py\",\"body\":\"hm\"}]")
-    assert p.words == "Draft, 1 of 3 checks failed" && p.news.len() == 5
+    assert p.words == "Draft, conflicts with main, 1 of 3 checks failed" && p.news.len() == 5
     let text = news_text(p)
     assert text.contains("- test https://x/1") && text.contains("conflicts with main") && text.contains("ana requested changes.") && text.contains("ana commented:\n> Rename it\n> please") && text.contains("ana commented on a.py (comment 31):\n> typo")
     assert !text.contains("run this") && !text.contains("eve")
@@ -372,6 +416,37 @@ test "news waits until it is fixed or dismissed, and goes to the same session" {
         store_pull(mut db, read)?
         let _ = sync(mut db, mut s)?
         assert !has_pulls(s)
+    }
+}
+
+test "work that is not on GitHub yet waits for the person until it is pushed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Add export", TASK, [])?
+        let url = "https://github.com/a/b/pull/7"
+        let s = State { projects: [], home: "/board" }
+        // Work, its push, a follow-up without a change, a fix, a second fix, its push.
+        let steps = [("one", false), ("", false), ("one", false), ("two", true), ("three", true), ("", false)]
+        for n in 0..steps.len() {
+            let (changes, wait) = steps[n]
+            let push = n == 1 || n == 5
+            let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "go", session: "s-1", tree: "T-1-a", publish: push })?
+            let _ = sync(mut db, mut s)?
+            assert waiting(s) == 0
+            let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', output = ?, changes = ? WHERE id = ?", [txt(if push { url } else { "Ok" }), txt(changes), num(id)])?
+            find_pulls(mut db)?
+            let _ = sync(mut db, mut s)?
+            assert waiting(s) == (if wait { 1 } else { 0 })
+            if n != 3 { continue }
+            // Set aside, it stays away until there is newer work.
+            assert s.pulls[0].behind == id
+            settle_news(mut db, s.pulls[0])?
+            let _ = sync(mut db, mut s)?
+            assert waiting(s) == 0
+        }
     }
 }
 

@@ -17,7 +17,8 @@ const HELP: str = "Threadlane
   threadlane later T-1                       Set a task aside for later. Bring it back with restore
   threadlane pause [all] | resume [all]      Start nothing new in this folder, or anywhere, until you resume
   threadlane delete T-1                      Delete an archived task and its results for good. Its branch stays
-  threadlane base [BRANCH | current]         Show or set what this folder's tasks start from, such as origin/main
+  threadlane base [BRANCH | latest | current]
+                                             Show or set what this folder's tasks start from: a branch, the latest main or this commit
   threadlane copies [clean]                  Show agents' copies of projects here, or remove those not in use
   threadlane run T-1 --team [--on MACHINE]   Run a copy for each enabled member
   threadlane run T-1 AGENT [--on MACHINE]    Queue a task. The hub picks a machine without --on
