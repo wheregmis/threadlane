@@ -3,7 +3,7 @@ namespace threadlane
 // One request and one response in flight on an authenticated SSH channel.
 // Only the desktop supplies a ticket. Neither peer supplies paths to the other.
 // Raise this whenever a worker of an earlier build would do something else with the same ticket.
-const RELAY_VERSION: u64 = 17
+const RELAY_VERSION: u64 = 19
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
 
@@ -33,7 +33,11 @@ const FRAME_LIMIT: u64 = 16777216
 @derive(std.Json) struct Station {
     node: str
     workspace: str
+    // The projects that Threadlane set up here, see join.blood. Without any, all work is in the workspace.
+    @std.Json(omit_empty) projects: Vec<Checkout> = []
 }
+
+@derive(std.Json) struct Checkout { name: str, dir: str }
 
 fn ssh_label(node: str) -> bool {
     valid_label(node) && !node.starts_with("-")
@@ -80,10 +84,10 @@ fn detached(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
     }
 }
 
-fn launch_remote(dir: str, cfg: Station) -> bool needs { std.sys.Process } {
+fn launch_remote(dir: str, node: str, at: str) -> bool needs { std.sys.Process } {
     let exe = own_path()
-    let cmd = std.sys.argv_command([exe.clone(), "--relay-job", dir.clone(), cfg.node.clone(), cfg.workspace.clone()])
-    std.sys.in_dir(mut cmd, cfg.workspace)
+    let cmd = std.sys.argv_command([exe.clone(), "--relay-job", dir.clone(), node.clone(), at.clone()])
+    std.sys.in_dir(mut cmd, at)
     detached(cmd)
 }
 
@@ -108,8 +112,9 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Opt
         if old != raw { return .None }
     } else if !save_projects("$dir/ticket", raw) { return .None }
     if !(std.sys.Fs.exists("$dir/result") ?? return .None) && !(std.sys.Fs.exists("$dir/claimed") ?? return .None) {
-        if !installed.contains(AGENTS[ticket.agent]) || !launch_remote(dir, cfg) {
-            let err = Reply { status: NO_START, output: "Check the worker checkout and CLI installation." }
+        let at = place_dir(cfg, ticket.place)
+        if at.is_empty() || !installed.contains(AGENTS[ticket.agent]) || !launch_remote(dir, cfg.node, at) {
+            let err = Reply { status: NO_START, output: if at.is_empty() { "This project is not set up on ${cfg.node}. Set it up again in Machines." } else { "Check the worker checkout and CLI installation." } }
             u.result = std.json.encode(err)
             if !save_projects("$dir/result", u.result) { return .None }
             return .Some(move u)
@@ -134,13 +139,16 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Opt
     .Some(move u)
 }
 
+fn read_station(home: str, node: str) -> Option<Station> needs { std.sys.Fs } {
+    let cfg = std.json.decode<Station>(std.sys.Fs.read_text("$home/.threadlane-worker.json") ?? return .None) ?? return .None
+    if cfg.node == node && cfg.workspace.starts_with("/") { .Some(cfg) } else { .None }
+}
+
 fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if !ssh_label(node) { return 2u8 }
     let home = std.os.env("THREADLANE_RELAY_HOME") ?? (std.os.env("HOME") ?? return 2u8)
     if !home.starts_with("/") { return 2u8 }
-    let raw = std.sys.Fs.read_text("$home/.threadlane-worker.json") ?? return NOT_SET_UP
-    let cfg = std.json.decode<Station>(raw) ?? return NOT_SET_UP
-    if cfg.node != node || !cfg.workspace.starts_with("/") { return NOT_SET_UP }
+    let _ = read_station(home, node) ?? return NOT_SET_UP
     let root = "$home/.threadlane-jobs"
     if !(std.sys.Fs.exists(root) ?? return 2u8) { std.sys.Fs.create_dir_mode(root, 448u32) ?? return 2u8 }
     let lock = std.sys.Fs.try_lock_path("$root/link") ?? return 4u8
@@ -164,6 +172,8 @@ fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, st
         reap()
         let line = buf.to_str() ?? return 2u8
         let q = std.json.decode<Exchange>(line) ?? return 2u8
+        // A project can be set up here while this link is open.
+        let cfg = read_station(home, node) ?? return NOT_SET_UP
         let .Some(u) = worker_sync(q, cfg, root, installed) else { return 2u8 }
         let frame = std.bytes.of_str("${std.json.encode(u)}\n")
         if frame.len() > FRAME_LIMIT { return 2u8 }
@@ -290,23 +300,32 @@ const NOT_SET_UP: u8 = 3
 fn trouble_words(code: i64) -> str {
     match code {
         2 => "Has another version of Threadlane. Both need the same one"
-        3 => "Its ~/.threadlane-worker.json is missing or names another machine"
+        3 => "Its ~/.threadlane-worker.json is missing or names another machine. Add it again to set it up"
         127 => "Threadlane is not installed there"
         _ => ""
     }
 }
 
-fn ssh_command(node: str, config: str, args: Vec<str>) -> std.sys.Command {
-    let cmd = std.sys.argv_command(["/usr/bin/ssh", "-T", "-o", "BatchMode=yes",
+/// SSH to a computer, without what it should do there. SSH takes the first of two equal options, so `options` win.
+fn ssh_plain(node: str, config: str, options: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.argv_command(["/usr/bin/ssh", "-T"])
+    for a in options { std.sys.arg(mut cmd, a) }
+    for a in ["-o", "BatchMode=yes",
         "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8",
         "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
         "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
-        "-o", "RequestTTY=no"])
+        "-o", "RequestTTY=no"] { std.sys.arg(mut cmd, a) }
     if !config.is_empty() {
         std.sys.arg(mut cmd, "-F")
         std.sys.arg(mut cmd, config)
     }
-    for arg in ["--", node.clone(), WORKER_PROGRAM.clone()] { std.sys.arg(mut cmd, arg) }
+    for arg in ["--", node.clone()] { std.sys.arg(mut cmd, arg) }
+    move cmd
+}
+
+fn ssh_command(node: str, config: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = ssh_plain(node, config, [])
+    std.sys.arg(mut cmd, WORKER_PROGRAM)
     for arg in args { std.sys.arg(mut cmd, arg) }
     move cmd
 }
@@ -482,6 +501,6 @@ test "a change to what workers receive comes with a new version" {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "17\nTicket node agent prompt session title asked review delegated tree publish deeds model bases base also titles hours shelf\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows todo\nExchange version node id ticket request answer ack stop\nUpdate version node id installed request question result progress todo"
+        assert std.text.join(rows, "\n") == "19\nTicket node agent prompt session title asked review delegated tree publish deeds model bases base also place titles hours shelf\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows todo\nExchange version node id ticket request answer ack stop\nUpdate version node id installed request question result progress todo"
     }
 }

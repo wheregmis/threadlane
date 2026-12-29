@@ -210,6 +210,8 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             set_option(mut db, name, value)?
             if name.starts_with(SAVED) { s.view.saved_text = "" }
         }
+        .AddMachine(_) => { s.view.join_hosts = known_hosts(s); if still_joining(stored_joining(s.home), unix_now()) { s.view.join = stored_joining(s.home) } }
+        .Join(trust) => begin_join(mut s, trust)
         .UpdateMachine(node) => { if own_process("--update-machine", node) { s.view.notice = "" } }
         .UpdateCli(a) => {
             if in_use(s, a) { s.view.notice = "Wait until ${AGENTS[a]}'s runs on this computer end, then update it."; return }
@@ -865,6 +867,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                     } else { update_machines(mut state) }
                 }
                 state.view.copies = stored_copies(state.home)
+                read_joining(mut state)
                 if state.view.page == .Settings { show_clis(mut state) }
                 if state.upgrading {
                     let found = stored_update(state.home)

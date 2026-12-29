@@ -102,6 +102,9 @@ jobs:
       - name: Check pinned SSH relay and rejected peers
         if: runner.os == 'Linux'
         run: bash scripts/ssh-blood.sh
+      - name: Add a machine over SSH
+        if: runner.os == 'Linux'
+        run: bash scripts/join-blood.sh
 
   release:
     name: Sign and publish

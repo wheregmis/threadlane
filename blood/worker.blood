@@ -22,6 +22,8 @@ namespace threadlane
     @std.Json(omit_empty) base: str = ""
     // The project's other repositories, for a run on the hub's own computer.
     @std.Json(omit_empty) also: Vec<Beside> = []
+    // The project's name on a worker that Threadlane set up. The worker knows its folder.
+    @std.Json(omit_empty) place: str = ""
     // What a pull request's title has to start with, if the project has such a rule.
     @std.Json(omit_empty) titles: Vec<str> = []
     // How long the agent may take.
