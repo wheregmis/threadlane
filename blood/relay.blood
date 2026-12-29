@@ -3,7 +3,7 @@ namespace threadlane
 // One request and one response in flight on an authenticated SSH channel.
 // Only the desktop supplies a ticket. Neither peer supplies paths to the other.
 // Raise this whenever a worker of an earlier build would do something else with the same ticket.
-const RELAY_VERSION: u64 = 26
+const RELAY_VERSION: u64 = 27
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
 
@@ -95,7 +95,7 @@ fn launch_remote(dir: str, node: str, at: str) -> bool needs { std.sys.Process }
     detached(cmd)
 }
 
-fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Option<Update> needs { std.sys.Fs, std.sys.Process } {
+fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>, wake: SleepWatch = SleepWatch {}) -> Option<Update> needs { std.sys.Fs, std.sys.Process } {
     if !valid_exchange(q, cfg.node) { return .None }
     let u = Update { node: cfg.node.clone(), id: q.id.clone(), installed: installed.clone() }
     if q.id.is_empty() { return .Some(move u) }
@@ -107,7 +107,7 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Opt
     // A link sends the ticket once. After that the copy here counts.
     let raw = if q.ticket.is_empty() { std.sys.Fs.read_text("$dir/ticket") ?? return .None } else { q.ticket.clone() }
     let ticket = std.json.decode<Ticket>(raw) ?? return .None
-    if !ticket.review || ticket.node != cfg.node || ticket.agent >= AGENTS.len() || ticket.session.starts_with("-") { return .None }
+    if !ticket.review || ticket.node != cfg.node || ticket.agent >= AGENTS.len() || ticket.owner_at > 253402300799 || ticket.session.starts_with("-") { return .None }
     if !(std.sys.Fs.exists(dir) ?? return .None) {
         std.sys.Fs.create_dir(dir) ?? return .None
     }
@@ -130,6 +130,8 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Opt
             u.result = std.sys.Fs.read_text("$dir/result") ?? ""
             return .Some(move u)
         }
+        // Store the original ticket but do not claim it until this host stays awake.
+        if !ticket_awake(wake, ticket) { return .Some(move u) }
         let at = place_dir(cfg, ticket.place)
         if at.is_empty() || !installed.contains(AGENTS[ticket.agent]) || !launch_remote(dir, cfg.node, at) {
             let err = Reply { status: NO_START, output: if at.is_empty() { "This project is not set up on ${cfg.node}. Set it up again in Machines." } else { "Check the worker checkout and CLI installation." } }
@@ -161,7 +163,7 @@ fn read_station(home: str, node: str) -> Option<Station> needs { std.sys.Fs } {
     if cfg.node == node && (cfg.workspace.is_empty() || cfg.workspace.starts_with("/")) && cfg.projects.all(|p| !p.name.is_empty() && p.dir.starts_with("/")) { .Some(cfg) } else { .None }
 }
 
-fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     if !ssh_label(node) { return 2u8 }
     let home = std.os.env("THREADLANE_RELAY_HOME") ?? (std.os.env("HOME") ?? return 2u8)
     if !home.starts_with("/") { return 2u8 }
@@ -177,6 +179,9 @@ fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, st
     let installed = installed_agents()
     let exe = std.sys.Fs.resolve(own_path()) ?? own_path()
     let built = stamp(exe)
+    let awake_file = "$root/awake-$node"
+    let wake = worker_wake(awake_file)
+    worker_beat(mut wake, awake_file)
     loop {
         let buf = std.bytes.Bytes.new()
         loop {
@@ -189,9 +194,10 @@ fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, st
         reap()
         let line = buf.to_str() ?? return 2u8
         let q = std.json.decode<Exchange>(line) ?? return 2u8
+        worker_beat(mut wake, awake_file)
         // A project can be set up here while this link is open.
         let cfg = read_station(home, node) ?? return NOT_SET_UP
-        let .Some(u) = worker_sync(q, cfg, root, installed) else { return 2u8 }
+        let .Some(u) = worker_sync(q, cfg, root, installed, wake) else { return 2u8 }
         if q.id.is_empty() {
             u.resources = read_resources(root)
             u.capabilities = detect_capabilities()
@@ -578,7 +584,7 @@ test "a change to what workers receive comes with a new version" {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "26\nTicket node agent prompt session title asked review delegated tree existing publish deeds model bases base also place titles hours build_slots unattended heavy budget_off shelf\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows todo\nExchange version node id ticket request answer ack stop\nUpdate version node id installed resources capabilities measurement request question result progress todo"
+        assert std.text.join(rows, "\n") == "27\nTicket node agent prompt session title asked review delegated tree existing publish deeds model bases base also place titles hours build_slots unattended heavy budget_off shelf owner_at\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows todo\nExchange version node id ticket request answer ack stop\nUpdate version node id installed resources capabilities measurement request question result progress todo"
     }
 }
 
@@ -624,6 +630,33 @@ test "reconnect keeps a live claim and records an abandoned claim without runnin
         let .Some(stopped) = worker_sync(cancelled, cfg, "/spool", agents) else { assert false; return }
         assert (std.json.decode<Reply>(stopped.result) ?? Reply { status: "", output: "" }).status == STOPPED
         assert !(std.sys.Fs.exists("/spool/.job-cancelled/claimed") ?? true)
+    }
+}
+
+test "worker wake admission retains an unclaimed ticket and permits only a fresh owner request" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let cfg = Station { node: "host", workspace: "" }
+        std.sys.Fs.make_dir_all("/spool") ?? fail bsqlite.Error.Io
+        let w = SleepWatch {}
+        sleep_beat(mut w, 1000000000, 1000000000000)
+        sleep_beat(mut w, 2000000000, 29800000000000)
+        let t = Ticket { node: "host", agent: 0, review: true, prompt: "background" }
+        let first = Exchange { node: "host", id: ".job-background", ticket: std.json.encode(t) }
+        let agents: Vec<str> = ["Codex"]
+        let deferred = worker_sync(first, cfg, "/spool", agents, w) ?? fail bsqlite.Error.Io
+        assert deferred.result.is_empty()
+        assert !(std.sys.Fs.exists("/spool/.job-background/claimed") ?? true)
+        assert (std.sys.Fs.read_text("/spool/.job-background/ticket") ?? "") == first.ticket
+        t.owner_at = 29801
+        let owner = Exchange { node: "host", id: ".job-owner", ticket: std.json.encode(t) }
+        // The owner is admitted and reaches the actual checkout check; not a real launch.
+        let result = worker_sync(owner, cfg, "/spool", agents, w) ?? fail bsqlite.Error.Io
+        assert (std.json.decode<Reply>(result.result) ?? Reply { status: "", output: "" }).status == NO_START
+        for n in 1..11u64 { sleep_beat(mut w, 2000000000 + n * 60000000000, 29800000000000 + (n * 60000000000).to_i64()) }
+        let background = worker_sync(first, cfg, "/spool", agents, w) ?? fail bsqlite.Error.Io
+        assert (std.json.decode<Reply>(background.result) ?? Reply { status: "", output: "" }).status == NO_START
+        let again = worker_sync(first, cfg, "/spool", agents, w) ?? fail bsqlite.Error.Io
+        assert again.result == background.result
     }
 }
 

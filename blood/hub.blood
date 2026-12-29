@@ -290,7 +290,7 @@ fn launch(dir: str, cwd: str) -> bool needs { std.sys.Process } {
 fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
     let p = s.projects[i]
     let r = p.runs[j].clone()
-    let born = if owner_started(r) && (s.sleep.woke != 0 || s.sleep.workers.any(|x| x.woke != 0)) { num_at(read_sql(mut db, "SELECT COALESCE(MIN(at), 0) FROM steps WHERE run = ?", [num(r.id)])?, 0, 0).to_i64() } else { 0 }
+    let born = if owner_started(r) { num_at(read_sql(mut db, "SELECT COALESCE(MIN(at), 0) FROM steps WHERE run = ?", [num(r.id)])?, 0, 0).to_i64() } else { 0 }
     let pick = choose(s, i, j, born)
     let pool = if pick.node == "Local" { "${s.home}/jobs" } else { route(s, pick.node) }
     if pick.reason.is_empty() {
@@ -357,7 +357,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 also = []
                 if !r.publish { prompt = "$prompt\n\n---\nThis project covers other repositories too, but this machine has only this one. If the work needs another, say so instead of guessing." }
             }
-            let ticket = Ticket { review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: headline(p.tasks[r.task].text, 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), existing: !r.publish && r.prompt.starts_with(HANDOFF_SCOPE), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf }
+            let ticket = Ticket { review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: headline(p.tasks[r.task].text, 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), existing: !r.publish && r.prompt.starts_with(HANDOFF_SCOPE), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf, owner_at: if born > 0 { born.to_u64() } else { 0 } }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
                 else if r.node == "Local" && !launch(dir, p.directory) { if std.sys.Fs.exists(p.directory) ?? false { "Threadlane could not start its own program for this. Quit Threadlane, open it again, and send this again." } else { "The project's folder is not there: ${p.directory}. Put it back, or add the project from its new place." } }
                 else { "" }
@@ -568,7 +568,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
     defer bsqlite.Database.close(move db)
     // A leftover from an earlier hub. A newer one is meant for this hub, which stops after its first pass.
     if stamp("$home/stop") < began && (std.sys.Fs.exists("$home/stop") ?? false) { std.sys.Fs.remove("$home/stop") ?? {} }
-    let s = State { projects: [], home: home.clone(), links: links_dir() }
+    let s = State { projects: [], home: home.clone(), links: links_dir(), sleep: worker_wake("$home/hub-awake") }
     let linked: Vec<str> = []
     let first = true
     let polled = 0i64
