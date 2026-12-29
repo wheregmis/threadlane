@@ -788,6 +788,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
     let press = read_press(pressed)
     let went = false
     let paste = false
+    let spun = 0u64
     // The helper that signs in or shows a code, and what it said.
     let asking: Option<std.sys.IoChild> = .None
     let told = std.bytes.Bytes.new()
@@ -961,6 +962,9 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             }
         }
         follow_talk(mut s, mut r)
+        let turns = spinning(s)
+        r.set_idle_wait_ms(if turns { SPIN_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+        if turns && r.now_ns() >= spun + SPIN_MS * 1000000 { spun = r.now_ns(); r.invalidate(ui.app.MAIN) }
     }
     0u8
 }
