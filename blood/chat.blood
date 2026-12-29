@@ -198,7 +198,7 @@ priv fn exchange(s: State, i: u64, mut v: ui.View<Msg>) {
             let name = strong(mut v)
             let quiet = meta(mut v)
             v.text("agent", if r.publish { publish_name(r) } else { run_name(r) }, name)
-            if r.node != "Local" && !r.node.is_empty() { v.text("where", "on ${r.node}", quiet) }
+            if r.node != "Local" && !r.node.is_empty() { v.text("where", "on ${worker_name(s, r.node)}", quiet) }
             if !r.live && r.status != DONE { chip(mut v, "state", r.status) }
             let when = if r.live { "" } else { ago(s.now, r.at) }
             if !when.is_empty() { v.text("when", when, quiet) }
@@ -264,7 +264,7 @@ priv fn handed(s: State, id: u64, mut v: ui.View<Msg>) {
             v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                 let title = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
                 let quiet = meta(mut v)
-                let who = worker_line(p, k)
+                let who = worker_line(p, k, s.options)
                 let when = ended_ago(p, k, s.now)
                 para(mut v, "title", name, title)
                 para(mut v, "meta", "${if n == s.project { "" } else { "${project_name(p)} · " }}${tag(p, k)}${if who.is_empty() { "" } else { " · $who" }}${if when.is_empty() { "" } else { " · $when" }}", quiet)

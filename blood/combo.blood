@@ -40,7 +40,7 @@ fn offered(s: State) -> Vec<str> {
     }
     let rows: Vec<str> = []
     if s.view.menu.kind == PLACE {
-        for name in s.nodes { if place_label(name).lower().contains(text) { rows.push(name.clone()) } }
+        for name in s.nodes { if place_label(s, name).lower().contains(text) { rows.push(name.clone()) } }
         return move rows
     }
     if s.view.menu.kind == JOINS {
@@ -132,12 +132,12 @@ fn scrolled(s: State, rows: u64, high: f32) -> f32 {
     if s.view.menu.top < 0.0 { 0.0 } else if s.view.menu.top > most { most } else { s.view.menu.top }
 }
 
-priv fn place_label(name: str) -> str { if name == "Local" { "This computer" } else { name.clone() } }
+priv fn place_label(s: State, name: str) -> str { if name == "Local" { "This computer" } else { worker_name(s, name) } }
 
 priv fn row_label(s: State, kind: u8, value: str) -> str {
     if kind == JOINS { return project_label(s, value) }
     if kind == LEADER { return lead_label(value) }
-    if kind == PLACE { return place_label(value) }
+    if kind == PLACE { return place_label(s, value) }
     if !value.is_empty() { return value.clone() }
     if kind == EFFORT { "Default effort" } else { "Default model" }
 }

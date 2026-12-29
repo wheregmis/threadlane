@@ -225,6 +225,18 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
         }
         .Period(n) => { s.view.period = n; show_usage(mut s); s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)? }
         .Option(name, value) => {
+            if name == "worker-artifacts" {
+                if !value.is_empty() && (!value.starts_with("/") || value.contains("\n") || value.contains("\r")) { s.view.notice = "Choose an absolute artifact folder on this hub."; return }
+                set_option(mut db, name, value)?
+                s.view.worker_artifacts_draft = ""
+                return
+            }
+            if name.starts_with("machine-name:") {
+                let node = name[13..name.len()].clone()
+                s.view.notice = rename_worker(mut db, s, node, value)?
+                if s.view.notice.is_empty() { s.view.worker_label_draft = "" }
+                return
+            }
             set_option(mut db, name, value)?
             if name.starts_with(SAVED) { s.view.saved_text = "" }
         }

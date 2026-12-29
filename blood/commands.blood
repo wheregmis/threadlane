@@ -56,7 +56,7 @@ priv fn update_command(mut s: State, move args: Vec<str>) -> u8
 
 priv fn add_command(mut db: bsqlite.Database, mut s: State, verb: str, move args: Vec<str>, cwd: str) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { bsqlite.Error } {
-    let node = if verb == "goal" { flag(mut args, "--on") } else { "" }
+    let node = if verb == "goal" { worker_id(s, flag(mut args, "--on")) } else { "" }
     let after = if verb == "add" { flag(mut args, "--after") } else { "" }
     let model = if verb == "goal" { flag(mut args, "--model") } else { "" }
     if !valid_model(model) { return problem("$model is not a model name.") }
@@ -127,7 +127,7 @@ priv fn follow_command(mut db: bsqlite.Database, mut s: State, verb: str, move a
 
 priv fn routine_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
-    let node = flag(mut args, "--on")
+    let node = worker_id(s, flag(mut args, "--on"))
     let model = flag(mut args, "--model")
     if !valid_model(model) { return problem("$model is not a model name.") }
     let n = args.len()
@@ -187,7 +187,7 @@ priv fn routines_command(mut s: State, move args: Vec<str>, cwd: str) -> u8
             if r.project != p.id { continue }
             let .Some(k) = spot(p, r.task) else { continue }
             count += 1
-            say("R-${r.id}  ${r.rule}  ${if r.paused { "Paused" } else { "Next ${r.next}" }}${if r.idle.is_empty() { "" } else { "  Nothing new ${r.idle}, not run" }}  ${describe(p, k)}")
+            say("R-${r.id}  ${r.rule}  ${if r.paused { "Paused" } else { "Next ${r.next}" }}${if r.idle.is_empty() { "" } else { "  Nothing new ${r.idle}, not run" }}  ${describe(p, k, s.options)}")
         }
     }
     if count == 0 { say("No routines for $cwd.") }
@@ -446,7 +446,7 @@ priv fn pause_command(mut db: bsqlite.Database, mut s: State, verb: str, move ar
 
 priv fn chat_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
-    let node = flag(mut args, "--on")
+    let node = worker_id(s, flag(mut args, "--on"))
     let model = flag(mut args, "--model")
     if !valid_model(model) { return problem("$model is not a model name.") }
     let n = args.len()
@@ -503,7 +503,7 @@ priv fn tasks_command(mut s: State, move args: Vec<str>, cwd: str) -> u8
     for k in 0..p.tasks.len() {
         if p.tasks[k].kind == CHAT || away(p, k) == DELETED || (away(p, k) > 0 && !all) { continue }
         count += 1
-        say(describe(p, k))
+        say(describe(p, k, s.options))
     }
     if count == 0 { say("No tasks for ${p.directory}.") }
     0u8
@@ -521,7 +521,7 @@ priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
         let r = p.runs[job.index]
         if r.status == NEXT || (verb == "inbox" && job.request.is_empty()) { continue }
         count += 1
-        say(describe(p, r.task))
+        say(describe(p, r.task, s.options))
         if !job.question.is_empty() { say("    ${job.question.replace("\n", "\n    ")}") }
     }
     for x in s.pulls {
@@ -725,6 +725,12 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let n = args.len()
     let usage = usage_of("machines")
+    if n >= 3 && args[1] != "add" && args[1] != "connect" && args[1] != "role" && args[1] != "relay" && args[2] != "any" { args[2] = worker_id(s, args[2]) }
+    if n == 4 && args[1] == "rename" {
+        let wrong = rename_worker(mut db, s, args[2], args[3])?
+        if !wrong.is_empty() { return problem(wrong) }
+        say("Renamed to ${args[3]} without changing its SSH endpoint."); return 0u8
+    }
     if n == 3 && args[1] == "relay" {
         let node = args[2].clone()
         if !ssh_label(node) { return problem("Use a valid machine name.") }
@@ -766,7 +772,8 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
         if run_sql(mut db, "DELETE FROM machines WHERE node = ?", [txt(args[2])])? == 0 { return problem("There is no machine ${args[2]}.") }
         drop_places(mut db, args[2])?
         set_option(mut db, "cloud:${args[2]}", "")?
-        say("Removed ${args[2]}.")
+        set_option(mut db, "ssh-endpoint:${args[2]}", "")?
+        say("Removed ${worker_name(s, args[2])}.")
         return 0u8
     }
     if n >= 3 && (args[1] == "add" || args[1] == "connect") {
@@ -776,15 +783,15 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
         let attach = args[1] == "add"
         if attach && !enter(mut s, cwd) { return no_folder(cwd) }
         if !attach && !folder.is_empty() { return problem("Use machines add with --folder to attach a project.") }
-        let (j, wrong) = typed_machine(args[2], if args.len() == 4 { args[3].clone() } else { "" }, if attach { s.projects[s.project].id } else { 0 })
+        let (j, wrong) = typed_machine(s, args[2], if args.len() == 4 { args[3].clone() } else { "" }, if attach { s.projects[s.project].id } else { 0 })
         if !wrong.is_empty() { return problem(wrong) }
         j.folder = move folder
-        say(if attach { "Setting up ${j.host} for ${project_name(s.projects[s.project])}. This can take a few minutes…" } else { "Connecting ${j.host}. This can take a few minutes…" })
+        say(if attach { "Setting up ${j.label} for ${project_name(s.projects[s.project])}. This can take a few minutes…" } else { "Connecting ${j.label}. This can take a few minutes…" })
         let end = join_machine(mut db, s.home, j, trust)?
-        if !end.key.is_empty() { return problem("This computer has not connected to ${end.host} before. It shows the key ${end.key}. If that is your computer, run the same command with --trust ${end.key}") }
+        if !end.key.is_empty() { return problem("This computer has not connected to ${end.label} (${end.address}) before. It shows the key ${end.key}. If that is your computer, run the same command with --trust ${end.key}") }
         if !end.problem.is_empty() { return problem("${JOIN_STEPS[end.step]}: ${end.problem}") }
         let _ = ensure_hub(s.home)
-        say("${end.host} is ready.")
+        say("${end.label} is ready.")
         for note in end.notes { say(note) }
         return 0u8
     }
@@ -792,17 +799,17 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
         if !enter(mut s, cwd) { return no_folder(cwd) }
         let wrong = detach_place(mut db, s, args[2], s.projects[s.project].id)?
         if !wrong.is_empty() { return problem(wrong) }
-        say("Detached this project from ${args[2]}. The remote checkout is unchanged.")
+        say("Detached this project from ${worker_name(s, args[2])}. The remote checkout is unchanged.")
         return 0u8
     }
     if n == 4 && args[1] == "role" {
         if !enter(mut s, cwd) { return no_folder(cwd) }
         let m = find_member(s.team, args[2]) ?? return problem("There is no team member ${args[2]}.")
-        let node = if args[3] == "any" { "" } else { args[3].clone() }
+        let node = if args[3] == "any" { "" } else { worker_id(s, args[3]) }
         let p = s.projects[s.project]
         if !node.is_empty() && (!role_eligible(s, node, p.id)) { return problem("Choose Local or a non-guest machine with this project set up.") }
         set_option(mut db, role_key(p.id, m.name), node)?
-        say(if node.is_empty() { "${m.name} uses the project default." } else { "${m.name} runs on $node in ${project_name(p)}." })
+        say(if node.is_empty() { "${m.name} uses the project default." } else { "${m.name} runs on ${worker_name(s, node)} in ${project_name(p)}." })
         return 0u8
     }
     if n == 3 && args[1] == "home" {
@@ -833,14 +840,14 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
         return 0u8
     }
     update_machines(mut s)
-    for i in 0..s.nodes.len() { say("${s.nodes[i]}  ${s.machines[i]}  ${slots_of(s, s.nodes[i])} at once${if is_paused(s, s.nodes[i]) { ", paused" } else { "" }}${if guest_of(s, s.nodes[i]) > 0 { ", guest" } else { "" }}") }
+    for i in 0..s.nodes.len() { say("${worker_name(s, s.nodes[i])}  ${s.machines[i]}  ${slots_of(s, s.nodes[i])} at once${if is_paused(s, s.nodes[i]) { ", paused" } else { "" }}${if guest_of(s, s.nodes[i]) > 0 { ", guest" } else { "" }}") }
     0u8
 }
 
 /// The commands that act on one task.
 priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
-    let node = if verb == "run" || verb == "assign" { flag(mut args, "--on") } else { "" }
+    let node = if verb == "run" || verb == "assign" { worker_id(s, flag(mut args, "--on")) } else { "" }
     let model = if verb == "run" || verb == "reply" || verb == "assign" { flag(mut args, "--model") } else { "" }
     if !valid_model(model) { return problem("$model is not a model name.") }
     let always = verb == "approve" && args[args.len() - 1] == "--always"
@@ -858,23 +865,23 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     s.task = .Some(k)
     if n != (if verb == "run" || verb == "reply" || verb == "edit" || verb == "assign" || ((verb == "decline" || verb == "review") && n == 3) { 3 } else { 2 }) { return problem(usage) }
     if verb == "history" {
-        say(describe(p, k))
+        say(describe(p, k, s.options))
         for line in retrace(mut db, p, k)? { say(line) }
         return 0u8
     }
     if verb == "show" {
-        say(describe(p, k))
+        say(describe(p, k, s.options))
         say(p.tasks[k].text)
         for x in pulls_of(s, p.tasks[k].id) { say(if x.url.is_empty() { UNSENT } else { "${x.url}  ${x.words}" }) }
         for r in p.runs {
             if r.task != k { continue }
-            say("\n${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}  ${r.status}  ${r.node}${if use_words(r.used).is_empty() { "" } else { "  ${use_words(r.used)}" }}")
+            say("\n${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}  ${r.status}  ${worker_name(s, r.node)}${if use_words(r.used).is_empty() { "" } else { "  ${use_words(r.used)}" }}")
             if !r.prompt.is_empty() && r.prompt != p.tasks[k].text { say("> ${if r.auto { headline(r.prompt, 160) } else { r.prompt }}") }
             if !r.question.is_empty() { say(r.question) }
             if !r.output.is_empty() { say(r.output) }
             if !r.changes.is_empty() { say(r.changes) }
         }
-        if p.tasks[k].kind == GOAL { for c in 0..p.tasks.len() { if p.tasks[c].goal == p.tasks[k].id && away(p, c) != DELETED { say(describe(p, c)) } } }
+        if p.tasks[k].kind == GOAL { for c in 0..p.tasks.len() { if p.tasks[c].goal == p.tasks[k].id && away(p, c) != DELETED { say(describe(p, c, s.options)) } } }
         return 0u8
     }
     if verb == "edit" || verb == "archive" || verb == "restore" || verb == "delete" || verb == "later" {

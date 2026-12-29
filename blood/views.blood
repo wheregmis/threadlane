@@ -36,9 +36,9 @@ fn active(s: State, k: u64) -> bool {
 }
 
 /// Who ran it, naming the machine only when it is another one.
-fn worker(run: Run) -> str {
+fn worker(run: Run, options: Vec<Choose> = []) -> str {
     if run.node.is_empty() || run.node == "Local" { return run_name(run) }
-    "${run_name(run)} on ${run.node}"
+    "${run_name(run)} on ${worker_label(options, run.node)}"
 }
 
 /// The first line of a prompt, for places that name a task.
@@ -47,10 +47,10 @@ fn headline(prompt: str, limit: u64) -> str {
     ""
 }
 
-fn worker_line(p: Project, k: u64) -> str {
+fn worker_line(p: Project, k: u64, options: Vec<Choose> = []) -> str {
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.task == k && !taken_back(r) { return worker(r) }
+        if r.task == k && !taken_back(r) { return worker(r, options) }
     }
     ""
 }
@@ -58,7 +58,8 @@ fn worker_line(p: Project, k: u64) -> str {
 // Render-only metadata. Index once per board, not once for every card, lane and row.
 priv struct TaskDisplay { status: str, who: str = "", when: str = "" }
 
-priv fn task_displays(p: Project, now: i64) -> Vec<TaskDisplay> {
+priv fn task_displays(p: Project, now: i64, options: Vec<Choose> = []) -> Vec<TaskDisplay> {
+    let labels = options.filter(|o| o.name.starts_with("machine-name:"))
     let last: Vec<u64> = Vec.filled(p.tasks.len(), p.runs.len())
     let statuses: Vec<u64> = Vec.filled(p.tasks.len(), p.runs.len())
     let children = Set.new<u64>()
@@ -77,7 +78,7 @@ priv fn task_displays(p: Project, now: i64) -> Vec<TaskDisplay> {
         let usual = if statuses[k] == p.runs.len() { QUEUED } else { p.runs[statuses[k]].status.clone() }
         let status = if p.tasks[k].kind == GOAL && usual == DONE && children.contains(p.tasks[k].id) { RUNNING } else { usual }
         let r = p.runs[j]
-        out.push(TaskDisplay { status: status.clone(), who: worker(r), when: if !r.live && column(status) != 1 { ago(now, r.at) } else { "" } })
+        out.push(TaskDisplay { status: status.clone(), who: worker(r, labels), when: if !r.live && column(status) != 1 { ago(now, r.at) } else { "" } })
     }
     move out
 }
@@ -109,8 +110,8 @@ fn ended_ago(p: Project, k: u64, now: i64) -> str {
     if last_run(p, k) is .Some(j) && !p.runs[j].live && column(state(p, k)) != 1 { ago(now, p.runs[j].at) } else { "" }
 }
 
-fn task_row(p: Project, k: u64, now: i64, mut v: ui.View<Msg>, tight: bool = false) {
-    task_row_with(p, k, TaskDisplay { status: state(p, k), who: worker_line(p, k), when: ended_ago(p, k, now) }, mut v, tight)
+fn task_row(p: Project, k: u64, now: i64, mut v: ui.View<Msg>, tight: bool = false, options: Vec<Choose> = []) {
+    task_row_with(p, k, TaskDisplay { status: state(p, k), who: worker_line(p, k, options), when: ended_ago(p, k, now) }, mut v, tight)
 }
 
 priv fn task_row_with(p: Project, k: u64, info: TaskDisplay, mut v: ui.View<Msg>, tight: bool = false) {
@@ -187,7 +188,7 @@ fn board(s: State, mut v: ui.View<Msg>) {
     }
     if p.paused { banner(mut v, "paused", "pause.fill", AMBER, "This project is paused. Running agents finish, and nothing new starts.", "", .Refresh) }
     if s.view.layout == 2 && !phone(mut v) { graph(p, mut v); return }
-    let info = task_displays(p, s.now)
+    let info = task_displays(p, s.now, s.options)
     if s.view.layout == 1 || phone(mut v) {
         let cards = phone(mut v)
         v.scroll("list", ui.Box { h: .Fill, w: .Fill, gap: if cards { 8.0 } else { 0.0 } }) { mut v =>
@@ -242,10 +243,10 @@ fn pickers(s: State, mut v: ui.View<Msg>) {
         v.text("label", "Machine", quiet)
         v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
         let route = route_for(s, s.projects[s.project].id, s.view.role)
-        choice(mut v, "automatic", "Project/team default", if route.is_empty() { "Any eligible" } else { route }, s.view.route_default, .Target(s.nodes.len()))
+        choice(mut v, "automatic", "Project/team default", if route.is_empty() { "Any eligible" } else { worker_name(s, route) }, s.view.route_default, .Target(s.nodes.len()))
         for n in 0..s.nodes.len() {
             let name = s.nodes[n]
-            choice(mut v, name, if n == 0 { "This computer" } else { name.clone() },
+            choice(mut v, name, if n == 0 { "This computer" } else { worker_name(s, name) },
                 if !has_project(s, name, s.projects[s.project].id) { "Not attached" } else if is_paused(s, name) { "Paused" } else if busy(s, name) { "Busy" } else { "" }, !s.view.route_default && s.target == n, .Target(n))
         }
     }
@@ -332,7 +333,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 if k < p.tasks.len() { for x in pulls_of(s, p.tasks[k].id) { pull_card(s, x, "", mut v) } }
                 let more = if task.trim().starts_with("$name\n") { task.trim()[name.len()..task.trim().len()].trim().clone() } else { task.clone() }
                 if s.view.rewrite.is_empty() && name != task.trim() { prose(mut v, "brief", more, text_room(mut v, 0.0, 260.0)) }
-                if lead { for c in 0..p.tasks.len() { if p.tasks[c].goal == p.tasks[k].id && away(p, c) == 0 { task_row(p, c, s.now, mut v, true) } } }
+                if lead { for c in 0..p.tasks.len() { if p.tasks[c].goal == p.tasks[k].id && away(p, c) == 0 { task_row(p, c, s.now, mut v, true, s.options) } } }
                 let any = false
                 for n in 0..p.runs.len() {
                     let j = p.runs.len() - 1 - n
@@ -423,7 +424,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             let name = strong(mut v)
             let quiet = meta(mut v)
             v.text("agent", if run.publish { publish_name(run) } else { run_name(run) }, name)
-            if run.node != "Local" && !run.node.is_empty() { v.text("where", "on ${run.node}", quiet) }
+            if run.node != "Local" && !run.node.is_empty() { v.text("where", "on ${worker_name(s, run.node)}", quiet) }
             if !run.model.is_empty() && !phone(mut v) { v.text("model", model_words(run.model), quiet) }
             push(mut v)
             if resumable && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(run.id)) }
@@ -548,11 +549,11 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
         v.row("source", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER)
             let quiet = muted(mut v)
-            v.text("words", if many == 0 { "${worker(run)} is waiting for you" } else { "${project_name(s.projects[i])} · ${called(s.projects[i], run.task)} · ${worker(run)}" }, quiet)
+            v.text("words", if many == 0 { "${worker(run, s.options)} is waiting for you" } else { "${project_name(s.projects[i])} · ${called(s.projects[i], run.task)} · ${worker(run, s.options)}" }, quiet)
         }
         let lines = std.text.lines(job.question)
         let title = face(mut v, 16.0, ui.FACE_SEMIBOLD, INK)
-        if !lines.is_empty() { para(mut v, "title", ask_title(lines[0]), title) }
+        if !lines.is_empty() { para(mut v, "title", ask_title(worker_text(s.options, run.node, lines[0])), title) }
         // The rows below already show an agent's choices.
         let offered = choices(run)
         let shown = !offered.is_empty() && lines.len() == offered.len() + 1
@@ -689,6 +690,20 @@ fn upgrade_words(s: State) -> str {
 fn machines(s: State, mut v: ui.View<Msg>) {
     if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     v.scroll("nodes", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
+        if linked(s) is .None {
+            let box = framed(mut v, 14.0)
+            v.col("worker-artifacts", ui.Box { gap: 6.0, style: box }) { mut v =>
+                v.text("title", "Worker updates", strong(mut v))
+                para(mut v, "about", "Use the matching signed release or exact CI build. For local changes, choose a folder containing a matching target artifact.", muted(mut v))
+                let path = option_of(s, "worker-artifacts")
+                let field = inset(mut v)
+                v.row("where", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.row("field", ui.Box { style: field, w: .Fill }) { mut v => entry(mut v, "path", if path.is_empty() { "/path/to/worker-artifacts (optional)" } else { path.clone() }, s.view.worker_artifacts_draft) { move value => .WorkerArtifacts(move value) } }
+                    if !s.view.worker_artifacts_draft.trim().is_empty() { button(mut v, "save", "", "Use folder", .Secondary, .Option("worker-artifacts", s.view.worker_artifacts_draft.trim())) }
+                    if !path.is_empty() { button(mut v, "clear", "", "Clear", .Quiet, .Option("worker-artifacts", "")) }
+                }
+            }
+        }
         for i in 0..s.nodes.len() {
             let name = s.nodes[i]
             let picked = s.target == i
@@ -697,12 +712,12 @@ fn machines(s: State, mut v: ui.View<Msg>) {
                 bg: .Some(rgb(v, CARD)), hover_bg: .Some(rgb(v, RAISED)), border_w: 1.0, border: .Some(if picked { wash(v, CARD, BLOOD, 0.6) } else { rgb(v, LINE) })
                 radius: 10.0, pad: ui.Insets.all(14.0)
             }
-            press(mut v, "node$i", "$name, $status", if picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { align: .Center, gap: 14.0 }, st, .Target(i)) { mut v =>
+            press(mut v, "node$i", "${worker_name(s, name)}, $status", if picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { align: .Center, gap: 14.0 }, st, .Target(i)) { mut v =>
                 icon(mut v, "icon", if i == 0 { "laptopcomputer" } else { "server.rack" }, 20.0, if status == "Offline" { FAINT } else { INK })
                 v.col("words", ui.Box { gap: 3.0 }) { mut v =>
                     let title = face(mut v, 14.0, ui.FACE_SEMIBOLD, INK)
                     let quiet = muted(mut v)
-                    v.text("name", if i == 0 { "This computer" } else { name.clone() }, title)
+                    v.text("name", if i == 0 { "This computer" } else { worker_name(s, name) }, title)
                     let way = if i == 0 { "Local" } else if cloud_machine(s, name) { "Relay" } else if s.ssh.contains(name) { "SSH" } else { "Shared folder" }
                     para(mut v, "agents", "$way · $status", quiet)
                 }
@@ -807,7 +822,7 @@ fn history(s: State, mut v: ui.View<Msg>) {
                 v.text_box("task", name, .Fill, .Hug, ink)
                 let used = use_words(run.used)
                 if !narrow(mut v) && !used.is_empty() { v.text("used", used, small) }
-                run_columns(mut v, worker(run), if run.live { "" } else { ago(s.now, run.at) }, run.status)
+                run_columns(mut v, worker(run, s.options), if run.live { "" } else { ago(s.now, run.at) }, run.status)
             }
         }
     }
