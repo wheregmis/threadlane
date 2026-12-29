@@ -247,7 +247,7 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
         // Sending a branch to GitHub is something the person asked for, so it goes on.
         if is_paused(s, node) && !r.publish { paused = node.clone(); continue }
         if node == "Local" && s.free > 0 && s.free < DISK_STOP && !r.publish { return Choice { reason: "This computer has only ${size_words(s.free)} free" } }
-        if !awake_to_start(s.sleep, node, !r.auto && r.tries == 0, born) { sleeping = true; continue }
+        if !awake_to_start(s.sleep, node, !r.auto && r.tries == 0, born, r.id) { sleeping = true; continue }
         // Local workers share slots after their question is answered.
         if node == "Local" || taken(s, node, "") < slots_of(s, node) { return Choice { node: node.clone() } }
         full = true
