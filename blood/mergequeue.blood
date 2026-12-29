@@ -100,12 +100,13 @@ fn merge_check_keys(raw: str) -> Vec<str> {
 fn merge_review_required(review: str) -> bool { one_of(["APPROVED","REVIEW_REQUIRED","CHANGES_REQUESTED"],review) }
 
 fn merge_matches(o: OpenPull,m: Merging) -> bool {
-    o.url == m.url && o.state == "OPEN" && o.head == m.head && o.base == m.base && o.baseOid == m.baseOid && o.headBranch == m.headBranch && o.headRepository == m.headRepository && o.checkKeys == m.checkKeys && merge_review_required(o.review) == m.requiredReview && !o.draft && !o.conflict
+    (m.way != "squash" || squash_subject(o.title) == m.title) && o.url == m.url && o.state == "OPEN" && o.head == m.head && o.base == m.base && o.baseOid == m.baseOid && o.headBranch == m.headBranch && o.headRepository == m.headRepository && o.checkKeys == m.checkKeys && merge_review_required(o.review) == m.requiredReview && !o.draft && !o.conflict
 }
 
 /// The confirmed card is compared with the current stored list again, rather
 /// than accepting a caller's raw approval payload as authority to merge.
 fn enqueue_merge(mut db: bsqlite.Database, m: Merging, now: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if m.way == "squash" && m.title.is_empty() { return "Refresh the pull request and approve its squash subject." }
     let wrong = merge_target_problem(m)
     if !wrong.is_empty() { return wrong }
     db.transaction_immediate { mut tx =>
@@ -173,7 +174,7 @@ priv fn merge_error(q: MergeIntent, result: Reply, now: u64, why: str) -> MergeI
 
 // Fetch this data for every attempt, not from the read-only PR cache. Even a
 // clean status in the cache cannot authorize a GitHub mutation.
-const MERGE_FIELDS: str = "url,number,state,headRefOid,headRefName,baseRefName,baseRefOid,headRepository,headRepositoryOwner,isCrossRepository,isDraft,mergeable,mergeStateStatus,statusCheckRollup,reviewDecision"
+const MERGE_FIELDS: str = "url,title,number,state,headRefOid,headRefName,baseRefName,baseRefOid,headRepository,headRepositoryOwner,isCrossRepository,isDraft,mergeable,mergeStateStatus,statusCheckRollup,reviewDecision"
 
 priv fn merge_head_repo(row: str) -> str {
     let bytes = std.bytes.of_str(row)
@@ -203,6 +204,9 @@ priv fn merge_preflight(q: MergeIntent, raw: str, now: u64) -> Option<MergeInten
     }
     if state == "CLOSED" { return .Some(MergeIntent {status:MERGE_FAILED,reason:"The pull request was closed without being merged.",..q.clone()}) }
     if now >= q.deadline || q.attempts >= MERGE_QUEUE_TRIES { return .Some(retry_merge(q,"No merge was sent.",now)) }
+    if m.way == "squash" && (m.title.is_empty() || squash_subject(read(raw,"title")) != m.title) {
+        return .Some(MergeIntent {status:MERGE_STALE,reason:"The squash subject changed. Refresh and approve the new title.",..q.clone()})
+    }
     if read(raw,"baseRefName") != m.base || read(raw,"baseRefOid") != m.baseOid || read(raw,"headRefName") != m.headBranch || merge_head_repo(raw).lower() != m.headRepository.lower() {
         return .Some(MergeIntent {status:MERGE_STALE,reason:"The approved head or base branch/commit changed. Refresh and approve the new target.",..q.clone()})
     }
@@ -370,7 +374,7 @@ priv fn advance_merge(mut db: bsqlite.Database, home: str, old: MergeIntent, now
     }
     let send = MergeIntent {status:MERGE_SENDING,reason:"Sending the approved merge; awaiting GitHub verification.",..q.clone()}
     if !merge_project_present(mut db,m)? || !replace_merge(mut db,q,send)? { return }
-    let result = merge_call(home,["api","--hostname","github.com","-X","PUT","repos/${pull_path(m.url)}/merge","-f","sha=${m.head}","-f","merge_method=${m.way}"],fake)
+    let result = merge_call(home,merge_args(["api","--hostname","github.com","-X","PUT","repos/${pull_path(m.url)}/merge"],m.head,m.way,m.title),fake)
     // The response itself cannot prove that this PR is merged; read it again.
     let checked = fresh_merge(home,m,fake)
     if checked.status == DONE && merge_preflight(send,checked.output,0) is .Some(observed) && one_of([MERGED,MERGE_STALE,MERGE_FAILED],observed.status) {
@@ -440,11 +444,11 @@ fn merge_queue_panel(s: State, mut v: ui.View<Msg>) {
 }
 
 priv fn fixture_merge(home: str) -> Merging {
-    Merging { url:"https://github.com/acme/repo/pull/7",head:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",base:"main",baseOid:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",headBranch:"feature",headRepository:"acme/repo",way:"squash",repo:"acme/repo",project:1,dir:home.clone(),checkKeys:["check:ci"],requiredReview:true }
+    Merging { title:"Feature",url:"https://github.com/acme/repo/pull/7",head:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",base:"main",baseOid:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",headBranch:"feature",headRepository:"acme/repo",way:"squash",repo:"acme/repo",project:1,dir:home.clone(),checkKeys:["check:ci"],requiredReview:true }
 }
 
 priv fn fixture_pr(m: Merging,state: str,merge_state: str,review: str,checks: str) -> str {
-    "{\"url\":${std.json.encode(m.url)},\"number\":7,\"state\":\"$state\",\"headRefOid\":${std.json.encode(m.head)},\"baseRefName\":${std.json.encode(m.base)},\"baseRefOid\":${std.json.encode(m.baseOid)},\"headRefName\":${std.json.encode(m.headBranch)},\"headRepository\":{\"nameWithOwner\":${std.json.encode(m.headRepository)}},\"isDraft\":false,\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"$merge_state\",\"reviewDecision\":\"$review\",\"statusCheckRollup\":$checks}"
+    "{\"url\":${std.json.encode(m.url)},\"number\":7,\"title\":${std.json.encode(m.title)},\"state\":\"$state\",\"headRefOid\":${std.json.encode(m.head)},\"baseRefName\":${std.json.encode(m.base)},\"baseRefOid\":${std.json.encode(m.baseOid)},\"headRefName\":${std.json.encode(m.headBranch)},\"headRepository\":{\"nameWithOwner\":${std.json.encode(m.headRepository)}},\"isDraft\":false,\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"$merge_state\",\"reviewDecision\":\"$review\",\"statusCheckRollup\":$checks}"
 }
 
 priv fn fixture_threads(head: str, resolved: bool, more: bool) -> str {
@@ -464,6 +468,13 @@ test "merge intent pins head, base and project and blocks uncertain or protected
     let passed = "[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]"
     let ready = fixture_pr(m,"OPEN","CLEAN","APPROVED",passed)
     assert merge_preflight(q,ready,10).is_none()
+    // Old approvals must round-trip byte for byte for replace_merge's compare and swap.
+    let legacy = MergeIntent {approved:Merging {title:"",..m.clone()},..q.clone()}
+    assert !std.json.encode(legacy).contains("\"title\"")
+    assert (merge_preflight(legacy,ready,10) ?? q.clone()).status == MERGE_STALE
+    assert (merge_preflight(legacy,fixture_pr(m,"MERGED","CLEAN","APPROVED","[]"),10) ?? q.clone()).status == MERGED
+    let renamed = fixture_pr(Merging {title:"Changed",..m.clone()},"OPEN","CLEAN","APPROVED",passed)
+    assert (merge_preflight(q,renamed,10) ?? q.clone()).status == MERGE_STALE
     let changed_head = fixture_pr(Merging {head:"cccccccccccccccccccccccccccccccccccccccc",..m.clone()},"OPEN","CLEAN","APPROVED","[]")
     assert (merge_preflight(q,changed_head,10) ?? q.clone()).status == MERGE_STALE
     let moved_base = fixture_pr(Merging {baseOid:"cccccccccccccccccccccccccccccccccccccccc",..m.clone()},"OPEN","CLEAN","APPROVED","[]")
@@ -509,6 +520,7 @@ test "the owner's merge card persists one exact intent, never starts a stale sna
         add_project(mut db,"/code")?
         let m = fixture_merge("/code")
         keep_open(mut db,fixture_merge_repo(m))?
+        assert !enqueue_merge(mut db,Merging {title:"Changed",..m.clone()},100)?.is_empty()
         let s = State {projects:[],home:"/board",now:100}
         let _ = sync(mut db,mut s)?
         ask_merge(mut s,m.url,"")
@@ -547,7 +559,7 @@ test "durable merge polling with fake GitHub waits for CI, handles paginated rev
         let fake = "$home/gh"
         // This script never invokes GitHub; its only effects are on files in
         // the temporary directory. It validates the exact SHA/method on PUT.
-        assert save_projects(fake,"#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$*\" >> calls\ncase \"$$1 $$2\" in\n'pr view') if [ -f unseen ]; then rm unseen; echo 'network timeout' >&2; exit 1; fi; cat pr;;\n'pr list') cat stack;;\n'api graphql') cat threads;;\n'api --hostname') case \"$$*\" in *'PUT repos/acme/repo/pulls/7/merge -f sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -f merge_method=squash'*) printf x >> sent; cp merged pr; touch unseen; echo '{\"merged\":true}';; *) exit 3;; esac;;\n*) exit 4;;\nesac\n")
+        assert save_projects(fake,"#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$*\" >> calls\ncase \"$$1 $$2\" in\n'pr view') if [ -f unseen ]; then rm unseen; echo 'network timeout' >&2; exit 1; fi; cat pr;;\n'pr list') cat stack;;\n'api graphql') cat threads;;\n'api --hostname') case \"$$*\" in *'PUT repos/acme/repo/pulls/7/merge -f sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -f merge_method=squash -f commit_title=Feature -f commit_message=') printf x >> sent; cp merged pr; touch unseen; echo '{\"merged\":true}';; *) exit 3;; esac;;\n*) exit 4;;\nesac\n")
         assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status==DONE
         let m = fixture_merge(home)
         let now = unix_now().to_u64()

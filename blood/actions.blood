@@ -72,7 +72,7 @@ fn deeds_problem(deeds: Vec<Deed>) -> str {
         if d.act == "image" && (!safe_path(d.file) || !d.file.starts_with("$IMAGES_DIR/") || !d.repo.is_empty()) { return "An image request needs a file under $IMAGES_DIR/." }
         if d.act == "report" && !outside_repo(d.to) { return "A report request needs the repository it goes to, as owner/name." }
         if numbered && d.number == 0 && !(d.act == "image" && opens) { return "A ${d.act} request has no number." }
-        if (d.act == "pull_request" || d.act == "issue" || d.act == "report") && (d.title.trim().is_empty() || d.title.contains("\n")) { return "A ${d.act} request needs a title of one line." }
+        if (d.act == "pull_request" || d.act == "issue" || d.act == "report") && (d.title.trim().is_empty() || d.title.contains("\n") || d.title.contains("\r")) { return "A ${d.act} request needs a title of one line." }
         if d.act == "comment" && d.text.trim().is_empty() { return "A comment request has no text." }
         if d.act == "merge" && !d.method.is_empty() && !one_of(MERGES, d.method) { return "A merge request has an unknown method." }
         if d.act == "label" && d.labels.is_empty() && d.remove.is_empty() { return "A label request names no labels." }
@@ -184,6 +184,25 @@ fn valid_ref(name: str) -> bool {
         if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' || c == '/') { return false }
     }
     true
+}
+
+// Keep GitHub from deriving a squash message from branch commits or the PR body.
+fn squash_subject(title: str) -> str {
+    if title.contains("\n") || title.contains("\r") { return "" }
+    title.trim()
+}
+
+fn squash_preview(title: str) -> str { "Squash commit subject: $title" }
+
+fn merge_args(args: Vec<str>, sha: str, method: str, title: str) -> Vec<str> {
+    let out = args.clone()
+    out.push("-f"); out.push("sha=$sha")
+    out.push("-f"); out.push("merge_method=$method")
+    if method == "squash" {
+        out.push("-f"); out.push("commit_title=$title")
+        out.push("-f"); out.push("commit_message=")
+    }
+    move out
 }
 
 priv fn merge_method(d: Deed) -> str { if d.method.is_empty() { "merge" } else { d.method.clone() } }
@@ -348,7 +367,7 @@ fn opened_pulls(output: str) -> Vec<str> {
 }
 
 /// What one target is now, in words, or the reason GitHub gave.
-struct Seen { about: str = "", sha: str = "", pull: bool = false, problem: str = "", dir: str = "", repo: str = "" }
+struct Seen { subject: str = "", about: str = "", sha: str = "", pull: bool = false, problem: str = "", dir: str = "", repo: str = "" }
 
 /// `gh` prints GitHub's raw answer first and says what went wrong last.
 fn gh_reason(output: str) -> str {
@@ -414,6 +433,11 @@ priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = []) -> Seen needs {
         let head = gh(dir, ["api", "repos/$repo/pulls/${d.number}", "--jq", ".head.sha + \" \" + .base.ref"])
         let gap = if head.status == DONE { head.output.find(" ") ?? 0 } else { 0 }
         if gap == 0 { return Seen { problem: "Cannot read #${d.number}: ${gh_reason(head.output)}" } }
+        if merge_method(d) == "squash" {
+            s.subject = squash_subject(value(row, "title"))
+            if s.subject.is_empty() { return Seen { problem: "Refresh #${d.number} with a one-line title before squashing." } }
+            s.about = "(${squash_preview(s.subject)})"
+        }
         s.sha = head.output[0..gap].clone()
         s.about = "${s.about} into ${head.output[gap + 1..head.output.len()]}, at commit ${s.sha}"
     }
@@ -560,8 +584,9 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
         "ready" => gh(dir, ["pr", "ready", "${d.number}", "--repo", q.seen[i].repo.clone()])
         "merge" => {
             // GitHub refuses another commit by itself, but not another base branch.
-            if see(dir, q.seen[i].repo, d).about != q.seen[i].about { return Reply { status: DEED_FAILED, output: "The pull request changed after you were asked, so it was not merged." } }
-            gh(dir, ["api", "-X", "PUT", "$at/pulls/${d.number}/merge", "-f", "sha=${q.seen[i].sha}", "-f", "merge_method=${merge_method(d)}", "--jq", ".message"])
+            let current = see(dir, q.seen[i].repo, d)
+            if !current.problem.is_empty() || current.subject != q.seen[i].subject || current.about != q.seen[i].about { return Reply { status: DEED_FAILED, output: "The pull request changed after you were asked, so it was not merged." } }
+            gh(dir, merge_args(["api", "-X", "PUT", "$at/pulls/${d.number}/merge", "--jq", ".message"], q.seen[i].sha, merge_method(d), q.seen[i].subject))
         }
         "close" => gh(dir, ["api", "-X", "PATCH", "$at/issues/${d.number}", "-f", "state=closed", "--jq", ".state"])
         "reopen" => gh(dir, ["api", "-X", "PATCH", "$at/issues/${d.number}", "-f", "state=open", "--jq", ".state"])
@@ -607,6 +632,16 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
             gh(dir, args)
         }
         _ => gh(dir, ["api", "$at/git/refs", "-f", "ref=refs/tags/${d.tag}", "-f", "sha=${q.seen[i].sha}", "--jq", ".ref"])
+    }
+}
+
+test "squash subject is shown verbatim and sent as one raw field without a default body" {
+    let title = squash_subject("  fix(ui): preserve ‘export’ & #42  ")
+    assert squash_preview(title) == "Squash commit subject: fix(ui): preserve ‘export’ & #42"
+    assert squash_subject("one\ntwo").is_empty() && squash_subject("one\rtwo").is_empty()
+    assert merge_args(["api"], "abc", "squash", title) == ["api","-f","sha=abc","-f","merge_method=squash","-f","commit_title=fix(ui): preserve ‘export’ & #42","-f","commit_message="]
+    for way in ["merge","rebase"] {
+        assert merge_args(["api"], "abc", way, title) == ["api","-f","sha=abc","-f","merge_method=$way"]
     }
 }
 
