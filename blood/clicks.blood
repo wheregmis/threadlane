@@ -859,3 +859,31 @@ test "the iPhone settings sign in, show a code and shut a phone out" {
         }
     }
 }
+
+test "Machine and Usage quota rows render in the compact and wide desktop windows" {
+    let sizes: Vec<(f32,f32)>=[(1240.0,760.0),(860.0,580.0)]
+    for (w,high) in sizes {
+        provide { std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test,ui.WindowHost } {
+            std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+            let db=open_store("/board")?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db,"/alpha")?
+            let h=Hand {s:State {projects:[],home:"/board",now:unix_now()},high}
+            let _=sync(mut db,mut h.s)?
+            h.s.nodes=["Local","Office-Linux"]
+            h.s.machines=["Codex, Claude, OpenCode, Antigravity","Codex, Claude"]
+            show_usage(mut h.s)
+            let sh=ui.Window.open(w,high,"Threadlane",.Dark,.Headless)
+            defer sh.close()
+            let scene=ui.Scene.open<Msg>(4096,w,high)
+            let report=use_report(h.s,0)
+            for node in h.s.nodes {
+                for agent in AGENTS { assert report.contains("$node · $agent") }
+            }
+            for page in [Page.Machines,Page.Usage] {
+                h.s.view.page=page
+                look(h,mut scene,mut sh)
+            }
+        }
+    }
+}
