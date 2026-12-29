@@ -35,22 +35,29 @@ def assets(release):
     return {a["name"]: a["digest"] for a in release["assets"] if a["state"] == "uploaded"}
 
 
-def package(version):
+def package(version, root=Path('.')):
     files = ["threadlane-update.json", "threadlane-update.json.sig"]
     beta_archives = []
     for manifest, prefix in [("threadlane-release.json", "Threadlane"), (BETA, "Threadlane-Blood")]:
-        data = json.loads(Path(manifest).read_text())
+        data = json.loads((root / manifest).read_text())
         require(data["version"] == version, "Manifest versions differ")
         files.extend([manifest, manifest + ".sig"])
         for key, suffix in TARGETS.items():
             name = f"{prefix}-{version}-{suffix}"
-            require(digest(name) == "sha256:" + data[key], f"Wrong digest for {name}")
+            require(digest(root / name) == "sha256:" + data[key], f"Wrong digest for {name}")
             files.append(name)
             if manifest == BETA:
                 beta_archives.append(name)
     for name in files:
-        require(Path(name).stat().st_size, f"Empty {name}")
-    return {name: digest(name) for name in files}, beta_archives
+        require((root / name).stat().st_size, f"Empty {name}")
+    return {name: digest(root / name) for name in files}, beta_archives
+
+
+def verify_stable(tag, sha, files):
+    stable = api("releases/latest")
+    require(stable["tag_name"] == tag and assets(stable) == files and
+            api("git/ref/tags/" + tag)["object"]["sha"] == sha,
+            "Inspect stable release, tag and assets before repairing blood")
 
 
 def publish():
@@ -61,42 +68,72 @@ def publish():
     require(tuple(map(int, version.split("."))) > (0, 2, 2), "0.2.2 was already exposed")
     files, archives = package(version)
     require(NOTES.read_text().startswith(f"# Threadlane {version}\n"), "Update release notes")
-    refs = api("git/matching-refs/tags/" + tag)
-    require(isinstance(refs, list) and not refs, f"Tag conflict for {tag}")
-    pages = json.loads(gh("api", "--paginate", "--slurp", "repos/{owner}/{repo}/releases"))
-    require(pages and all(r["tag_name"] != tag for page in pages for r in page),
-            f"Existing release or draft for {tag}")
+    latest = api("releases/latest")
+    resume = latest["tag_name"] == tag
     beta = api("releases/tags/blood")
-    require(beta["prerelease"] and not any(a["name"] in archives for a in beta["assets"]),
-            "Unexpected blood channel or already exposed archive")
+    require(beta["prerelease"], "Unexpected blood channel")
+    if not resume:
+        refs = api("git/matching-refs/tags/" + tag)
+        require(isinstance(refs, list) and not refs, f"Tag conflict for {tag}")
+        pages = json.loads(gh("api", "--paginate", "--slurp", "repos/{owner}/{repo}/releases"))
+        require(pages and all(r["tag_name"] != tag for page in pages for r in page),
+                f"Existing release or draft for {tag}")
+        require(not any(a["name"] in archives for a in beta["assets"]),
+                "Already exposed archive without matching stable")
+        require(tuple(map(int, version.split("."))) >
+                tuple(map(int, latest["tag_name"].removeprefix("v").split("."))),
+                "Stable release is newer")
+
     with tempfile.TemporaryDirectory() as backup:
+        source = Path(".")
+        if resume:
+            # Rerunning the job can produce different signatures or archive timestamps.
+            # Only the original stable bytes may finish the mirror.
+            require(api("git/ref/tags/" + tag)["object"]["sha"] == sha and
+                    set(assets(latest)) == set(files), "Unexpected stable tag or assets")
+            source = Path(backup, "stable")
+            source.mkdir()
+            patterns = [arg for name in files for arg in ("--pattern", name)]
+            gh("release", "download", tag, "--dir", str(source), *patterns)
+            files, archives = package(version, source)
+            require(assets(latest) == files, "Stable download mismatch")
+
         gh("release", "download", "blood", "--dir", backup, "--pattern", BETA + "*")
         for name in PAIR:
             require(digest(Path(backup, name)) == assets(beta)[name], "Invalid blood backup")
         previous = json.loads(Path(backup, BETA).read_text())["version"]
-        latest = api("releases/latest")["tag_name"]
-        for old in [previous, latest.removeprefix("v")]:
-            require(tuple(map(int, version.split("."))) > tuple(map(int, old.split("."))),
-                    f"Version already exposed or older than {old}")
+        current = all(assets(beta)[name] == files[name] for name in PAIR)
+        require((resume and current) or
+                tuple(map(int, version.split("."))) > tuple(map(int, previous.split("."))),
+                "Conflicting or newer blood version")
 
-        # A workflow change on main can make tagging an older SHA require extra permissions.
         require(api("git/ref/heads/main")["object"]["sha"] == sha, "Stale run. Revalidate main")
-        gh("release", "create", tag, "--latest", "--target", sha, "--title",
-           "Threadlane " + version, "--notes-file", str(NOTES), *files)
-        stable = api("releases/latest")
-        require(stable["tag_name"] == tag and assets(stable) == files and
-                api("git/ref/tags/" + tag)["object"]["sha"] == sha,
-                "Inspect stable release, tag and assets before repairing blood")
+        if not resume:
+            gh("release", "create", tag, "--latest", "--target", sha, "--title",
+               "Threadlane " + version, "--notes-file", str(NOTES), *files)
+        verify_stable(tag, sha, files)
 
-        # Never replace a versioned asset. A failed mirror is repaired from stable, not rebuilt.
-        gh("release", "upload", "blood", *archives)
+        # Check every collision before filling any gap. Never clobber a versioned file.
+        existing = set()
+        for asset in beta["assets"]:
+            name = asset["name"]
+            if name in archives:
+                require(asset["state"] == "uploaded" and asset["digest"] == files[name],
+                        f"Conflicting blood archive: {name}")
+                existing.add(name)
+        for name in archives:
+            if name not in existing:
+                gh("release", "upload", "blood", str(source / name))
         live = assets(api("releases/tags/blood"))
         require(all(live[name] == files[name] for name in archives) and
                 all(live[name] == assets(beta)[name] for name in PAIR),
                 "Archive mismatch or concurrent blood change")
+        if current:
+            return
+        verify_stable(tag, sha, files)
         try:
             for name in PAIR:
-                gh("release", "upload", "blood", name, "--clobber")
+                gh("release", "upload", "blood", str(source / name), "--clobber")
             live = assets(api("releases/tags/blood"))
             require(all(live[name] == files[name] for name in PAIR), "Incomplete blood update")
         except Exception:

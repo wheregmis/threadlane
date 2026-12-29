@@ -1214,13 +1214,17 @@ After any failure, stop other dispatches and inspect the run, tags, drafts, late
 - No tag, draft or exposure on either channel? Resolve the failure and revalidate main.
   For a 403 compare the target and default branch workflows, then check rules and audit
   evidence with the owner if still unexplained.
-- A tag or draft exists? Stop for owner review of the SHA and exact uploaded bytes.
+- A tag or draft exists without a complete stable release? Stop for owner review of the SHA and exact uploaded bytes.
   Do not delete, move, clobber or assume that a failed command made no changes.
 - Stable succeeded but the mirror failed? Verify latest and its tag against the approved
   SHA. Verify both manifest signatures against the pinned update key, all six archive
-  hashes and the unchanged v0.1.84 Rust pair. Use those exact stable bytes to supply
-  only missing beta archives, compare all three remote digests, then restore the matching
-  beta signature and manifest last. Verify both channels by downloading again. If an
+  hashes and the unchanged v0.1.84 Rust pair. After approval, retry the release job
+  at the same main SHA. When latest already matches the version and tag SHA, the job
+  downloads all twelve stable files and verifies their digests. It skips identical beta
+  archives and uploads missing ones individually from stable, ignoring rebuilt bytes.
+  A conflicting or incomplete archive stops recovery before any uploads. After checking
+  all three remote digests it updates the signature and manifest last. A complete mirror
+  needs no writes. If either pointer is missing, stop for owner-assisted repair. Verify both channels by downloading again. If an
   archive conflicts, provenance is uncertain or latest has moved, stop for review and
   use a fresh patch for changed content. Never rebuild to repair an exposed version.
 

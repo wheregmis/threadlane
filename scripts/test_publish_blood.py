@@ -19,6 +19,8 @@ class Publication(unittest.TestCase):
         self.sha = "a" * 40
         self.main = self.sha
         self.tag = "v0.2.3"
+        self.tag_sha = self.sha
+        self.archives = ["Threadlane-Blood-0.2.3-" + suffix for suffix in release.TARGETS.values()]
         self.refs = []
         self.releases = []
         self.writes = []
@@ -54,7 +56,7 @@ class Publication(unittest.TestCase):
                 "releases": [[], self.releases],
                 "releases/latest": self.stable or {"tag_name": "v0.2.1"},
                 "git/ref/heads/main": {"object": {"sha": self.main}},
-                "git/ref/tags/" + self.tag: {"object": {"sha": self.sha}},
+                "git/ref/tags/" + self.tag: {"object": {"sha": self.tag_sha}},
                 "releases/tags/blood": {"prerelease": True, "assets": self.assets(self.beta)},
             }[path])
         self.assertEqual(action, "release")
@@ -67,25 +69,37 @@ class Publication(unittest.TestCase):
                 raise RuntimeError("HTTP 403")
             files = params[params.index("--notes-file") + 2:]
             self.assertEqual(len(files), 12)
-            self.stable = {"tag_name": tag, "assets": self.assets(
-                {name: Path(name).read_bytes() for name in files})}
+            self.original = {name: Path(name).read_bytes() for name in files}
+            self.stable = {"tag_name": tag, "assets": self.assets(self.original)}
+            self.refs = [{"ref": "refs/tags/" + tag}]
+            self.releases = [self.stable]
             if self.fail == "digest":
                 self.stable["assets"][0]["digest"] = "bad"
             return
-        self.assertEqual(tag, "blood")
         if op == "download":
-            for name, data in self.old.items():
-                Path(params[1], name).write_bytes(data)
+            if tag == self.tag:
+                self.assertEqual(set(params[3::2]), set(self.original))
+                data = self.original
+            else:
+                self.assertEqual(tag, "blood")
+                data = {name: self.beta[name] for name in release.PAIR}
+            for name, contents in data.items():
+                Path(params[1], name).write_bytes(contents)
             return
+        self.assertEqual(tag, "blood")
         self.assertEqual(op, "upload")
         for name in params:
             if name == "--clobber":
                 continue
             key = Path(name).name
             self.assertEqual("--clobber" in params, key in release.PAIR)
+            if key not in release.PAIR:
+                self.assertNotIn(key, self.beta)
             self.writes.append(key)
+            if self.fail == ("before", key):
+                raise RuntimeError("interrupted before acceptance")
             self.beta[key] = Path(name).read_bytes()
-            if self.fail == name:
+            if self.fail == key and Path(name).parent.name in ("", "stable"):
                 raise RuntimeError("interrupted upload")
 
     @staticmethod
@@ -140,19 +154,83 @@ class Publication(unittest.TestCase):
             self.assertEqual(self.writes.pop(), "create")
             self.assertFalse(self.writes)
 
-    def test_partial_mirror(self):
-        for failure in ["Threadlane-Blood-0.2.3-linux-x86_64.tar.gz", *release.PAIR]:
-            self.beta = self.old.copy()
-            self.stable = None
-            self.fail = failure
-            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+    def interrupt(self, key):
+        self.fail = key
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            release.publish()
+        self.fail = None
+        for name in release.PAIR:
+            self.assertEqual(self.beta[name], self.old[name])
+
+    def test_each_interruption_then_resume_and_noop(self):
+        for key in self.archives + release.PAIR:
+            with self.subTest(key=key):
+                self.beta = self.old.copy()
+                self.stable = None
+                self.refs = []
+                self.releases = []
+                self.writes.clear()
+                self.interrupt(key)
+                # A fresh job need not produce byte-identical archives or signatures.
+                Path(self.archives[-1]).write_bytes(b"rebuilt " + key.encode())
+                Path(release.PAIR[0]).write_text("resigned " + key)
+                subprocess.run([Path(release.__file__).with_name("pack-blood.sh").resolve(),
+                                "--manifest", "."], check=True)
                 release.publish()
-            for name in release.PAIR:
-                self.assertEqual(self.beta[name], self.old[name])
-            before = self.writes.copy()
-            with self.assertRaises(RuntimeError):
+                for name in self.archives + release.PAIR:
+                    self.assertEqual(self.beta[name], self.original[name])
+                self.assertEqual(self.writes.count("create"), 1)
+                before = self.writes.copy()
                 release.publish()
-            self.assertEqual(self.writes, before)
+                self.assertEqual(self.writes, before)
+
+    def test_repeated_failures(self):
+        for key in self.archives + release.PAIR * 2:
+            self.interrupt(key)
+        release.publish()
+        self.assertEqual(self.writes.count("create"), 1)
+        for key in self.archives:
+            self.assertEqual(self.writes.count(key), 1)
+        for name in release.PAIR:
+            self.assertEqual(self.beta[name], self.original[name])
+
+    def test_repeated_failure_before_acceptance(self):
+        key = self.archives[1]
+        for _ in range(2):
+            self.interrupt(("before", key))
+            self.assertNotIn(key, self.beta)
+        release.publish()
+        self.assertEqual(self.writes.count(self.archives[0]), 1)
+        self.assertEqual(self.writes.count(key), 3)
+        self.assertEqual(self.writes.count("create"), 1)
+
+    def test_stale_resume(self):
+        self.interrupt(self.archives[0])
+        self.main = "c" * 40
+        before = self.writes.copy()
+        with self.assertRaisesRegex(RuntimeError, "Stale run"):
+            release.publish()
+        self.assertEqual(self.writes, before)
+
+    def test_collision_before_filling_gap(self):
+        self.interrupt(self.archives[0])
+        self.beta[self.archives[-1]] = b"other build"
+        before = self.writes.copy()
+        with self.assertRaisesRegex(RuntimeError, "Conflicting blood archive"):
+            release.publish()
+        self.assertEqual(self.writes, before)
+        self.assertEqual(self.beta[self.archives[-1]], b"other build")
+
+    def test_reject_changed_tag_or_stable_bytes(self):
+        self.interrupt(self.archives[0])
+        before = self.writes.copy()
+        with patch.object(self, "tag_sha", "b" * 40):
+            with self.assertRaisesRegex(RuntimeError, "Unexpected stable"):
+                release.publish()
+        self.original[release.PAIR[0]] = b"wrong"
+        with self.assertRaisesRegex(RuntimeError, "Stable download mismatch"):
+            release.publish()
+        self.assertEqual(self.writes, before)
 
 
 if __name__ == "__main__":
