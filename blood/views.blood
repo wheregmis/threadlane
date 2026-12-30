@@ -1275,12 +1275,12 @@ test "indexed board task groups preserve archived, hidden and unsaid chat behavi
 test "workflow tasks retain stage order, actual dependencies and unrelated tasks" {
     let p = Project { id: 1, tasks: [Task { id: 1 }, Task { id: 2, after: [1] }, Task { id: 3, after: [2] }, Task { id: 4 } ] }
     let w = WorkflowInstance { project: 1, template: software_workflow(), goal: "Goal", tasks: [1, 2, 3] }
-    assert ordered_tasks(p, [0, 1, 2, 3], [w]) == [3u64, 0, 1, 2]
+    assert ordered_tasks(p, [0, 1, 2, 3], [w.clone()]) == [3u64, 0, 1, 2]
     assert start_detail(p, 0, "Not started") == "Awaiting start"
     assert start_detail(p, 1, "Not started") == "Waiting for T-1"
     assert start_detail(p, 2, QUEUED) == "Waiting for T-2"
     p.tasks[1].gone = ARCHIVED
-    assert ordered_tasks(p, [0, 2, 3], [w]) == [3u64, 0, 2]
+    assert ordered_tasks(p, [0, 2, 3], [w.clone()]) == [3u64, 0, 2]
     assert start_detail(p, 1, "Not started") == "Archived or set aside"
     p.tasks[2].after = [4]
     assert start_detail(p, 2, "Not started") == "Waiting for T-4"
