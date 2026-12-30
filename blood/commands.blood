@@ -412,7 +412,21 @@ priv fn import_command(mut db: bsqlite.Database, mut s: State, move args: Vec<st
         let found = old_projects(mut old) catch { e => return problem("$from is not a database this app can read: ${bsqlite.error_text(e)}") }
         if n < 3 {
             say(name)
-            for p in found { say("  ${p.1}") }
+            for p in found {
+                say("  ${p.1}")
+                for label in prior_workers(mut old, p.0) { say("    Rust machine · ${std.json.encode(label)}") }
+            }
+            say("In Machines, pair afresh or verify an enrolled Blood worker by ID. Names can repeat. Map the project and rerun this listing to retry.")
+            for node in s.ssh {
+                let installed = roster(route(s, node), node)
+                say("  ${worker_name(s, node)} ($node) · ${cached_build(route(s, node))}")
+                for project in s.projects {
+                    for member in s.team {
+                        let status = reconnect_status(role_eligible(s, node, project.id), installed, member.agent)
+                        say("    ${project.directory} · ${member.name} · $status")
+                    }
+                }
+            }
             continue
         }
         let pick = 0u64
