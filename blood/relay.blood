@@ -547,6 +547,12 @@ fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     move words
 }
 
+fn worker_action(status: str) -> str {
+    if status.contains("Last SSH check: Same build") || status.contains("Newer worker relay") { return "" }
+    if status.contains("retry") || status.contains("Retry") { return "Retry worker update" }
+    "Check and update worker"
+}
+
 fn cached_build(folder: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     let path = "$folder/build-status-$RELAY_VERSION-$WORKER_BUILD"
     let meta = std.sys.Fs.stat(path) ?? return "Checking installed build…"
@@ -757,4 +763,15 @@ test "SSH build replies require fresh identity and exact executable after retry"
     assert !build_report("office", timeout, current, true).contains("private.example")
     assert build_report("other", seen, current, true).contains("identity changed")
     assert build_report("office", seen, current, true).starts_with("Same build") == !WORKER_BUILD.is_empty()
+}
+
+test "Machines action and CLI exit distinguish retry, refusal, match and installation" {
+    assert worker_action("Last SSH check: Same build").is_empty()
+    assert worker_action("Last SSH check: Newer worker relay").is_empty()
+    assert worker_action("Last SSH check: Different build · compatible") == "Check and update worker"
+    assert worker_action("Offline or stale. Check SSH and retry.") == "Retry worker update"
+    assert worker_update_ok("Already up to date. No installation needed.")
+    assert worker_update_ok("Verified installation after reconnect.")
+    assert !worker_update_ok("Verification failed")
+    assert !worker_update_ok("Update this app first")
 }
