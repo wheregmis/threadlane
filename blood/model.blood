@@ -27,6 +27,7 @@ namespace threadlane
     // Only ever added to, so a place in either list stays valid.
     tasks: Vec<Task> = []
     runs: Vec<Run> = []
+    chat_rev: u64 = 0
     draft: str = ""
     task_draft: str = ""
     // From boards of the first builds.
@@ -237,6 +238,8 @@ struct State {
     watched: Vec<u64> = []
     routine_cursor: u64 = 0
     routine_known: bool = false
+    new_reply: bool = false
+    history_y: f32 = 0.0
     routine_notice_rev: u64 = 0
     digest_week: u64 = 0
     badge: u64 = 0
@@ -384,11 +387,14 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             settle_ask(mut s)
             if s.view.page != .Chat { return }
             let mark = talk_mark(s)
-            if mark != s.view.talk && !s.view.back { show_latest(mut s) }
+            if mark != s.view.talk {
+                if s.view.back { s.new_reply = true }
+                else { show_latest(mut s) }
+            }
             s.view.talk = move mark
         }
         .Latest => { show_latest(mut s) }
-        .ReadBack => s.view.back = true
+        .ReadBack => { s.history_y = -1.0; s.view.back = true; s.view.jump = false }
         .More => if s.view.page != .Chat { s.view.more += 1 } else {
             s.view.back = true
             s.view.hold = .Some(s.view.skip)

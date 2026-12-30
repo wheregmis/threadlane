@@ -265,7 +265,7 @@ fn set_after(mut db: bsqlite.Database, task: u64, after: Vec<u64>) needs { std.s
 @derive(Copy) enum Turn { Now, Next, Scheduled }
 
 /// Add a run for the hub to start. Returns 0 when the task already has one in progress, or when its lead is paused.
-fn enqueue(mut db: bsqlite.Database, task: u64, r: Run, turn: Turn = .Now) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+fn enqueue(mut db: bsqlite.Database, task: u64, r: Run, turn: Turn = .Now, source: str = "") -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     if num_at(read_sql(mut db, "SELECT chat FROM tasks WHERE id = ?", [num(task)])?, 0, 0) == RECOVERY_TASK && r.agent != RECOVERY_AGENT { return 0 }
     let next = turn is .Next
     // The person's own default. A session goes on with the model it has.
@@ -274,6 +274,12 @@ fn enqueue(mut db: bsqlite.Database, task: u64, r: Run, turn: Turn = .Now) -> u6
         [num(task), txt(r.agent), txt(if next { NEXT } else { QUEUED }), txt(r.node), txt(r.session), txt(r.prompt), txt(r.tree), txt(if r.auto { r.changes.clone() } else { "" }), num(if r.publish { 1 } else { 0 }), txt(r.waiting), num(if r.approved { 1 } else { 0 }), txt(usual), txt(r.role), num(if r.auto || turn is .Scheduled { 1 } else { 0 }), num(r.due), txt(r.delegated), num(r.routine), num(task), num(if next { 1 } else { 0 }), num(task), num(if turn is .Scheduled || r.auto { 1 } else { 0 })])?
     if made == 0 { return 0 }
     let id = db.last_insert_rowid().to_u64()
+    // Display metadata only. A resolved chat default can have the same node as
+    // an explicit choice. A live job can retry without a session, so keep its source until it ends.
+    if !source.is_empty() && !r.node.is_empty() && r.session.is_empty() {
+        let _ = db.exec("DELETE FROM options WHERE name GLOB 'placement:*' AND NOT EXISTS (SELECT 1 FROM runs WHERE id = CAST(substr(options.name, 11) AS INTEGER) AND live = 1)")?
+        set_option(mut db, "placement:$id:${r.node}", source)?
+    }
     store_pictures(mut db, id, r.images)?
     id
 }
@@ -281,12 +287,12 @@ fn enqueue(mut db: bsqlite.Database, task: u64, r: Run, turn: Turn = .Now) -> u6
 const LINED_UP: str = "Goes in after this answer."
 
 /// Keep a message in Chat until the answer that is being written is finished. More of them become one.
-fn line_up(mut db: bsqlite.Database, task: u64, r: Run) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn line_up(mut db: bsqlite.Database, task: u64, r: Run, source: str = "") needs { std.sys.Fs } fails { bsqlite.Error } {
     let next = r.clone()
     next.due = 0
     next.waiting = LINED_UP
     db.transaction_immediate { mut tx =>
-        if enqueue(mut tx, task, next, .Next)? > 0 { return }
+        if enqueue(mut tx, task, next, .Next, source)? > 0 { return }
         let id = num_at(read_sql(mut tx, "SELECT id FROM runs WHERE task = ? AND live = 1 AND status = '$NEXT'", [num(task)])?, 0, 0)
         // Approved only if all of it is.
         let _ = run_sql(mut tx, "UPDATE runs SET prompt = prompt || char(10, 10) || ?, model = ?, approved = MIN(approved, ?) WHERE id = ?", [txt(r.prompt), txt(r.model), num(if r.approved { 1 } else { 0 }), num(id)])?
@@ -471,6 +477,11 @@ priv fn sync_board(mut tx: bsqlite.Database,mut s: State) -> bool needs { std.sy
             waiting: text_at(runs, i, 14), live: num_at(runs, i, 15) == 1,
             delegated: text_at(runs, i, 30), told: num_at(runs, i, 31) == 1, slow: num_at(runs, i, 31) == 2, stop: num_at(runs, i, 17) == 1, plan: text_at(runs, i, 18), approved: num_at(runs, i, 19) == 1, model: text_at(runs, i, 20), due: num_at(runs, i, 21), tries: num_at(runs, i, 22), role: text_at(runs, i, 23), auto: num_at(runs, i, 24) == 1,
             used: (std.json.decode<Spent>(text_at(runs, i, 25)) ?? Spent {}).sum, at: num_at(runs, i, 26), names: std.json.decode<Vec<str>>(text_at(runs, i, 27)) ?? [], since: num_at(runs, i, 28), todo: todo_of(text_at(runs, i, 29)), routine: num_at(runs, i, 32), routine_result: text_at(runs, i, 33), routine_quiet: num_at(runs, i, 34) == 1 }
+        // A queued turn can already follow the reply being edited.
+        let revision = num_at(runs, i, 16)
+        if s.projects[n].tasks[k].kind == CHAT && revision > s.projects[n].chat_rev {
+            s.projects[n].chat_rev = revision
+        }
         place(mut s, n, j, move run)
     }
     changed
@@ -695,5 +706,33 @@ test "batched run sync preserves indices, live order and late imported IDs" {
         let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = ? WHERE id = ?", [txt(DONE), num(ended)])?
         assert sync(mut db, mut s)? && s.live.len() == 7 && s.projects[s.live[0].project].runs[s.live[0].index].id == live_ids[1]
         assert !sync(mut db, mut s)?
+    }
+}
+
+
+test "chat catches up across the batch boundary and reloads the same IDs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let s = State { projects: [] }
+        for n in 0..17u64 {
+            let task = add_task(mut db, 1, "Chat $n", CHAT, [])?
+            let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", prompt: "Ask $n" })?
+            if n == 0 { let _ = sync(mut db, mut s)? }
+        }
+        assert sync(mut db, mut s)? && chat_rows(s.projects[0]).len() == 17
+        let before = talk_mark(s)
+        let _ = db.exec("UPDATE runs SET output = 'ABC' WHERE id = 1")?
+        let _ = db.exec("UPDATE runs SET output = 'DEF' WHERE id = 1")?
+        assert sync(mut db, mut s)? && talk_mark(s) != before
+        let mark = talk_mark(s)
+        let _ = db.exec("UPDATE runs SET output = 'GHI' WHERE id = 1")?
+        assert sync(mut db, mut s)? && talk_mark(s) != mark && !sync(mut db, mut s)?
+        let fresh = State { projects: [] }
+        assert sync(mut db, mut fresh)? && talk_mark(fresh) == talk_mark(s)
+        assert fresh.projects[0].runs[0].output == "GHI"
+        for i in 0..17u64 { assert fresh.projects[0].runs[i].id == s.projects[0].runs[i].id }
     }
 }

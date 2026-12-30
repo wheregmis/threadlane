@@ -260,7 +260,7 @@ test "choices decide where and how much runs" {
         pause_machine(mut db, "mac", true)?
         let _ = sync(mut db, mut s)?
         s.team = [Member { name: "Reviewer" }]
-        assert choose(s, 0, 1).reason == "mac is paused"
+        assert choose(s, 0, 1).reason == "${WAIT_MACHINE}mac is paused"
         set_option(mut db, "machine:1", "build")?
         let _ = sync(mut db, mut s)?
         assert choose(s, 0, 1).reason.contains("build")
