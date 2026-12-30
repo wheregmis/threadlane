@@ -318,3 +318,28 @@ test "placement survives an intervening enqueue and sessionless retry until the 
         assert option_of(s, "placement:$id:Local").is_empty()
     }
 }
+
+test "placement rows on Machines show each member's effective machine and that sessions stay put" {
+    let s = State { nodes: ["Local", "worker-123"], team: [Member { name: "Frontend Developer" }, Member { name: "Reporter" }], options: [Choose { name: "machine-name:worker-123", value: "office-linux" }, Choose { name: role_key(1, "Reporter"), value: "worker-123" }] }
+    s.projects[0].id = 1
+    s.projects[0].directory = "/dev/threadlane"
+    // No project default: the member may run anywhere.
+    assert placement_words(s, 1, "Frontend Developer") == "Frontend Developer · Project default (any machine)" && route_for(s, 1, "Frontend Developer").is_empty()
+    // A pinned member shows its own machine by name.
+    assert placement_words(s, 1, "Reporter") == "Reporter · office-linux"
+    // A project default resolves to the machine route_for would pick.
+    s.options.push(Choose { name: "machine:1", value: "worker-123" })
+    assert route_for(s, 1, "Frontend Developer") == "worker-123" && placement_words(s, 1, "Frontend Developer") == "Frontend Developer · Project default (office-linux)"
+    assert PLACEMENT_STICKY.contains("new conversations") && PLACEMENT_STICKY.contains("Existing sessions stay")
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Go(.Machines), mut cmds)
+    s.target = 0
+    let options = ui.key("window").child("middle").child("project").child("nodes").child("options0")
+    let w = ui.Scene.open<Msg>(4096, 1240.0, 900.0)
+    let sh = ui.Window.headless(.Dark)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let .Some(note) = w.rect_of(options.child("roles-sticky")) else { assert false; return }
+    let .Some(first) = w.rect_of(options.child("role-Frontend Developer")) else { assert false; return }
+    assert note.y < first.y && w.rect_of(options.child("role-Reporter").child("who")).is_some()
+}

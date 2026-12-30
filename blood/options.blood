@@ -58,6 +58,16 @@ fn route_for(s: State, project: u64, role: str) -> str {
     if pinned.is_empty() { home_of(s, project) } else { pinned }
 }
 
+const PLACEMENT_STICKY: str = "A change applies to new conversations. Existing sessions stay on the machine they started on."
+
+/// A Team placement row: the member's own machine, or the machine the project default resolves to.
+fn placement_words(s: State, project: u64, role: str) -> str {
+    let pin = role_home_of(s, project, role)
+    if !pin.is_empty() { return "$role · ${worker_name(s, pin)}" }
+    let home = home_of(s, project)
+    "$role · Project default (${if home.is_empty() { "any machine" } else { worker_name(s, home) }})"
+}
+
 /// Explicit selection wins; a fresh run otherwise uses that role's or project's routing.
 fn new_task_target(s: State) -> str { if s.view.route_default { "" } else { s.nodes[s.target].clone() } }
 
@@ -217,10 +227,11 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
     if p.id > 0 && role_eligible(s, node, p.id) && s.nodes.len() > 1 && !s.team.is_empty() {
         rule(mut v, "roles-line")
         v.text("roles", "Team placement · ${project_name(p)}", strong(mut v))
+        para(mut v, "roles-sticky", PLACEMENT_STICKY, meta(mut v))
         for m in s.team {
             let pin = role_home_of(s, p.id, m.name)
             v.row("role-${m.name}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                v.text_box("who", "${m.name} · ${if pin.is_empty() { "Project default" } else { worker_name(s, pin) }}", .Fill, .Hug, muted(mut v))
+                v.text_box("who", placement_words(s, p.id, m.name), .Fill, .Hug, muted(mut v))
                 button(mut v, "pin", "", if pin == node { "Use default" } else { "Run here" }, .Secondary, .Option(role_key(p.id, m.name), if pin == node { "" } else { node.clone() }))
             }
         }
