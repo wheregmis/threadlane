@@ -112,7 +112,7 @@ priv fn unfit(s: State, p: Project, node: str, agent: u64) -> str needs { std.sy
 }
 
 /// What new work would meet on a machine now, in the order in which `choose` looks.
-priv fn room_words(s: State, node: str, agent: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn room_words(s: State, node: str, agent: u64, lead: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if s.ssh.contains(node) && worker_update_busy(route(s, node)) { return "updating, so new work waits" }
     if node != "Local" && roster(route(s, node), node).is_none() { return "offline, so new work waits until it is back" }
     if is_paused(s, node) { return "paused, so new work waits" }
@@ -121,6 +121,7 @@ priv fn room_words(s: State, node: str, agent: u64) -> str needs { std.sys.Fs, s
     let cap = effective_slots(s, node).slots
     if cap == 0 { return "short of resources, so new work waits" }
     let used = taken(s, node, "")
+    if node == lead.node && !lead.job.is_empty() && !s.live.any(|job| job.dir == lead.job) { used += 1 }
     let limit = if limited(s, AGENTS[agent], node) { ", ${AGENTS[agent]} is at its usage limit" } else { "" }
     let slots = "$used of $cap slot${if cap == 1 { "" } else { "s" }} in use"
     if used >= cap { "busy, $slots, so new work waits$limit" } else { "$slots$limit" }
@@ -148,7 +149,7 @@ fn crew(s: State, p: Project, r: Run, starts: bool = false) -> Crew needs { std.
         let facts: Vec<str> = []
         if !m.about.is_empty() { facts.push(headline(m.about, 200)) }
         facts.push("uses ${m.agent}${if m.model.is_empty() { "" } else { ", ${model_words(m.model)}" }}")
-        facts.push("runs on ${worker_name(s, node)}: ${room_words(s, node, agent)}")
+        facts.push("runs on ${worker_name(s, node)}: ${room_words(s, node, agent, r)}")
         if m.most > 0 {
             let active = taken(s, "", m.name)
             facts.push("role limit $active/${m.most} in use")

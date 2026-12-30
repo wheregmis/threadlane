@@ -86,9 +86,17 @@ priv fn change_words(p: Project, c: Change) -> str {
 }
 
 /// The question that covers a plan's tasks and its changes to the board.
-fn whole_question(p: Project, plan: Plan, r: Run, team: Vec<Member>) -> str {
-    if plan.board.is_empty() { return plan_question(plan, r, team) }
-    let rows: Vec<str> = [if plan.tasks.is_empty() { "Change the board like this? What it starts launches without asking again." } else { plan_question(plan, r, team) }]
+fn whole_question(p: Project, plan: Plan, r: Run, s: State) -> str {
+    let targets: Vec<str> = []
+    for t in plan.tasks {
+        let project = if !t.project.is_empty() && named_project(s, t.project) is .Some(i) { s.projects[i].id } else { p.id }
+        let by = step_run(t, r, s.team)
+        let node = route_for(s, project, by.role)
+        targets.push(if node.is_empty() { "Automatic (compatible machine)" } else { worker_name(s, node) })
+    }
+    let question = if plan.tasks.is_empty() { "Change the board like this? What it starts launches without asking again." } else { plan_question(plan, r, s.team, targets) }
+    if plan.board.is_empty() { return move question }
+    let rows: Vec<str> = [question]
     if !plan.tasks.is_empty() { rows.push("Also change the board:") }
     for c in plan.board { rows.push("- ${change_words(p, c)}") }
     std.text.join(rows, "\n")

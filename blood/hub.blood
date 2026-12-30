@@ -319,6 +319,8 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 std.sys.Fs.remove_tree(dir) ?? {}
                 return
             }
+            // The claim is committed, but s.live still describes the queue before dispatch.
+            r.job = dir.clone()
             let prompt = if r.tries > 0 && !r.session.is_empty() { "$CONTINUE${r.prompt}" } else if r.publish || p.tasks[r.task].kind != GOAL || !r.session.is_empty() { wake_prompt(r) } else {
                 let who = crew(s, p, r, auto_enabled(s, p.id, "plans") && can_delegate(s, p, r) && !r.auto)
                 let board = lead_context(s, i, r.task)

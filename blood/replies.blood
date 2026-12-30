@@ -161,7 +161,7 @@ fn hold(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply, a: A
     let asks = !a.plan.ask.trim().is_empty()
     if !asks && a.plan.tasks.is_empty() && a.plan.board.is_empty() { return false }
     if r.stop || r.publish { return false }
-    let question = if asks { ask_text(a.plan) } else { whole_question(if project_of(s, r.id) is .Some(i) { s.projects[i].clone() } else { Project {} }, a.plan, r, s.team) }
+    let question = if asks { ask_text(a.plan) } else { whole_question(if project_of(s, r.id) is .Some(i) { s.projects[i].clone() } else { Project {} }, a.plan, r, s) }
     let text = if asks { "${a.message}\n\n$question".trim() } else { a.message.clone() }
     let _ = run_sql(mut db, "UPDATE runs SET status = ?, output = ?, session = ?, changes = ?, plan = ?, request = ?, question = ?, job = '' WHERE id = ? AND live = 1 AND stop = 0",
         [txt(if asks { WAITING } else { status.clone() }), txt(text), txt(session), txt(reply.changes), txt(std.json.encode(a.plan)), txt(if asks { ASK_REQUEST } else { PLAN_REQUEST }), txt(question), num(r.id)])?

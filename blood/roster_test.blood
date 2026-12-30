@@ -42,7 +42,7 @@ test "fresh and resumed leads are offered roles on another machine" {
                 assert ticket.session == session
                 assert ticket.prompt.contains("Reviewer (Reviewer work.; uses Claude, opus; runs on Office-Linux: 0 of 1")
                 assert ticket.prompt.contains("Reporter (uses Claude; runs on Office-Linux") == resumed
-                assert ticket.prompt.contains("Reporter (uses Codex; runs on Desk") == !resumed
+                assert ticket.prompt.contains("Reporter (uses Codex; runs on Desk: busy, 1 of 1 slot in use") == !resumed
                 assert ticket.prompt.contains("replaces any earlier one") && !ticket.prompt.contains("worker-7")
                 assert save_projects("$job/result", std.json.encode(Reply { status: DONE, output: "ok", session: "same-session" }))
                 hub_step(mut db, mut s)?
@@ -175,5 +175,85 @@ test "a remote role waits for a yes and is never replaced or moved to the lead's
         assert change_board(mut db, s, 0, s.projects[0].runs[0], Change { act: "run", task: id, agent: "Reviewer" })?.contains("guest machine")
         assert change_board(mut db, s, 0, s.projects[0].runs[0], Change { act: "run", task: id, agent: "Removed" })?.contains("no longer available")
         assert read_sql(mut db, "SELECT id FROM runs WHERE task = ?", [num(id)])?.is_empty()
+    }
+}
+
+priv fn pending_linux_plan(mut db: bsqlite.Database, mut s: State) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    mixed_board(mut db)?
+    let id = add_task(mut db, 1, "Ask", CHAT, [])?
+    let run = enqueue(mut db, id, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", prompt: "Delegate" })?
+    let _ = sync(mut db, mut s)?
+    let block = "```threadlane\n{\"tasks\":[{\"title\":\"Check\",\"agent\":\"Reviewer\"},{\"title\":\"Report\",\"agent\":\"Reporter\"}]}\n```"
+    settle_turn(mut db, s, s.projects[0].runs[0], "/none", Reply { status: DONE, output: block, session: "s-1" })?
+    let _ = sync(mut db, mut s)?
+    assert s.projects[0].runs[0].request == PLAN_REQUEST && s.projects[0].tasks.len() == 1
+    run
+}
+
+test "mixed Local Lead plan after approval uses one Linux slot" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let s = State { projects: [], home: "/board", links: "/board" }
+        let run = pending_linux_plan(mut db, mut s)?
+        let (steps, _) = plan_rows(s.projects[0].runs[0].question)
+        assert steps.len() == 2
+        for step in steps { assert step.contains("Target: Office-Linux") }
+        assert answer(mut db, run, PLAN_REQUEST, true)?
+        hub_step(mut db, mut s)?
+        let first = s.projects[0].runs[1].clone()
+        assert first.role == "Reviewer" && first.node == "worker-7" && first.agent == "Claude" && !first.job.is_empty()
+        assert s.projects[0].runs[2].job.is_empty()
+        assert save_projects("${first.job}/result", std.json.encode(Reply { status: DONE, output: "ok" }))
+        hub_step(mut db, mut s)?
+        let second = s.projects[0].runs[2].clone()
+        assert second.role == "Reporter" && second.node == "worker-7" && second.agent == "Claude" && !second.job.is_empty()
+    }
+}
+
+test "a removed member invalidates the entire pending plan" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let s = State { projects: [], home: "/board", links: "/board" }
+        let run = pending_linux_plan(mut db, mut s)?
+        assert drop_member(mut db, "Reporter")?
+        assert answer(mut db, run, PLAN_REQUEST, true)?
+        // Delivery must reload the team even when the hub snapshot predates removal.
+        deliver(mut db, s)?
+        hub_step(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 1 && s.projects[0].runs.len() == 1
+        let old = s.projects[0].runs[0]
+        assert !old.live && old.status == DECLINED && old.output.contains("Reporter")
+    }
+}
+
+test "a single slot counts the Lead claim until the plan waits for approval" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        mixed_board(mut db)?
+        assert save_member(mut db, [], Member { name: "Reporter", agent: "Codex", mode: 1 })?.is_empty()
+        set_option(mut db, role_key(1, "Reporter"), "worker-8")?
+        let id = add_task(mut db, 1, "Report", GOAL, [])?
+        let run = enqueue(mut db, id, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "worker-8", prompt: "Delegate" })?
+        let s = State { projects: [], home: "/board", links: "/board" }
+        hub_step(mut db, mut s)?
+        let lead = s.projects[0].runs[0].clone()
+        let ticket = read_ticket(lead.job) ?? fail bsqlite.Error.Io
+        assert ticket.prompt.contains("Desk: busy, 1 of 1 slot in use")
+        assert goal_context(s, 0, lead).contains("Desk: busy, 1 of 1 slot in use")
+        let block = "```threadlane\n{\"tasks\":[{\"title\":\"Report\",\"agent\":\"Reporter\"}]}\n```"
+        assert save_projects("${lead.job}/result", std.json.encode(Reply { status: DONE, output: block, session: "goal" }))
+        hub_step(mut db, mut s)?
+        assert s.projects[0].runs[0].question.contains("Target: Desk") && taken(s, "worker-8", "") == 0
+        assert answer(mut db, run, PLAN_REQUEST, true)?
+        hub_step(mut db, mut s)?
+        let child = s.projects[0].runs[1]
+        assert child.role == "Reporter" && child.node == "worker-8" && !child.job.is_empty()
+        assert taken(s, "worker-8", "") == 1
     }
 }

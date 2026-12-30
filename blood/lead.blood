@@ -154,10 +154,8 @@ fn step_run(t: Step, lead: Run, team: Vec<Member>) -> Run {
 }
 
 /// Everything the approval covers, in words.
-fn plan_question(plan: Plan, r: Run, team: Vec<Member>) -> str {
-    let rows: Vec<str> = [if plan.tasks.len() == 1 { "Start this task on ${r.node}? It launches without asking again. Pull requests still ask." }
-        else { "Start these ${plan.tasks.len()} tasks on ${r.node}? They launch without asking again. Pull requests still ask." }]
-    if plan.tasks.any(|t| has_routing(t)) { rows[0] = "Start this plan? Tasks with routing requirements use a compatible owned machine under the project and role pins. Pull requests still ask." }
+fn plan_question(plan: Plan, r: Run, team: Vec<Member>, targets: Vec<str> = []) -> str {
+    let rows: Vec<str> = ["Start this plan? Tasks launch without asking again. Each uses its role’s machine, the project default, or an available compatible machine. Pull requests still ask."]
     for i in 0..plan.tasks.len() {
         let t = plan.tasks[i]
         let wait: Vec<str> = []
@@ -166,6 +164,7 @@ fn plan_question(plan: Plan, r: Run, team: Vec<Member>) -> str {
         let model = if by.model.is_empty() { "" } else { ", ${model_words(by.model)}" }
         let after = if wait.is_empty() { "" } else { ", after ${std.text.join(wait, " and ")}" }
         rows.push("${i + 1}. ${t.title.trim()} (${run_name(by)}$model$after${if t.project.is_empty() { "" } else { ", as a goal for ${t.project.trim()}" }})")
+        if i < targets.len() { rows.push("   Target: ${targets[i]}") }
         if has_routing(t) { rows.push("   Worker requirements: ${std.text.join(t.required, ", ")}${if t.prefer.is_empty() { "" } else { "; prefer ${t.prefer}" }}${if t.heavy { "; heavy workload" } else { "" }}") }
         if !t.goal.trim().is_empty() { rows.push("   ${t.goal.trim().replace("\n", "\n   ")}") }
     }
@@ -261,11 +260,25 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
         let made: Vec<u64> = []
         if ok {
             let plan = std.json.decode<Plan>(text_at(rows, 0, 0)) ?? Plan {}
+            // Recheck every selected assignment under the write lock, before creating even the first task.
+            let team = load_team(mut tx)?
+            let names: Vec<str> = []
+            for i in 0..plan.tasks.len() {
+                if only.is_empty() || only.contains(i + 1) { names.push(plan.tasks[i].agent.clone()) }
+            }
+            if said != "later" { for c in plan.board { names.push(c.agent.clone()) } }
+            for name in names {
+                if !name.is_empty() && cast(team, name, "").is_none() {
+                    let why = "The plan was not started because $name is no longer available. Ask for a new plan and review it again."
+                    let _ = run_sql(mut tx, "UPDATE runs SET status = ?, live = 0, plan = '', output = ? WHERE id = ?", [txt(DECLINED), txt(why), num(run)])?
+                    return
+                }
+            }
             if said != "later" { changes = plan.board.clone() }
             // Tasks that a task suggests start from its changes, and count toward the same goal.
             let goal = if said == "later" { 0 } else if num_at(rows, 0, 7) != TASK { num_at(rows, 0, 1) } else { num_at(rows, 0, 6) }
-            let own = Run { task: 0, agent: text_at(rows, 0, 2), status: "", node: text_at(rows, 0, 3), model: text_at(rows, 0, 5) }
-            let team = load_team(mut tx)?
+            // A new step inherits the Lead's CLI and model. Leave its worker open for choose.
+            let own = Run { task: 0, agent: text_at(rows, 0, 2), status: "", model: text_at(rows, 0, 5) }
             let ids: Vec<u64> = []
             let unwanted: Vec<str> = []
             for t in plan.tasks {
@@ -280,19 +293,12 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
                 ids.push(id)
                 made.push(id)
                 if said == "later" { let _ = run_sql(mut tx, "UPDATE tasks SET gone = $LATER WHERE id = ?", [num(id)])? }
-                if other.is_some() {
-                    let r = step_run(t, own, team)
-                    r.node = if has_routing(t) { "" } else { own.node.clone() }
-                    r.prompt = move text
-                    r.approved = true
-                    if said != "later" { let _ = enqueue(mut tx, id, r)? }
-                    continue
-                }
-                let _ = run_sql(mut tx, "UPDATE tasks SET base = (SELECT base FROM tasks WHERE id = ?) WHERE id = ?", [num(num_at(rows, 0, 1)), num(id)])?
                 let r = step_run(t, own, team)
-                r.node = if has_routing(t) { "" } else { own.node.clone() }
+                if other.is_none() {
+                    let _ = run_sql(mut tx, "UPDATE tasks SET base = (SELECT base FROM tasks WHERE id = ?) WHERE id = ?", [num(num_at(rows, 0, 1)), num(id)])?
+                    r.tree = "*"
+                }
                 r.prompt = move text
-                r.tree = "*"
                 r.approved = true
                 if said != "later" { let _ = enqueue(mut tx, id, r)? }
             }
@@ -428,6 +434,7 @@ test "a lead's reply is a message, a checked plan, or a reason it cannot be used
     let a = read_plan("Two steps.\n```threadlane\n{\"tasks\":[{\"title\":\"Build\",\"goal\":\"Do it\"},{\"title\":\"Test\",\"agent\":\"codex\",\"after\":[1]}]}\n```\n", [])
     assert a.message == "Two steps." && a.problem.is_empty() && a.plan.tasks.len() == 2
     let q = plan_question(a.plan, Run { task: 0, agent: "Claude", model: "opus", status: "", node: "Local" }, [])
+    assert !q.contains("tasks on Local") && q.contains("project default")
     assert q.contains("1. Build (Claude, opus)") && q.contains("2. Test (Codex, after 1)") && q.contains("   Do it")
     assert read_plan("It retries three times.", []).plan.tasks.is_empty()
     for bad in ["{\"tasks\":[{\"title\":\"A\",\"after\":[1]}]}", "{\"tasks\":[{\"title\":\" \"}]}", "{\"tasks\":[{\"title\":\"A\",\"agent\":\"Bob\"}]}", "{nope"] {
@@ -469,6 +476,83 @@ test "only the chosen tasks of a plan start, and the lead hears which were not w
         assert s.projects[0].runs[3].prompt.contains("do not propose them again: Document")
         assert decided_words("Which?\n- CSV\n- JSON", "CSV", false) == "Answered \"CSV\": Which?"
         assert decided_words("Start?", "${ONLY}[1,3]", false) == "Approved only 1 and 3: Start?"
+    }
+}
+
+test "approved Lead steps use role then project then available workers" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board/Office-Linux") ?? fail bsqlite.Error.Io
+        assert save_projects(stamp_path("/board/Office-Linux", "Office-Linux"), std.json.encode(["Codex"].to_vec()))
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: "Reviewer", about: "Check it.", agent: "Codex" })?.is_empty()
+        set_option(mut db, "place:Office-Linux:1", "code")?
+        set_option(mut db, role_key(1, "Reviewer"), "Office-Linux")?
+        set_option(mut db, "machine:1", "Local")?
+        let goal = add_task(mut db, 1, "Ship", GOAL, [])?
+        let run = enqueue(mut db, goal, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "lead" })?
+        let plan = Plan { tasks: [Step { title: "Check", agent: "Reviewer" }, Step { title: "Build" }, Step { title: "Test", after: [2] }] }
+        let _ = run_sql(mut db, "UPDATE runs SET request = '$PLAN_REQUEST', question = 'Start?', plan = ? WHERE id = ?", [txt(std.json.encode(plan)), num(run)])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        assert answer(mut db, run, PLAN_REQUEST, true)?
+        deliver(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        s.nodes = ["Local", "Office-Linux"]
+        s.ssh = ["Office-Linux"]
+        s.links = "/board"
+        assert s.projects[0].runs[1].role == "Reviewer"
+        assert choose(s, 0, 1).node == "Office-Linux"
+        assert s.projects[0].runs[0].node == "Local" && s.projects[0].runs[0].session == "lead"
+        for j in 1..4 {
+            let child = s.projects[0].runs[j]
+            assert child.approved && child.node.is_empty() && child.session.is_empty() && child.tree == "*"
+        }
+        // A stamped worker stands in for the local CLI in MemFs.
+        s.pool = "/board"
+        assert save_projects(stamp_path("/board", "Local-test"), std.json.encode(["Codex"].to_vec()))
+        s.nodes = ["Local-test", "Office-Linux"]
+        set_option(mut db, "machine:1", "Office-Linux")?
+        let _ = load_options(mut db, mut s)?
+        assert choose(s, 0, 2).node == "Office-Linux"
+        s.projects[0].runs[1].node = "Local-test"
+        assert choose(s, 0, 1).node == "Local-test"
+        s.projects[0].runs[1].session = "exact"
+        assert choose(s, 0, 1).node == "Local-test"
+        s.live = [Live { project: 0, index: 2, dir: "/board/job-build" }]
+        s.projects[0].runs[2].node = "Local-test"
+        s.projects[0].runs[2].status = RUNNING
+        assert choose(s, 0, 1).reason.contains("busy")
+        assert choose(s, 0, 3).reason.contains("Waits for")
+        s.live = []
+        s.projects[0].runs[2].status = DONE
+        s.projects[0].runs[2].tree = "build-tree"
+        assert choose(s, 0, 3).reason.contains("Earlier work is on Local-test")
+        set_option(mut db, "machine:1", "")?
+        let _ = load_options(mut db, mut s)?
+        assert choose(s, 0, 3).node == "Local-test"
+        s.projects[0].runs[1].session = ""
+        s.projects[0].runs[1].node = ""
+        set_option(mut db, "guest:Office-Linux", "1")?
+        let _ = load_options(mut db, mut s)?
+        assert choose(s, 0, 1).reason.contains("pinned to a guest")
+        set_option(mut db, role_key(1, "Reviewer"), "")?
+        let _ = load_options(mut db, mut s)?
+        assert choose(s, 0, 1).node == "Local-test"
+        s.projects[0].runs[2].status = RUNNING
+        s.live = [Live { project: 0, index: 2, dir: "/board/job-build" }]
+        assert choose(s, 0, 1).node.is_empty()
+        set_option(mut db, "guest:Office-Linux", "")?
+        let _ = load_options(mut db, mut s)?
+        assert choose(s, 0, 1).node == "Office-Linux"
+        // Two dispatchers see the same queued snapshot. Only the first may claim it.
+        dispatch(mut db, s, 0, 1)?
+        let job = text_at(read_sql(mut db, "SELECT job FROM runs WHERE id = ?", [num(s.projects[0].runs[1].id)])?, 0, 0)
+        assert !job.is_empty() && read_ticket(job).is_some()
+        dispatch(mut db, s, 0, 1)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs[1].job == job && s.projects[0].runs[1].node == "Office-Linux"
     }
 }
 
