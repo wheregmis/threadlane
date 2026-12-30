@@ -25,12 +25,16 @@ priv fn result_eligible(p: Project, k: u64, j: u64, prior: bool) -> bool {
 fn quiet_result(r: Run) -> bool { r.routine > 0 && r.routine_result == "unchanged" && r.routine_quiet }
 
 priv fn visible_result(p: Project, k: u64) -> Option<u64> {
+    let best: Option<u64> = .None
     for n in 0..p.runs.len() {
         let j = p.runs.len() - n - 1
         let r = p.runs[j]
-        if r.task == k && !taken_back(r) && !quiet_result(r) { return .Some(j) }
+        if r.task != k || taken_back(r) || quiet_result(r) { continue }
+        if k >= p.tasks.len() || p.tasks[k].kind != CHAT { return .Some(j) }
+        if best is .Some(i) && p.runs[i].id >= r.id { continue }
+        best = .Some(j)
     }
-    .None
+    best
 }
 
 // Last non-taken-back, visible run per task and whether another run preceded it, even a taken-back one.
@@ -44,6 +48,10 @@ fn result_index(p: Project) -> ResultIndex {
         let r = p.runs[j]
         if r.task >= p.tasks.len() { continue }
         if !taken_back(r) && !quiet_result(r) {
+            if p.tasks[r.task].kind == CHAT && last[r.task] < p.runs.len() && p.runs[last[r.task]].id > r.id {
+                prior[r.task] = true
+                continue
+            }
             last[r.task] = j
             prior[r.task] = met[r.task]
         }
@@ -82,11 +90,17 @@ fn count_new(s: State) -> u64 {
 /// The runs whose results are on screen now.
 priv fn in_view(s: State) -> Vec<u64> {
     let out: Vec<u64> = []
-    if s.view.creating { return move out }
+    if s.view.creating || (s.view.page == .Chat && s.view.back) { return move out }
     let p = s.projects[s.project]
-    for k in 0..p.tasks.len() {
-        let shown = if s.view.page == .Chat { p.tasks[k].kind == CHAT } else { s.view.page == .Tasks && s.task == .Some(k) }
-        if shown && result_of(p, k) is .Some(j) && new_to(s.reads, p.runs[j]) { out.push(p.runs[j].id) }
+    if s.view.page == .Chat {
+        let rows = chat_rows(p)
+        for n in chat_start(s.view.skip, rows.len())..rows.len() {
+            let j = rows[n]
+            let r = p.runs[j]
+            if new_to(s.reads, r) && result_of(p, r.task) == .Some(j) { out.push(r.id) }
+        }
+    } else if s.view.page == .Tasks && s.task is .Some(k) && k < p.tasks.len() {
+        if result_of(p, k) is .Some(j) && new_to(s.reads, p.runs[j]) { out.push(p.runs[j].id) }
     }
     move out
 }
@@ -166,4 +180,36 @@ test "indexed unread results match single-task eligibility across edge cases" {
     assert count_new(s) == 2
     s.reads.known = false
     assert count_new(s) == 0
+}
+
+test "a reply below the reader stays new until Latest" {
+    let s = State { reads: Reads { known: true }, projects: [Project { tasks: [Task { id: 1, text: "Hi", kind: CHAT }],
+        runs: [Run { task: 0, id: 9, agent: "Lead", status: DONE, at: 10 }, Run { task: 0, id: 2, agent: "Lead", status: DONE, at: 2 }] }] }
+    s.view.page = .Chat
+    s.view.back = true
+    assert in_view(s).is_empty() && count_new(s) == 1
+    let rows = chat_rows(s.projects[0])
+    assert rows.len() == 2 && rows[0] == 1 && rows[1] == 0
+    show_latest(mut s)
+    assert in_view(s)[0] == 9
+}
+
+test "desktop actions leave a late reply outside the chat page unread" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/board") ?? { assert false }
+        let s = State { home: "/board", reads: Reads { known: true }, projects: [Project {}] }
+        s.view.page = .Chat
+        for i in 0..40u64 {
+            s.projects[0].tasks.push(Task { id: i + 2, text: "Question", kind: CHAT })
+            s.projects[0].runs.push(Run { task: i, id: i + 2, agent: "Lead", status: DONE, at: 10, output: "Answer" })
+        }
+        show_latest(mut s)
+        s.projects[0].tasks.push(Task { id: 1, text: "Late", kind: CHAT })
+        s.projects[0].runs.push(Run { task: 40, id: 1, agent: "Lead", status: DONE, at: 11, output: "Late answer" })
+        read_shown(mut s)
+        assert count_new(s) == 10 && !stored_reads("/board").runs.contains(1)
+        s.view.skip = 0
+        read_shown(mut s)
+        assert count_new(s) == 0
+    }
 }

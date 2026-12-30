@@ -265,6 +265,8 @@ publishing the isolated copy. Only the matching current database schema is accep
 older backups remain available for recovery with the matching app build. Restored
 projects and routines are paused, in-flight runs stopped, previously approved
 questions retained as history only, and automatic approvals/worker mappings reset.
+Queued and waiting merges need fresh approval. If a merge was being sent when the
+snapshot was taken, check GitHub for its outcome. Recovery never retries it.
 Old agent sessions and worktree references are cleared from the recovered board to
 prevent replay or accidentally operating on the original checkout. Re-enroll workers
 and review the recovered board before explicitly resuming projects and routines.
@@ -558,8 +560,14 @@ allowed and can remove it. In the terminal, use `threadlane approvals` and
 
 An agent that needs a decision stops and asks. Inbox shows its question with the
 choices it offers, or choose **Write an answer** to use your own words. In the terminal,
-use `threadlane reply T-1 "CSV"`. The agent continues in the same session and worktree,
-without another approval. While it waits, it does not hold a machine.
+use the command printed by `threadlane inbox`, for example
+`threadlane reply T-1 --decision 42-381760819 "CSV"`. The decision ID prevents a late
+reply from becoming a follow-up. Ordinary choices send text. They cannot
+move a session or grant access. Delegated work starts a fresh session on
+the same worker and worktree. Only the explicit normal-approvals choice
+changes its scope. The other choice continues with existing restrictions.
+Use `approve` and `decline` for approval requests. While a question waits,
+it does not hold a machine.
 
 An agent can also suggest separate tasks at the end of a run or a chat. Its own task
 is done, and Inbox asks once whether to start the suggestions. Tasks suggested by a
@@ -804,7 +812,8 @@ While its pull request is open, the hub reads it with your `gh` login every two 
 The task shows whether it is a draft and how its checks stand. These things also appear in
 the Inbox, once each:
 
-- checks that failed, after all of them have ended
+- checks that failed, after all of them have ended. A cancelled check has no result, so it counts neither as
+  passed nor as failed, and the line names it
 - a conflict with the base branch
 - reviews and comments from people with write access to the repository. Others, and most
   bots, are left out, because their words would reach your agent.

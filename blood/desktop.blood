@@ -1,12 +1,12 @@
 namespace threadlane
 
-fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run, source: str = "") -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     if away(s.projects[i], k) > 0 {
         s.view.notice = "Restore ${tag(s.projects[i], k)} first. It is ${if away(s.projects[i], k) == LATER { "set aside for later" } else { "archived" }}."
         return false
     }
     clear_wait(mut db, s.projects[i].tasks[k].id)?
-    if (db.transaction_immediate { mut tx => enqueue(mut tx, s.projects[i].tasks[k].id, r)? }?) == 0 {
+    if (db.transaction_immediate { mut tx => enqueue(mut tx, s.projects[i].tasks[k].id, r, .Now, source)? }?) == 0 {
         s.view.notice = "This task already has a run in progress."
         return false
     }
@@ -28,7 +28,7 @@ fn start(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys.Fs }
     if !model_ready(mut s) { return }
     let run = Run { task: k, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), status: QUEUED, node: node.clone(), prompt: s.projects[i].tasks[k].text.clone(), tree, approved: mode_for(s.team, s.projects[i], s.view.role) > 0 }
     run.images = packed(s)
-    if queue(mut db, mut s, i, k, run)? { drop_pictures(mut s) }
+    if queue(mut db, mut s, i, k, run, "run choice")? { drop_pictures(mut s) }
 }
 
 /// What starts without a question starts a moment later, see take_back.
@@ -81,7 +81,8 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
         return
     }
     if !pressed && !model_ready(mut s) { return }
-    let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: if pressed { talk_model(s) } else { picked(s) }, status: QUEUED, node: chat_machine(s), prompt: text.clone(), approved: if pressed { send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) } else { mode_for(s.team, p, s.view.role) > 0 } }
+    let (machine, source) = chat_placement(s)
+    let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: if pressed { talk_model(s) } else { picked(s) }, status: QUEUED, node: machine, prompt: text.clone(), approved: if pressed { send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) } else { mode_for(s.team, p, s.view.role) > 0 } }
     hold_back(mut run)
     // Keep a conversation on the same project and machine, with the same member or CLI. `seat` decides which CLI a member has.
     let known: Option<u64> = .None
@@ -98,7 +99,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
             }
             if !r.request.is_empty() { s.view.notice = "Answer ${chosen(s)}'s question first."; return }
             run.images = packed(s)
-            line_up(mut db, p.tasks[r.task].id, run)?
+            line_up(mut db, p.tasks[r.task].id, run, source)?
             s.view.notice = ""
             s.projects[i].draft = ""
             drop_pictures(mut s)
@@ -116,7 +117,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
     }
     run.task = k
     run.images = packed(s)
-    if queue(mut db, mut s, i, k, run)? { s.projects[i].draft = ""; drop_pictures(mut s) }
+    if queue(mut db, mut s, i, k, run, source)? { s.projects[i].draft = ""; drop_pictures(mut s) }
 }
 
 /// Make the open task wait for an earlier one, or stop waiting. Earlier only, so no two can wait for each other.
@@ -475,6 +476,16 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
         }
         .Unfollow(task, url) => { let _ = unfollow(mut db, task, url)? }
         .ReviewLink(url) => {
+            if s.desktop {
+                if s.pending_review.is_some() { s.view.notice = "Already checking a pull request."; return }
+                let link = thread_url(url)
+                let (repo, _) = github_url(link) ?? { s.view.notice = "Give the link of a pull request on github.com."; return }
+                if github_repo(s.projects[i].directory) != repo { s.view.notice = "Open the project for this GitHub repository."; return }
+                s.pending_review = .Some(PendingReview { url: link, project: s.projects[i].id, dir: s.projects[i].directory.clone(), name: reviewer(s), model: picked(s), until: std.sys.Clock.now() + 120000000000 })
+                s.view.notice = "Checking the pull request on GitHub…"
+                return
+            }
+            // A linked board processes the wish in its separate helper.
             if review_pull(mut db, mut s, i, url, "")? == 0 { return }
             if thread_url(s.projects[i].task_draft) == url { s.projects[i].task_draft = "" }
             navigate(mut s, .Tasks)
@@ -519,6 +530,60 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
         _ => {}
     }
     let _ = sync(mut db, mut s)?
+}
+
+struct PendingReview { url: str, project: u64, dir: str, name: str, model: str, until: u64 }
+
+fn stop_review_lookup(move child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    if move child is .Some(c) { c.abort() }
+}
+
+// Poll only on the desktop. Never wait for GitHub or apply an answer to a different project.
+fn poll_review(mut db: bsqlite.Database, mut s: State, mut child: Option<std.sys.IoChild>, mut out: std.bytes.Bytes) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(q) = s.pending_review.clone() else {
+        stop_review_lookup(std.mem.replace(mut child, .None))
+        return false
+    }
+    let i = s.project
+    if s.projects[i].id != q.project || s.projects[i].gone_as != 0 || s.projects[i].directory != q.dir || reviewer(s) != q.name || picked(s) != q.model || std.sys.Clock.now() >= q.until {
+        stop_review_lookup(std.mem.replace(mut child, .None))
+        s.pending_review = .None
+        s.view.notice = "The review timed out or its project or reviewer changed. Request it again."
+        return false
+    }
+    let .Some(c) = std.mem.replace(mut child, .None) else {
+        out.clear()
+        let cmd = std.sys.command("gh")
+        for arg in pin_args(q.url) { std.sys.arg(mut cmd, arg) }
+        std.sys.in_dir(mut cmd, q.dir)
+        let started = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) ?? {
+            s.pending_review = .None
+            s.view.notice = "Cannot start gh. Check GitHub CLI access and try again."
+            return false
+        }
+        stop_review_lookup(std.mem.replace(mut child, .Some(move started)))
+        return false
+    }
+    let eof = (c.read_stdout_within(mut out, 1000000) ?? 1) == 0
+    let status = ""
+    if eof && (c.try_wait() ?? .None) is .Some(code) { status = exit_words(code) }
+    if status.is_empty() && out.len() <= 4096 {
+        stop_review_lookup(std.mem.replace(mut child, .Some(move c)))
+        return false
+    }
+    c.abort()
+    s.pending_review = .None
+    let got = Reply { status, output: std.text.from_utf8_lossy(out.view_of()) }
+    if queue_pinned_review(mut db, mut s, i, q.url, q.name, got)? == 0 { return false }
+    if thread_url(s.projects[i].task_draft) == q.url {
+        let before = draft_text(s.projects[i])
+        s.projects[i].task_draft = ""
+        persist_input(mut db, mut s, i, before)
+        navigate(mut s, .Tasks)
+    }
+    else { s.view.notice = "Queued a review of ${thread_name(q.url)}." }
+    let _ = sync(mut db, mut s)?
+    true
 }
 
 priv fn window_input(mut db: bsqlite.Database, mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
@@ -815,6 +880,9 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
     let paste = false
     let spun = 0u64
     // The helper that signs in or shows a code, and what it said.
+    let lookup: Option<std.sys.IoChild> = .None
+    let pins = std.bytes.Bytes.new()
+    defer stop_review_lookup(move lookup)
     let asking: Option<std.sys.IoChild> = .None
     let told = std.bytes.Bytes.new()
     defer end_phone_link(move asking)
@@ -865,6 +933,9 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 state.view.save_error = true
                 state.view.notice = bsqlite.error_text(e)
             } } }
+            if msg is .Tick || msg is .ReviewLink(_) {
+                if poll_review(mut db, mut state, mut lookup, mut pins) catch { e => { state.view.notice = bsqlite.error_text(e); false } } { let _ = ensure_hub(state.home) }
+            }
             if !waited && state.asked is .Some(_) { cmds.after(std.time.millis(50), .Asked); return }
             let go = if msg is .Space(name) { name.clone() } else if msg is .NewSpace { state.space_name.trim().replace(" ", "-") } else { "" }
             if !go.is_empty() { state.view.notice = "" }
@@ -934,6 +1005,8 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                     if state.view.notice.is_empty() { state.view.notice = "The space $gone was deleted." }
                 }
             }
+            // Switching spaces replaces State, but the window owns the child.
+            if state.pending_review is .None && lookup is .Some(_) { stop_review_lookup(std.mem.replace(mut lookup, .None)) }
             if msg is .Tick && ticks % 10 == 1 { state.free = stored_disk(state.home) }
             // The hub normally outlives this window. Bring it back if it stopped with work or routines left.
             if shared || (msg is .Tick && !(state.live.is_empty() && state.routines.is_empty()) && ticks % 10 == 0) { let _ = ensure_hub(state.home) }
@@ -1111,3 +1184,56 @@ test "the window queues work, keeps one chat session and orders tasks" {
     }
 }
 
+
+test "desktop review waits for delayed GitHub pins without blocking input or duplicating work" {
+    provide { std.sys.Host, Setenv } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-review-link-")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let repo = "$home/code"
+        std.sys.Fs.make_dir_all(repo) ?? fail bsqlite.Error.Io
+        assert git(repo, ["init", "--quiet"]).status == DONE
+        assert git(repo, ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
+        let head = "1111111111111111111111111111111111111111"
+        let base = "2222222222222222222222222222222222222222"
+        assert save_projects("$home/gh", "#!/bin/sh\ni=0\nwhile [ ! -f release ]; do i=$$((i+1)); [ $$i -lt 300 ] || exit 1; sleep 0.01; done\necho '{\"headRefOid\":\"$head\",\"baseRefOid\":\"$base\"}'\n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", "$home/gh"])).status == DONE
+        let old = std.os.env("PATH") ?? ""
+        defer set_env("PATH", old)
+        set_env("PATH", "$home:/usr/bin:/bin")
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, repo)?
+        let s = State { projects: [], home: home.clone(), desktop: true }
+        let _ = sync(mut db, mut s)?
+        let child: Option<std.sys.IoChild> = .None
+        defer stop_review_lookup(move child)
+        let out = std.bytes.Bytes.new()
+        let url = "https://github.com/acme/repo/pull/7"
+        let start = std.sys.Clock.now()
+        act(mut db, mut s, .ReviewLink(url.clone()))?
+        assert !poll_review(mut db, mut s, mut child, mut out)?
+        assert child is .Some(_)
+        act(mut db, mut s, .ReviewLink(url.clone()))?
+        let cmds = ui.Cmds.new<Msg>()
+        window_input(mut db, mut s, .NewTask, mut cmds)
+        window_input(mut db, mut s, .Edit("New draft"), mut cmds)
+        act(mut db, mut s, .Tick)?
+        assert !poll_review(mut db, mut s, mut child, mut out)?
+        assert std.sys.Clock.now() - start < 1000000000 && s.projects[0].tasks.is_empty()
+        assert save_projects("$repo/release", "ok")
+        while s.pending_review.is_some() && std.sys.Clock.now() - start < 5000000000 {
+            let _ = poll_review(mut db, mut s, mut child, mut out)?
+        }
+        assert s.pending_review is .None && child is .None
+        assert s.projects[0].task_draft == "New draft" && s.projects[0].tasks.len() == 1
+        assert s.projects[0].tasks[0].base == "pull/7/$head/$base/acme/repo"
+        act(mut db, mut s, .ReviewLink(url))?
+        assert !poll_review(mut db, mut s, mut child, mut out)?
+        assert git(repo, ["remote", "set-url", "origin", "https://github.com/acme/other.git"]).status == DONE
+        while s.pending_review.is_some() && std.sys.Clock.now() - start < 6000000000 {
+            assert !poll_review(mut db, mut s, mut child, mut out)?
+        }
+        assert s.view.notice.contains("origin") && s.projects[0].tasks.len() == 1
+    }
+}
