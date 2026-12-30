@@ -112,7 +112,7 @@ fn nightly_offer(raw: str, runs: Vec<Run>) -> str {
         }
     }
     if conflict { return "Conflicting evidence: ${parts[0].trim()} — $refs" }
-    if failed && ids.len() == 2 { return "Verified recovery: ${parts[0].trim()} — $refs" }
+    if failed && ids.len() == 2 { return "Verified recovery: repeat the same request for T-$task — $refs" }
     if failed || ids.len() < 3 { return "" }
     "${parts[0].trim()} — ${ids.len()} distinct runs: $refs"
 }
@@ -177,7 +177,13 @@ test "nightly sources count runs and require completed recovery" {
     assert nightly_offer("Lint|1,1,1", runs).is_empty()
     assert nightly_offer("Lint|1,2,3", runs).contains("3 distinct runs")
     assert nightly_offer("Lint|1,2,!3", runs).contains("Conflicting")
+    runs.push(Run { task: 0, agent: "Codex", id: 6, prompt: "Never lint", status: DONE })
+    assert nightly_offer("Lint|1,2,3", runs).contains("Conflicting")
+    assert nightly_offer("Invented|1,2,3", runs).is_empty()
     let retry: Vec<Run> = [Run { task: 0, agent: "Codex", node: "mac", id: 4, prompt: "build", status: "Failed" }, Run { task: 0, agent: "Codex", node: "mac", id: 5, prompt: "build", status: DONE }]
     assert nightly_offer("Retry|4", retry).is_empty()
-    assert nightly_offer("Retry|4,5", retry).contains("Verified recovery")
+    let result = nightly_offer("Invented steps|4,5", retry)
+    assert result.contains("Verified recovery") && !result.contains("Invented")
+    retry.push(Run { task: 0, agent: "Codex", id: 7, prompt: "other", status: DONE })
+    assert nightly_offer("Retry|4,7", retry).is_empty()
 }
