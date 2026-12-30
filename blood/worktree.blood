@@ -133,6 +133,7 @@ fn review_pin(base: str) -> Option<(str, str, str, str)> {
 }
 
 fn worker_checkout(home: str, cwd: str, t: Ticket, prefix: Reply, stop: str = "") -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if prepare_stopped(stop) { return stopped_prepare() }
     if !t.base.starts_with("pull/") {
         if prefix.status != DONE { return Reply { status: DONE, output: "" } }
         return if t.existing { existing_copy(home, cwd, t.tree) } else { prepare(home, cwd, t.tree, t.bases, t.base, "", stop) }
@@ -150,6 +151,7 @@ fn worker_checkout(home: str, cwd: str, t: Ticket, prefix: Reply, stop: str = ""
         return Reply { status: NO_START, output: "Expected GitHub origin $repo. Check this worker's project mapping and origin before retrying." }
     }
     let made = if t.existing { existing_copy(home, cwd, t.tree) } else { prepare(home, cwd, t.tree, [], "pull/$number/$head/$base", repo, stop) }
+    if made.status == STOPPED { return made }
     if made.status != DONE {
         return Reply { status: NO_START, output: "${made.output} Check GitHub access and refresh $repo#$number before retrying." }
     }
@@ -731,6 +733,8 @@ test "worktree preparation retries only the exact clean receipt and cancels befo
         assert git(repo, ["commit", "--quiet", "--allow-empty", "-m", "initial"]).status == DONE
         let stopped = "$home/stop"
         assert save_projects(stopped, "")
+        let review = Ticket { tree: "T-1-review", base: "pull/1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/owner/repo", node: "remote", agent: 0, prompt: "review" }
+        assert worker_checkout(home, repo, review, Reply { status: DONE, output: "" }, stopped).status == STOPPED
         assert prepare(home, repo, "cancelled", [], "current", "", stopped).status == STOPPED
         assert !(std.sys.Fs.exists(tree_path(home, "cancelled")) ?? true)
         assert prepare(home, repo, "resume", [], "current").status == DONE
