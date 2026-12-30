@@ -309,7 +309,7 @@ fn quota_words(l: Limits, now: i64) -> str {
         for row in l.profiles {
             if words.len() >= 16 { break }
             let detail = quota_words(Limits { at: row.at, windows: row.windows.clone() }, now)
-            words.push("Profile ${row.profile} · $detail")
+            words.push("Profile ${words.len() + 1} · $detail")
         }
         return std.text.join(words, " · ")
     }
@@ -464,5 +464,5 @@ test "profile order does not reassign balances and reconnect cannot refresh old 
     assert rows[0].profile == 22 && rows[0].at == 110 && rows[0].windows[0].percent == 60
     assert rows[1].profile == 11 && rows[1].windows[0].percent == 0
     let words = quota_words(Limits { profiles: rows }, 2000)
-    assert words.contains("Profile 22") && words.contains("Profile 11") && words.contains("Stale")
+    assert words.contains("Profile 1 ·") && words.contains("Profile 2 ·") && !words.contains("Profile 22") && words.contains("Stale")
 }
