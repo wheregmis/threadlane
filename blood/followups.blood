@@ -57,14 +57,22 @@ fn queue_followup(mut db: bsqlite.Database, s: State, source: u64, message: str)
     if r.task != k || !accepts_followup(p, r) { return wrong }
     if message.trim().is_empty() { return "Enter a follow-up first." }
     let task = p.tasks[k].id
-    let made = run_sql(mut db, "INSERT INTO followups(task, source, message, starts)
+    let made = db.transaction_immediate { mut tx =>
+        // The board may have drawn the composer before another window
+        // tightened launch permissions. Capture the stricter of both.
+        let rows = read_sql(mut tx,"SELECT mode FROM projects WHERE id=?",[num(p.id)])?
+        if rows.is_empty() { return 0u64 }
+        let policy = Project { mode:num_at(rows,0,0),ceiling:approval_setting(text_at(tx.query("SELECT value FROM options WHERE name='ceiling'")?,0,0)) }
+        let starts = mode_for(s.team,p,r.role)>0 && mode_for(load_team(mut tx)?,policy,r.role)>0
+        run_sql(mut tx, "INSERT INTO followups(task, source, message, starts)
         SELECT t.id, r.id, ?, ? FROM runs r JOIN tasks t ON r.task = t.id JOIN projects p ON p.id = t.project
         WHERE t.id = ? AND p.id = ? AND t.gone = 0 AND p.gone = 0 AND t.chat IN ($TASK,$GOAL)
         AND r.id = ? AND r.live = 1 AND r.stop = 0 AND r.publish = 0 AND r.request = '' AND r.plan = ''
         AND r.status IN ('$QUEUED','$APPROVED','$RUNNING') AND r.delegated = ? AND r.role = ?
         AND NOT (r.auto = 1 AND r.job = '' AND r.due > 0 AND r.tries = 0)
         AND NOT EXISTS(SELECT 1 FROM followups WHERE task = t.id)",
-        [txt(message.trim()), num(if mode_for(s.team, p, r.role) > 0 { 1 } else { 0 }), num(task), num(p.id), num(source), txt(r.delegated), txt(r.role)])?
+        [txt(message.trim()), num(if starts { 1 } else { 0 }), num(task), num(p.id), num(source), txt(r.delegated), txt(r.role)])?
+    }?
     if made == 1 { "" } else { "The run changed or a follow-up is already queued. Check T-$task." }
 }
 
@@ -271,5 +279,28 @@ test "operator followup waits for a separate decision and cannot cross sessions"
                 assert next.approved && next.session == "one" && next.prompt == "Test it"
             } else { assert follow_when(s.projects[0], s.followups[0]).starts_with("Held") }
         }
+    }
+}
+
+
+test "operator followup captures stricter persisted launch mode at queue time" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        set_mode(mut db,1,1)?
+        let task = add_task(mut db,1,"Build",TASK,[])?
+        let source = enqueue(mut db,task,Run { task:0,status:QUEUED,agent:"Codex",node:"Local",session:"one" })?
+        let s = State { projects:[],home:"/board",task:.Some(0) }
+        let _ = sync(mut db,mut s)?
+        set_mode(mut db,1,0)?
+        assert queue_followup(mut db,s,source,"Review")?.is_empty()
+        assert num_at(db.query("SELECT starts FROM followups")?,0,0)==0
+        set_mode(mut db,1,1)?
+        finish(mut db,s.projects[0].runs[0],Reply { status:DONE,session:"one",output:"Done" })?
+        let _ = sync(mut db,mut s)?
+        assert deliver_followups(mut db,s)?
+        let _ = sync(mut db,mut s)?
+        assert !s.projects[0].runs[1].approved
     }
 }
