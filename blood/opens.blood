@@ -58,6 +58,7 @@ priv fn workspace_checks(n: Checks) -> str {
     let parts: Vec<str> = []
     if !n.failingNames.is_empty() { parts.push("failed checks — ${headline(std.text.join(n.failingNames,", "),120)}") }
     if !n.runningNames.is_empty() { parts.push("pending checks — ${headline(std.text.join(n.runningNames,", "),120)}") }
+    if !n.cancelledNames.is_empty() { parts.push("cancelled checks, no result — ${headline(std.text.join(n.cancelledNames,", "),120)}") }
     if parts.is_empty() { check_words(n) } else { std.text.join(parts,", ") }
 }
 
@@ -73,11 +74,12 @@ priv fn read_ways(raw: str) -> Vec<str> {
 }
 
 /// 0 when it can be merged, 1 when it needs work, 2 when it waits for checks, a review or its author.
+// `checks` has names only of failed, pending and cancelled checks, so the word there never comes from a passed one.
 priv fn stage(o: OpenPull) -> u64 {
     if o.state!="OPEN" { 3 }
     else if o.draft { 2 }
     else if o.conflict || o.failed>0 || o.review=="CHANGES_REQUESTED" || (o.detailKnown && o.unresolved>0) { 1 }
-    else if o.busy>0 || o.review=="REVIEW_REQUIRED" || o.mergeability=="UNKNOWN" || (o.metaAt>0 && !o.detailKnown) { 2 } else { 0 }
+    else if o.busy>0 || o.checks.contains("cancelled") || o.review=="REVIEW_REQUIRED" || o.mergeability=="UNKNOWN" || (o.metaAt>0 && !o.detailKnown) { 2 } else { 0 }
 }
 
 /// Its review, checks and conflicts in one line.
@@ -214,7 +216,7 @@ priv fn workspace_rows(s: State) -> Vec<(u64,u64)> {
     move rows
 }
 
-priv fn workspace_sha(text: str) -> bool {
+fn workspace_sha(text: str) -> bool {
     if text.len()!=40 { return false }
     for c in text.chars() { if !(c>='0'&&c<='9'||c>='a'&&c<='f') { return false } }
     true
@@ -242,14 +244,14 @@ fn workspace_work(mut db: bsqlite.Database,mut s: State,project: u64,url: str,he
     select_project(mut s,i)
     let name=if fix { able(s,s.projects[i]) } else { reviewer(s) }
     let by=cast(s.team,name,"") ?? { s.view.notice="Choose an available agent."; return }
-    by.node="Local"
+    if fix { by.node="Local" }
     by.tree="*"
     by.approved=mode_for(s.team,s.projects[i],by.role)>0
     by.prompt=if fix { "$words\n\nFix the relevant failures, conflicts or review feedback in this separate copy. Run relevant tests and report exactly what changed. Leave the original PR branch untouched.\n\n$feedback" } else { "$words\n\n$REVIEW_FORM\n\n$feedback" }
     let title="${if fix { "Fix in copy" } else { "Review" }} $repo#$n: ${o.title}"
     db.transaction_immediate { mut tx =>
         let task=add_task(mut tx,project,title,TASK,[])?
-        let _=run_sql(mut tx,"UPDATE tasks SET base=? WHERE id=?",[txt("pull/$n/$head/$base"),num(task)])?
+        let _=run_sql(mut tx,"UPDATE tasks SET base=? WHERE id=?",[txt(if fix { "pull/$n/$head/$base" } else { "pull/$n/$head/$base/$repo" }),num(task)])?
         let _=enqueue(mut tx,task,by)?
     }?
     navigate(mut s,.Tasks)
@@ -517,7 +519,24 @@ test "workspace filters duplicate repositories, closed and draft rows and refuse
         let _=sync(mut db,mut s)?
         workspace_work(mut db,mut s,1,open.url,head,base,false)?
         assert s.view.notice.contains("stale") && s.projects[0].tasks.len()==1
+        assert s.projects[0].runs[0].node=="Local"
+        x.problem=""
+        x.seenAt=unix_now()
+        keep_open(mut db,x)?
+        assert save_member(mut db,[],Member {name:"Reviewer",about:"Check it.",agent:"Codex",mode:0})?.is_empty()
+        workspace_work(mut db,mut s,1,open.url,head,base,false)?
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].tasks.len()==2 && s.projects[0].tasks[1].base=="pull/1/$head/$base/acme/repo"
+        let review=s.projects[0].runs[1]
+        assert review.role=="Reviewer" && review.node.is_empty() && !review.approved && !review.publish
     }
+}
+
+test "a cancelled check waits for its result and is not shown as passed or failed" {
+    let m=fixture_merge("/alpha")
+    let raw=fixture_pr(m,"OPEN","UNSTABLE","APPROVED","[{\"name\":\"macos-arm64\",\"status\":\"COMPLETED\",\"conclusion\":\"CANCELLED\"},{\"name\":\"linux\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]")
+    let o=read_opens("[$raw]")[0].clone()
+    assert o.failed==0 && stage(o)==2 && open_words(o)=="Review approved, cancelled checks, no result — macos-arm64"
 }
 
 test "queue guidance separates draft blockers, consent and recorded outcomes" {

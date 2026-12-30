@@ -1,0 +1,186 @@
+namespace threadlane
+
+const PUBLISH_FAILED: str = "Publish failed"
+
+@derive(std.Json) struct DraftPull {
+    url: str = ""
+    baseRefName: str = ""
+    headRefName: str = ""
+    isCrossRepository: bool = true
+}
+
+struct DraftTarget {
+    path: str = ""
+    repo: str = ""
+    push_url: str = ""
+    name: str = ""
+    head: str = ""
+    base: str = ""
+    base_head: str = ""
+    pull: str = ""
+    problem: str = ""
+}
+
+struct DraftPlan { targets: Vec<DraftTarget> = [], note: str = "", problem: str = "" }
+
+fn local_publish_base(base: str) -> bool {
+    !base.is_empty() && base != "current" && !base.starts_with("origin/") && !base.starts_with("pull/")
+}
+
+priv fn default_draft_base(path: str) -> str needs { std.sys.Process } {
+    let remote = git(path, ["ls-remote", "--symref", "origin", "HEAD"])
+    if remote.status != DONE { return "" }
+    let prefix = "ref: refs/heads/"
+    for line in remote.output.lines() {
+        if line.starts_with(prefix) && line.ends_with("\tHEAD") { return line[prefix.len()..line.len()-5].clone() }
+    }
+    ""
+}
+
+priv fn draft_target(p: Part, name: str, configured: str, requested: str) -> DraftTarget needs { std.sys.Process } {
+    let path = p.path.clone()
+    let head = git(path, ["rev-parse", "--verify", "HEAD"])
+    if head.status != DONE || !hex_commit(head.output) || git(path, ["symbolic-ref", "--quiet", "HEAD"]).output != "refs/heads/$name" {
+        return DraftTarget { problem: "Check out the task branch $name in its worktree before retrying." }
+    }
+    let origin = git(path, ["remote", "get-url", "origin"])
+    let push_url = git(path, ["remote", "get-url", "--push", "--all", "origin"])
+    let repo = github_id(origin.output)
+    if origin.status != DONE || push_url.status != DONE || repo.is_empty() || github_id(push_url.output).lower() != repo.lower() {
+        return DraftTarget { problem: "Cannot verify that origin reads and pushes to the same GitHub repository for $name." }
+    }
+    let previous = gh(path, ["pr", "list", "--repo", "github.com/$repo", "--head", name.clone(), "--state", "open", "--limit", "100", "--json", "url,baseRefName,headRefName,isCrossRepository"])
+    if previous.status != DONE { return DraftTarget { problem: "Cannot check for an open pull request for $repo:$name. Retry when GitHub is available." } }
+    let rows = std.json.decode<Vec<DraftPull>>(previous.output) ?? return DraftTarget { problem: "GitHub returned an unreadable pull request list for $repo:$name. Retry when GitHub is available." }
+    let pull = ""
+    let existing_base = ""
+    for row in rows {
+        if row.isCrossRepository || row.headRefName != name { continue }
+        let (owner, _) = github_url(row.url) ?? ("", 0u64)
+        if !pull.is_empty() || owner != repo.lower() || !valid_ref(row.baseRefName) {
+            return DraftTarget { problem: "Cannot identify a single open pull request for $repo:$name. Check GitHub before retrying." }
+        }
+        pull = row.url.clone()
+        existing_base = row.baseRefName.clone()
+    }
+    if !existing_base.is_empty() && !requested.is_empty() && requested != existing_base {
+        return DraftTarget { problem: "$pull already targets $existing_base. Review and request a separate edit to change its base to $requested, then retry." }
+    }
+    let saved = git(path, ["config", "--get", "branch.$name.$PUBLISH_BASE"])
+    let original = if saved.status == DONE { saved.output.clone() } else { configured.clone() }
+    let gh_base = git(path, ["config", "--get", "branch.$name.gh-merge-base"])
+    let base = if !existing_base.is_empty() { move existing_base }
+        else if !requested.is_empty() { requested.clone() }
+        else if original.starts_with("origin/") { original[7..original.len()].clone() }
+        else if original.starts_with("refs/heads/") { original[11..original.len()].clone() }
+        else if local_publish_base(original) { original.clone() }
+        else if gh_base.status == DONE { gh_base.output.clone() }
+        else { default_draft_base(path) }
+    if !valid_ref(base) || base == name {
+        return DraftTarget { problem: "Cannot select a GitHub base for $repo:$name at ${head.output}. Choose a published base and request a new review." }
+    }
+    let target = "$repo:$name at ${head.output} into $base"
+    let recovery = "Publish the parent in a separate approved request and retry, or move only the task’s commits onto a published base and request a new review with the new base named in the pull_request request."
+    let base_ref = "refs/heads/$base"
+    let remote = git(path, ["ls-remote", "--exit-code", "--refs", "origin", base_ref.clone()])
+    if remote.status == "Failed (exit 2)" { return DraftTarget { problem: "Cannot publish $target. Base $base is missing on origin. $recovery" } }
+    let fields = remote.output.split("\t")
+    if remote.status != DONE || fields.len() != 2 || fields[1] != base_ref || !hex_commit(fields[0]) {
+        return DraftTarget { problem: "Cannot verify the remote base for $target. Check access to origin and retry." }
+    }
+    let base_head = fields[0].clone()
+    if git(path, ["cat-file", "-e", "$base_head^{commit}"]).status != DONE {
+        let fetched = git(path, ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=", "origin", base_ref.clone()])
+        if fetched.status != DONE || git(path, ["cat-file", "-e", "$base_head^{commit}"]).status != DONE {
+            return DraftTarget { problem: "Cannot verify the remote base commit for $target. Retry with a fresh reading of origin." }
+        }
+    }
+    let common = git(path, ["merge-base", base_head.clone(), head.output.clone()])
+    if common.status != DONE || (pull.is_empty() && common.output == head.output) {
+        return DraftTarget { problem: "Cannot publish $target. The branches need shared history and the draft needs commits of its own." }
+    }
+    if local_publish_base(original) || !requested.is_empty() {
+        // The comparison must exclude inherited local commits that are still on this head.
+        let start = git(path, ["config", "--get", "branch.$name.threadlane-base"])
+        if start.status != DONE { start = git(path, ["config", "--get", "branch.$name.threadlane-owned"]) }
+        let problem = "Cannot publish $target. The remote base does not cover the task’s starting history, or that history could not be verified. $recovery"
+        if start.status != DONE || !hex_commit(start.output) { return DraftTarget { problem } }
+        let inherited = git(path, ["merge-base", "--all", start.output.clone(), head.output.clone()])
+        if inherited.status != DONE { return DraftTarget { problem } }
+        for commit in inherited.output.lines() {
+            if !hex_commit(commit) || git(path, ["merge-base", "--is-ancestor", commit.clone(), base_head.clone()]).status != DONE {
+                return DraftTarget { problem }
+            }
+        }
+    }
+    DraftTarget { path, repo, push_url: push_url.output.clone(), name: name.clone(), head: head.output.clone(), base, base_head, pull }
+}
+
+/// Read every target before a question is sent or any repository is pushed.
+fn prepare_draft(home: str, t: Ticket, parts: Vec<Part>, requested: str) -> DraftPlan needs { std.sys.Process, std.sys.Fs } {
+    let path = tree_path(home, t.tree)
+    if t.tree.is_empty() || parts.is_empty() || !(std.sys.Fs.exists("$path/.git") ?? false) {
+        return DraftPlan { problem: "The task worktree is missing on this machine." }
+    }
+    let work = if parts.len() > 1 { changed_parts(parts) } else { parts.clone() }
+    if work.is_empty() { work.push(parts[0].clone()) }
+    let plan = DraftPlan {}
+    let name = branch(t.tree)
+    for p in work {
+        let source = git(p.cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        let copy = git(p.path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        if source.status != DONE || copy.status != DONE || real_path(source.output) != real_path(copy.output) {
+            return DraftPlan { problem: "The task worktree no longer matches its project checkout. Restore the task worktree and retry." }
+        }
+        let configured = if p.name.is_empty() { t.base.clone() } else { "" }
+        for b in t.also { if b.name == p.name { configured = b.base.clone() } }
+        let target = if p.name.is_empty() { draft_target(p, name, configured, requested) } else { draft_target(p, name, configured, "") }
+        if !target.problem.is_empty() { return DraftPlan { problem: target.problem.clone() } }
+        let action = if target.pull.is_empty() { "Open a draft" } else { "Update ${target.pull}" }
+        plan.note = "${plan.note}\n\n$action in ${target.repo} from ${target.name} at ${target.head} into ${target.base} at ${target.base_head}."
+        plan.targets.push(move target)
+    }
+    if !requested.is_empty() { plan.note = "${plan.note} Review the comparison against the requested base before approving." }
+    plan.note = "${plan.note}${push_note(work)}"
+    move plan
+}
+
+priv fn same_draft(a: DraftTarget, b: DraftTarget) -> bool {
+    a.path == b.path && a.repo == b.repo && a.push_url == b.push_url && a.name == b.name && a.head == b.head && a.base == b.base && a.base_head == b.base_head && a.pull == b.pull
+}
+
+fn publish(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, requested: str, approved: DraftPlan) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    let plan = prepare_draft(home, t, parts, requested)
+    if !plan.problem.is_empty() { return Reply { status: PUBLISH_FAILED, output: plan.problem.clone() } }
+    let changed = Reply { status: PUBLISH_FAILED, output: "The draft targets changed while waiting for approval. Request publication again to review the current base and head." }
+    if plan.targets.len() != approved.targets.len() { return changed }
+    for n in 0..plan.targets.len() { if !same_draft(plan.targets[n], approved.targets[n]) { return changed } }
+    let urls: Vec<str> = []
+    for target in plan.targets {
+        let made = publish_one(target, title, "$body${if urls.is_empty() { "" } else { "\n\nGoes with ${std.text.join(urls, " and ")}" }}")
+        if made.status != DONE {
+            let open = ""
+            for url in urls { open = "$open$PULL_LINE$url\n" }
+            return Reply { status: PUBLISH_FAILED, output: "$open${made.output}" }
+        }
+        urls.push(made.output.clone())
+    }
+    Reply { status: DONE, output: std.text.join(urls, "\n") }
+}
+
+priv fn publish_one(target: DraftTarget, title: str, body: str) -> Reply needs { std.sys.Process } {
+    let pushed = git(target.path, ["push", "--quiet", "--no-follow-tags", "--recurse-submodules=no", target.push_url.clone(), "${target.head}:refs/heads/${target.name}"])
+    if pushed.status != DONE {
+        return Reply { status: PUBLISH_FAILED, output: "Push of ${target.name} for base ${target.base} failed. Your work is kept locally. Resolve the push error and request publication again. ${short_label(pushed.output, 600)}" }
+    }
+    if !target.pull.is_empty() { return Reply { status: DONE, output: target.pull.clone() } }
+    let made = gh(target.path, ["pr", "create", "--repo", "github.com/${target.repo}", "--draft", "--head", target.name.clone(), "--base", target.base.clone(), "--title", title.trim(), "--body", body.clone()])
+    if made.status == DONE { return made }
+    Reply { status: PUBLISH_FAILED, output: "Pushed ${target.name}, but could not confirm a draft into ${target.base}. Request publication again to check for an existing draft before creating one. ${gh_reason(made.output)}" }
+}
+
+fn publish_problem(output: str) -> str {
+    let lines: Vec<str> = []
+    for line in output.lines() { if !line.starts_with(PULL_LINE) { lines.push(line.clone()) } }
+    std.text.join(lines, "\n")
+}

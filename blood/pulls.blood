@@ -177,7 +177,7 @@ fn list_words(pulls: bool, rows: Vec<str>) -> str {
     "${std.text.join(lines, "\n")}\n"
 }
 
-struct Checks { failingNames: Vec<str> = [], runningNames: Vec<str> = [], failed: Vec<str> = [], busy: u64 = 0, total: u64 = 0 }
+struct Checks { failingNames: Vec<str> = [], runningNames: Vec<str> = [], cancelledNames: Vec<str> = [], failed: Vec<str> = [], cancelled: Vec<str> = [], busy: u64 = 0, total: u64 = 0 }
 
 priv fn count_checks(whole: std.json.Cursor, names: bool = false) -> Checks {
     let n = Checks {}
@@ -194,12 +194,24 @@ priv fn count_checks(whole: std.json.Cursor, names: bool = false) -> Checks {
             if names { n.failingNames.push(read(c,if check { "name" } else { "context" })) }
             n.failed.push(if check { "${read(c, "name")} ${read(c, "detailsUrl")}".trim() } else { "${read(c, "context")} ${read(c, "targetUrl")}".trim() })
         }
+        // It has no result: nothing failed, and nothing passed either.
+        else if check && end == "CANCELLED" {
+            if names { n.cancelledNames.push(read(c, "name")) }
+            n.cancelled.push("${read(c, "name")} ${read(c, "detailsUrl")}".trim())
+        }
     }
     move n
 }
 
 priv fn check_words(n: Checks) -> str {
-    if n.total == 0 { "no checks" } else if n.busy > 0 { "${n.busy} of ${n.total} checks running" } else if n.failed.is_empty() { "checks passed" } else { "${n.failed.len()} of ${n.total} checks failed" }
+    if n.total == 0 { "no checks" } else if n.busy > 0 { "${n.busy} of ${n.total} checks running" } else if n.failed.is_empty() && n.cancelled.is_empty() { "checks passed" }
+    else if n.failed.is_empty() { "${n.cancelled.len()} of ${n.total} checks cancelled" }
+    else { "${n.failed.len()} of ${n.total} checks failed${if n.cancelled.is_empty() { "" } else { ", ${n.cancelled.len()} cancelled" }}" }
+}
+
+/// Which checks have no result, and for which commit. Empty when none was cancelled.
+priv fn cancelled_text(n: Checks, head: str) -> str {
+    if n.cancelled.is_empty() { "" } else { "\n\nCancelled, so without a result${if head.is_empty() { "" } else { " for commit $head" }}. These are not failed tests:\n- ${std.text.join(n.cancelled, "\n- ")}" }
 }
 
 /// Read GitHub's answers for one pull request. `notes` are the comments on its lines.
@@ -216,7 +228,7 @@ fn read_pull(raw: str, notes: str, always: bool = false) -> Pull {
     let open = p.state == "OPEN"
     if !open && !always { return move p }
     // Report the checks once, when all have ended.
-    if open && n.busy == 0 && !n.failed.is_empty() { p.news.push(News { key: "checks $head", text: "Failed checks:\n- ${std.text.join(n.failed, "\n- ")}" }) }
+    if open && n.busy == 0 && !n.failed.is_empty() { p.news.push(News { key: "checks $head", text: "Failed checks:\n- ${std.text.join(n.failed, "\n- ")}${cancelled_text(n, head)}" }) }
     if open && value(whole, "mergeable") == "CONFLICTING" { p.news.push(News { key: "conflict $head", text: "The branch conflicts with ${value(whole, "baseRefName")}." }) }
     for r in rows_of(whole, "reviews") {
         let body = read(r, "body")
@@ -502,6 +514,12 @@ test "GitHub's answers become one line, and only news from people with access" {
     // While one check runs, the failed one is not news yet.
     let early = read_pull("{\"state\":\"OPEN\",\"statusCheckRollup\":[{\"name\":\"a\",\"status\":\"IN_PROGRESS\",\"conclusion\":\"\"},{\"name\":\"b\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\"}]}", "[]")
     assert early.words == "Open, 1 of 2 checks running" && early.news.is_empty()
+    // A cancelled check neither passed nor failed, so there is nothing for an agent to fix.
+    let gone = "{\"name\":\"macos-arm64\",\"status\":\"COMPLETED\",\"conclusion\":\"CANCELLED\",\"detailsUrl\":\"https://x/2\"}"
+    let lost = read_pull("{\"state\":\"OPEN\",\"headRefOid\":\"abc\",\"statusCheckRollup\":[$gone,{\"name\":\"b\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]}", "[]")
+    assert lost.words == "Open, 1 of 2 checks cancelled" && lost.news.is_empty()
+    let mixed = read_pull("{\"state\":\"OPEN\",\"headRefOid\":\"abc\",\"statusCheckRollup\":[$gone,{\"name\":\"b\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\"}]}", "[]")
+    assert mixed.words == "Open, 1 of 2 checks failed, 1 cancelled" && news_text(mixed).starts_with("Failed checks:\n- b\n\nCancelled, so without a result for commit abc.") && news_text(mixed).contains("- macos-arm64 https://x/2")
     assert read_pull("{\"state\":\"MERGED\",\"mergeable\":\"CONFLICTING\"}", "[]").news.is_empty()
     assert pull_path("https://github.com/a/b.c/pull/7") == "a/b.c/pulls/7"
     for bad in ["https://example.test/pull/1", "https://github.com/a/b/pull/x", "https://github.com/a/b?c/pull/7", "https://evil.test/a/b/pull/7"] { assert pull_path(bad).is_empty() }

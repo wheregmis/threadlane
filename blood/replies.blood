@@ -7,7 +7,7 @@ const ASK_FORM: str = "Do all reasonable preparation that does not depend on the
 ```threadlane
 {\"ask\":\"One short question\",\"owner\":true,\"options\":[\"First choice\",\"Second choice\"],\"pick\":1,\"why\":\"One short reason\"}
 ```
-`pick` is the number of the choice you would take, starting at 1, and `why` is your reason. Leave both out if you have no preference. Use owner:false for factual clarification that the lead can answer from the project. For GitHub or app actions that have a structured approval form, use that form instead. If you need unavailable access, ask for a concrete alternative such as user-provided test results, a supported typed action or an eligible worker. Delegated work on an owned worktree may ask for a handoff to normal project approvals with owner:true, interactive:true and a single question explaining the exact blocker. Only the person can authorize that handoff; ordinary project rules still apply, and reviews and guests cannot request it."
+`pick` is the number of the choice you would take, starting at 1, and `why` is your reason. Leave both out if you have no preference. Use owner:false for factual clarification that the lead can answer from the project. For GitHub or app actions that have a structured approval form, use that form instead. A reply cannot transfer a session, change workers or restore access. Never offer those as choices. If verification fails, state which checks ran and what remains blocked. Ask once for concrete missing input in free text or use a supported action. Do not repeat a failed choice or a declined handoff unless the blocker changes. Delegated work on an owned worktree may ask for a handoff to normal project approvals with owner:true, interactive:true and a single question explaining the exact blocker. Only the person can authorize that handoff; ordinary project rules still apply, and reviews and guests cannot request it."
 
 const TODO_FORM: str = "For work of three or more steps, keep a checklist, which the person sees while you work. Use your checklist tool if you have one. Otherwise write the whole list in a message when you start and again after each step, with `- [ ]` or `- [x]` before each step."
 
@@ -31,6 +31,33 @@ fn owner_asks(r: Run) -> bool {
 const INTERACTIVE_YES: str = "Continue this task under normal project approvals"
 const INTERACTIVE_NO: str = "Continue within existing restrictions"
 const HANDOFF_SCOPE: str = "The owner explicitly approved continuing this exact worktree as an ordinary task under normal project approvals. This is not permission to bypass sandbox or action gates."
+
+/// A withdrawn handoff can be replaced by a text question on the same run.
+fn decision_id(r: Run) -> str { "${r.id}-${identity_hash(r.plan)}" }
+
+fn scoped_choice(plan: Plan) -> bool {
+    plan.owner && plan.interactive && plan.options == [INTERACTIVE_YES.clone(), INTERACTIVE_NO.clone()]
+}
+
+/// Shared by Inbox and the terminal. The worker comes from the run, never the agent's wording.
+fn decision_effect(s: State, r: Run, recovery: bool) -> str {
+    if recovery { return "Recovery action · Applies only to the listed attempts." }
+    let name = worker_name(s, r.node)
+    let target = if r.node.is_empty() { "Unassigned" } else if name == r.node { name.clone() } else { "$name (${r.node})" }
+    let tree = if r.tree.is_empty() || r.tree == "*" { "No fixed worktree" } else { r.tree.clone() }
+    let plan = std.json.decode<Plan>(r.plan) ?? Plan {}
+    let effect = if scoped_choice(plan) {
+        "Scoped action · Start a fresh run with normal approvals or keep existing restrictions. Tool, GitHub and app approvals still apply."
+    } else {
+        "Text reply · ${if r.delegated.is_empty() && !r.session.is_empty() { "Resumes this session" } else { "Starts a fresh session" }} with existing permissions. Choices send words only."
+    }
+    "$effect\nWorker: $target · Worktree: $tree · No worker transfer."
+}
+
+priv fn suggests_transfer(words: str) -> bool {
+    let line = " ${words.lower()} "
+    (line.contains("worker") || line.contains("machine")) && (line.contains(" move ") || line.contains(" transfer ") || line.contains(" switch ") || line.contains(" reassign ") || line.contains(" migrate "))
+}
 
 /// The handoff covers only the original owned worktree and provider; a fresh ordinary run uses the person's normal project settings.
 fn can_handoff(mut db: bsqlite.Database, task: u64, r: Run) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -88,7 +115,7 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
             let task = num_at(read_sql(mut db, "SELECT task FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)
             if can_handoff(mut db, task, r)? {
                 let question = a.plan.ask.trim()
-                a.plan.ask = "Continue T-$task on ${worker_name(s, r.node)}${if r.node == worker_name(s, r.node) { "" } else { " (${r.node})" }} with ${run_name(r)}${if r.model.is_empty() { "" } else { ", ${model_words(r.model)}" }} under normal project approvals?\nExisting worktree: ${r.tree}. A fresh ordinary run may use the project's normal tool and network approval path. It stays on this worktree. GitHub and app action gates still apply.\n\nAgent's reason: $question"
+                a.plan.ask = "Continue T-$task on ${worker_name(s, r.node)}${if r.node == worker_name(s, r.node) { "" } else { " (${r.node})" }} with ${run_name(r)}${if r.model.is_empty() { "" } else { ", ${model_words(r.model)}" }} under normal project approvals?\nWorktree: ${r.tree} · $question"
                 a.plan.options = [INTERACTIVE_YES.clone(), INTERACTIVE_NO.clone()]
                 a.plan.pick = 0
                 a.plan.why = ""
@@ -161,10 +188,20 @@ fn hold(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply, a: A
     let asks = !a.plan.ask.trim().is_empty()
     if !asks && a.plan.tasks.is_empty() && a.plan.board.is_empty() { return false }
     if r.stop || r.publish { return false }
-    let question = if asks { ask_text(a.plan) } else { whole_question(if project_of(s, r.id) is .Some(i) { s.projects[i].clone() } else { Project {} }, a.plan, r, s.team) }
+    let plan = a.plan.clone()
+    if asks && plan.owner {
+        // Compare the previous decision on this copy, including after a hub restart.
+        let prior = read_sql(mut db, "SELECT d.question, d.answer FROM decisions d JOIN runs old ON old.id = d.run JOIN runs current ON current.task = old.task WHERE current.id = ? AND old.node = current.node AND old.tree = current.tree AND d.request = '$ASK_REQUEST' AND d.delivered = 1 ORDER BY d.id DESC LIMIT 1", [num(r.id)])?
+        let repeated = !prior.is_empty() && (text_at(prior, 0, 0) == ask_text(plan) || (reply.status.starts_with("Failed") && plan.options.contains(text_at(prior, 0, 1))))
+        if repeated || suggests_transfer(a.plan.ask) || plan.options.any(|option| suggests_transfer(option)) {
+            let reason = if repeated { "The previous answer did not resolve this blocker." } else { "This session cannot move to another worker." }
+            plan = Plan { owner: true, ask: "$reason What new information or instructions can you provide?" }
+        }
+    }
+    let question = if asks { ask_text(plan) } else { whole_question(if project_of(s, r.id) is .Some(i) { s.projects[i].clone() } else { Project {} }, a.plan, r, s.team) }
     let text = if asks { "${a.message}\n\n$question".trim() } else { a.message.clone() }
     let _ = run_sql(mut db, "UPDATE runs SET status = ?, output = ?, session = ?, changes = ?, plan = ?, request = ?, question = ?, job = '' WHERE id = ? AND live = 1 AND stop = 0",
-        [txt(if asks { WAITING } else { status.clone() }), txt(text), txt(session), txt(reply.changes), txt(std.json.encode(a.plan)), txt(if asks { ASK_REQUEST } else { PLAN_REQUEST }), txt(question), num(r.id)])?
+        [txt(if asks { WAITING } else { status.clone() }), txt(text), txt(session), txt(reply.changes), txt(std.json.encode(plan)), txt(if asks { ASK_REQUEST } else { PLAN_REQUEST }), txt(question), num(r.id)])?
     discard(dir)
     true
 }
@@ -188,11 +225,12 @@ fn reply_to(mut db: bsqlite.Database, task: u64, r: Run, text: str, images: Vec<
     let lesson = lesson_of(r, text)
     db.transaction_immediate { mut tx =>
         let rows = read_sql(mut tx, "SELECT plan FROM runs WHERE id = ? AND task = ? AND request = '$ASK_REQUEST' AND live = 1 AND stop = 0", [num(r.id), num(task)])?
-        if rows.is_empty() { return false }
+        if rows.is_empty() || text_at(rows, 0, 0) != r.plan { return false }
         let plan = std.json.decode<Plan>(text_at(rows, 0, 0)) ?? return false
         if plan.owner && !direct { return false }
         if !read_sql(mut tx, "SELECT 1 FROM runs WHERE task = ? AND id <> ? AND live = 1 AND status <> '$NEXT'", [num(task), num(r.id)])?.is_empty() { return false }
-        let handoff = plan.owner && plan.interactive && plan.options == [INTERACTIVE_YES.clone(), INTERACTIVE_NO.clone()] && text.trim() == INTERACTIVE_YES && can_handoff(mut tx, task, r)?
+        if !scoped_choice(plan) && one_of([INTERACTIVE_YES, INTERACTIVE_NO], text.trim()) && !plan.options.contains(text.trim()) { return false }
+        let handoff = scoped_choice(plan) && text.trim() == INTERACTIVE_YES && can_handoff(mut tx, task, r)?
         if plan.interactive && text.trim() == INTERACTIVE_YES && !handoff {
             // The approved target changed. Keep the task waiting but withdraw the stale handoff choice.
             let revised = Plan { owner: true, ask: "The approved worktree, worker or project settings changed. How should this task continue within existing permissions?", options: [INTERACTIVE_NO.clone(), "I'll provide new instructions"] }
@@ -392,7 +430,8 @@ test "a delegated worktree handoff changes execution mode only after its fixed o
             if kind == "work" { assert choices(asked) == [INTERACTIVE_YES.clone(), INTERACTIVE_NO.clone()] && asked.question.contains("T-$task") && asked.question.contains("T-2-copy") && asked.question.contains("normal project approvals") }
             else { assert !choices(asked).contains(INTERACTIVE_YES) }
             assert !reply_to(mut db, task, asked, answer, [], false)?
-            assert reply_to(mut db, task, asked, answer)?
+            if kind != "work" { assert !reply_to(mut db, task, asked, answer)? }
+            assert reply_to(mut db, task, asked, if kind == "work" { answer.clone() } else { "Stay read-only" })?
             let _ = sync(mut db, mut s)?
             let next = s.projects[0].runs[s.projects[0].runs.len() - 1]
             assert next.task == asked.task && next.tree == "T-2-copy" && next.node == "Local" && next.agent == "Codex" && next.session.is_empty()
@@ -411,6 +450,7 @@ test "a delegated worktree handoff changes execution mode only after its fixed o
         let asked = s.projects[0].runs[run_in(s.projects[0], id) ?? 0].clone()
         set_option(mut db, "guest:mac", "1")?
         assert !reply_to(mut db, task, asked, INTERACTIVE_YES)?
+        assert !reply_to(mut db, task, asked, INTERACTIVE_NO)?
         let _ = sync(mut db, mut s)?
         assert s.projects[0].runs[run_in(s.projects[0], id) ?? 0].live
     }

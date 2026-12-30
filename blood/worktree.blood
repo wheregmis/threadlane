@@ -29,10 +29,12 @@ fn tree_path(home: str, tree: str) -> str { "$home/.threadlane-worktrees/$tree" 
 
 // What a review compares with, in Git's settings for its branch.
 const REVIEW_BASE: str = "threadlane-review-base"
+const PUBLISH_BASE: str = "threadlane-publish-base"
 
 /// Get the code of pull request `number` and what it goes into. Empty when that worked.
-priv fn fetch_pull(cwd: str, number: str) -> (str, str) needs { std.sys.Process } {
-    let into = gh(cwd, ["pr", "view", number.clone(), "--json", "baseRefName", "--jq", ".baseRefName"])
+priv fn fetch_pull(cwd: str, number: str, repo: str) -> (str, str) needs { std.sys.Process } {
+    let target = if repo.is_empty() { number.clone() } else { "https://github.com/$repo/pull/$number" }
+    let into = gh(cwd, ["pr", "view", target, "--json", "baseRefName", "--jq", ".baseRefName"])
     if into.status != DONE || !valid_ref(into.output) { return ("Cannot read pull request #$number: ${headline(into.output, 200)}", "") }
     let got = git(cwd, ["fetch", "--quiet", "origin", "+refs/pull/$number/head:refs/threadlane/pull/$number", "+refs/heads/${into.output}:refs/remotes/origin/${into.output}"])
     if got.status != DONE { return ("Cannot fetch pull request #$number: ${headline(got.output, 200)}", "") }
@@ -98,8 +100,56 @@ fn existing_copy(home: str, cwd: str, tree: str) -> Reply needs { std.sys.Proces
     Reply { status: DONE, output: move path }
 }
 
+// Extended pull bases carry the identity observed by the hub. Older local
+// tasks and fix copies still use pull/N or pull/N/head/base.
+fn review_pin(base: str) -> Option<(str, str, str, str)> {
+    let p = base.split("/")
+    if p.len() != 6 || p[0] != "pull" || (std.json.decode<u64>(p[1]) ?? 0) == 0 || !workspace_sha(p[2]) || !workspace_sha(p[3]) { return .None }
+    let repo = "${p[4]}/${p[5]}"
+    if !outside_repo(repo) { return .None }
+    .Some((repo, p[1].clone(), p[2].clone(), p[3].clone()))
+}
+
+fn worker_checkout(home: str, cwd: str, t: Ticket, prefix: Reply) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    if !t.base.starts_with("pull/") {
+        if prefix.status != DONE { return Reply { status: DONE, output: "" } }
+        return if t.existing { existing_copy(home, cwd, t.tree) } else { prepare(home, cwd, t.tree, t.bases, t.base) }
+    }
+    if prefix.status != DONE || t.tree.is_empty() {
+        return Reply { status: NO_START, output: "A pull request needs a Git worktree. Map this worker to the project checkout and retry." }
+    }
+    let .Some((repo, number, head, base)) = review_pin(t.base) else {
+        if t.node == "Local" {
+            return if t.existing { existing_copy(home, cwd, t.tree) } else { prepare(home, cwd, t.tree, t.bases, t.base) }
+        }
+        return Reply { status: NO_START, output: "The repository or commits are missing. Refresh the pull request and request a new review." }
+    }
+    if github_repo(cwd) != repo {
+        return Reply { status: NO_START, output: "Expected GitHub origin $repo. Check this worker's project mapping and origin before retrying." }
+    }
+    let made = if t.existing { existing_copy(home, cwd, t.tree) } else { prepare(home, cwd, t.tree, [], "pull/$number/$head/$base", repo) }
+    if made.status != DONE {
+        return Reply { status: NO_START, output: "${made.output} Check GitHub access and refresh $repo#$number before retrying." }
+    }
+    // prepare can reuse a branch or worktree. Verify the actual checkout too.
+    let path = made.output
+    let actual = git(path, ["rev-parse", "--verify", "HEAD"])
+    let into = git(path, ["config", "--get", "branch.${branch(t.tree)}.$REVIEW_BASE"])
+    let clean = git(path, ["status", "--porcelain"])
+    if existing_copy(home, cwd, t.tree).status != DONE || github_repo(path) != repo ||
+        actual.status != DONE || actual.output != head || into.status != DONE || into.output != base ||
+        git(path, ["cat-file", "-e", "$base^{commit}"]).status != DONE || clean.status != DONE || !clean.output.is_empty() {
+        return Reply { status: NO_START, output: "The worktree does not match the approved pull request. Refresh $repo#$number and request a new review." }
+    }
+    // The three-dot review diff needs shared history, even when both tips exist.
+    if git(path, ["merge-base", base, head]).status != DONE {
+        return Reply { status: NO_START, output: "No merge base for $repo#$number. Deepen the worker's shallow clone or use a full checkout, then retry. If the histories are unrelated, check the PR base." }
+    }
+    made
+}
+
 /// Check out the task's own branch, reusing it on later runs. The output is the worktree root.
-fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str) -> Reply needs { std.sys.Process, std.sys.Fs } {
+fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str = "") -> Reply needs { std.sys.Process, std.sys.Fs } {
     let path = tree_path(home, tree)
     if std.sys.Fs.exists("$path/.git") ?? false { return Reply { status: DONE, output: move path } }
     std.sys.Fs.make_dir_all("$home/.threadlane-worktrees") ?? return Reply { status: "Workspace failed", output: "Cannot create $home/.threadlane-worktrees." }
@@ -116,7 +166,7 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str) -> Reply 
         let number=std.json.decode<u64>(parts[0]) ?? 0
         if number==0 { return Reply {status:"Workspace failed",output:"Invalid pull request number."} }
         if parts.len()==3 && (!workspace_sha(parts[1]) || !workspace_sha(parts[2])) { return Reply {status:"Workspace failed",output:"Invalid pinned pull request commits."} }
-        let (wrong,found)=fetch_pull(cwd,parts[0])
+        let (wrong,found)=fetch_pull(cwd,parts[0],repo)
         if !wrong.is_empty() { return Reply {status:"Workspace failed",output:wrong} }
         into=move found
         pull_start="refs/threadlane/pull/$number"
@@ -155,6 +205,7 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str) -> Reply 
     let head = git(path, ["rev-parse", "HEAD"])
     let _ = git(cwd, ["config", "branch.$name.threadlane-base", head.output])
     if !from.is_empty() { let _ = git(cwd, ["config", "branch.$name.threadlane-from", from.clone()]) }
+    if local_publish_base(base) { let _ = git(cwd, ["config", "branch.$name.$PUBLISH_BASE", base.clone()]) }
     // The work it waited for may have taken in a newer main branch, which is not part of a review.
     let has = if base.starts_with("pull/") { "" } else { taken_in(path, name) }
     if !has.is_empty() && git(path, ["merge-base", "--is-ancestor", into.clone(), has.clone()]).status == DONE { into = move has }
@@ -304,42 +355,6 @@ fn subject(prompt: str) -> str {
         if !line.trim().is_empty() { return short_label(line.trim(), 70) }
     }
     "Threadlane task"
-}
-
-/// Push the task's branches and open a draft for each, or update the pull request it already has. The output has their addresses.
-fn publish(home: str, t: Ticket, title: str, text: str, parts: Vec<Part> = []) -> Reply needs { std.sys.Process, std.sys.Fs } {
-    let path = tree_path(home, t.tree)
-    if t.tree.is_empty() || !(std.sys.Fs.exists("$path/.git") ?? false) {
-        return Reply { status: "Publish failed", output: "The task worktree is missing on this machine." }
-    }
-    let work = if parts.len() > 1 { changed_parts(parts) } else { only(path, path) }
-    if work.is_empty() { work = only(path, path) }
-    let urls: Vec<str> = []
-    for p in work {
-        let base = if p.name.is_empty() { t.base.clone() } else { "" }
-        for b in t.also { if b.name == p.name { base = b.base.clone() } }
-        let made = publish_one(p, t, base, title, "$text${if urls.is_empty() { "" } else { "\n\nGoes with ${std.text.join(urls, " and ")}" }}")
-        if made.status != DONE {
-            // Those that are open stay known.
-            let open = ""
-            for url in urls { open = "$open$PULL_LINE$url\n" }
-            return Reply { status: "Publish failed", output: "$open${if p.name.is_empty() { "" } else { "${p.name}: " }}${made.output}" }
-        }
-        urls.push(made.output.clone())
-    }
-    Reply { status: DONE, output: std.text.join(urls, "\n") }
-}
-
-priv fn publish_one(p: Part, t: Ticket, base: str, title: str, text: str) -> Reply needs { std.sys.Process } {
-    let path = p.path.clone()
-    let name = branch(t.tree)
-    let pushed = git(path, ["push", "--quiet", "origin", "HEAD:refs/heads/$name"])
-    if pushed.status != DONE { return move pushed }
-    let known = gh(path, ["pr", "view", name.clone(), "--json", "url", "--jq", ".url"])
-    if known.status == DONE { return move known }
-    let args: Vec<str> = ["pr", "create", "--draft", "--head", name.clone(), "--title", title.trim(), "--body", text.clone()]
-    if !base.is_empty() && base != "current" && !base.starts_with("pull/") { args.push("--base"); args.push(if base.starts_with("origin/") { base[7..base.len()].clone() } else { base.clone() }) }
-    gh(path, args)
 }
 
 fn gh(dir: str, args: Vec<str>, env: Option<Vec<str>> = .None) -> Reply needs { std.sys.Process } {
