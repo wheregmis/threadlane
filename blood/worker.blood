@@ -325,7 +325,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if !reply.windows.is_empty() {
         reply.quota_at = unix_now()
         if !selected.folder.is_empty() && !selected.identity.is_empty() {
-            reply.quota_profile = std.json.decode<u64>(hash_of(selected.folder)) ?? 0
+            reply.quota_profile = identity_hash(selected.identity, identity_hash(selected.folder))
         }
     }
     judge(mut reply)
