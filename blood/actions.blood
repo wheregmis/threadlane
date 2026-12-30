@@ -357,16 +357,32 @@ fn opened_pulls(output: str) -> Vec<str> {
 /// What one target is now, in words, or the reason GitHub gave.
 struct Seen { about: str = "", sha: str = "", pull: bool = false, problem: str = "", dir: str = "", repo: str = "" }
 
+/// Keep public endpoints in network errors. Drop URLs with userinfo, queries
+/// or fragments before scanning the rest of the diagnostic for credentials.
+priv fn redact_gh_urls(line: str) -> str {
+    if !line.contains("://") { return line.clone() }
+    let words: Vec<str> = []
+    for word in line.split(" ") {
+        if word.contains("://") && (word.contains("@") || word.contains("?") || word.contains("#")) {
+            words.push("[URL redacted]")
+        } else { words.push(word.clone()) }
+    }
+    std.text.join(words, " ")
+}
+
 /// Skip raw API responses and stop before gh's usage and flag listings.
 fn gh_reason(output: str) -> str {
     for raw in std.text.lines(output) {
-        let line = raw.trim()
-        if line.is_empty() || line.starts_with("{") || line.starts_with("[") || line.starts_with("\"") || line == "}" || line == "]" { continue }
+        let text = raw.trim()
+        if text.is_empty() || text.starts_with("{") || text.starts_with("[") || text.starts_with("\"") || text == "}" || text == "]" { continue }
+        // publish reports drafts already opened before the next repository failed.
+        if text.starts_with(PULL_LINE) || (text.starts_with("https://github.com/") && !pull_path(text).is_empty()) { continue }
+        let line = redact_gh_urls(text)
         let lower = line.lower()
         if lower.starts_with("usage:") || lower.starts_with("flags:") || line.starts_with("-") { break }
         // Withhold the whole line so a clipped or quoted value cannot leak.
         if has_key(line) || lower.contains("token ") { return "GitHub CLI error (credentials redacted)." }
-        for mark in ["ghu_", "ghr_", "authorization", "bearer ", "token=", "token:", "password", "secret=", "cookie:", "://", "api_key", "api-key"] {
+        for mark in ["ghu_", "ghr_", "authorization", "bearer ", "token=", "token:", "password", "secret=", "cookie:", "api_key", "api-key"] {
             if lower.contains(mark) { return "GitHub CLI error (credentials redacted)." }
         }
         for c in line.chars() {
@@ -869,4 +885,23 @@ test "gh errors keep the first useful line and hide credentials" {
     let long = "error: "
     for _ in 0..100 { long.push("界") }
     assert gh_reason(long).starts_with("error: ") && gh_reason(long).len() <= 200
+}
+
+test "gh diagnostic skips completed drafts on partial publication" {
+    let url = "https://github.com/acme/app/pull/7"
+    let error = "worker: failed to push branch"
+    let output = "$PULL_LINE$url\n${PULL_LINE}https://github.com/acme/lib/pull/8\n$error"
+    assert opened_pulls(output).len() == 2
+    assert gh_reason(output) == error
+    assert gh_reason("$url\n$error") == error
+}
+
+test "gh diagnostic keeps network failures without URL credentials" {
+    let dns = "Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host"
+    assert gh_reason(dns) == dns
+    let timeout = "context deadline exceeded"
+    let reason = gh_reason("Get \"https://user:ghp_example@api.github.com/repos?token=private#fragment\": $timeout")
+    assert reason.contains(timeout) && !reason.contains("user") && !reason.contains("example") && !reason.contains("private") && !reason.contains("fragment")
+    let multiple = gh_reason("request https://host/path?key=first redirected to https://host/path#second: i/o timeout")
+    assert multiple.contains("i/o timeout") && !multiple.contains("first") && !multiple.contains("second")
 }
