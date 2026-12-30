@@ -66,13 +66,15 @@ priv fn task_worker(mut info: TaskDisplay, s: State, project: u64, r: Run, label
         info.who = "${info.who}$detail"
     } else if !r.node.is_empty() {
         let name = task_machine_name(labels, r.node)
-        // Approval can reserve a worker before the agent starts (#1177).
+        // Approval can reserve a worker before startup (#1177). A claim and
+        // retained retry output cannot prove this attempt started. Cancelled
+        // automatic wakes also keep their node and finish as DONE.
         if r.live && r.status == APPROVED {
             info.machine = "Target: $name"
             if !r.waiting.is_empty() { info.who = "${info.who} · ${worker_wait_words(s, r.waiting)}" }
-        } else if r.status == RUNNING { info.machine = "Running on $name" }
-        else if r.status == DONE { info.machine = "Ran on $name" }
-        else if r.status != NEXT { info.machine = "Machine: $name" }
+        } else if r.status == DONE && !(r.auto && r.due > 0) && !r.output.is_empty() {
+            info.machine = "Ran on $name"
+        } else if r.status != NEXT { info.machine = "Machine: $name" }
     }
 }
 
@@ -1035,6 +1037,38 @@ test "compact task rows keep the title wide and the worker and time below it" {
     assert s.task == .Some(0)
 }
 
+test "task machines do not infer execution from a claim or earlier output" {
+    let s = State { options: [Choose { name: "machine-name:worker-123", value: "Office-Linux" }] }
+    let p = Project { tasks: [Task {}], runs: [Run { task: 0, agent: "Codex", node: "worker-123", job: "claimed", live: true, status: RUNNING }] }
+    for wait in ["", "Waiting for approval", "Waiting for worktree lock", "Waiting for a free slot"] {
+        p.runs[0].waiting = wait.clone()
+        assert task_displays(p, 0, s)[0].machine == "Machine: Office-Linux"
+    }
+    p.runs[0].output = "Previous attempt"
+    p.runs[0].tries = 1
+    assert task_displays(p, 0, s)[0].machine == "Machine: Office-Linux"
+    p.runs[0].status = APPROVED
+    assert task_displays(p, 0, s)[0].machine == "Target: Office-Linux"
+}
+
+test "task machines do not credit a cancelled scheduled wake" {
+    let p = Project { tasks: [Task {}], runs: [Run { task: 0, agent: "Codex", node: "Local", auto: true, due: 123, status: DONE }] }
+    assert task_displays(p, 0, State {})[0].machine == "Machine: Local"
+    p.runs[0].output = "Timer cancelled"
+    assert task_displays(p, 0, State {})[0].machine == "Machine: Local"
+}
+
+test "task machines resolve guest refusal names even after removal" {
+    let s = State { nodes: ["worker-123"], options: [Choose { name: "machine-name:worker-123", value: "Studio" }] }
+    let p = Project { tasks: [Task {}], runs: [Run { task: 0, agent: "Codex", node: "worker-123", live: true, status: QUEUED }] }
+    for reason in [" is a guest for another project", " is a guest, so it gets tasks but no plans or chats", " is a guest, so it only gets tasks that you send there"] {
+        p.runs[0].waiting = "worker-123$reason"
+        let info = task_displays(p, 0, s)[0]
+        assert info.machine == "Target: Studio" && info.who.contains("Studio$reason") && !info.who.contains("worker-123")
+        assert !task_displays(p, 0, State {})[0].who.contains("worker-123")
+    }
+}
+
 test "task machines distinguish intended, started and completed work" {
     let s = State { nodes: ["Local", "worker-123"], options: [
         Choose { name: "machine-name:worker-123", value: "Studio" },
@@ -1051,9 +1085,10 @@ test "task machines distinguish intended, started and completed work" {
     assert task_displays(p, 0, s)[0].machine == "Target: Office-Linux"
     p.runs[0].status = RUNNING
     let running = task_displays(p, 0, s)[0]
-    assert running.machine == "Running on Office-Linux" && running.who == "Reviewer (Codex)"
+    assert running.machine == "Machine: Office-Linux" && running.who == "Reviewer (Codex)"
     p.runs[0].status = DONE
     p.runs[0].live = false
+    p.runs[0].output = "Finished review"
     assert task_displays(p, 0, s)[0].machine == "Ran on Office-Linux"
     p.runs[0].node = ""
     assert task_displays(p, 0, s)[0].machine.is_empty()
@@ -1062,10 +1097,10 @@ test "task machines distinguish intended, started and completed work" {
     assert task_displays(p, 0, s)[0].machine == "Unassigned"
     p.runs[0].status = RUNNING
     p.runs[0].node = "Local"
-    assert task_displays(p, 0, s)[0].machine == "Running on Local"
+    assert task_displays(p, 0, s)[0].machine == "Machine: Local"
     for node in ["worker-123", "user@host.example"] {
         p.runs[0].node = node.clone()
-        assert task_displays(p, 0, s)[0].machine == "Running on Unnamed machine"
+        assert task_displays(p, 0, s)[0].machine == "Machine: Unnamed machine"
     }
 }
 
@@ -1076,7 +1111,7 @@ test "indexed board metadata matches the task detail helpers" {
         Run { task: 0, status: DONE, agent: "Codex", at: 100 },
         Run { task: 1, status: RUNNING, agent: "Claude", live: true },
         Run { task: 2, status: CANCELLED, output: TAKEN, agent: "Codex" },
-        Run { task: 3, status: DONE, agent: "Claude", role: "Reviewer", node: "Local", at: 120 },
+        Run { task: 3, status: DONE, agent: "Claude", role: "Reviewer", node: "Local", output: "Reviewed", at: 120 },
         Run { task: 3, status: NEXT, agent: "Codex", node: "remote", at: 130 },
         Run { task: 4, status: NEXT, agent: "Codex", live: true },
         Run { task: 6, status: DONE, agent: "Codex", at: 90 },
