@@ -222,11 +222,13 @@ fn run_routine(mut db: bsqlite.Database, s: State, r: Routine) -> bool needs { s
 }
 
 /// Creating a routine approves the launches of its lead, which only reads. Its plans still ask.
-priv fn wake(mut db: bsqlite.Database, s: State, r: Routine) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+fn wake(mut db: bsqlite.Database, s: State, r: Routine) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     for p in s.projects {
         if spot(p, r.task) is .Some(k) {
             let (agent, model) = runs_on(s, r)
-            return enqueue(mut db, r.task, Run { task: 0, agent, model, role: r.role.clone(), status: "", node: r.node.clone(), prompt: p.tasks[k].text.clone(), approved: true, routine: if r.now { 0 } else { r.id } }, if r.now { .Now } else { .Scheduled })? != 0
+            let prompt = p.tasks[k].text.clone()
+            if !r.now && handoff_link(mut db,r.id)?.workflow > 0 { prompt.push(FINDING_FORM) }
+            return enqueue(mut db, r.task, Run { task: 0, agent, model, role: r.role.clone(), status: "", node: r.node.clone(), prompt, approved: true, routine: if r.now { 0 } else { r.id } }, if r.now { .Now } else { .Scheduled })? != 0
         }
     }
     false
@@ -241,6 +243,7 @@ fn any_due(s: State) -> bool needs { std.sys.Clock } {
 
 /// Start what is due. The new time and the run land together, so each time counts once.
 fn fire_routines(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    drain_findings(mut db,s)?
     for r in s.routines {
         let now = unix_now()
         if !is_due(r, now) { continue }
