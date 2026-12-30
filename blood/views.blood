@@ -783,6 +783,8 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
                 let context = spoken(run)
                 if !context.is_empty() { para(mut v, "context", context, muted(mut v)) }
             }
+            let suggestion=format_suggestion(s,s.projects[i],run)
+            if !suggestion.is_empty() { para(mut v,"saved-format",suggestion,meta(mut v)) }
             let (pick, why) = recommended(run)
             v.col("choices", ui.Box { gap: 6.0 }) { mut v => for n in 0..offered.len() { answer_row(mut v, offered[n], if n < 9 && many > 0 { n + 1 } else { 0 }, n + 1 == pick, if n + 1 == pick { why.clone() } else { "" }, .Reply(run.id, run.rev, offered[n].clone())) } }
             if pick > 0 && !owner_asks(run) && !advisory(run.delegated) { para(mut v, "saved", "Another choice is saved in Notes, so later agents know.", meta(mut v)) }
