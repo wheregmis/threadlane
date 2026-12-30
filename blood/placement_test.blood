@@ -345,3 +345,35 @@ test "lead reassignment clears implicit old worker but keeps explicit run choice
         assert option_of(retained, "placement:$id:owner") == "run choice"
     }
 }
+
+test "Team placement renders role pins and project defaults at both widths" {
+    let s = State { nodes: ["Local", "mac"], team: [Member { name: "Engineer" }, Member { name: "Reporter" }],
+        options: [Choose { name: role_key(1, "Engineer"), value: "mac" }, Choose { name: "machine-name:mac", value: "Studio" }] }
+    s.projects[0].id = 1
+    s.projects[0].directory = "/code"
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Go(.Machines), mut cmds)
+    for width in [860.0f32, 1440.0] {
+        let w = ui.Scene.open<Msg>(4096, width, 1600.0)
+        let sh = ui.Window.headless(.Dark)
+        for machine in ["", "Local"] {
+            s.options = [s.options[0].clone(), s.options[1].clone(), Choose { name: "machine:1", value: machine.clone() }]
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            let nodes: Vec<ui.engine.A11yNode> = []
+            let gone: Vec<u64> = []
+            let bytes: Vec<u8> = []
+            let _ = w.a11y.pack_full(mut nodes, mut gone, mut bytes)
+            let expected = if machine.is_empty() { "Reporter · No project default" } else { "Reporter · Project default · Local" }
+            let seen: Vec<str> = []
+            for n in nodes {
+                let label = std.bytes.to_str(bytes.view_of()[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()]) ?? ""
+                if label == expected || label == "Engineer · Pinned · Studio" || label.starts_with("Existing sessions stay") {
+                    assert n.w > 0.0 && n.w <= width && n.h > 0.0
+                    seen.push(label)
+                }
+            }
+            assert seen.len() == 3
+        }
+    }
+}
