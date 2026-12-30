@@ -118,13 +118,19 @@ fn blood_status(c: Capabilities) -> str {
         else if c.detected.contains("blood-missing") { "missing" }
         else if c.detected.contains("blood-unverified") { "incompatible or probe failed" }
         else { "unknown" }
-    "Blood: $status · recent sample"
+    let tools: Vec<str> = []
+    for tool in c.detected {
+        if !tool.starts_with("blood:") && tool != "blood-missing" && tool != "blood-unverified" { tools.push(tool.clone()) }
+    }
+    "Blood: $status · recent sample${if tools.is_empty() { "" } else { "\nDetected: ${std.text.join(tools, ", ")}" }}"
 }
 test "Blood compiler readiness is independent of agent availability" {
     assert blood_status(Capabilities {}).contains("stale")
     assert blood_status(Capabilities { version: 1, detected: ["blood-missing"] }).contains("missing")
     assert blood_status(Capabilities { version: 1, detected: ["blood-unverified"] }).contains("incompatible")
     assert blood_status(Capabilities { version: 1, detected: ["blood:0_0_26"] }).contains("0.0.26 detected")
+    let both = blood_status(Capabilities { version: 1, detected: ["blood:0_0_26", "macos", "cargo"] })
+    assert both.contains("0.0.26 detected") && both.contains("macos, cargo")
 }
 
 fn task_routing_options(s: State, id: u64, mut v: ui.View<Msg>) {
