@@ -811,6 +811,25 @@ provide an expected-base-SHA parameter; Threadlane rechecks the exact base
 immediately before sending and never uses a branch-protection override.
 Imported spaces do not inherit queued merge approvals.
 
+**Merge policy** is configurable in Pull requests, with a space ceiling and
+a per-project choice (or Inherit). Existing spaces retain explicit
+owner-approved queueing until configured. Manual disables the queue; use
+the Open on GitHub action to merge yourself. Approved queue always needs an
+explicit owner card, pinned revisions and at least one named successful
+check. Skipped or neutral checks can be nonblocking only alongside a success
+and GitHub's clean merge state; failed, pending, cancelled or unknown checks
+still prevent a send.
+
+Reviewed low risk is an **evidence-only foundation**. It checks an explicit
+trusted GitHub user ID, exact base and head, a bounded low-risk file list and
+an exact review statement, and records evidence. Even a valid review does not
+authorize a merge: GitHub cannot atomically enforce both the inspected base
+and review identity. The candidate is blocked from sending; an explicit
+owner-approved queue card remains necessary. No agent can edit these
+policies or invoke the merge policy CLI. Changing policy or reviewer retires
+prior queued consent; restored spaces inherit neither policy authority nor
+reviewer trust.
+
 ### Changes on GitHub that agents ask for
 
 An agent can ask to open its draft pull request, comment, open an issue, change labels,

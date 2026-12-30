@@ -256,6 +256,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
         .SettingsTab(_, fresh) => { if fresh { load_settings(mut s) } }
         .ReadAll => read_all(mut s)
         .Merge => start_merge(mut db, mut s)?
+        .MergeRule(project,mode) => { s.view.notice = save_merge_rule(mut db,project,mode)? }
         .CancelMerge(id) => { s.view.notice = cancel_queued_merge(mut db,id)? }
         .PrWork(project,url,head,base,fix) => workspace_work(mut db,mut s,project,url,head,base,fix)?
         .CloseFlag(id, noise) => { let _ = close_flag(mut db, id, noise)? }

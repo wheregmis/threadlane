@@ -18,6 +18,7 @@ const MERGE_UNVERIFIED: str = "Check GitHub"
 @derive(std.Json) struct MergeIntent {
     id: u64 = 0
     approved: Merging = Merging {}
+    reviewerId: str = ""
     policy: str = ""
     status: str = MERGE_QUEUED
     reason: str = ""
@@ -43,10 +44,13 @@ fn merge_pending(s: State, now: i64) -> bool {
 }
 
 fn load_merge_queue(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rules = stored_rules(mut db)?
+    let rules_changed = std.json.encode(rules) != std.json.encode(s.merge_rules)
+    if rules_changed { s.merge_rules = move rules }
     let rows = db.query("SELECT data FROM merge_queue ORDER BY id DESC")?
     let found: Vec<MergeIntent> = []
     for i in 0..rows.len() { let q = std.json.decode<MergeIntent>(text_at(rows,i,0)) ?? continue; found.push(move q) }
-    if std.json.encode(found) == std.json.encode(s.merges) { return false }
+    if std.json.encode(found) == std.json.encode(s.merges) { return rules_changed }
     s.merges = move found
     true
 }
@@ -106,7 +110,12 @@ fn merge_matches(o: OpenPull,m: Merging) -> bool {
 /// The confirmed card is compared with the current stored list again, rather
 /// than accepting a caller's raw approval payload as authority to merge.
 fn enqueue_merge(mut db: bsqlite.Database, m: Merging, now: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    insert_card(mut db,m,now,"","")?
+}
+
+priv fn insert_card(mut db: bsqlite.Database,m: Merging,now: u64,reviewer: str,expected: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     if m.way == "squash" && m.title.is_empty() { return "Refresh the pull request and approve its squash subject." }
+    if m.checkKeys.is_empty() { return "No named checks reported. Refresh after CI starts." }
     let wrong = merge_target_problem(m)
     if !wrong.is_empty() { return wrong }
     db.transaction_immediate { mut tx =>
@@ -125,7 +134,10 @@ fn enqueue_merge(mut db: bsqlite.Database, m: Merging, now: u64) -> str needs { 
         for old in all {
             if old.approved.url == m.url && merge_active(old) { return "This pull request already has an approved merge in the queue." }
         }
-        let q = MergeIntent { approved:m.clone(),policy:MERGE_POLICY,at:now,deadline:now+MERGE_QUEUE_LIFE,next:now,parent,reason:"Approved; waiting for GitHub readiness." }
+        let stamp = consent_stamp(mut tx,m.project)?
+        if stamp.is_empty() { return "Manual policy requires a direct merge decision." }
+        if !reviewer.is_empty() && (!reviewed_enabled(mut tx,m.project)? || stamp!=expected || trusted_id(mut tx,m.project)?!=reviewer) { return "Consent changed" }
+        let q = MergeIntent { reviewerId:reviewer.clone(),approved:m.clone(),policy:stamp,at:now,deadline:now+MERGE_QUEUE_LIFE,next:now,parent,reason:"Approved; waiting for GitHub readiness." }
         let _ = run_sql(mut tx,"INSERT INTO merge_queue(url,data) VALUES(?,?)",[txt(m.url),txt(std.json.encode(q))])?
         q.id = tx.last_insert_rowid().to_u64()
         let _ = run_sql(mut tx,"UPDATE merge_queue SET data=? WHERE id=?",[txt(std.json.encode(q)),num(q.id)])?
@@ -221,10 +233,28 @@ priv fn merge_preflight(q: MergeIntent, raw: str, now: u64) -> Option<MergeInten
     let state_status = read(raw,"mergeStateStatus")
     if mergeable == "CONFLICTING" || state_status == "DIRTY" { return .Some(MergeIntent {status:MERGE_FAILED,reason:"GitHub reports a merge conflict. Fix it separately, then approve the new target.",..q.clone()}) }
     let keys = merge_check_keys(raw)
+    if keys.is_empty() { return .Some(MergeIntent {status:MERGE_STALE,reason:"No named checks reported. Green checks are required. Refresh and approve again after CI passes.",..q.clone()}) }
     for key in m.checkKeys { if !keys.contains(key) { return .Some(retry_merge(q,"An approved check is no longer reported: $key. Waiting for it or fresh approval.",now)) } }
     let n = count_checks(root)
     if n.failed.len() > 0 { return .Some(retry_merge(q,"Failed checks: ${std.text.join(n.failed,", ")}.${cancelled_text(n,head)}",now)) }
     if n.busy > 0 { return .Some(retry_merge(q,"${check_words(n)}.${cancelled_text(n,head)}",now)) }
+    // A cancelled status remains a distinct no-result condition, reported below.
+    // Reviewed candidates require explicit SUCCESS on every named result.
+    // Owner-confirmed queues permit only nonblocking skipped/neutral checks
+    // alongside at least one actual SUCCESS, and still require GitHub CLEAN.
+    if n.cancelled.is_empty() {
+        let success = false
+        for check in rows_of(root,"statusCheckRollup") {
+            let name = read(check,"name")
+            let context = read(check,"context")
+            let modern = !name.is_empty() && context.is_empty() && read(check,"status")=="COMPLETED"
+            let passed = if modern { read(check,"conclusion")=="SUCCESS" } else { name.is_empty() && !context.is_empty() && read(check,"state")=="SUCCESS" }
+            let optional = modern && q.reviewerId.is_empty() && one_of(["SKIPPED","NEUTRAL"],read(check,"conclusion"))
+            if !passed && !optional { return .Some(retry_merge(q,"Waiting for explicit success on every blocking check.",now)) }
+            if passed { success = true }
+        }
+        if !success { return .Some(retry_merge(q,"Waiting for at least one explicitly successful check.",now)) }
+    }
     let review = read(raw,"reviewDecision")
     if review == "CHANGES_REQUESTED" || review == "REVIEW_REQUIRED" || m.requiredReview && review != "APPROVED" { return .Some(retry_merge(q,if review == "CHANGES_REQUESTED" { "Changes requested by a reviewer." } else { "Waiting for required reviews." },now)) }
     // Refuse even if a write-capable token could bypass a repository's rules.
@@ -307,13 +337,27 @@ priv fn fresh_merge(home: str, m: Merging, fake: str) -> Reply needs { std.sys.P
 
 // One attempt serializes state before sending the PUT. Cancel and restart are
 // safe: a lost response is verified on the next attempt, not assumed merged.
-priv fn q_policy_changed(q: MergeIntent) -> bool { q.policy != MERGE_POLICY }
+fn reviewed_enabled(mut db: bsqlite.Database, project:u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rules = stored_rules(mut db)?
+    project>0 && selected_rule(rules,0)==REVIEWED_MERGE && selected_rule(rules,project)==REVIEWED_MERGE
+}
+
+priv fn q_policy_changed(mut db: bsqlite.Database,q: MergeIntent) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !q.reviewerId.is_empty() && !reviewed_enabled(mut db,q.approved.project)? { return true }
+    q.policy.is_empty() || q.policy != consent_stamp(mut db,q.approved.project)?
+}
 
 priv fn advance_merge(mut db: bsqlite.Database, home: str, old: MergeIntent, now: u64, fake: str) needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { bsqlite.Error } {
     let m = old.approved
     if !merge_active(old) || (old.next > now && old.deadline > now) { return }
-    if q_policy_changed(old) || !merge_target_problem(m).is_empty() || !merge_project_present(mut db,m)? {
-        let _ = replace_merge(mut db,old,MergeIntent {status:MERGE_STALE,reason:"The approval policy, authorized project or target changed; approve again.",..old.clone()})?
+    if q_policy_changed(mut db,old)? || !merge_target_problem(m).is_empty() || !merge_project_present(mut db,m)? {
+        // A prior send may already have reached GitHub. Revocation forbids a
+        // new write but must not claim that an ambiguous earlier write failed.
+        if old.status == MERGE_SENDING {
+            let _ = replace_merge(mut db,old,MergeIntent {status:MERGE_UNVERIFIED,reason:"Approval changed while a send may have reached GitHub. Verify the result before approving again.",..old.clone()})?
+        } else {
+            let _ = replace_merge(mut db,old,MergeIntent {status:MERGE_STALE,reason:"The approval policy, authorized project or target changed; approve again.",..old.clone()})?
+        }
         return
     }
     let q = MergeIntent {status:MERGE_WAITING,attempts:old.attempts+1,reason:"Checking the approved pull request on GitHub.",..old.clone()}
@@ -372,8 +416,30 @@ priv fn advance_merge(mut db: bsqlite.Database, home: str, old: MergeIntent, now
         let _ = replace_merge(mut db,q,result)?
         return
     }
+    if !q.reviewerId.is_empty() {
+        let denial = routine_evidence(m,[q.reviewerId.clone()],q.policy,fake)
+        record_review(mut db,m,q.policy,q.reviewerId,if denial.is_empty() {"Revalidated"} else { denial.clone() })?
+        if !denial.is_empty() {
+            let _ = replace_merge(mut db,q,MergeIntent {status:MERGE_STALE,reason:denial,..q.clone()})?
+            return
+        }
+    }
     let send = MergeIntent {status:MERGE_SENDING,reason:"Sending the approved merge; awaiting GitHub verification.",..q.clone()}
-    if !merge_project_present(mut db,m)? || !replace_merge(mut db,q,send)? { return }
+    let claimed = db.transaction_immediate { mut tx =>
+        if q_policy_changed(mut tx,q)? || !merge_project_present(mut tx,m)? { return false }
+        if !q.reviewerId.is_empty() && trusted_id(mut tx,m.project)?!=q.reviewerId { return false }
+        replace_merge(mut tx,q,send)?
+    }?
+    if !claimed { return }
+    // GitHub PUT accepts a head SHA but cannot condition on the review ID
+    // or base revision. A successful reread alone cannot authorize this write.
+    if !send.reviewerId.is_empty() {
+        let denial = routine_evidence(m,[send.reviewerId.clone()],send.policy,fake)
+        let reason = if denial.is_empty() { "GitHub cannot bind the merge to this inspection. Direct owner review required." } else { denial.clone() }
+        let _ = replace_merge(mut db,send,MergeIntent {status:MERGE_STALE,reason:reason.clone(),..send.clone()})?
+        record_review(mut db,m,send.policy,send.reviewerId,reason)?
+        return
+    }
     let result = merge_call(home,merge_args(["api","--hostname","github.com","-X","PUT","repos/${pull_path(m.url)}/merge"],m.head,m.way,m.title),fake)
     // The response itself cannot prove that this PR is merged; read it again.
     let checked = fresh_merge(home,m,fake)
@@ -466,8 +532,14 @@ test "merge intent pins head, base and project and blocks uncertain or protected
     assert !merge_target_problem(Merging {baseOid:"",..m.clone()}).is_empty()
     assert !merge_target_problem(Merging {repo:"elsewhere/repo",..m.clone()}).is_empty()
     let passed = "[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]"
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED","[]"),10) ?? q.clone()).status==MERGE_STALE
+    assert merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED",passed.replace("SUCCESS","NEUTRAL")),10).is_some()
     let ready = fixture_pr(m,"OPEN","CLEAN","APPROVED",passed)
     assert merge_preflight(q,ready,10).is_none()
+    let optional = "[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"},{\"name\":\"publish\",\"status\":\"COMPLETED\",\"conclusion\":\"SKIPPED\"}]"
+    assert merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED",optional),10).is_none()
+    assert merge_preflight(MergeIntent {reviewerId:"R",..q.clone()},fixture_pr(m,"OPEN","CLEAN","APPROVED",optional),10).is_some()
+    assert merge_preflight(q,fixture_pr(m,"OPEN","BLOCKED","APPROVED",optional),10).is_some()
     // Old approvals must round-trip byte for byte for replace_merge's compare and swap.
     let legacy = MergeIntent {approved:Merging {title:"",..m.clone()},..q.clone()}
     assert !std.json.encode(legacy).contains("\"title\"")
@@ -499,7 +571,7 @@ test "merge intent pins head, base and project and blocks uncertain or protected
     assert blocked.status == MERGE_WAITING && blocked.reason.starts_with("Failed checks: linux.") && blocked.reason.contains("for commit ${m.head}") && blocked.reason.contains("- ci")
     assert (merge_preflight(q,fixture_pr(m,"CLOSED","CLEAN","APPROVED","[]"),10) ?? q.clone()).status == MERGE_FAILED
     assert (merge_preflight(q,fixture_pr(m,"MERGED","CLEAN","APPROVED","[]"),10) ?? q.clone()).status == MERGED
-    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","","[]"),10) ?? q.clone()).reason.contains("approved check")
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","","[]"),10) ?? q.clone()).reason.contains("Green checks are required")
     assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","",passed),10) ?? q.clone()).reason.contains("required reviews")
     assert (merge_preflight(q,ready,1000) ?? q.clone()).status == MERGE_EXPIRED
     assert unresolved_merge_threads("[${fixture_threads(m.head,true,true)},${fixture_threads(m.head,false,false)}]",m.head) == .Some(1)
@@ -569,8 +641,15 @@ test "durable merge polling with fake GitHub waits for CI, handles paginated rev
         let fake = "$home/gh"
         // This script never invokes GitHub; its only effects are on files in
         // the temporary directory. It validates the exact SHA/method on PUT.
-        assert save_projects(fake,"#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$*\" >> calls\ncase \"$$1 $$2\" in\n'pr view') if [ -f unseen ]; then rm unseen; echo 'network timeout' >&2; exit 1; fi; cat pr;;\n'pr list') cat stack;;\n'api graphql') cat threads;;\n'api --hostname') case \"$$*\" in *'PUT repos/acme/repo/pulls/7/merge -f sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -f merge_method=squash -f commit_title=Feature -f commit_message=') printf x >> sent; cp merged pr; touch unseen; echo '{\"merged\":true}';; *) exit 3;; esac;;\n*) exit 4;;\nesac\n")
+        assert save_projects(fake,"#!/bin/sh\nset -eu\nif [ \"$$1\" = api ] && [ \"$$2\" = --hostname ] && [ \"$$4\" = users/alice ]; then cat identity; exit 0; fi\nprintf '%s\\n' \"$$*\" >> calls\ncase \"$$1 $$2\" in\n'pr view') case \"$$*\" in *changedFiles*) cat evidence; if [ -f revoke ]; then rm revoke; echo {} > evidence; fi; exit 0;; esac; if [ -f unseen ]; then rm unseen; echo 'network timeout' >&2; exit 1; fi; cat pr;;\n'pr list') cat stack;;\n'api graphql') cat threads;;\n'api --hostname') case \"$$*\" in *'PUT repos/acme/repo/pulls/7/merge -f sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -f merge_method=squash -f commit_title=Feature -f commit_message='*) printf x >> sent; cp merged pr; touch unseen; echo '{\"merged\":true}';; *) exit 3;; esac;;\n*) exit 4;;\nesac\n")
         assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status==DONE
+        assert save_projects("$home/identity","{\"login\":\"alice\",\"type\":\"User\",\"node_id\":\"R\"}")
+        assert verified_reviewer(home,"alice",fake).is_empty()
+        assert verified_reviewer(home,"alice:R",fake)=="R"
+        assert verified_reviewer(home,"alice:Other",fake).is_empty()
+        assert verified_reviewer(home,"alice:R:R",fake).is_empty()
+        assert save_projects("$home/identity","{}")
+        assert verified_reviewer(home,"alice:R",fake).is_empty()
         let m = fixture_merge(home)
         let now = unix_now().to_u64()
         let db = open_store(home)?
@@ -607,15 +686,124 @@ test "durable merge polling with fake GitHub waits for CI, handles paginated rev
         // A new, explicit approval after the parent ends is required.
         let fresh_repo=fixture_merge_repo(m); fresh_repo.seenAt=q.next.to_i64()
         keep_open(mut again,fresh_repo)?
+        assert save_merge_rule(mut again,0,REVIEWED_MERGE)?.is_empty()
+        assert save_merge_rule(mut again,m.project,REVIEWED_MERGE)?.is_empty()
+        assert set_reviewer(mut again,m.project,"R")?.is_empty()
+        for cap in [APPROVED_QUEUE,MANUAL_MERGE,"Inherit"] {
+            assert save_merge_rule(mut again,m.project,cap)?.is_empty()
+            assert !reviewed_card(mut again,m,q.next,fake)?.is_empty()
+        }
+        assert save_merge_rule(mut again,m.project,REVIEWED_MERGE)?.is_empty()
+        assert save_merge_rule(mut again,0,APPROVED_QUEUE)?.is_empty()
+        assert !reviewed_card(mut again,m,q.next,fake)?.is_empty()
+        assert merge_records(mut again)?.len()==1
+        assert save_merge_rule(mut again,0,REVIEWED_MERGE)?.is_empty()
+        let stamp = consent_stamp(mut again,m.project)?
+        let evidence = "{\"url\":${std.json.encode(m.url)},\"headRefOid\":\"${m.head}\",\"baseRefOid\":\"${m.baseOid}\",\"author\":{\"id\":\"A\"},\"reviewDecision\":\"APPROVED\",\"changedFiles\":1,\"files\":[{\"path\":\"docs/typos.txt\"}],\"reviews\":[{\"author\":{\"id\":\"R\"},\"state\":\"APPROVED\",\"commit\":{\"oid\":\"${m.head}\"},\"body\":\"I inspected the diff ${m.baseOid}...${m.head}\"}]}"
+        assert save_projects("$home/evidence",evidence)
+        assert routine_evidence(m,["R"],stamp,fake).is_empty()
+        assert !routine_evidence(m,["X"],stamp,fake).is_empty()
+        assert save_projects("$home/evidence",evidence.replace(m.baseOid,m.head))
+        assert !reviewed_card(mut again,m,q.next,fake)?.is_empty()
+        assert save_projects("$home/evidence","{}")
+        assert !reviewed_card(mut again,m,q.next,fake)?.is_empty()
+        assert save_projects("$home/evidence",evidence.replace("docs/typos.txt","security.txt"))
+        assert !routine_evidence(m,["R"],stamp,fake).is_empty()
+        assert save_projects("$home/pr",fixture_pr(m,"OPEN","CLEAN","APPROVED","[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]"))
+        assert !reviewed_card(mut again,m,q.next,fake)?.is_empty()
+        assert !(std.sys.Fs.exists("$home/sent") ?? false)
+        assert save_projects("$home/evidence",evidence)
+        assert reviewed_card(mut again,m,q.next,fake)?.is_empty()
+        assert save_projects("$home/evidence",evidence.replace("\"R\"","\"Other\""))
+        let changed = merge_records(mut again)?[1].clone()
+        advance_merge(mut again,home,changed,changed.next,fake)?
+        assert merge_records(mut again)?[1].status==MERGE_STALE
+        assert !(std.sys.Fs.exists("$home/sent") ?? false)
+        assert save_projects("$home/evidence",evidence)
+        assert reviewed_card(mut again,m,q.next,fake)?.is_empty()
+        let revoked = merge_records(mut again)?[2].clone()
+        assert set_reviewer(mut again,m.project,"none")?.is_empty()
+        advance_merge(mut again,home,revoked,revoked.next,fake)?
+        assert merge_records(mut again)?[2].status==MERGE_STALE
+        assert !(std.sys.Fs.exists("$home/sent") ?? false)
+        assert set_reviewer(mut again,m.project,"R")?.is_empty()
+        assert reviewed_card(mut again,m,q.next,fake)?.is_empty()
+        assert save_projects("$home/revoke","yes")
+        let first = merge_records(mut again)?[3].clone()
+        advance_merge(mut again,home,first,first.next,fake)?
+        let held = merge_records(mut again)?[3].clone()
+        assert held.status==MERGE_STALE && held.reason.contains("stale")
+        assert !(std.sys.Fs.exists("$home/sent") ?? false)
+        assert save_projects("$home/evidence",evidence)
+        assert reviewed_card(mut again,m,q.next,fake)?.is_empty()
+        let second = merge_records(mut again)?[4].clone()
+        advance_merge(mut again,home,second,second.next,fake)?
+        assert merge_records(mut again)?[4].reason.contains("cannot bind")
+        assert !(std.sys.Fs.exists("$home/sent") ?? false)
         assert enqueue_merge(mut again,m,q.next)?.is_empty()
-        let q = merge_records(mut again)?[1].clone()
-        advance_merge(mut again,home,q,q.next,fake)?
-        let q = merge_records(mut again)?[1].clone()
+        let manual = merge_records(mut again)?[5].clone()
+        advance_merge(mut again,home,manual,manual.next,fake)?
+        let q = merge_records(mut again)?[5].clone()
+        assert num_at(again.query("SELECT COUNT(*) FROM merge_history")?,0,0)==12
         assert q.status==MERGE_SENDING && (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
         advance_merge(mut db,home,q,q.next,fake)?
-        let done = merge_records(mut db)?[1].clone()
+        let done = merge_records(mut db)?[5].clone()
         assert done.status==MERGED && (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
         advance_merge(mut db,home,done,done.next,fake)?
         assert (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
     }
+}
+
+// A single bounded snapshot. Refuse truncated lists and ambiguous review histories.
+priv fn routine_evidence(m: Merging, trusted: Vec<str>, stamp: str, fake: str) -> str needs { std.sys.Process } {
+    if !stamp.starts_with("$MERGE_POLICY/$REVIEWED_MERGE/") || trusted.is_empty() || trusted[0].is_empty() { return "Missing consent or reviewer" }
+    let response = merge_call(m.dir,["pr","view",m.url.clone(),"--repo",m.repo.clone(),"--json","url,author,headRefOid,baseRefOid,changedFiles,files,reviews,reviewDecision"],fake)
+    let raw = response.output
+    if response.status!=DONE || read(raw,"url")!=m.url || read(raw,"headRefOid")!=m.head || read(raw,"baseRefOid")!=m.baseOid || read(raw,"reviewDecision")!="APPROVED" { return "Missing or stale review" }
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let files = rows_of(root,"files")
+    if files.len()!=1 || (root.u64_or("changedFiles",0) ?? 0)!=1 || !one_of(["docs/typos.txt","docs/glossary.txt","docs/faq.txt"],read(files[0],"path")) { return "Sensitive or unknown scope" }
+    let reviews = rows_of(root,"reviews")
+    if reviews.len()!=1 { return "Ambiguous review history" }
+    let review_bytes = std.bytes.of_str(reviews[0])
+    let review_root = std.json.Cursor.new(review_bytes.view_of())
+    let reviewer = review_root.field("author") ?? return "Missing reviewer"
+    let author = root.field("author") ?? return "Missing author"
+    let commit = review_root.field("commit") ?? return "Missing commit"
+    let approval = DiffApproval {reviewer:value(reviewer,"id"),commit:value(commit,"oid"),state:read(reviews[0],"state"),body:read(reviews[0],"body")}
+    if !inspected_diff(approval,trusted,value(author,"id"),m.baseOid,m.head) { return "Untrusted or outdated approval" }
+    ""
+}
+
+priv fn set_reviewer(mut db: bsqlite.Database, project:u64, reviewer:str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if project==0 || reviewer.is_empty() { return "Missing project or GitHub node ID" }
+    db.transaction_immediate { mut tx =>
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS merge_trust(project INTEGER PRIMARY KEY, reviewer TEXT NOT NULL)")?
+        if stored_rules(mut tx)?.is_empty() { return "Configure merge rules first" }
+        if run_sql(mut tx,"UPDATE merge_rules SET revision=revision+1 WHERE project=?",[num(project)])?!=1 { return "Configure project policy first" }
+        let _ = run_sql(mut tx,"INSERT OR REPLACE INTO merge_trust VALUES(?,?)",[num(project),txt(if reviewer=="none" {""} else {reviewer})])?
+        ""
+    }?
+}
+
+priv fn trusted_id(mut db: bsqlite.Database, project:u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if num_at(db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='merge_trust'")?,0,0)==0 { return "" }
+    text_at(read_sql(mut db,"SELECT reviewer FROM merge_trust WHERE project=?",[num(project)])?,0,0)
+}
+
+priv fn record_review(mut db: bsqlite.Database,m:Merging,stamp:str,reviewer:str,result:str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS merge_history(id INTEGER PRIMARY KEY,created TEXT DEFAULT CURRENT_TIMESTAMP,target TEXT,policy TEXT,reviewer TEXT,result TEXT)")?
+    let _ = run_sql(mut db,"INSERT INTO merge_history(target,policy,reviewer,result) VALUES(?,?,?,?)",[txt(std.json.encode(m)),txt(stamp),txt(reviewer),txt(result)])?
+}
+
+// Explicit local submission only. Never scan or enqueue from an agent message.
+priv fn reviewed_card(mut db: bsqlite.Database,m:Merging,now:u64,fake:str) -> str needs { std.sys.Fs,std.sys.Process } fails { bsqlite.Error } {
+    if !reviewed_enabled(mut db,m.project)? { return "Both scopes must explicitly allow reviewed merges" }
+    let stamp = consent_stamp(mut db,m.project)?
+    let reviewer = trusted_id(mut db,m.project)?
+    let reason = routine_evidence(m,[reviewer.clone()],stamp,fake)
+    let result = if reason.is_empty() { insert_card(mut db,m,now,reviewer,stamp)? } else { reason.clone() }
+    record_review(mut db,m,stamp,reviewer,if result.is_empty() {"Queued"} else {result.clone()})?
+    result
 }
