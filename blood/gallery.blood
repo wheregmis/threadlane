@@ -454,6 +454,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.view.sheet = Draft {}
         navigate(mut g, .Machines)
         shot(mut g, dir, "nodes", 860.0, 560.0)
+        shot(mut g, dir, "nodes-large", 1240.0, 760.0)
         navigate(mut g, .Team)
         shot(mut g, dir, "team-empty", 1240.0, 760.0)
         g.team = [Member { name: "Engineer", about: "You build and fix things. Make the smallest change that fully does the task, follow the patterns already in the code, and run the tests you affect.", agent: "Codex", backup: "Claude" }

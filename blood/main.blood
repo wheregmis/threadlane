@@ -49,6 +49,7 @@ pub fn main() -> u8 {
             say(std.json.encode(found))
             return if found.problem.is_empty() { 0u8 } else { 1u8 }
         }
+        if args.len() == 2 && args[0] == "--inspect-worker" { refresh_worker_build(args[1]); return 0u8 }
         if args.len() == 2 && args[0] == "--update-machine" { let _ = update_machine(args[1]); return 0u8 }
         if args.len() == 2 && args[0] == "--add-machine" { return run_join(args[1]) }
         if args.len() == 1 && args[0] == "--station" { say(station_card()); return 0u8 }

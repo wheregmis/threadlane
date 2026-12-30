@@ -280,6 +280,8 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "Usage") && h.s.view.page == .Usage
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Run history") && h.s.view.page == .History
     assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.view.page == .Machines
+    assert tap(mut h, mut db, mut scene, mut sh, "Team · code") && h.s.view.page == .Team
+    assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.view.page == .Machines
     // Adding a computer: a wrong name says so, and a right one starts.
     assert tap(mut h, mut db, mut scene, mut sh, "Add machine") && h.s.view.join_open && h.s.view.join_project == 0 && tap(mut h, mut db, mut scene, mut sh, "Connect") && h.s.view.notice == "Type a computer first."
     assert write(mut h, mut db, mut scene, mut sh, "A name from your SSH settings, or you@address", "me@10.0.0.7") && write(mut h, mut db, mut scene, mut sh, "machine-7", "pop") && tap(mut h, mut db, mut scene, mut sh, "Project")
@@ -715,11 +717,60 @@ test "a reusable worker can attach a project and pin a team member without re-en
         assert tap(mut h, mut db, mut scene, mut sh, "Cancel")
         set_option(mut db, "place:OfficeLinux:1", "code-1")?
         let _ = load_options(mut db, mut h.s)?
-        assert tap(mut h, mut db, mut scene, mut sh, "Run here")
+        assert tap(mut h, mut db, mut scene, mut sh, "Team · code")
+        assert tap(mut h, mut db, mut scene, mut sh, "Edit")
+        assert tap(mut h, mut db, mut scene, mut sh, "OfficeLinux")
+        assert tap(mut h, mut db, mut scene, mut sh, "Save")
         let _ = load_options(mut db, mut h.s)?
         assert role_home_of(h.s, 1, "Engineer") == "OfficeLinux"
+        assert tap(mut h, mut db, mut scene, mut sh, "Edit")
+        assert tap(mut h, mut db, mut scene, mut sh, "Project default")
+        assert tap(mut h, mut db, mut scene, mut sh, "Save")
+        let _ = load_options(mut db, mut h.s)?
+        assert role_home_of(h.s, 1, "Engineer").is_empty()
+        assert tap(mut h, mut db, mut scene, mut sh, "Edit")
+        assert tap(mut h, mut db, mut scene, mut sh, "OfficeLinux")
+        assert tap(mut h, mut db, mut scene, mut sh, "Save")
+        let _ = load_options(mut db, mut h.s)?
+        assert role_home_of(h.s, 1, "Engineer") == "OfficeLinux"
+        let restored = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut restored)?
+        assert route_for(restored, 1, "Engineer") == "OfficeLinux"
+        restored.view.role = "Engineer"
+        restored.view.route_default = true
+        assert chat_machine(restored) == "OfficeLinux"
+        let prior = add_task(mut db, 1, "Earlier", CHAT, [])?
+        let run = enqueue(mut db, prior, Run { task: 0, role: "Engineer", agent: "Codex", node: "Local", session: "fixture", status: DONE })?
+        let _ = run_sql(mut db, "UPDATE runs SET live=0, status=? WHERE id=?", [txt(DONE), num(run)])?
+        let resumed = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut resumed)?
+        resumed.view.role = "Engineer"
+        resumed.view.route_default = true
+        assert chat_machine(resumed) == "Local"
+        assert chat_placement(resumed).1 == "existing conversation"
+        assert route_for(resumed, 1, "Engineer") == "OfficeLinux"
+        set_option(mut db, "machine-name:OfficeLinux", "Linux lab")?
+        set_option(mut db, "machine:1", "OfficeLinux")?
+        set_option(mut db, role_key(1, "Engineer"), "")?
+        let restarted = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut restarted)?
+        restarted.view.role = "Engineer"
+        restarted.view.route_default = true
+        assert role_home_of(restarted, 1, "Engineer").is_empty()
+        assert chat_machine(restarted) == "Local"
+        let _ = run_sql(mut db, "UPDATE tasks SET gone=? WHERE id=?", [num(ARCHIVED), num(prior)])?
+        let _ = sync(mut db, mut restarted)?
+        assert chat_placement(restarted).1 == "project default"
+        assert worker_name(restarted, chat_machine(restarted)) == "Linux lab"
+        set_option(mut db, "machine-name:OfficeLinux", "")?
+        set_option(mut db, "machine:1", "")?
+        set_option(mut db, role_key(1, "Engineer"), "OfficeLinux")?
+        assert role_home_of(restored, 2, "Engineer").is_empty()
         set_option(mut db, "ssh-endpoint:OfficeLinux", "me@10.0.0.7:2222")?
         let _ = load_options(mut db, mut h.s)?
+        assert tap(mut h, mut db, mut scene, mut sh, "Machines")
+        assert h.s.view.page == .Machines
+        assert h.s.nodes[h.s.target] == "OfficeLinux"
         on(mut h.s, .WorkerLabel("Office Linux renamed"), mut ui.Cmds.new<Msg>())
         assert tap(mut h, mut db, mut scene, mut sh, "Rename")
         let _ = load_options(mut db, mut h.s)?
@@ -966,6 +1017,34 @@ test "Inbox scoped continuation and decline keep their worker at compact and wid
                 }
                 assert num_at(read_sql(mut db, "SELECT count(*) FROM runs WHERE task = ?", [num(task)])?, 0, 0) == 3
                 let _ = run_sql(mut db, "UPDATE runs SET live = 0 WHERE task = ?", [num(task)])?
+            }
+        }
+    }
+}
+
+test "Machine and Usage quota rows render in the compact and wide desktop windows" {
+    let sizes: Vec<(f32,f32)>=[(1240.0,760.0),(860.0,580.0)]
+    for (w,high) in sizes {
+        provide { std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test,ui.WindowHost } {
+            std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+            let db=open_store("/board")?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db,"/alpha")?
+            let h=Hand {s:State {projects:[],home:"/board",now:unix_now()},high}
+            let _=sync(mut db,mut h.s)?
+            h.s.nodes=["Local","Office-Linux"]
+            h.s.machines=["Codex, Claude, OpenCode, Antigravity","Codex, Claude"]
+            show_usage(mut h.s)
+            let sh=ui.Window.open(w,high,"Threadlane",.Dark,.Headless)
+            defer sh.close()
+            let scene=ui.Scene.open<Msg>(4096,w,high)
+            let report=use_report(h.s,0)
+            for node in h.s.nodes {
+                for agent in AGENTS { assert report.contains("$node · $agent") }
+            }
+            for page in [Page.Machines,Page.Usage] {
+                h.s.view.page=page
+                look(h,mut scene,mut sh)
             }
         }
     }

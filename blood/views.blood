@@ -786,6 +786,12 @@ fn upgrade_words(s: State) -> str {
 }
 
 fn machines(s: State, mut v: ui.View<Msg>) {
+    if s.project < s.projects.len() {
+        let p = s.projects[s.project]
+        if p.id > 0 {
+            button(mut v, "team", "person.2", "Team · ${project_name(p)}", .Secondary, .Go(.Team))
+        }
+    }
     if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     v.scroll("nodes", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
         if linked(s) is .None {
@@ -818,6 +824,7 @@ fn machines(s: State, mut v: ui.View<Msg>) {
                     v.text("name", if i == 0 { "This computer" } else { worker_name(s, name) }, title)
                     let way = if i == 0 { "Local" } else if cloud_machine(s, name) { "Relay" } else if s.ssh.contains(name) { "SSH" } else { "Shared folder" }
                     para(mut v, "agents", "$way · $status", quiet)
+
                 }
                 if guest_of(s, name) > 0 { chip(mut v, "guest", "Guest") }
                 if is_paused(s, name) { chip(mut v, "paused", "Paused") }
@@ -827,6 +834,10 @@ fn machines(s: State, mut v: ui.View<Msg>) {
             if picked {
                 let box = framed(mut v, 14.0)
                 v.col("options$i", ui.Box { style: box, gap: 10.0 }) { mut v => machine_options(s, name, mut v) }
+                let quiet = muted(mut v)
+                for a in 0..AGENTS.len() {
+                    para(mut v, "provider$i-$a", provider_status(s, name, a, s.view.limits, s.view.use_now), quiet)
+                }
             }
         }
         let box = framed(mut v, 14.0)
