@@ -495,6 +495,15 @@ sh -c 'nohup sh -c \"echo y > threadlane.db; echo z > ../zshrc\" &'; true"
         // A copy of another repository is open, except for its Git folder, and a folder to read stays as it is.
         for path in ["more/.git", "look"] { std.sys.Fs.make_dir_all("$root/$path")? }
         assert save_projects("$root/look/a", "seen")
+        for folder in ["memory/one", "memory/two", "memory-history"] {
+            std.sys.Fs.make_dir_all("$root/$folder")?
+            assert save_projects("$root/$folder/note", folder)
+        }
+        let scoped = SandboxPolicy {}
+        scoped.paths.allow_read.push("$root/memory/one")
+        let probe = guarded(std.sys.argv_command(["/bin/sh", "-c", "cat '$root/memory/one/note'; cat '$root/memory/two/note' '$root/memory-history/note' 2>/dev/null; true"]), 1, "$root/pool/job", "$root/tree", "$root/tree", 0, "", [], false, "", "", scoped)
+        probe.stdout = .Capture
+        assert execute(probe).output == "memory/one"
         let both = "cat '$root/look/a'; echo ok > '$root/more/file'; echo z > '$root/more/.git/hook'; true"
         for (path, edit) in [("$root/more", true), ("$root/look", false)] {
             let look = guarded(std.sys.argv_command(["/bin/sh", "-c", if edit { both.clone() } else { "$both; echo z > '$root/look/a'; echo z > '$root/tree/read'; true" }]), 1, "$root/pool/job", "$root/tree", "$root/tree", 0, "", [path.clone()], edit)
