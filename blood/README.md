@@ -506,8 +506,12 @@ to change one of them.
   data, and these settings do not guarantee isolation from all private files.
 - `threadlane approvals news on` sends each batch of GitHub news to a new
   read-only task for the original agent. An unassigned follow or an agent
-  without a read-only mode uses the project's lead or Codex. The update is
-  marked seen when queued. The reply cannot trigger actions.
+  without a read-only mode uses the project's lead or Codex. The reply cannot trigger actions.
+  On a task’s own PR, conflicts, failed checks and requests for changes stay
+  in Inbox after summarization. Fix checks the current head, linked work,
+  local session and capacity. If blocked, check the reason and try again
+  after a fresh poll, or dismiss the displayed news. A merged PR linked to
+  the same issue prompts an ownership check and never closes the older PR.
 
 **Run with whole team** or `threadlane run T-1 --team [--on MACHINE]` gives
 the original task to the first enabled member and an independent copy to
