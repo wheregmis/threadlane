@@ -171,7 +171,7 @@ fn list_opens(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Cl
             for l in listed { if l.repo==repo { found=.Some(l.clone()); break } }
             if found.is_none() {
                 let cache=github_list(s.home,repo,now)
-                let about=gh(s.home,["repo","view",repo.clone(),"--json","nameWithOwner,viewerPermission,viewerDefaultMergeMethod,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"])
+                let about=gh(s.home,repo_view_args(repo))
                 let l=ListedRepo {repo:repo.clone(),cache:cache.clone(),ways:if about.status==DONE&&cache.list_problem.is_empty() { read_ways(about.output) } else { [] },problem:if !cache.list_problem.is_empty() { cache.list_problem.clone() } else if about.status!=DONE { gh_reason(about.output) } else { "" }}
                 listed.push(l.clone())
                 found=.Some(l)
@@ -612,4 +612,17 @@ test "queue guidance separates draft blockers, consent and recorded outcomes" {
     assert queue_note(s,x,o,.None,false).contains("No permitted merge method")
     s.now+=PR_STALE+1
     assert queue_note(s,x,o,.None,false).contains("eligibility unknown")
+}
+
+
+fn repo_view_args(repo: str) -> Vec<str> {
+    ["repo","view",repo.clone(),"--json","nameWithOwner,viewerPermission,viewerDefaultMergeMethod,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"].to_vec()
+}
+
+test "workspace refresh selects each attached repository positionally" {
+    for repo in ["acme/app","acme/lib"] {
+        let args = repo_view_args(repo)
+        assert args.len()==5 && args[0]=="repo" && args[1]=="view" && args[2]==repo && args[3]=="--json"
+        assert args[4].contains("viewerPermission")
+    }
 }
