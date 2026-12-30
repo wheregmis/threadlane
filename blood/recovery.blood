@@ -231,6 +231,10 @@ priv fn pause_restored(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Er
         // its copied handoff grants and archive pending receipts before
         // ordinary unpause can make their source configuration match again.
         retire_restored_handoffs(mut tx)?
+        // A copy inherits audit history, never merge policy authority or reviewer trust.
+        for table in ["merge_rules","merge_trust"] {
+            if num_at(read_sql(mut tx,"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",[txt(table)])?,0,0)==1 { let _ = tx.exec("DELETE FROM $table")? }
+        }
         // Keep the approved targets and completed outcomes. A send may have
         // reached GitHub before the snapshot, so its outcome is unknown.
         let rows = tx.query("SELECT id, data FROM merge_queue")?
@@ -466,6 +470,9 @@ test "recovery retires worker approvals and merge intents across hub restarts" {
             let q = MergeIntent { id: i + 1, approved: m.clone(), policy: MERGE_POLICY, status: statuses[i].clone(), at: now, deadline: now + MERGE_QUEUE_LIFE, next: now }
             let _ = run_sql(mut db, "INSERT INTO merge_queue(url, data) VALUES(?, ?)", [txt(m.url), txt(std.json.encode(q))])?
         }
+        assert save_merge_rule(mut db,0,REVIEWED_MERGE)?.is_empty()
+        assert save_merge_rule(mut db,1,REVIEWED_MERGE)?.is_empty()
+        assert set_reviewer(mut db,1,"trusted-source")?.is_empty()
         let history = "SELECT run, request, question, answer, at, auto FROM decisions ORDER BY id"
         let original = db.query(history)?
         assert backup_now(home).is_empty()
@@ -492,10 +499,13 @@ test "recovery retires worker approvals and merge intents across hub restarts" {
             }
             assert copy.query("SELECT id FROM decisions WHERE delivered = 2")?.len() == 2
             assert !merge_pending(s, unix_now()) && records.len() == 4
+            assert stored_rules(mut copy)?.is_empty() && trusted_id(mut copy,1)?.is_empty()
+            assert !reviewed_enabled(mut copy,1)?
             assert records[0].status == MERGE_STALE && records[1].status == MERGE_STALE
             assert records[2].status == MERGE_UNVERIFIED && records[3].status == MERGED
         }
         assert db.query("SELECT id FROM decisions WHERE delivered = 0")?.len() == 2
+        assert reviewed_enabled(mut db,1)? && trusted_id(mut db,1)?=="trusted-source"
         let source = merge_records(mut db)?
         for i in 0..statuses.len() { assert source[i].status == statuses[i] }
         assert verify_snapshot(dir, id) is .Ok(_)

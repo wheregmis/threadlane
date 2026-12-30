@@ -320,13 +320,12 @@ fn opens_page(s: State, mut v: ui.View<Msg>) {
     }
     let rows=workspace_rows(s)
     let bad=s.opens.any(|x| !x.problem.is_empty() && (s.view.pr_project==0 || x.project==s.view.pr_project))
-    if rows.is_empty() && !bad && s.merges.is_empty() {
+    v.scroll("opens",ui.Box {h:.Fill,w:.Fill,gap:18.0}) { mut v =>
+        if rows.is_empty() && !bad && s.merges.is_empty() {
         nothing(mut v,"arrow.triangle.pull","No pull requests in this view","Choose a different project or status, or refresh GitHub.") { mut v =>
             button(mut v,"look","arrow.clockwise","Refresh",.Secondary,.Go(.Pulls))
         }
-        return
-    }
-    v.scroll("opens",ui.Box {h:.Fill,w:.Fill,gap:18.0}) { mut v =>
+        }
         merge_queue_panel(s,mut v)
         for x in s.opens {
             if s.view.pr_project>0 && s.view.pr_project!=x.project { continue }
@@ -342,6 +341,12 @@ fn opens_page(s: State, mut v: ui.View<Msg>) {
         }
         if s.view.pr_status>=2 && s.opens.any(|x| x.closedMore && (s.view.pr_project==0 || s.view.pr_project==x.project)) {
             para(mut v,"older","Showing the newest 100 closed or merged PRs per repository. Older history is on GitHub.",meta(mut v))
+        }
+        rule_choices(s,mut v,0,"Space merge ceiling")
+        for p in s.projects {
+            if p.id > 0 && p.gone_as == 0 && (s.view.pr_project == 0 || s.view.pr_project == p.id) {
+                rule_choices(s,mut v,p.id,project_name(p))
+            }
         }
     }
 }
@@ -381,8 +386,9 @@ priv fn open_row(s: State, x: OpenRepo, o: OpenPull, mut v: ui.View<Msg>) {
     let asked = s.view.merging.url == o.url
     let latest = latest_merge(s,o.url)
     let queued = if latest is .Some(q) { merge_active(q) || q.status==MERGED && q.approved.head==o.head } else { false }
-    let offer = !workspace_stale(s,x)&&o.state=="OPEN"&&!queued&&!o.draft&&!o.conflict&&!x.ways.is_empty()&&!asked
-    let note = queue_note(s,x,o,latest,asked)
+    let queue_allowed = effective_merge_rule(s.merge_rules,x.project) != MANUAL_MERGE
+    let offer = queue_allowed && !workspace_stale(s,x)&&o.state=="OPEN"&&!queued&&!o.draft&&!o.conflict&&!x.ways.is_empty()&&!asked
+    let note = if !queue_allowed && o.state=="OPEN" && !queued { "Manual policy: merge directly on GitHub." } else { queue_note(s,x,o,latest,asked) }
     v.col("open-${o.url}", ui.Box { gap: 10.0, pad: ui.Insets.xy(11.0, 9.0) }) { mut v =>
         v.row("row", ui.Box { align: .Center, gap: 11.0 }) { mut v =>
             icon(mut v, "icon", "arrow.triangle.pull", 14.0, color)

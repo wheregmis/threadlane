@@ -387,7 +387,7 @@ a project. Use the run number to match an answer to **Run history** or
 never a person. Scope describes the request or project rule at the time. Later
 settings changes leave that record intact. Older entries show unknown source
 and scope when the board did not record them. Update linked clients and the
-hub together for board schema 36 and linked protocol 36.
+hub together for board schema 38 and linked protocol 37.
 
 ## Give agents a role
 
@@ -778,6 +778,25 @@ provide an expected-base-SHA parameter; Threadlane rechecks the exact base
 immediately before sending and never uses a branch-protection override.
 Imported spaces do not inherit queued merge approvals.
 
+**Merge policy** is configurable in Pull requests, with a space ceiling and
+a per-project choice (or Inherit). Existing spaces retain explicit
+owner-approved queueing until configured. Manual disables the queue; use
+the Open on GitHub action to merge yourself. Approved queue always needs an
+explicit owner card, pinned revisions and at least one named successful
+check. Skipped or neutral checks can be nonblocking only alongside a success
+and GitHub's clean merge state; failed, pending, cancelled or unknown checks
+still prevent a send.
+
+Reviewed low risk is an **evidence-only foundation**. It checks an explicit
+trusted GitHub user ID, exact base and head, a bounded low-risk file list and
+an exact review statement, and records evidence. Even a valid review does not
+authorize a merge: GitHub cannot atomically enforce both the inspected base
+and review identity. The candidate is blocked from sending; an explicit
+owner-approved queue card remains necessary. No agent can edit these
+policies or invoke the merge policy CLI. Changing policy or reviewer retires
+prior queued consent; restored spaces inherit neither policy authority nor
+reviewer trust.
+
 ### Changes on GitHub that agents ask for
 
 An agent can ask to open its draft pull request, comment, open an issue, change labels,
@@ -858,7 +877,7 @@ Enrollment and **Update Threadlane there** use the hub's build, not merely the l
 
 For clean development builds, `make build` stamps the exact commit. The normal Ubuntu CI job saves a Linux x86_64 worker for seven days, and a validation-only Blood dispatch can select a different platform (`publish=false`, `worker_target=linux-arm64` or `macos-arm64`); no additional CI runners are added to ordinary checks. The signed stable release still requires all three platform jobs. A dirty development build requires a matching source-tree build on the target platform: run `make build` there (or in your trusted build environment), then `scripts/worker-artifact.sh /absolute/output/dir`, and copy the generated binary and `.sha256` into the hub's selected **Worker updates** folder (or set `THREADLANE_WORKER_ARTIFACTS` for CLI use). Do not select an untrusted folder. Bare `blood build` is unstamped; use `make build` for managed worker installation.
 
-Schema 32 and linked protocol 24 introduced the separation between stable worker IDs and SSH aliases. The current board schema, linked-board protocol, and worker ticket protocol are all 36. Update linked boards and workers together. The Cloudflare relay transport remains separate and does not yet remotely install worker binaries.
+Schema 32 and linked protocol 24 introduced the separation between stable worker IDs and SSH aliases. The current board schema is 38, linked-board protocol is 37, and worker ticket protocol is 36. Update linked boards and workers together. The Cloudflare relay transport remains separate and does not yet remotely install worker binaries.
 
 Open **Machines** and choose **Add machine**. Pick a computer from your SSH settings or type an address such as
 `you@192.168.1.50`, and choose the project. Threadlane then signs in there and
