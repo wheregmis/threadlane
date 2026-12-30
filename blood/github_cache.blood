@@ -15,7 +15,7 @@ const DETAIL_FIELDS: str = "number headRefOid updatedAt comments(first:100){tota
 
 @derive(std.Json) struct GhPerson { login: str = "" }
 @derive(std.Json) struct GhCheck { name: str = "", status: str = "", conclusion: str = "", detailsUrl: str = "", context: str = "", state: str = "", targetUrl: str = "" }
-@derive(std.Json) struct GhComment { updatedAt: str = "", kind: str = "", delay: i64 = 0, commit: str = "", id: str = "", author: GhPerson = GhPerson {}, authorAssociation: str = "", body: str = "", state: str = "" }
+@derive(std.Json) struct GhComment { updatedAt: str = "", kind: str = "", delay: i64 = 0, commit: str = "", id: str = "", author: GhPerson = GhPerson {}, authorAssociation: str = "", body: str = "", bodyHash: str = "", state: str = "" }
 @derive(std.Json) struct GhLineComment { id: u64 = 0, node_id: str = "", user: GhPerson = GhPerson {}, author_association: str = "", path: str = "", body: str = "" }
 
 /// The fields understood by read_pull/read_thread, plus freshness and exact
@@ -228,7 +228,7 @@ priv fn parse_comment(raw: str) -> GhComment {
     let kind = if trusted(association) && rabbit_command(body) && login != "coderabbitai" && login != "coderabbitai[bot]" { "review requested by $login" } else { rabbit_kind(login, body, state) }
     let commit = read(raw_field(c, "commit"), "oid")
     GhComment { id: value(c,"id"), updatedAt: value(c,"updatedAt"), author: GhPerson { login }, authorAssociation: association,
-        delay: if kind == "quota" { delay_seconds(body) } else { 0 }, kind, commit, state, body: if trusted(association) { move body } else { "" } }
+        delay: if kind == "quota" { delay_seconds(body) } else { 0 }, kind, commit, state, bodyHash: comment_body_hash(body), body: if trusted(association) { move body } else { "" } }
 }
 /// Fetch remaining pages of one detail connection. Every page must match the
 /// metadata's exact version; otherwise retry next poll rather than drop news.

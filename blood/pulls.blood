@@ -336,6 +336,9 @@ priv fn pull_problem(mut db: bsqlite.Database,task: u64,url: str,problem: str) n
 
 // The durable receipt is scoped to the repository, PR and exact comment revision.
 // Do not add these IDs to `seen`: a later edit must become actionable.
+// Untrusted comment text stays absent from the cache; a digest permits exact
+// revision matching without retaining the body.
+fn comment_body_hash(body: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(body).view_of())) }
 priv fn image_receipt_key(repo: str, number: u64, id: str) -> str { "publication-image:${repo.lower()}:$number:$id" }
 
 fn remember_image_receipts(mut db: bsqlite.Database, r: Run, receipts: Vec<ImageReceipt>) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -354,7 +357,7 @@ fn without_publication_images(mut db: bsqlite.Database, repo: str, mut p: Github
     for c in p.comments {
         let raw = text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt(image_receipt_key(repo, p.number, c.id))])?, 0, 0)
         let receipt = std.json.decode<ImageReceipt>(raw) ?? ImageReceipt {}
-        if !receipt.id.is_empty() && receipt.repo == repo.lower() && receipt.number == p.number && receipt.id == c.id && receipt.at == c.updatedAt && receipt.body == c.body && receipt.author == c.author.login { continue }
+        if !receipt.id.is_empty() && receipt.repo == repo.lower() && receipt.number == p.number && receipt.id == c.id && receipt.at == c.updatedAt && (receipt.body == c.body || (!c.bodyHash.is_empty() && c.bodyHash == comment_body_hash(receipt.body))) && receipt.author == c.author.login { continue }
         comments.push(c.clone())
     }
     p.comments = move comments
@@ -941,6 +944,9 @@ test "image receipt filtering preserves edited comments, replies, other authors,
         let edited = GithubPull { comments: [GhComment { updatedAt: "2026-12-30T06:01:00Z", body: "Now fix this screenshot", ..image.clone() }], ..p.clone() }
         without_publication_images(mut db, "acme/repo", mut edited)?
         assert edited.comments.len() == 1
+        let outside = GithubPull { comments: [GhComment { body: "", bodyHash: comment_body_hash(receipt.body), authorAssociation: "CONTRIBUTOR", ..image.clone() }], ..p.clone() }
+        without_publication_images(mut db, "acme/repo", mut outside)?
+        assert outside.comments.is_empty()
         let changed_author = GithubPull { comments: [GhComment { author: GhPerson { login: "other" }, ..image.clone() }], ..p.clone() }
         without_publication_images(mut db, "acme/repo", mut changed_author)?
         assert changed_author.comments.len() == 1
