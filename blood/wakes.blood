@@ -208,7 +208,7 @@ fn follow_through(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut 
     let why = ""
     for c in a.plan.board {
         let .Some(k) = spot(p, c.task) else { return false }
-        let own = p.tasks[k].goal == goal && followed(p, k)
+        let own = p.tasks[k].goal == goal && (followed(p, k) || (p.tasks[k].workflow_stage.is_some() && c.act == "message" && r.prompt.contains("\n## ${tag(p,k)} " ) && p.runs.any(|q| q.task == k && q.live && q.told && q.request == ASK_REQUEST && !owner_asks(q))))
         if p.tasks[k].kind != TASK || away(p, k) > 0 { return false }
         if news && !own { why = "T-${c.task} is not a task that it started for you" }
         let asks = last_work(p, k) is .Some(j) && p.runs[j].live && p.runs[j].request == ASK_REQUEST

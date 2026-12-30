@@ -434,12 +434,34 @@ test "workflow capacity goes to Lead once while owner decisions remain visible" 
             let p = fresh.projects[0].clone()
             let ask = p.runs[run_in(p,id) ?? fail bsqlite.Error.Io]
             assert ask.request == ASK_REQUEST && ask.output.contains(question)
+            if !owner {
+                assert waiting(fresh) == 1
+                assert save_member(mut db, [], Member { name: LEAD, agent:"Codex", mode:3 })?.is_empty()
+                let talk = add_task(mut db,1,"Capacity",CHAT,[])?
+                let _ = enqueue(mut db,talk,Run { task:1,agent:"Codex",role:LEAD,status:"",node:"Local",prompt:"Check capacity" })?
+                let _ = sync(mut db,mut fresh)?
+                settle_turn(mut db,fresh,fresh.projects[0].runs[1],"/none",Reply { status:DONE,output:"OK",session:"lead" })?
+                let _ = sync(mut db,mut fresh)?
+            }
             assert waiting(fresh) == (if owner { 1 } else { 0 })
-            assert reply_to(mut db,task,ask,"One slot",[],false)? == !owner
+            follow_up(mut db,fresh)?
+            let reload = State { projects:[],home:"/board" }
+            let _ = sync(mut db,mut reload)?
+            follow_up(mut db,reload)?
+            assert waiting(reload) == (if owner { 1 } else { 0 })
+            if !owner {
+                let heard = reload.projects[0].runs[2].clone()
+                assert heard.auto && heard.prompt.contains(question)
+                let answer = Reply { status:DONE,output:"```threadlane\n{\"board\":[{\"act\":\"message\",\"task\":$task,\"text\":\"One slot\"}]}\n```",session:"lead" }
+                settle_turn(mut db,reload,heard,"/none",answer.clone())?
+                let _ = sync(mut db,mut reload)?
+                settle_turn(mut db,reload,heard,"/none",answer.clone())?
+            }
+
             let _ = sync(mut db,mut fresh)?
             assert !reply_to(mut db,task,ask,"One slot",[],false)?
-            assert fresh.projects[0].runs.len() == (if owner { 3 } else { 2 })
-            if !owner { finish(mut db,fresh.projects[0].runs[1],Reply { status:DONE,output:"Done" })? }
+            assert fresh.projects[0].runs.len() == (if owner { 5 } else { 4 })
+            if !owner { finish(mut db,fresh.projects[0].runs[3],Reply { status:DONE,output:"Done" })? }
         }
     }
 }
