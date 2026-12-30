@@ -231,12 +231,14 @@ fn read_pull(raw: str, notes: str, always: bool = false) -> Pull {
     if open && n.busy == 0 && !n.failed.is_empty() { p.news.push(News { key: "checks $head", text: "Failed checks:\n- ${std.text.join(n.failed, "\n- ")}${cancelled_text(n, head)}" }) }
     if open && value(whole, "mergeable") == "CONFLICTING" { p.news.push(News { key: "conflict $head", text: "The branch conflicts with ${value(whole, "baseRefName")}." }) }
     for r in rows_of(whole, "reviews") {
+        if rabbit_news(mut p, r) { continue }
         let body = read(r, "body")
         let asks = read(r, "state") == "CHANGES_REQUESTED"
         if !trusted(read(r, "authorAssociation")) || !(asks || (read(r, "state") == "COMMENTED" && !body.trim().is_empty())) { continue }
         p.news.push(News { key: read(r, "id"), text: "${who(r, "author")} ${if asks { "requested changes" } else { "reviewed" }}${if body.trim().is_empty() { "." } else { ":\n${quote(body)}" }}" })
     }
     for c in rows_of(whole, "comments") {
+        if rabbit_news(mut p, c) { continue }
         if trusted(read(c, "authorAssociation")) && !read(c, "body").trim().is_empty() { p.news.push(News { key: read(c, "id"), text: "${who(c, "author")} commented:\n${quote(read(c, "body"))}" }) }
     }
     let more = std.bytes.of_str(notes)

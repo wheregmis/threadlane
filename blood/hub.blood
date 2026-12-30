@@ -441,7 +441,8 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             // What Threadlane wrote itself says already how the tasks stand.
             if !r.publish && !r.auto && !advisory(r.delegated) { prompt = "$prompt${mentioned(p, p.tasks[r.task].id, r.prompt, guests(s))}" }
             if r.tries > 0 && r.session.is_empty() && !r.tree.is_empty() { prompt = "$TAKE_OVER$prompt" }
-            prompt = "${briefing(s.team, r)}${if r.publish { "" } else { github_results(p, j) }}$prompt"
+            if !r.publish { prompt = "${rabbit_context(s, p, unix_now())}${github_results(p, j)}$prompt" }
+            prompt = "${briefing(s.team, r)}$prompt"
             let also = besides(s, p)
             if r.node != "Local" && !also.is_empty() {
                 also = []
