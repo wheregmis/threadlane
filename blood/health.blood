@@ -114,11 +114,11 @@ fn check_all(mut db: bsqlite.Database, mut s: State) -> u8 needs { std.sys.Fs, s
 struct Moment { at: i64, text: str }
 
 /// Everything that happened to a task, run by run.
-fn retrace(mut db: bsqlite.Database, p: Project, k: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn retrace(mut db: bsqlite.Database, s: State, p: Project, k: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let out: Vec<str> = []
     for r in p.runs {
         if r.task != k { continue }
-        let on = if r.node.is_empty() { "" } else { " on ${r.node}" }
+        let on = run_place(s, p.id, r)
         out.push("Run ${r.id}  ${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}$on${if r.session.is_empty() { "" } else { "  session ${r.session}" }}")
         let all: Vec<Moment> = []
         let rows = read_sql(mut db, "SELECT at, what FROM steps WHERE run = ? ORDER BY id", [num(r.id)])?
@@ -130,7 +130,7 @@ fn retrace(mut db: bsqlite.Database, p: Project, k: u64) -> Vec<str> needs { std
             put_moment(mut all, Moment { at: num_at(said, i, 0).to_i64(), text: decided_words(text_at(said, i, 1), text_at(said, i, 2), num_at(said, i, 3) == 1) })
         }
         for m in all { out.push("  ${if m.at == 0 { "               " } else { clock_label(m.at) }}  ${m.text}") }
-        if r.live && r.status == APPROVED && !r.waiting.is_empty() { out.push("                   ${r.waiting}") }
+        if r.live && r.status == APPROVED && !r.waiting.is_empty() { out.push("                   ${worker_wait_words(s, r.waiting)}") }
         if r.used.input > 0 { out.push("  ${use_words(r.used)}") }
     }
     move out
@@ -220,7 +220,7 @@ test "each change of a run is kept, and adds up to figures and a history" {
         let all = figures(mut db, s, 0, 5000)?
         assert all.len() == 5 && all[0].value == "1: 1 done, 0 failed, 0 stopped or declined" && all[1].value == "1 h 5 min" && all[2].value == "10 s" && all[3].value == "2 min"
         assert figures(mut db, s, 4500, 5000)?.is_empty()
-        let told = retrace(mut db, s.projects[0], 0)?
+        let told = retrace(mut db, s, s.projects[0], 0)?
         assert told.len() == 6 && told[0].starts_with("Run 1  Claude on Local") && told[4].ends_with("Approved: Start Claude?") && told[5].ends_with("Done")
         let from = Shown { step: 2 }
         let lines = feed_lines(mut db, s, mut from)?

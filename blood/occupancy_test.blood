@@ -44,16 +44,16 @@ test "a saturated Local worker shows an approved wait until its agent starts, al
         assert save_projects("$job/holding", "")
         for _ in 0..3u64 { hub_step(mut db, mut s)? }
         r = s.projects[0].runs[0].clone()
-        assert r.waiting == "Waiting for a free slot on Local (4 at once)" && awaits_slot(r)
-        assert describe(s.projects[0], 0) == "T-1  Approved  Codex on Local  (Waiting for a free slot on Local (4 at once))  Add export"
-        let told = std.text.join(retrace(mut db, s.projects[0], 0)?, "\n")
-        assert told.contains("Allowed by your settings") && told.ends_with(r.waiting) && !told.contains(RUNNING)
+        assert worker_wait_words(s, r.waiting) == "Waiting for a free slot on Local (4 at once)" && awaits_slot(r)
+        assert describe(s.projects[0], 0, s) == "T-1  Approved  Codex on Local  (Waiting for a free slot on Local (4 at once))  Add export"
+        let told = std.text.join(retrace(mut db, s, s.projects[0], 0)?, "\n")
+        assert told.contains("Allowed by your settings") && told.ends_with(worker_wait_words(s, r.waiting)) && !told.contains(RUNNING)
         assert figures(mut db, s, 0, unix_now())?.any(|f| f.value.ends_with("1 to start"))
         // Under pressure the reason says so.
         save_capacity("/board/jobs", "Local", Resources { cpu: 95, cores: 32, memory: 24000000, disk: 80000000 }, unix_now())
         hub_step(mut db, mut s)?
         r = s.projects[0].runs[0].clone()
-        assert r.waiting == "Waiting for a free slot on Local (1 of 4 allowed now · CPU or memory pressure)"
+        assert worker_wait_words(s, r.waiting) == "Waiting for a free slot on Local (1 of 4 allowed now · CPU or memory pressure)"
         // It still counts against admission, as before.
         assert taken(s, "Local", "") == 1
         // A restarted hub neither starts it again nor writes history.
@@ -210,8 +210,21 @@ test "the board and History show an approved wait inside their bounds" {
         for _ in 0..2u64 { w.invalidate(); let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw) }
         let row = page.child("runs").child("run0")
         let whole = w.rect_of(row) ?? { assert false; return }
-        let title = w.rect_of(row.child("face").child("task")) ?? { assert false; return }
-        assert title.w > 100.0 && whole.x + whole.w <= wide
-        if w.rect_of(row.child("face").child("used")) is .Some(why) { assert why.x >= title.x + title.w && why.x + why.w <= whole.x + whole.w } else { assert wide == 860.0 }
+        let why = w.rect_of(row.child("face").child("summary").child("detail")) ?? { assert false; return }
+        assert why.w > 200.0 && why.y > whole.y && why.y + why.h <= whole.y + whole.h + 1.0 && whole.x + whole.w <= wide
     }
+}
+
+test "an approved wait names its machine by its current name and keeps its placement line" {
+    let s = State { nodes: ["Local", "worker-1"], options: [Choose { name: "machine-name:worker-1", value: "Office" }] }
+    let r = Run { task: 0, agent: "Codex", node: "worker-1", status: APPROVED, live: true, job: "/a", waiting: "$SLOT_WAIT${WAIT_MACHINE}worker-1 (1 at once)" }
+    assert active_place(r) && !pending_placement(r)
+    assert placed_worker(s, 1, r) == "Codex on Office · Waiting for a free slot on Office (1 at once)"
+    s.options[0].value = "Studio"
+    assert placed_worker(s, 1, r) == "Codex on Studio · Waiting for a free slot on Studio (1 at once)" && home_detail(s, 1, r) == "Waiting for a free slot on Studio (1 at once)"
+    r.waiting = NOT_BEGUN
+    assert placed_worker(s, 1, r) == "Codex on Studio · $NOT_BEGUN"
+    // Its answer ended the run. A finished one keeps no placement.
+    r.live = false
+    assert !active_place(r)
 }

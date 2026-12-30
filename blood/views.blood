@@ -56,10 +56,10 @@ fn worker_line(p: Project, k: u64, options: Vec<Choose> = []) -> str {
 }
 
 // Render-only metadata. Index once per board, not once for every card, lane and row.
-priv struct TaskDisplay { status: str, who: str = "", when: str = "" }
+priv struct TaskDisplay { status: str, who: str = "", when: str = "", placed: bool = false }
 
-priv fn task_displays(p: Project, now: i64, options: Vec<Choose> = []) -> Vec<TaskDisplay> {
-    let labels = options.filter(|o| o.name.starts_with("machine-name:"))
+priv fn task_displays(p: Project, now: i64, s: State) -> Vec<TaskDisplay> {
+    let labels = s.options.filter(|o| o.name.starts_with("machine-name:"))
     let last: Vec<u64> = Vec.filled(p.tasks.len(), p.runs.len())
     let statuses: Vec<u64> = Vec.filled(p.tasks.len(), p.runs.len())
     let children = Set.new<u64>()
@@ -78,12 +78,7 @@ priv fn task_displays(p: Project, now: i64, options: Vec<Choose> = []) -> Vec<Ta
         let usual = if statuses[k] == p.runs.len() { QUEUED } else { p.runs[statuses[k]].status.clone() }
         let status = if p.tasks[k].kind == GOAL && usual == DONE && children.contains(p.tasks[k].id) { RUNNING } else { usual }
         let r = p.runs[j]
-        out.push(TaskDisplay { status: status.clone(), who: worker(r, labels), when: if !r.live && column(status) != 1 { ago(now, r.at) } else { "" } })
-    }
-    for k in 0..out.len() {
-        if last[k] == p.runs.len() { continue }
-        let r = p.runs[last[k]]
-        if r.live && r.status == APPROVED && !r.waiting.is_empty() { out[k].who = "${out[k].who} · ${r.waiting}" }
+        out.push(TaskDisplay { status: status.clone(), who: if active_place(r) { placed_worker(s, p.id, r) } else { worker(r, labels) }, placed: active_place(r), when: if !r.live && column(status) != 1 { ago(now, r.at) } else { "" } })
     }
     move out
 }
@@ -95,7 +90,7 @@ fn task_card(p: Project, k: u64, info: TaskDisplay, mut v: ui.View<Msg>) {
     }
     let status = info.status
     let name = headline(p.tasks[k].text, 110)
-    press(mut v, "task$k", "${tag(p, k)}, $name, $status", 0u8, ui.Box {  }, card, .Task(k)) { mut v =>
+    press(mut v, "task$k", "${tag(p, k)}, $name, $status, ${info.who}", 0u8, ui.Box {  }, card, .Task(k)) { mut v =>
         v.col("lines", ui.Box { gap: 8.0 }) { mut v =>
             let title = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
             para(mut v, "title", name, title)
@@ -115,19 +110,24 @@ fn ended_ago(p: Project, k: u64, now: i64) -> str {
     if last_run(p, k) is .Some(j) && !p.runs[j].live && column(state(p, k)) != 1 { ago(now, p.runs[j].at) } else { "" }
 }
 
-fn task_row(p: Project, k: u64, now: i64, mut v: ui.View<Msg>, tight: bool = false, options: Vec<Choose> = []) {
-    task_row_with(p, k, TaskDisplay { status: state(p, k), who: worker_line(p, k, options), when: ended_ago(p, k, now) }, mut v, tight)
+fn task_row(p: Project, k: u64, now: i64, mut v: ui.View<Msg>, tight: bool, s: State) {
+    let info = TaskDisplay { status: state(p, k), who: worker_line(p, k, s.options), when: ended_ago(p, k, now) }
+    if last_run(p, k) is .Some(j) && active_place(p.runs[j]) {
+        info.placed = true
+        info.who = placed_worker(s, p.id, p.runs[j])
+    }
+    task_row_with(p, k, info, mut v, tight)
 }
 
 priv fn task_row_with(p: Project, k: u64, info: TaskDisplay, mut v: ui.View<Msg>, tight: bool = false) {
     let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
     let status = info.status
     let name = headline(p.tasks[k].text, 90)
-    let small = tight || narrow(mut v)
+    let small = info.placed || tight || narrow(mut v)
     let who = info.who
     let when = info.when
     let detail = "$who${if !who.is_empty() && !when.is_empty() { " · " } else { "" }}$when"
-    press(mut v, "task$k", "${tag(p, k)}, $name, $status${if detail.is_empty() { "" } else { ", $detail" }}", 0u8, ui.Box { h: .Fixed(if small && !detail.is_empty() { 48.0 } else { 40.0 }), align: .Center, gap: 12.0 }, st, .Task(k)) { mut v =>
+    press(mut v, "task$k", "${tag(p, k)}, $name, $status${if detail.is_empty() { "" } else { ", $detail" }}", 0u8, ui.Box { h: if info.placed { .Hug } else { .Fixed(if small && !detail.is_empty() { 48.0 } else { 40.0 }) }, align: .Center, gap: 12.0 }, st, .Task(k)) { mut v =>
         let quiet = meta(mut v)
         let title = body(mut v)
         v.text_box("id", tag(p, k), .Fixed(44.0), .Hug, quiet)
@@ -193,7 +193,7 @@ fn board(s: State, mut v: ui.View<Msg>) {
     }
     if p.paused { banner(mut v, "paused", "pause.fill", AMBER, "This project is paused. Running agents finish, and nothing new starts.", "", .Refresh) }
     if s.view.layout == 2 && !phone(mut v) { graph(p, mut v); return }
-    let info = task_displays(p, s.now, s.options)
+    let info = task_displays(p, s.now, s)
     if s.view.layout == 1 || phone(mut v) {
         let cards = phone(mut v)
         v.scroll("list", ui.Box { h: .Fill, w: .Fill, gap: if cards { 8.0 } else { 0.0 } }) { mut v =>
@@ -348,7 +348,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 if k < p.tasks.len() { for x in pulls_of(s, p.tasks[k].id) { pull_card(s, x, "", mut v) } }
                 let more = if task.trim().starts_with("$name\n") { task.trim()[name.len()..task.trim().len()].trim().clone() } else { task.clone() }
                 if s.view.rewrite.is_empty() && name != task.trim() { prose(mut v, "brief", more, text_room(mut v, 0.0, 260.0)) }
-                if lead { for c in 0..p.tasks.len() { if p.tasks[c].goal == p.tasks[k].id && away(p, c) == 0 { task_row(p, c, s.now, mut v, true, s.options) } } }
+                if lead { for c in 0..p.tasks.len() { if p.tasks[c].goal == p.tasks[k].id && away(p, c) == 0 { task_row(p, c, s.now, mut v, true, s) } } }
                 let any = false
                 for n in 0..p.runs.len() {
                     let j = p.runs.len() - 1 - n
@@ -471,7 +471,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             let name = strong(mut v)
             let quiet = meta(mut v)
             v.text("agent", if run.publish { publish_name(run) } else { run_name(run) }, name)
-            if run.node != "Local" && !run.node.is_empty() { v.text("where", "on ${worker_name(s, run.node)}", quiet) }
+            if !active_place(run) && run.node != "Local" && !run.node.is_empty() { v.text("where", "on ${worker_name(s, run.node)}", quiet) }
             if !run.model.is_empty() && !phone(mut v) { v.text("model", model_words(run.model), quiet) }
             push(mut v)
             if resumable && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(run.id)) }
@@ -489,9 +489,12 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
         }
         else if !run.prompt.is_empty() && run.prompt != s.projects[s.project].tasks[run.task].text { said(mut v, run.prompt) }
         sent_pictures(mut v, run.names)
-        if !run.waiting.is_empty() && run.waiting != SOON {
+        if active_place(run) {
             let quiet = muted(mut v)
-            para(mut v, "waiting", run.waiting, quiet)
+            para(mut v, "placement", placed_worker(s, s.projects[s.project].id, run), quiet)
+        } else if !run.waiting.is_empty() && run.waiting != SOON {
+            let quiet = muted(mut v)
+            para(mut v, "waiting", worker_wait_words(s, run.waiting), quiet)
         }
         if !spoken(run).is_empty() { prose(mut v, "output", spoken(run), text_room(mut v, 0.0, 290.0)) }
         if !run.changes.is_empty() { changes(run, j, if !idle { 0 } else if open_pull(s, s.projects[s.project], run) { 2 } else { 1 }, besides(s, s.projects[s.project]), mut v) }
@@ -878,15 +881,24 @@ fn history(s: State, mut v: ui.View<Msg>) {
             shown += 1
             let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
             let name = if run.publish { "${publish_name(run)}: ${headline(p.tasks[run.task].text, 70)}" } else if p.tasks[run.task].kind == CHAT { headline(run.prompt, 90) } else { headline(p.tasks[run.task].text, 90) }
-            press(mut v, "run$j", "$name, ${run.agent}, ${run.status}", 0u8, ui.Box { h: .Fixed(44.0), align: .Center, gap: 12.0 }, st, .Task(run.task)) { mut v =>
+            let placed = active_place(run)
+            let who = if placed { placed_worker(s, p.id, run) } else { worker(run, s.options) }
+            press(mut v, "run$j", "$name, $who, ${run.status}", 0u8, ui.Box { h: if placed { .Hug } else { .Fixed(44.0) }, align: .Center, gap: 12.0 }, st, .Task(run.task)) { mut v =>
                 let ink = body(mut v)
                 let small = meta(mut v)
                 v.text_box("id", called(p, run.task), .Fixed(44.0), .Hug, small)
+                if placed {
+                    v.col("summary", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        para(mut v, "title", name, ink)
+                        para(mut v, "detail", who, small)
+                    }
+                    v.row("slot", ui.Box { w: .Fixed(116.0) }) { mut v => chip(mut v, "state", run.status) }
+                    return
+                }
                 v.text_box("task", name, .Fill, .Hug, ink)
-                // A run without an agent has used nothing yet, so its reason to wait fits here.
-                let used = if run.live && run.status == APPROVED { short_label(run.waiting, 40) } else { use_words(run.used) }
+                let used = use_words(run.used)
                 if !narrow(mut v) && !used.is_empty() { v.text("used", used, small) }
-                run_columns(mut v, worker(run, s.options), if run.live { "" } else { ago(s.now, run.at) }, run.status)
+                run_columns(mut v, who, if run.live { "" } else { ago(s.now, run.at) }, run.status)
             }
         }
     }
@@ -1000,7 +1012,7 @@ test "indexed board metadata matches the task detail helpers" {
         Run { task: 6, status: DONE, agent: "Codex", at: 90 },
         Run { task: 99, status: RUNNING, agent: "Claude", live: true }
     ] }
-    let info = task_displays(p, 200)
+    let info = task_displays(p, 200, State {})
     assert info.len() == p.tasks.len()
     for k in 0..info.len() {
         assert info[k].status == state(p, k) && info[k].who == worker_line(p, k) && info[k].when == ended_ago(p, k, 200)

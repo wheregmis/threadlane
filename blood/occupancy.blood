@@ -5,6 +5,8 @@ namespace threadlane
 // Written to "progress" when the agent's process starts, until the agent says something. It is blank, so no page
 // shows it, and it crosses the relay like any progress.
 const AGENT_BEGAN: str = "\n"
+// Followed by the machine's ID, see worker_wait_words.
+const SLOT_WAIT: str = "Waiting for a free slot on "
 const NOT_BEGUN: str = "Approved. The agent has not started yet"
 
 /// Whether no agent works on a run with this status yet. An approval is not a start.
@@ -31,12 +33,12 @@ fn start_wait(mut db: bsqlite.Database, s: State, r: Run) -> str needs { std.sys
     if !(std.sys.Fs.exists("${r.job}/holding") ?? false) { return NOT_BEGUN.clone() }
     let born = num_at(read_sql(mut db, "SELECT COALESCE(MIN(at), 0) FROM steps WHERE run = ?", [num(r.id)])?, 0, 0).to_i64()
     if !awake_to_start(s.sleep, r.node, owner_started(r), born, r.id) { return WAKE_WAIT.clone() }
-    let name = worker_name(s, r.node)
-    if is_paused(s, r.node) { return "Waiting for a free slot. $name is paused" }
+    let name = "$WAIT_MACHINE${r.node}"
+    if is_paused(s, r.node) { return if r.node == "Local" { "This computer is paused" } else { "$name is paused" } }
     let lease = benchmark_state(s, r.node)
     if !lease.is_empty() { return "$lease on $name" }
     let cap = effective_slots(s, r.node)
     let most = slots_of(s, r.node)
     let why = if cap.slots == most { "$most at once" } else { "${cap.slots} of $most allowed now · ${cap.reason}" }
-    "Waiting for a free slot on $name ($why)"
+    "$SLOT_WAIT$name ($why)"
 }
