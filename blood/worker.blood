@@ -228,9 +228,21 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if !wanted.problem.is_empty() {
         return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "${wanted.problem} Nothing was done." })) { 0u8 } else { 2u8 }
     }
+    let making_draft = t.deeds.is_empty() && t.publish
+    let requested_base = ""
+    for d in t.deeds {
+        if d.act != "pull_request" { continue }
+        making_draft = true
+        requested_base = d.base.clone()
+    }
+    wanted.draft = if making_draft { prepare_draft(home, t, copies, requested_base) } else { DraftPlan {} }
+    if !wanted.draft.problem.is_empty() {
+        let status = if t.deeds.is_empty() { PUBLISH_FAILED } else { DEED_FAILED }
+        return if save_projects("$dir/result", std.json.encode(Reply { status, output: wanted.draft.problem.clone() })) { 0u8 } else { 2u8 }
+    }
     // Pushing always needs an answer, whoever wrote the ticket.
     let place = if t.tree.is_empty() { cwd.clone() } else { "a worktree of $cwd" }
-    let question = if !t.deeds.is_empty() { "${wanted.question}${if t.deeds.any(|d| d.act == "pull_request") { push_note(copies) } else { "" }}" } else if t.publish { "Push ${branch(t.tree)} from $node to origin and open a draft pull request, or update the one it has?\n${t.prompt}${push_note(copies)}" }
+    let question = if !t.deeds.is_empty() { "${wanted.question}${wanted.draft.note}" } else if t.publish { "Publish the draft pull request from $node?\n${t.prompt}${wanted.draft.note}" }
         else { "$mode ${agent_words(AGENTS[t.agent], t.model)} on $node in $place?\n${if t.asked.is_empty() { t.prompt } else { t.asked }}" }
     let said = if t.review || t.publish || !t.deeds.is_empty() { ask(dir, question, 86400, "", .Some(t.owner_at)) } else { "allow" }
     if said != "allow" {
@@ -240,7 +252,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         return 2u8
     }
     if t.publish || !t.deeds.is_empty() {
-        let done = if t.deeds.is_empty() { publish(home, t, t.prompt, t.prompt, copies) } else { perform(home, t, wanted, copies) }
+        let done = if t.deeds.is_empty() { publish(home, t, t.prompt, t.prompt, copies, "", wanted.draft) } else { perform(home, t, wanted, copies) }
         return if save_projects("$dir/result", std.json.encode(done)) { 0u8 } else { 2u8 }
     }
     let account = account_choice(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64())
