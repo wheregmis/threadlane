@@ -392,7 +392,7 @@ fn lead_failure(reply: Reply) -> str {
 fn finish(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
     let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
     let (kind, quiet, output) = classify_routine(mut db, r, reply)?
-    let _ = run_sql(mut db, "UPDATE runs SET failure = ?, status = ?, output = ?, session = ?, changes = ?, routine_result = ?, routine_quiet = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
+    let _ = run_sql(mut db, "UPDATE runs SET failure = ?, status = ?, output = ?, session = ?, changes = ?, routine_result = ?, routine_quiet = ?, job = '', waiting = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
         [txt(lead_failure(reply)), txt(reply.status), txt(output), txt(session), txt(reply.changes), txt(kind), num(if quiet { 1 } else { 0 }), num(r.id)])?
 }
 
@@ -488,6 +488,8 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     }
     let status = if !job.request.is_empty() { WAITING } else if std.sys.Fs.exists("$dir/holding") ?? false { APPROVED }
         else if std.sys.Fs.exists("$dir/claimed") ?? false { RUNNING } else { QUEUED }
+    let why = if status == APPROVED && r.node == "Local" && !r.stop { std.sys.Fs.read_text("$dir/holding") ?? "" } else { "" }
+    if why != r.waiting { let _ = run_sql(mut db, "UPDATE runs SET waiting = ? WHERE id = ? AND live = 1 AND job = ? AND stop = 0 AND request = ?", [txt(why), num(r.id), txt(dir), txt(r.request)])? }
     if status == r.status && job.request == r.request { return }
     let _ = run_sql(mut db, "UPDATE runs SET status = ?, request = ?, question = ? WHERE id = ? AND live = 1 AND request = ?",
         [txt(status), txt(job.request), txt(job.question), num(r.id), txt(r.request)])?
@@ -846,5 +848,34 @@ test "a hub takes over from another build's, and not from its own" {
         // One from before hubs left their name, then another build's, then its own.
         assert replaces("/board", "/new 2") && save_projects("/board/hub", "/old 1") && replaces("/board", "/new 2")
         assert save_projects("/board/hub", "/new 2") && !replaces("/board", "/new 2")
+    }
+}
+
+test "1198 Local admission reasons survive hub reload and clear on progress" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board/jobs/one") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Continue", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", node: "Local", status: "", session: "s" })?
+        let dir = "/board/jobs/one"
+        assert run_sql(mut db, "UPDATE runs SET job = ?, status = '$APPROVED' WHERE id = ?", [txt(dir), num(id)])? == 1
+        assert claim(dir) && save_projects("$dir/ticket", "")
+        for reason in ["Eligible · 1 earlier request", "Resource hold · Low disk space", ""] {
+            if reason.is_empty() {
+                std.sys.Fs.remove("$dir/holding") ?? fail bsqlite.Error.Io
+                assert save_projects("$dir/progress", "Started")
+            } else { assert save_projects("$dir/holding", reason) }
+            let s = State { projects: [], home: "/board" }
+            let _ = sync(mut db, mut s)?
+            watch(mut db, s, s.projects[0].runs[0], false)?
+            let fresh = State { projects: [], home: "/board" }
+            let _ = sync(mut db, mut fresh)?
+            let r = fresh.projects[0].runs[0]
+            assert r.waiting == reason && r.session == "s" && r.node == "Local"
+            if reason.is_empty() { assert r.status == RUNNING }
+            else { assert r.status == APPROVED && placed_worker(fresh, 1, r).contains(reason) }
+        }
     }
 }
