@@ -93,7 +93,7 @@ fn guess(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.Fs,
     let r = p.runs[j]
     let plan = std.json.decode<Plan>(r.plan) ?? return
     let g = Guess { run: r.id, own: if plan.pick > 0 && plan.pick <= plan.options.len() { plan.options[plan.pick - 1].clone() } else { "" }, options: plan.options.clone() }
-    let ticket = Ticket { node: "Local", agent: a, prompt: guess_prompt(mut db, s, p, r, plan)?, title: "Practice guess", model: option_of(s, "model:${AGENTS[a]}"), hours: 1 }
+    let ticket = Ticket { access: access_rules(s, a), node: "Local", agent: a, prompt: guess_prompt(mut db, s, p, r, plan)?, title: "Practice guess", model: option_of(s, "model:${AGENTS[a]}"), hours: 1 }
     // Not in the place for runs, so a guess never takes the turn of real work.
     let pool = "${s.home}/guesses"
     std.sys.Fs.make_dir_all(pool) ?? {}
@@ -107,6 +107,7 @@ fn guess(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.Fs,
                 std.sys.Clock.sleep(std.time.millis(500))
             }
             let reply = std.json.decode<Reply>(std.sys.Fs.read_text("$dir/result") ?? "") ?? Reply { status: "", output: "" }
+            if a == CLAUDE { note_access(mut db, Run { task: 0, agent: "Claude", status: "", node: "Local" }, reply)? }
             let (pick, why) = if reply.status == DONE { read_guess(reply.output, plan.options.len()) } else { (0u64, "") }
             if pick > 0 { g.choice = plan.options[pick - 1].clone(); g.why = why }
         }

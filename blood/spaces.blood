@@ -193,7 +193,14 @@ fn import_space(root: str, file: str, name: str) -> str needs { std.sys.Fs, std.
 priv fn settle_import(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let db = open_store(home)?
     defer bsqlite.Database.close(move db)
-    for sql in ["DELETE FROM machines", "DELETE FROM merge_queue", "UPDATE routines SET paused = 1", "UPDATE runs SET live = 0, status = '$STOPPED', request = '', question = '', waiting = '', job = '' WHERE live = 1"] { let _ = db.exec(sql)? }
+    db.transaction_immediate { mut tx =>
+        // Imported spaces keep history and ordinary exported rules, but
+        // a new space must not inherit another board's live merge or handoff authority.
+        for sql in ["DELETE FROM machines", "DELETE FROM merge_queue", "DELETE FROM followups",
+            "DELETE FROM merge_rules", "DELETE FROM merge_trust", "UPDATE routines SET paused = 1",
+            "UPDATE runs SET live = 0, status = '$STOPPED', request = '', question = '', waiting = '', job = '' WHERE live = 1"] { let _ = tx.exec(sql)? }
+        retire_restored_handoffs(mut tx)?
+    }?
     ""
 }
 
@@ -359,6 +366,15 @@ test "spaces keep boards apart, and one can move to another computer" {
         let run = enqueue(mut db, id, Run { task: 0, agent: "Codex", status: "", prompt: "Go" })?
         assert run > 0 && export_space(root, "Work", "$root/a.tlspace") == BUSY_SPACE
         let _ = run_sql(mut db, "UPDATE runs SET live = 0", [])?
+        // An archive preserves ordinary rules and audit records, not new
+        // board-specific merge/reviewer authority or unconsumed handoff grants.
+        assert save_merge_rule(mut db,0,REVIEWED_MERGE)?.is_empty()
+        assert save_merge_rule(mut db,1,REVIEWED_MERGE)?.is_empty()
+        assert set_reviewer(mut db,1,"fixture-reviewer")?.is_empty()
+        let _ = db.exec("INSERT INTO merge_history(target,policy,reviewer,result) VALUES('target','policy','fixture-reviewer','recorded')")?
+        let _ = db.exec("INSERT INTO rules(project,text) VALUES(1,'ordinary exported rule')")?
+        let _ = db.exec("INSERT INTO routine_links VALUES(1,'old binding')")?
+        let _ = db.exec("INSERT INTO findings(project,issue,source,binding,queued,child) VALUES(1,42,1,'pending receipt',0,0),(1,43,2,'queued receipt',7,8)")?
         // The folder leads to its space, and otherwise the last one shown counts.
         assert pick_space(root, "", "/code/web/src") == .Some("Work") && pick_space(root, "", "/code/website") == .Some(MAIN) && pick_space(root, "wORK", "/") == .Some("Work")
         assert save_projects("$root/space", "Work") && pick_space(root, "", "/else") == .Some("Work")
@@ -368,6 +384,16 @@ test "spaces keep boards apart, and one can move to another computer" {
         let copy = open_store(space_home(root, "Client"))?
         defer bsqlite.Database.close(move copy)
         assert text_at(copy.query("SELECT title FROM tasks")?, 0, 0) == "Secret plan" && copy.query("SELECT node FROM machines")?.is_empty()
+        assert copy.query("SELECT project FROM merge_rules")?.is_empty() && copy.query("SELECT reviewer FROM merge_trust")?.is_empty()
+        assert !reviewed_enabled(mut copy,1)? && effective_merge_rule(stored_rules(mut copy)?,1)==APPROVED_QUEUE
+        assert copy.query("SELECT routine FROM routine_links")?.is_empty()
+        assert text_at(copy.query("SELECT binding FROM retired_findings")?,0,0)=="pending receipt"
+        assert text_at(copy.query("SELECT binding FROM findings")?,0,0)=="queued receipt"
+        assert text_at(copy.query("SELECT result FROM merge_history")?,0,0)=="recorded"
+        assert text_at(copy.query("SELECT text FROM rules")?,0,0)=="ordinary exported rule"
+        assert reviewed_enabled(mut db,1)? && trusted_id(mut db,1)? == "fixture-reviewer"
+        assert db.query("SELECT routine FROM routine_links")?.len()==1 && db.query("SELECT source FROM findings")?.len()==2
+        assert db.query("SELECT source FROM retired_findings")?.is_empty()
         // Anything else in the file is refused, and leaves nothing behind.
         assert save_projects("$root/evil", "x") && tar(["-czf", "$root/b.tlspace", "-C", root.clone(), "evil"]).status == "Done"
         assert !import_space(root, "$root/b.tlspace", "Evil").is_empty() && space_names(root) == [MAIN, "Client", "Work"] && (std.sys.Fs.list("$root/spaces") ?? []).len() == 2

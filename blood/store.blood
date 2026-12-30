@@ -3,7 +3,7 @@ namespace threadlane
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
 // Older boards would try to use a stable worker ID as its hostname.
-const SCHEMA_VERSION: u64 = 36
+const SCHEMA_VERSION: u64 = 38
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -195,15 +195,38 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
             let _ = tx.exec("CREATE INDEX decisions_run_request ON decisions(run, request)")?
             let _ = tx.exec("ALTER TABLE decisions ADD COLUMN source TEXT NOT NULL DEFAULT ''")?
             let _ = tx.exec("ALTER TABLE decisions ADD COLUMN scope TEXT NOT NULL DEFAULT ''")?
+        } else if found < 38 {
+            // A followup-only draft also claimed schema 35. Recognize it
+            // from its column shape, not just its version, without data loss.
+            let cols = tx.query("PRAGMA table_info(decisions)")?
+            let source = false
+            let scope = false
+            for i in 0..cols.len() {
+                if text_at(cols,i,1) == "source" { source = true }
+                if text_at(cols,i,1) == "scope" { scope = true }
+            }
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS decisions_run_request ON decisions(run, request)")?
+            if !source { let _ = tx.exec("ALTER TABLE decisions ADD COLUMN source TEXT NOT NULL DEFAULT ''")? }
+            if !scope { let _ = tx.exec("ALTER TABLE decisions ADD COLUMN scope TEXT NOT NULL DEFAULT ''")? }
         }
         // Schema 35 is reserved for the decision provenance migration in
         // the integration batch. Handoff storage uses the distinct 36.
-        if found < 36 {
+        if found < 38 {
             for sql in [
                 "CREATE TABLE IF NOT EXISTS routine_links(routine INTEGER PRIMARY KEY, config TEXT NOT NULL)",
                 "CREATE TABLE IF NOT EXISTS findings(project INTEGER, issue INTEGER, source INTEGER UNIQUE, binding TEXT, queued INTEGER DEFAULT 0, child INTEGER DEFAULT 0, PRIMARY KEY(project,issue))",
                 "CREATE TABLE IF NOT EXISTS retired_findings(project INTEGER, issue INTEGER, source INTEGER UNIQUE, binding TEXT, queued INTEGER, child INTEGER)",
                 "CREATE TABLE IF NOT EXISTS finding_checks(source INTEGER PRIMARY KEY, at INTEGER NOT NULL)"
+            ] { let _ = tx.exec(sql)? }
+        }
+        if found < 38 { let _ = tx.exec("CREATE TABLE IF NOT EXISTS followups(id INTEGER PRIMARY KEY AUTOINCREMENT, task INTEGER NOT NULL UNIQUE, source INTEGER NOT NULL, message TEXT NOT NULL, starts INTEGER NOT NULL)")? }
+        // 37 is reserved for the independent operator-follow-up migration.
+        // Merge ceilings and reviewer trust must not be silently ignored by an older hub.
+        if found < 38 {
+            for sql in [
+                "CREATE TABLE IF NOT EXISTS merge_rules(project INTEGER PRIMARY KEY,mode TEXT NOT NULL,revision INTEGER NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS merge_trust(project INTEGER PRIMARY KEY, reviewer TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS merge_history(id INTEGER PRIMARY KEY,created TEXT DEFAULT CURRENT_TIMESTAMP,target TEXT,policy TEXT,reviewer TEXT,result TEXT)"
             ] { let _ = tx.exec(sql)? }
         }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
@@ -453,7 +476,7 @@ fn load_machines(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys
 
 /// Load what other processes, or this one, wrote since the last call.
 priv fn sync_board(mut tx: bsqlite.Database,mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let changed = false
+    let changed = load_followups(mut tx,mut s)?
 
     let rows = read_sql(mut tx, "SELECT id, directory, title, draft, task_draft, messages, decision FROM projects WHERE id > ? ORDER BY id", [num(s.seen_project)])?
     for i in 0..rows.len() {

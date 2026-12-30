@@ -530,6 +530,11 @@ fn reply_guidance(s: State, task: Task, r: Run) -> str {
     std.text.join(lines, "\n")
 }
 
+priv fn pull_actions(s: State, task: u64) -> str {
+    if pull_busy(s, task) { return "Run in progress. Dismiss with: threadlane dismiss T-$task" }
+    "Answer with: threadlane fix T-$task | dismiss T-$task"
+}
+
 priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Stdio } {
     let n = args.len()
@@ -551,7 +556,7 @@ priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
         if x.behind > 0 { count += 1; say("T-${x.task}  ${if x.url.is_empty() { UNSENT } else { "${x.url}  ${x.words}\n    $BEHIND" }}\n    Answer with: threadlane publish T-${x.task} | dismiss T-${x.task}") }
         if x.news.is_empty() { continue }
         count += 1
-        say("T-${x.task}  ${x.url}  ${x.words}\n    ${news_text(x).replace("\n", "\n    ")}\n    Answer with: threadlane fix T-${x.task} | dismiss T-${x.task}")
+        say("T-${x.task}  ${x.url}  ${x.words}\n    ${news_text(x).replace("\n", "\n    ")}\n    ${pull_actions(s, x.task)}")
     }
     if count == 0 { say(if verb == "inbox" { "No questions." } else { "Nothing in progress." }) }
     0u8
@@ -629,6 +634,23 @@ priv fn clis_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>
     }
     let a = if n > 2 { agent_index(args[2]) } else { AGENTS.len() }
     if a >= AGENTS.len() { return problem(usage) }
+    if args[1] == "access" && a == CLAUDE {
+        let found = false
+        for rule in access_rules(s, a) {
+            if !rule.held { continue }
+            found = true
+            let label = if rule.scope == 0 { "default (unknown identity)" } else { "named identity" }
+            let token = "${rule.scope}-${rule.generation}"
+            if n == 3 { say("Claude $label · access refused. After independently verifying restoration, use threadlane clis access Claude restored $token") }
+            if n == 5 && args[3] == "restored" && args[4] == token && restore_access(mut db, rule)? {
+                say("Hold cleared. Review partial work before explicitly resuming.")
+                return 0u8
+            }
+        }
+        if n != 3 { return problem("No matching hold. Check threadlane clis access Claude.") }
+        if !found { say("No Claude access holds.") }
+        return 0u8
+    }
     if n == 3 && args[1] == "update" {
         if in_use(s, a) { return problem("Wait until ${AGENTS[a]}'s runs on this computer end, then update it.") }
         say(update_cli(s.home, a))
@@ -907,7 +929,7 @@ fn decision_command(task: u64, r: Run) -> str {
 
 /// The commands that act on one task.
 priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move args: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let node = if verb == "run" || verb == "assign" { worker_id(s, flag(mut args, "--on")) } else { "" }
     let model = if verb == "run" || verb == "reply" || verb == "assign" { flag(mut args, "--model") } else { "" }
     if !valid_model(model) { return problem("$model is not a model name.") }
@@ -934,7 +956,21 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     }
     s.project = at.project
     s.task = .Some(k)
-    if n != (if verb == "run" || verb == "reply" || verb == "edit" || verb == "assign" || ((verb == "decline" || verb == "review") && n == 3) { 3 } else { 2 }) { return problem(usage) }
+    if n != (if verb == "queue" || verb == "withdraw" || verb == "run" || verb == "reply" || verb == "edit" || verb == "assign" || ((verb == "decline" || verb == "review") && n == 3) { 3 } else { 2 }) { return problem(usage) }
+    let task = p.tasks[k].id
+    if verb == "queue" {
+        let j = last ?? return problem("No run to follow.")
+        let wrong = queue_followup(mut db, s, p.runs[j].id, args[2])?
+        if !wrong.is_empty() { return problem(wrong) }
+        say("Queued. $FOLLOW_WHEN Withdraw with threadlane withdraw T-$task ${db.last_insert_rowid()}")
+        return if ensure_hub(s.home) { 0u8 } else { problem("Saved, but the hub could not start.") }
+    }
+    if verb == "withdraw" {
+        let id = std.json.decode<u64>(args[2]) ?? return problem(usage)
+        if id > std.i64.MAX.to_u64() || !withdraw_followup(mut db, task, id)? { return problem("That follow-up is no longer pending. Check threadlane show T-$task.") }
+        say("Follow-up withdrawn.")
+        return 0u8
+    }
     if verb == "history" {
         say(describe(p, k, s))
         for line in retrace(mut db, s, p, k)? { say(line) }
@@ -943,6 +979,9 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     if verb == "show" {
         say(describe(p, k, s))
         say(p.tasks[k].text)
+        if pending_followup(s, task) is .Some(q) {
+            say("Queued follow-up ${q.id}: ${q.message}\n${follow_when(p, q)} Withdraw with threadlane withdraw T-$task ${q.id}")
+        }
         for x in pulls_of(s, p.tasks[k].id) { say(if x.url.is_empty() { UNSENT } else { "${x.url}  ${x.words}" }) }
         for r in p.runs {
             if r.task != k { continue }
@@ -995,7 +1034,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
             say("Dismissed.")
             return 0u8
         }
-        fix_pull(mut db, mut s, p.tasks[k].id)?
+        fix_pull(mut db, mut s, p.tasks[k].id, true)?
     } else if verb == "run" {
         if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
         if args[2] == "--team" {

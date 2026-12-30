@@ -30,7 +30,15 @@ struct AccountPick {
     folder: str = ""
     identity: str = ""
     reason: str = ""
+    refusal: Vec<ClaudeAccess> = []
     wait: u64 = 0
+}
+
+fn account_stop(pick: AccountPick) -> Reply {
+    if !pick.refusal.is_empty() {
+        return Reply { status: CLAUDE_REFUSED, output: pick.reason.clone(), error: CLAUDE_REFUSED, refusal: pick.refusal.clone() }
+    }
+    Reply { status: if pick.wait > 0 { ACCOUNT_WAIT } else { ACCOUNT_BLOCKED }, output: pick.reason.clone(), wait: pick.wait }
 }
 
 fn account_root(home: str) -> str { "$home/account-pool" }
@@ -105,7 +113,7 @@ fn select_account(all: Vec<AccountProfile>, a: u64, session: str, binding: Optio
 
 fn binding_path(home: str, a: u64, session: str) -> str { "${account_root(home)}/session-$a-${identity_hash(session)}.json" }
 
-fn account_choice(home: str, user: str, a: u64, session: str, now: u64) -> AccountPick needs { std.sys.Fs, std.sys.Process } {
+fn account_choice(home: str, user: str, a: u64, session: str, now: u64, access: Vec<ClaudeAccess> = []) -> AccountPick needs { std.sys.Fs, std.sys.Process } {
     if a >= 2 { return AccountPick {} }
     let .Some(all) = stored_accounts(home) else { return AccountPick { reason: "Account profile configuration could not be read. Nothing was started." } }
     let binding: Option<AccountBinding> = .None
@@ -113,7 +121,7 @@ fn account_choice(home: str, user: str, a: u64, session: str, now: u64) -> Accou
         let found = std.json.decode<AccountBinding>(std.sys.Fs.read_text(binding_path(home, a, session)) ?? "") ?? return AccountPick { reason: "The native session account association could not be read." }
         binding = .Some(move found)
     }
-    let pick = select_account(all, a, session, binding, now)
+    let pick = if a == CLAUDE { claude_pick(home, all, session, binding, now, access) } else { select_account(all, a, session, binding, now) }
     if !pick.name.is_empty() && (pick.folder != account_dir(home, user, a, pick.name) || !(std.sys.Fs.exists(pick.folder) ?? false) || real_path(pick.folder) != pick.folder) {
         return AccountPick { reason: "The managed account folder is missing or no longer the original folder. Nothing was started." }
     }
@@ -136,9 +144,9 @@ fn invalidate_account(home: str, a: u64, pick: AccountPick) -> bool needs { std.
 
 /// Re-check login identity after admission. Only pre-launch, fresh runs may try
 /// another explicitly configured account. A native session never changes profiles.
-fn verified_account(home: str, user: str, a: u64, session: str, now: u64) -> AccountPick needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn verified_account(home: str, user: str, a: u64, session: str, now: u64, access: Vec<ClaudeAccess> = []) -> AccountPick needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     for _ in 0..PROFILE_MAX {
-        let pick = account_choice(home, user, a, session, now)
+        let pick = account_choice(home, user, a, session, now, access)
         if !pick.reason.is_empty() || pick.name.is_empty() { return move pick }
         if !pick.identity.is_empty() && account_auth(a, pick.folder) == pick.identity { return move pick }
         if !invalidate_account(home, a, pick) || !session.is_empty() {
