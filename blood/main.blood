@@ -28,6 +28,7 @@ pub fn main() -> u8 {
         if args.len() == 2 && args[0] == "--copies" { return sweep_now(args[1]) }
         if args.len() == 1 && args[0] == "--pulls" { return poll_pulls() }
         if args.len() == 1 && args[0] == "--opens" { return poll_opens() }
+        if args.len() == 2 && args[0] == "--review-batch-preview" { return poll_review_batch_preview(args[1]) }
         if (args.len() == 2 && args[0] == "--merge") || (args.len() == 1 && args[0] == "--merge-queue") { return poll_merge_queue() }
         if args.len() == 1 && args[0] == "--guesses" { return poll_guesses() }
         if args.len() == 1 && args[0] == "--untils" { return poll_untils() }

@@ -259,6 +259,26 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
         .SettingsTab(_, fresh) => { if fresh { load_settings(mut s) } }
         .ReadAll => read_all(mut s)
         .Merge => start_merge(mut db, mut s)?
+        .PrepareReviewedBatch => {
+            if !s.desktop || source != "Desktop" || far_of(s.home).is_some() || from_agent() { return }
+            let project = s.view.pr_project
+            s.now = unix_now()
+            if project == 0 { s.view.notice = "Choose one project before preparing a reviewed batch."; return }
+            s.view.reviewedBatch = ReviewedBatch {}
+            let request = BatchPreviewRequest {project,serial:std.sys.Clock.wall().ns.to_u64(),at:s.now.to_u64()}
+            if own_process("--review-batch-preview",std.json.encode(request)) { s.view.batchPreview = request; s.view.notice = "Checking review evidence without blocking work…" }
+            else { s.view.notice = "Cannot start the reviewed batch preview." }
+        }
+        .CancelReviewedBatch => { s.view.reviewedBatch = ReviewedBatch {}; s.view.batchPreview = BatchPreviewRequest {} }
+        .ApproveReviewedBatch => {
+            if !s.desktop || source != "Desktop" || far_of(s.home).is_some() || from_agent() { return }
+            let batch = s.view.reviewedBatch.clone()
+            s.view.reviewedBatch = ReviewedBatch {}
+            s.now = unix_now()
+            if batch.project != s.view.pr_project { s.view.notice = "Project changed. Prepare a new reviewed batch."; return }
+            s.view.notice = confirm_reviewed_batch(mut db,batch,s.now.to_u64())?
+            let _ = own_process("--merge-queue","")
+        }
         .MergeRule(project,mode) => { s.view.notice = save_merge_rule(mut db,project,mode)? }
         .CancelMerge(id) => { s.view.notice = cancel_queued_merge(mut db,id)? }
         .PrWork(project,url,head,base,fix) => workspace_work(mut db,mut s,project,url,head,base,fix)?
@@ -976,7 +996,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                     msg = q.msg.clone()
                 } else if !(msg is .Tick || msg is .Scan) { return }
             }
-            if msg is .Tick { check_models(mut state) }
+            if msg is .Tick { check_models(mut state); read_review_batch_preview(mut state) }
             let waited = state.asked is .Some(_)
             if msg is .Scan { state.view.scanning = false }
             state.view.save_error = false
