@@ -15,6 +15,12 @@ grep '^const WORKER_BUILD:' build_stamp.blood | sed 's/.*"\([^"]*\)"/\1/'
 [ "${FAIL_BUILD:-}" != yes ]
 FAKE
 chmod +x "$root/bin/blood"
+if [ "$(uname -s)" = Darwin ]; then
+  mkdir "$root/repo/ios" "$root/repo/relay-client"
+  cp "$source/ios/Relay.swift" "$root/repo/ios/"
+  cp "$source/relay-client/mac.swift" "$root/repo/relay-client/"
+  printf '/threadlane-phone-relay\n' >> "$root/repo/blood/.gitignore"
+fi
 cd "$root/repo"
 git init -q
 git add .
