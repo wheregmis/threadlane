@@ -547,6 +547,25 @@ test "restored routine handoff requires fresh approval and cannot replay an old 
             assert copy.query("SELECT source FROM findings WHERE queued=0")?.is_empty()
             assert copy.query("SELECT source FROM retired_findings WHERE issue=42")?.len() == 1
         }
+        {
+            let copy = open_store(recovered)?
+            defer bsqlite.Database.close(move copy)
+            let s = State { projects: [],home:recovered.clone(),reads:Reads { known:true } }
+            let _ = sync(mut copy,mut s)?
+            // Simulate a freshly owner-approved bind; the management fixture
+            // separately proves this command cannot bypass the owner.
+            let revision = workflow_revision(mut copy,1,workflow)?
+            let _ = save_link(mut copy,1,Management { act:"routine-bind",id:routine,text:"$workflow $revision" })?
+            drain_findings(mut copy,s)?
+            assert copy.query("SELECT id FROM runs WHERE routine=0")?.is_empty()
+            assert wake(mut copy,s,s.routines[0])?
+            let _ = sync(mut copy,mut s)?
+            let r = s.projects[0].runs[s.projects[0].runs.len()-1]
+            finish(mut copy,r,Reply { status:DONE,output:std.json.encode(Finding { issue:42,evidence:"new verification" }) })?
+            drain_findings(mut copy,s)?
+            assert copy.query("SELECT id FROM runs WHERE routine=0 AND prompt LIKE '%new verification%' AND approved=0")?.len() == 1
+            assert copy.query("SELECT source FROM retired_findings WHERE issue=42")?.len() == 1
+        }
         for _ in 0..2u64 {
             let db = open_store(home)?
             defer bsqlite.Database.close(move db)
