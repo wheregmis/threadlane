@@ -425,7 +425,8 @@ priv fn import_command(mut db: bsqlite.Database, mut s: State, move args: Vec<st
         }
         if !enter_or_add(mut db, mut s, cwd)? { return problem("Cannot add $cwd.") }
         let p = s.projects[s.project]
-        for line in bring(mut db, mut old, pick, p.id, memory_dir(), std.path.file_name(from) ?? "space")? { say(line) }
+        say("Current notes and shared instructions will be readable by agents in this project. Revision copies stay local for manual review.")
+        for line in bring(mut db, mut old, pick, p.id, project_memory(p.directory), memory_key(real_path(from)))? { say(line) }
         say("Imported into ${p.directory}. The Rust app's data was only read.")
     }
     if n < 3 { say("\nIn the project's folder, run: threadlane import SPACE PROJECT") }
