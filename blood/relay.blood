@@ -599,8 +599,12 @@ fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock 
     s.machines.clear()
     s.updates.clear()
     s.capacities.clear()
+    s.queue_reports.clear()
     for name in s.nodes {
-        s.capacities.push("${pressure_label(effective_slots(s, name), slots_of(s, name))}\n${capability_words(s, name)}${if benchmark_state(s, name).is_empty() { "" } else { "\n${benchmark_state(s, name)}" }}")
+        let cap = effective_slots(s, name)
+        let report = queue_report(s, name, cap)
+        s.queue_reports.push(report.clone())
+        s.capacities.push("${pressure_label(cap, slots_of(s, name))}\n$report\n${capability_words(s, name)}${if benchmark_state(s, name).is_empty() { "" } else { "\n${benchmark_state(s, name)}" }}")
         s.updates.push(if s.ssh.contains(name) { {
             let folder = route(s, name)
             let status = if roster(folder, name) is .None { "Offline or stale. Check SSH and retry." } else { cached_build(folder) }

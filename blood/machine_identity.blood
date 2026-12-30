@@ -89,6 +89,15 @@ fn task_machine_name(labels: Vec<Choose>, node: str) -> str {
     if name == node && (node.starts_with("worker-") || is_far_address(node)) { "Unnamed machine" } else { name }
 }
 
+fn queue_detail(s: State, node: str) -> str {
+    for i in 0..s.nodes.len() {
+        if s.nodes[i] == node && i < s.queue_reports.len() {
+            return s.queue_reports[i].clone()
+        }
+    }
+    "configured slots ${slots_of(s, node)} · ${ticket_words(s, node)}"
+}
+
 // Keep the target separate so cards can emphasize it without parsing CLI text.
 fn queued_machine(s: State, project: u64, r: Run) -> (str, str) {
     let node = r.node.clone()
@@ -129,7 +138,7 @@ fn queued_machine(s: State, project: u64, r: Run) -> (str, str) {
             where = "$where · Machine unavailable"
             if wait == "${r.agent} is not available on $label" { wait = "" }
         } else if !r.publish {
-            where = "$where · ${taken(s, node, "")}/${slots_of(s, node)} configured slots in use"
+            where = "$where · ${queue_detail(s, node)}"
         }
     }
     let detail = if wait.is_empty() { where } else { "$where · $wait" }

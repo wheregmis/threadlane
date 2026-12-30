@@ -615,7 +615,7 @@ priv fn poll_slot(turns: str, entry: str, request: SlotRequest) -> Option<std.sy
     let why = if !measurement.is_empty() { measurement.clone() }
         else if cap.slots == 0 { "Resource hold · ${cap.reason}" }
         else if max == 0 { "No slots enabled · paused or limited by resources" }
-        else if occupied >= limit { "Eligible · $occupied slots occupied, limit $limit · ${if cap.slots <= max { cap.reason } else { "worker limit" }}" }
+        else if occupied >= limit { "Eligible · waiting for running leases to fall below $limit ($occupied across Spaces)" }
         else if ahead > 0 { "Eligible · $ahead earlier ${if ahead == 1 { "request has" } else { "requests have" }} priority for the next slot" }
         else { "" }
     if !why.is_empty() {
@@ -942,7 +942,7 @@ test "1198 sustained late polls cannot take the fourth slot before an eligible w
         defer c.release()
         let .Some(d) = (std.sys.Fs.try_lock_path("$root/slot-3") ?? .None) else { assert false; return }
         if move fixture_poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
-        assert (std.sys.Fs.read_text("$old/holding") ?? "").contains("4 slots occupied")
+        assert (std.sys.Fs.read_text("$old/holding") ?? "").contains("4 across Spaces")
         d.release()
         for i in 0..16u64 {
             let newer = std.test.TempDir.new_in(queue, "turn-") ?? fail bsqlite.Error.Io

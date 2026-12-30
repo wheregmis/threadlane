@@ -469,6 +469,7 @@ fn load_machines(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys
     s.ssh = move ssh
     s.machines.clear()
     s.capacities.clear()
+    s.queue_reports.clear()
     s.updates.clear()
     s.view.limits.clear()
     true
