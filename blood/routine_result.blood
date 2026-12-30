@@ -2,11 +2,11 @@ namespace threadlane
 
 // This is a result, not an action. In particular, silence is valid only for an exact standalone block.
 // Never infer silence from natural language, or suppress any owner decision / actual failed turn.
-const ROUTINE_RESULT_FORM: str = "\n\nFor this scheduled check only: if you verified exactly the same state as the preceding successful check, respond ONLY with this exact block, with no other text: \n```routine-result\n{\"kind\":\"unchanged\"}\n```\nNever use that form when there is a new/uncertain result, failure, changed evidence, blocker, or question. Explain any meaningful result in plain text; you may end with the same block using kind meaningful, blocker or failure. If an owner decision is required, use the normal threadlane action block instead."
+const ROUTINE_RESULT_FORM: str = "\n\nFor this scheduled check only: if you verified exactly the same state as the preceding successful check, respond ONLY with this exact block, with no other text: \n```routine-result\n{\"kind\":\"unchanged\"}\n```\nNever use that form when there is a new/uncertain result, failure, changed evidence, blocker, or question. Explain any meaningful result in plain text; you may end with the same block using kind meaningful, partial, blocker or failure. If an owner decision is required, use the normal threadlane action block instead."
 
 fn routine_words(r: Run) -> str {
     if r.status != DONE || r.routine == 0 { return r.status.clone() }
-    match r.routine_result { "unchanged" => "Checked, no change", "blocker" => "Routine blocked", "failure" => "Routine failed", _ => "Routine result" }
+    match r.routine_result { "unchanged" => "Checked, no change", "partial" => "Routine partial", "blocker" => "Routine blocked", "failure" => "Routine failed", _ => "Routine result" }
 }
 
 priv fn result_marker(kind: str) -> str { "```routine-result\n{\"kind\":\"$kind\"}\n```" }
@@ -19,6 +19,7 @@ fn classify_routine(mut db: bsqlite.Database, r: Run, reply: Reply) -> (str, boo
     // A prior decision on the same attempt stays visible even if subsequent text resembles an unchanged result.
     let state = read_sql(mut db, "SELECT routine_result, task, tries, stop FROM runs WHERE id = ?", [num(r.id)])?
     if text_at(state, 0, 0) == "blocker" { return ("blocker", false, reply.output.clone()) }
+    if r.prompt.contains(INVENTORY_FORM) { return inventory_classify(mut db,r,reply)? }
     let text = reply.output.trim()
     let kind = "meaningful"
     let output = reply.output.clone()
@@ -26,7 +27,7 @@ fn classify_routine(mut db: bsqlite.Database, r: Run, reply: Reply) -> (str, boo
         kind = "unchanged"
         output = "Checked: nothing changed."
     } else {
-        for mark in ["meaningful", "blocker", "failure"] {
+        for mark in ["meaningful", "partial", "blocker", "failure"] {
             let code = result_marker(mark)
             if text.ends_with(code) && text.len() > code.len() && !text[0..text.len() - code.len()].trim().is_empty() {
                 kind = mark.clone()
@@ -39,7 +40,7 @@ fn classify_routine(mut db: bsqlite.Database, r: Run, reply: Reply) -> (str, boo
     if policy.is_empty() || num_at(policy, 0, 0) != 0 { return (kind, false, output) }
     let prior = read_sql(mut db, "SELECT routine, routine_result, status, output FROM runs WHERE task = ? AND id < ? AND live = 0 ORDER BY id DESC LIMIT 1", [num(num_at(state, 0, 1)), num(r.id)])?
     let was = text_at(prior, 0, 1)
-    let clean = !prior.is_empty() && text_at(prior, 0, 2) == DONE && was != "failure" && was != "blocker"
+    let clean = !prior.is_empty() && text_at(prior, 0, 2) == DONE && was != "partial" && was != "failure" && was != "blocker"
     let quiet = (kind == "unchanged" && clean) || (kind == "blocker" && num_at(prior, 0, 0) == r.routine && was == kind && text_at(prior, 0, 2) == DONE && text_at(prior, 0, 3) == output)
     (kind, quiet, output)
 }

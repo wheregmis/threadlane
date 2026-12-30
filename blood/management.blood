@@ -86,9 +86,13 @@ fn management_context(mut db: bsqlite.Database, s: State, p: Project) -> str nee
     for w in project_workflows(s, p.id) {
         let id = w.tasks[0]
         let revision = workflow_revision(mut db, p.id, id)?
-        if !revision.is_empty() { lines.push("W-$id revision \"$revision\": ${short_label(std.json.encode(w.template), 2500)} Goal: ${short_label(w.goal, 1500)}") }
+        if !revision.is_empty() {
+            let phase = if !workflow_matches(p,w) { "Archived or changed" } else if workflow_started(p,w) { "Started" } else { "Saved template · zero runs · no work reserved" }
+            lines.push("$phase · ${intake_summary(mut db,s,p,id)?}")
+            lines.push("W-$id revision \"$revision\": ${short_label(std.json.encode(w.template), 2500)} Goal: ${short_label(w.goal, 1500)}") }
     }
     if lines.len() == 1 { lines.push("None.") }
+    if !project_workflows(s,p.id).is_empty() { lines.push("Saved stages alone do not own an issue. Match pending handoffs, assignments, active tasks and PRs by repository and issue number. Give the Lead one eligible issue with its URL and evidence or a specific blocker. Only an enabled link permits automatic intake.") }
     std.text.join(lines, "\n")
 }
 
@@ -714,4 +718,43 @@ test "handoff binding requires an owner decision even in Auto" {
         confirm_management(mut db,mut s,off)?
         assert handoff_link(mut db,id)?.workflow == 0
     }
+}
+
+
+// Window-local review. Only a second explicit click on this desktop can
+// apply the exact routine, workflow, repository and revisions shown.
+struct LinkReview { project: u64, home: str, repo: str, request: Management, preview: str }
+
+fn review_link_action(mut db: bsqlite.Database,mut s: State,action: str,id: u64,repo: str) needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    if s.view.page != .Workflows || linked(s).is_some() || s.view.workflow_draft.is_some() { return }
+    let previous = s.link_review.clone()
+    s.link_review = .None
+    if action == "cancel-link" { s.view.notice = ""; return }
+    let parts = action.split(":")
+    if parts.len() != 2 { return }
+    let target = std.json.decode<u64>(parts[1]) ?? return
+    let project = s.projects[s.project].id
+    s.view.notice = db.transaction_immediate { mut tx =>
+        let _ = sync(mut tx,mut s,true)?
+        let p = s.projects[s.project]
+        if p.id != project || p.gone_as > 0 || !outside_repo(repo) { return "Open an active GitHub project first." }
+        let w = get_workflow(mut tx,target)? ?? return "Workflow unavailable."
+        if !workflow_matches(p,w) || workflow_started(p,w) { return "Choose an unstarted workflow." }
+        let revision = routine_revision(mut tx,project,id)?
+        let m = Management { act:"routine-bind",id,revision,text:"$target ${workflow_revision(mut tx,project,target)?}" }
+        let wrong = management_check(mut tx,s.team,project,0,m)?
+        if !wrong.is_empty() { return wrong }
+        let old = handoff_link(mut tx,id)?
+        if handoff_status(mut tx,old)? == "enabled" { return "R-$id already connected to W-${old.workflow}." }
+        if pending_link(p,target) { return "Pending approval · review the existing request." }
+        if parts[0] == "review-link" {
+            let preview = management_question(mut tx,project,0,s.team,m)?
+            s.link_review = .Some(LinkReview { project,home:s.home.clone(),repo:repo.clone(),request:m.clone(),preview })
+            return ""
+        }
+        let prior = previous ?? return "Review the routine first."
+        if parts[0] != "enable-link" || prior.home != s.home || prior.project != project || prior.repo != repo || std.json.encode(prior.request) != std.json.encode(m) { return "The link changed. Review it again." }
+        save_link(mut tx,project,m,repo)?
+    }?
+    let _ = sync(mut db,mut s)?
 }

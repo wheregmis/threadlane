@@ -12,7 +12,20 @@ fn state(p: Project, k: u64) -> str {
     if p.tasks[k].kind == GOAL && latest(p, k) == DONE {
         for run in p.runs { if run.live && run.task < p.tasks.len() && p.tasks[run.task].goal == p.tasks[k].id { return RUNNING } }
     }
-    if last_run(p, k) is .None { "Not started" } else { latest(p, k) }
+    if last_run(p, k) is .None { "Not started" } else {
+        for n in 0..p.runs.len() {
+            let r = p.runs[p.runs.len()-1-n]
+            if r.task == k && r.status != NEXT && !taken_back(r) { return task_outcome(p,r) }
+        }
+        QUEUED
+    }
+}
+
+priv fn task_outcome(p: Project, r: Run) -> str {
+    if r.publish && !r.live && r.status == DONE && last_work(p,r.task) is .Some(j) && unfinished(p.runs[j]) {
+        return inventory_status(p.runs[j])
+    }
+    inventory_status(r)
 }
 
 /// The task's number, the same one the terminal commands use.
@@ -21,7 +34,7 @@ fn tag(p: Project, k: u64) -> str { if k < p.tasks.len() { "T-${p.tasks[k].id}" 
 fn column(status: str) -> u64 {
     match status {
         "Running" | "Declining" => 1u64
-        "Done" => 3
+        "Done" | "Checked, no change" => 3
         "Queued" | "Approved" | "Not started" => 0
         _ => 2
     }
@@ -107,7 +120,7 @@ priv fn task_displays(p: Project, now: i64, s: State) -> Vec<TaskDisplay> {
     for k in 0..p.tasks.len() {
         let j = last[k]
         if j == p.runs.len() { out.push(TaskDisplay { status: "Not started" }); continue }
-        let usual = if statuses[k] == p.runs.len() { QUEUED } else { p.runs[statuses[k]].status.clone() }
+        let usual = if statuses[k] == p.runs.len() { QUEUED } else { task_outcome(p,p.runs[statuses[k]]) }
         let status = if p.tasks[k].kind == GOAL && usual == DONE && children.contains(p.tasks[k].id) { RUNNING } else { usual }
         let r = p.runs[j]
         let info = TaskDisplay { status: status.clone(), when: if !r.live && column(status) != 1 { ago(now, r.at) } else { "" } }
@@ -459,7 +472,7 @@ priv fn recovery_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 if r.task != k || r.live { continue }
                 let card = framed(mut v, 12.0)
                 v.col("closed${r.id}", ui.Box { style: card, gap: 6.0 }) { mut v =>
-                    v.row("state", ui.Box { align: .Center, gap: 8.0 }) { mut v => chip(mut v, "status", r.status); v.text("time", ago(s.now, r.at), muted(mut v)) }
+                    v.row("state", ui.Box { align: .Center, gap: 8.0 }) { mut v => chip(mut v, "status", inventory_status(r)); v.text("time", ago(s.now, r.at), muted(mut v)) }
                     para(mut v, "decision", r.output, muted(mut v))
                 }
             }
@@ -543,7 +556,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             let when = if run.live { "" } else { ago(s.now, run.at) }
             if !when.is_empty() { v.text("when", when, quiet) }
             copy_button(s, run, mut v)
-            chip(mut v, "status", run.status)
+            chip(mut v, "status", inventory_status(run))
         }
         if run.publish { if !run.plan.is_empty() { prose(mut v, "asked", run.prompt, text_room(mut v, 0.0, 290.0)) } }
         else if run.auto { by_itself(mut v, run.prompt) }
@@ -943,7 +956,7 @@ fn history(s: State, mut v: ui.View<Msg>) {
         return
     }
     let done = 0u64
-    for run in p.runs { if run.status == DONE { done += 1 } }
+    for run in p.runs { if run.status == DONE && !unfinished(run) { done += 1 } }
     let quiet = muted(mut v)
     v.text("summary", "${p.runs.len()} runs · $done done", quiet)
     v.scroll("runs", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -965,7 +978,7 @@ fn history(s: State, mut v: ui.View<Msg>) {
             let name = if run.publish { "${publish_name(run)}: ${headline(p.tasks[run.task].text, 70)}" } else if p.tasks[run.task].kind == CHAT { headline(run.prompt, 90) } else { headline(p.tasks[run.task].text, 90) }
             let placed = active_place(run)
             let who = if placed { placed_worker(s, p.id, run) } else { worker(run, s.options) }
-            press(mut v, "run$j", "$name, $who, ${run.status}", 0u8, ui.Box { h: if placed { .Hug } else { .Fixed(44.0) }, align: .Center, gap: 12.0 }, st, .Task(run.task)) { mut v =>
+            press(mut v, "run$j", "$name, $who, ${inventory_status(run)}", 0u8, ui.Box { h: if placed { .Hug } else { .Fixed(44.0) }, align: .Center, gap: 12.0 }, st, .Task(run.task)) { mut v =>
                 let ink = body(mut v)
                 let small = meta(mut v)
                 v.text_box("id", called(p, run.task), .Fixed(44.0), .Hug, small)
@@ -974,13 +987,13 @@ fn history(s: State, mut v: ui.View<Msg>) {
                         para(mut v, "title", name, ink)
                         para(mut v, "detail", who, small)
                     }
-                    v.row("slot", ui.Box { w: .Fixed(116.0) }) { mut v => chip(mut v, "state", run.status) }
+                    v.row("slot", ui.Box { w: .Fixed(116.0) }) { mut v => chip(mut v, "state", inventory_status(run)) }
                     return
                 }
                 v.text_box("task", name, .Fill, .Hug, ink)
                 let used = use_words(run.used)
                 if !narrow(mut v) && !used.is_empty() { v.text("used", used, small) }
-                run_columns(mut v, who, if run.live { "" } else { ago(s.now, run.at) }, run.status)
+                run_columns(mut v, who, if run.live { "" } else { ago(s.now, run.at) }, inventory_status(run))
             }
             while decision < s.view.decided.len() && s.view.decided[decision].run >= run.id {
                 let d = s.view.decided[decision]
@@ -1201,5 +1214,13 @@ test "indexed board task groups preserve archived, hidden and unsaid chat behavi
         }
         assert open == expected_open && old == expected_old && later == expected_later
         assert open == [0u64] && old == [1u64, 6] && later == [2u64, 7]
+    }
+}
+
+test "inventory task status and history distinguish objective outcomes" {
+    for (kind,shown,lane) in [("partial","Partial",2u64),("blocker","Blocked",2u64),("unchanged","Checked, no change",3u64)] {
+        let p = Project { tasks:[Task { id:1,kind:GOAL }],runs:[Run { task:0,status:DONE,agent:"Codex",routine:1,routine_result:kind.clone() }] }
+        assert task_displays(p,200,State {})[0].status == shown
+        assert state(p,0) == shown && column(shown) == lane
     }
 }
