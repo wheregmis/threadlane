@@ -106,6 +106,39 @@ priv fn old_result(json: str) -> str {
     if url.is_empty() || text.contains(url) { text } else { "$text\n\n$url" }
 }
 
+fn prior_workers(mut old: bsqlite.Database, project: u64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = old.query("SELECT m.name, pm.project_id FROM machines m LEFT JOIN project_machines pm ON pm.machine_id=m.id WHERE m.is_hub=0 ORDER BY m.id")?
+    let names: Vec<str> = []
+    for i in 0..rows.len() {
+        if num_at(rows, i, 1) == project { names.push(text_at(rows, i, 0)) }
+    }
+    move names
+}
+
+fn reconnect_status(mapped: bool, installed: Option<Vec<str>>, agent: str) -> str {
+    if !mapped { return "Blocked: verify worker access and map this project" }
+    let .Some(clis) = installed else { return "Blocked: offline or stale. Reconnect and retry" }
+    if !clis.contains(agent) { return "Blocked: install $agent and retry" }
+    "CLI reported on current protocol. If revision unchecked, refresh the checkout report before routing"
+}
+
+test "reconnection reads only the current protocol heartbeat after retry" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/peer") ?? { assert false; return }
+        std.sys.write_text("/peer/worker0-desk", "[\"Codex\"]") ?? { assert false; return }
+        assert roster("/peer", "desk") is .None
+        std.sys.write_text(stamp_path("/peer", "desk"), "[\"Codex\"]") ?? { assert false; return }
+        assert available("/peer", "desk", 0)
+    }
+}
+
+test "reconnect requires mapping and a fresh CLI report on retry" {
+    assert reconnect_status(false, .Some(["Codex"]), "Codex").starts_with("Blocked")
+    assert reconnect_status(true, .None, "Codex").starts_with("Blocked")
+    assert reconnect_status(true, .Some(["Claude"]), "Codex").starts_with("Blocked")
+    assert reconnect_status(true, .Some(["Codex"]), "Codex").starts_with("CLI")
+}
+
 /// The names of the projects in a copy.
 fn old_projects(mut old: bsqlite.Database) -> Vec<(u64, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = old.query("SELECT id, name FROM projects WHERE archived_at IS NULL ORDER BY id")?
@@ -306,6 +339,14 @@ test "a project comes over from the Rust app once, with nothing started" {
             "INSERT INTO timers VALUES(1, 2, NULL, 'schedule', '{\"rule\":\"weekdays\",\"days\":[\"mon\",\"fri\"],\"hour\":9,\"minute\":5,\"zone\":\"UTC\"}', 'Check orders', 'active'), (4, 2, NULL, 'schedule', '{\"rule\":\"daily\",\"hour\":17,\"minute\":0,\"zone\":\"UTC\"}', 'Check orders', 'active'), (2, 2, 2, 'schedule', '{\"rule\":\"monthly\",\"day\":1,\"hour\":10,\"minute\":0,\"zone\":\"UTC\"}', 'Bill', 'active'), (3, 2, NULL, 'dreaming', '{\"rule\":\"interval\",\"minutes\":360}', 'Dream', 'active')",
             "INSERT INTO memory_files VALUES('projects/2/instructions.md', '# Rules\n- Use tabs\n  always\n- Ask first\n\nShip small.', 0), ('projects/2/notes/INDEX.md', 'index', 0), ('projects/2/../../evil', 'x', 0), ('projects/2/notes/gone.md', 'x', 1), ('projects/1/notes/INDEX.md', 'other', 0)",
         ] { let _ = old.exec(sql)? }
+        let missing: Vec<str> = prior_workers(mut old, 1) catch { e => { let fallback: Vec<str> = [bsqlite.error_text(e)]; move fallback } }
+        assert missing.len() == 1 && !missing[0].is_empty()
+        let _ = old.exec("CREATE TABLE machines(id INTEGER, name TEXT, is_hub INTEGER, trust TEXT)")?
+        let _ = old.exec("CREATE TABLE project_machines(project_id INTEGER, machine_id INTEGER)")?
+        let _ = old.exec("INSERT INTO machines VALUES(1,'desk',0,'secret'),(2,'desk',0,'other'),(3,'hub',1,'private')")?
+        let _ = old.exec("INSERT INTO project_machines VALUES(1,1),(1,2),(1,3)")?
+        assert prior_workers(mut old, 1)? == ["desk", "desk"]
+        assert prior_workers(mut old, 2)?.is_empty()
         assert old_projects(mut old)? == [(1u64, "General"), (2u64, "shop")]
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)

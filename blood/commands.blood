@@ -413,7 +413,27 @@ priv fn import_command(mut db: bsqlite.Database, mut s: State, move args: Vec<st
         let found = old_projects(mut old) catch { e => return problem("$from is not a database this app can read: ${bsqlite.error_text(e)}") }
         if n < 3 {
             say(name)
-            for p in found { say("  ${p.1}") }
+            for p in found {
+                say("  ${p.1}")
+                let workers = prior_workers(mut old, p.0) catch { e => { say("    Machine inventory unavailable: ${bsqlite.error_text(e)}"); [] } }
+                for label in workers { say("    Rust machine · ${std.json.encode(label)}") }
+            }
+            say("In Machines, pair afresh or verify an enrolled Blood worker by ID. Names can repeat. Map the project and rerun this listing to retry.")
+            for node in s.ssh {
+                let folder = route(s, node)
+                let installed = roster(folder, node)
+                let caps = capabilities_at(folder, node)
+                say("  ${worker_name(s, node)} ($node) · ${cached_build(route(s, node))}")
+                for project in s.projects {
+                    let label = place_on(s, node, project.id)
+                    let checkout = checkout_status(caps, label)
+                    say("    ${project.directory} · $label · $checkout")
+                    for member in s.team {
+                        let status = reconnect_status(role_eligible(s, node, project.id), installed, member.agent)
+                        say("    ${project.directory} · ${member.name} · $status")
+                    }
+                }
+            }
             continue
         }
         let pick = 0u64
