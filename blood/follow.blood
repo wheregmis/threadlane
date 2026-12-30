@@ -140,6 +140,12 @@ priv fn review(mut db: bsqlite.Database, mut s: State, i: u64, name: str, title:
     r.approved = mode_for(s.team, s.projects[i], r.role) > 0
     s.view.notice = ""
     db.transaction_immediate { mut tx =>
+        // A review of this exact repository/head/base already waiting is not
+        // another request. A changed head gets its own independently pinned review.
+        if review_pin(base).is_some() {
+            let pending = read_sql(mut tx, "SELECT t.id FROM tasks t JOIN runs r ON r.task=t.id WHERE t.project=? AND t.base=? AND t.gone=0 AND r.live=1 AND r.stop=0 ORDER BY r.id LIMIT 1", [num(s.projects[i].id), txt(base)])?
+            if !pending.is_empty() { s.view.notice = "A review of these exact commits is already pending."; return num_at(pending,0,0) }
+        }
         let id = add_task(mut tx, s.projects[i].id, title, TASK, after)?
         if !base.is_empty() { let _ = run_sql(mut tx, "UPDATE tasks SET base = ? WHERE id = ?", [txt(base), num(id)])? }
         let _ = enqueue(mut tx, id, r)?
@@ -317,6 +323,13 @@ test "portable PR reviews wait for their role worker and dispatch once" {
         let url = "https://github.com/acme/repo/pull/7"
         let open = OpenPull { number: 7, title: "Check", url: url.clone(), head: head.clone(), base: "main", baseOid: base.clone(), state: "OPEN" }
         keep_open(mut db, OpenRepo { project: 1, dir: repo.clone(), repo: "acme/repo", rows: [open], seenAt: unix_now(), ways: [] })?
+        workspace_work(mut db, mut s, 1, url, head, base, false)?
+        let _ = sync(mut db, mut s)?
+        // A repeat click cannot create a second live review of the exact same commits.
+        assert s.projects[0].runs.len() == 2 && s.view.notice.contains("already pending")
+        // The owner may request a fresh review after the previous one settles.
+        db.transaction_immediate { mut tx => finish(mut tx, r, Reply { status:DONE, output:"Review finished" })? }?
+        let _ = sync(mut db, mut s)?
         workspace_work(mut db, mut s, 1, url, head, base, false)?
         let _ = sync(mut db, mut s)?
         assert s.projects[0].runs.len() == 3

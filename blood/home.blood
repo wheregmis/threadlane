@@ -387,6 +387,8 @@ test "archived chat queue stays dormant across refresh and restart" {
         let _ = run_sql(mut db, "UPDATE runs SET live=0, status='$DONE' WHERE id=?", [num(id)])?
         assert sync(mut db, mut s)?
         assert put_away(mut db, s, 0, 0, ARCHIVED)?.is_empty()
+        assert !queue(mut db, mut s, 0, 0, by)?
+        assert s.view.notice.contains("unavailable")
         // A sender still holds the previous session.
         assert enqueue(mut db, chat, by)? == 0
         assert !(line_up(mut db, chat, by) ?? true)

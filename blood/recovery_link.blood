@@ -1,0 +1,163 @@
+namespace threadlane
+
+// An owner-selected relationship, not a prediction based on similar titles.
+@derive(std.Json) struct RecoveryLink { target: u64, failed: u64, verified: u64 = 0 }
+@derive(std.Json) struct RecoveryIntent { source: u64, target: u64, failed: u64, verified: u64 = 0 }
+
+priv fn recovery_key(id: u64) -> str { "task-recovery:$id" }
+
+fn linked_recovery(s: State, id: u64) -> Option<RecoveryLink> { .Some(std.json.decode<RecoveryLink>(option_of(s, recovery_key(id))) ?? return .None) }
+
+priv fn failed_work(p: Project, k: u64) -> u64 {
+    let j = last_work(p, k) ?? return 0
+    let r = p.runs[j]
+    if r.live || r.status.is_empty() || one_of([DONE, QUEUED, NEXT, APPROVED, WAITING, RUNNING, DECLINING, DECLINED, CANCELLED, STOPPED], r.status) { 0 } else { r.id }
+}
+
+// Validate against fresh rows inside a single transaction. A delayed click
+// must not supersede newer work or erase dependency edges.
+fn record_recovery(mut db: bsqlite.Database, mut s: State, intent: RecoveryIntent) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = sync(mut db, mut s)?
+    let .Some((i, k)) = task_spot(s, intent.source) else { return "Original task is missing." }
+    let p = s.projects[i]
+    let other = spot(p, intent.target) ?? return "Choose recovery work in the same project."
+    if k == other || p.gone_as > 0 || p.tasks[k].kind != TASK || p.tasks[other].kind != TASK || away(p,k) > 0 || away(p,other) > 0 || failed_work(p,k) != intent.failed || intent.failed == 0 { return "These tasks changed. Inspect the original failure and recovery again." }
+    db.transaction_immediate { mut tx =>
+        let original = read_sql(mut tx, "SELECT id,status,live FROM runs WHERE task=? AND publish=0 ORDER BY id DESC LIMIT 1", [num(intent.source)])?
+        if num_at(original,0,0) != intent.failed || num_at(original,0,2) != 0 || read_sql(mut tx,"SELECT 1 FROM runs WHERE task=? AND live=1",[num(intent.source)])?.len() > 0 { return "Original work changed or is active." }
+        if read_sql(mut tx, "SELECT id FROM tasks WHERE project=? AND gone=0 AND chat=$TASK AND id IN (?,?)", [num(p.id),num(intent.source),num(intent.target)])?.len() != 2 { return "One of the tasks is no longer available." }
+        if read_sql(mut tx,"SELECT 1 FROM projects WHERE id=? AND gone=0",[num(p.id)])?.is_empty() { return "Project is archived." }
+        if intent.verified == 0 {
+            // Prevent chains/cycles; each relationship names one direct recovery.
+            if read_sql(mut tx,"SELECT 1 FROM options WHERE name=?",[txt(recovery_key(intent.target))])?.len() > 0 { return "Choose the recovery task itself, not a task that already has recovery work." }
+            let links = tx.query("SELECT value FROM options WHERE name GLOB 'task-recovery:*'")?
+            for n in 0..links.len() { if (try std.json.decode<RecoveryLink>(text_at(links,n,0))) is .Ok(link) && link.target == intent.source { return "This task is itself linked as recovery work." } }
+            set_option(mut tx,recovery_key(intent.source),std.json.encode(RecoveryLink {target:intent.target,failed:intent.failed}))?
+            return ""
+        }
+        let link = std.json.decode<RecoveryLink>(text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(recovery_key(intent.source))])?,0,0)) ?? return "Link the recovery task first."
+        if link.target != intent.target || link.failed != intent.failed || link.verified != 0 { return "Recovery relationship changed." }
+        let result = read_sql(mut tx,"SELECT id,status,live FROM runs WHERE task=? AND publish=0 ORDER BY id DESC LIMIT 1",[num(intent.target)])?
+        if num_at(result,0,0) != intent.verified || text_at(result,0,1) != DONE || num_at(result,0,2) != 0 || !read_sql(mut tx,"SELECT 1 FROM runs WHERE task=? AND live=1",[num(intent.target)])?.is_empty() { return "Recovery has not finished or changed since inspection." }
+        // Archival normally releases dependencies of failed tasks. Do not do
+        // that here: the owner must explicitly change any dependent task first.
+        let dependencies = read_sql(mut tx,"SELECT id,after FROM tasks WHERE project=? AND gone=0 AND id<>?",[num(p.id),num(intent.source)])?
+        for n in 0..dependencies.len() {
+            let after = std.json.decode<Vec<u64>>(text_at(dependencies,n,1)) ?? return "Could not verify dependencies."
+            if after.contains(intent.source) { return "T-${num_at(dependencies,n,0)} still depends on the original. Change its dependency explicitly first." }
+        }
+        if !read_sql(mut tx,"SELECT 1 FROM routines WHERE task=?",[num(intent.source)])?.is_empty() { return "Remove the original task's routine first." }
+        if run_sql(mut tx,"UPDATE tasks SET gone=$ARCHIVED WHERE id=? AND gone=0",[num(intent.source)])? != 1 { return "Original task changed." }
+        set_option(mut tx,recovery_key(intent.source),std.json.encode(RecoveryLink {target:intent.target,failed:intent.failed,verified:intent.verified}))?
+        ""
+    }?
+}
+
+fn recovery_summary(s: State, p: Project, k: u64) -> str {
+    let link = linked_recovery(s,p.tasks[k].id) ?? return ""
+    let id = p.tasks[k].id
+    let other = spot(p,link.target) ?? return "T-$id recovery T-${link.target} is missing; verify manually."
+    let label = "T-$id → T-${link.target}"
+    if failed_work(p,k) != link.failed { return "$label · original changed; historical relationship" }
+    if link.verified > 0 && away(p,k) == ARCHIVED { return "$label · owner superseded original; history retained" }
+    if away(p,other) > 0 { return "$label · recovery archived; inspect before retry" }
+    let latest = last_work(p,other)
+    let owner = worker_line(p,other,s.options)
+    let result = if latest is .Some(j) { if p.runs[j].live { "Recovery in progress" } else if p.runs[j].status == DONE { "Recovery ended; awaiting owner verification" } else { "Recovery did not succeed" } } else { "Recovery awaiting start" }
+    let refs: Vec<str> = []
+    for pull in pulls_of(s,link.target) { if !pull.follow && !pull.url.is_empty() { refs.push("${pull.state} ${pull.words} ${pull.url}") } }
+    "$label · $result${if owner.is_empty() {""} else {" · $owner"}}${if refs.is_empty() {""} else {" · ${std.text.join(refs, "; ")}"}}"
+}
+
+fn recovery_context(s: State, p: Project) -> str {
+    let rows: Vec<str> = []
+    for k in 0..p.tasks.len() { let words = recovery_summary(s,p,k); if !words.is_empty() { rows.push(words) } }
+    if rows.is_empty() { "" } else { "Owner-linked recovery work (do not infer completion or duplicate the replacement):\n${std.text.join(rows, "\n")}" }
+}
+
+fn recovery_controls(s: State,p: Project,k:u64,mut v:ui.View<Msg>) {
+    let id=p.tasks[k].id
+    let failed=failed_work(p,k)
+    let link=linked_recovery(s,id)
+    let words=recovery_summary(s,p,k)
+    if !words.is_empty() { para(mut v,"recovery-summary",words,body(mut v)) }
+    if away(p,k)>0 || failed==0 || p.tasks[k].kind!=TASK || linked(s).is_some() { return }
+    if link is .Some(a) && a.failed==failed {
+        if spot(p,a.target) is .Some(other) {
+            button(mut v,"recovery-open","","Inspect recovery T-${a.target}",.Secondary,.Task(other))
+            if last_work(p,other) is .Some(j) && p.runs[j].status==DONE && !p.runs[j].live && a.verified==0 {
+                para(mut v,"recovery-verify","Check the replacement result and any draft before marking the original superseded. This archives only the original and preserves history.",meta(mut v))
+                button(mut v,"supersede","","I verified recovery; supersede T-$id",.Secondary,.Option("record-recovery",std.json.encode(RecoveryIntent {source:id,target:a.target,failed,verified:p.runs[j].id})))
+            }
+        }
+        return
+    }
+    para(mut v,"recovery-help","Explicitly link an existing recovery task. No task is inferred or closed automatically.",meta(mut v))
+    let count=0u64
+    for n in 0..p.tasks.len() {
+        let other=p.tasks.len()-1-n
+        if other==k || p.tasks[other].kind!=TASK || away(p,other)>0 || count>=6 { continue }
+        let target=p.tasks[other].id
+        button(mut v,"recovery-$target","","Link T-$target ${headline(p.tasks[other].text,45)}",.Quiet,.Option("record-recovery",std.json.encode(RecoveryIntent {source:id,target,failed})))
+        count+=1
+    }
+    para(mut v,"recovery-cli","For an older task: threadlane recovery T-$id T-…",meta(mut v))
+}
+
+fn task_recovery_command(mut db: bsqlite.Database,mut s: State,move args: Vec<str>) -> u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {bsqlite.Error} {
+    if args.len()!=3 {return problem("Usage: threadlane recovery T-1 T-2 | threadlane recovery T-1 --supersede")}
+    let at=locate(s,args[1]) ?? return problem("Original task not found.")
+    let p=s.projects[at.project]
+    let id=p.tasks[at.task].id
+    let failed=failed_work(p,at.task)
+    let intent=RecoveryIntent {source:id,target:0,failed}
+    if args[2]=="--supersede" {
+        let link=linked_recovery(s,id) ?? return problem("Link recovery first.")
+        let k=spot(p,link.target) ?? return problem("Recovery task is missing.")
+        let j=last_work(p,k) ?? return problem("Recovery task has no results.")
+        intent.target=link.target; intent.verified=p.runs[j].id
+    } else {
+        let target=locate(s,args[2]) ?? return problem("Recovery task not found.")
+        if target.project!=at.project {return problem("Choose recovery in the same project.")}
+        intent.target=p.tasks[target.task].id
+    }
+    let wrong=record_recovery(mut db,mut s,intent)?
+    if !wrong.is_empty() {return problem(wrong)}
+    say(if intent.verified>0 {"Original superseded; history retained."} else {"Recovery linked; inspect its result before superseding."})
+    0u8
+}
+
+
+test "owner recovery link survives reload and cannot supersede unfinished or dependent work" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let a=add_task(mut db,1,"Failed original",TASK,[])?
+        let b=add_task(mut db,1,"replacement",TASK,[])?
+        let c=add_task(mut db,1,"dependent",TASK,[a])?
+        let old=enqueue(mut db,a,Run {task:0,agent:"Claude",node:"remote",status:QUEUED})?
+        let work=enqueue(mut db,b,Run {task:1,agent:"Codex",node:"Local",status:QUEUED})?
+        let _=run_sql(mut db,"UPDATE runs SET status='Workspace credits exhausted',live=0 WHERE id=?",[num(old)])?
+        let s=State {projects:[],home:"/board"}
+        let _=sync(mut db,mut s)?
+        let intent=RecoveryIntent {source:a,target:b,failed:old}
+        assert record_recovery(mut db,mut s,intent)?.is_empty()
+        let fresh=State {projects:[],home:"/board"}
+        assert sync(mut db,mut fresh)?
+        assert recovery_summary(fresh,fresh.projects[0],0).contains("Recovery in progress")
+        intent.verified=work
+        assert !record_recovery(mut db,mut fresh,intent)?.is_empty()
+        let _=run_sql(mut db,"UPDATE runs SET status='$DONE',live=0 WHERE id=?",[num(work)])?
+        assert record_recovery(mut db,mut fresh,intent)?.contains("still depends")
+        set_after(mut db,c,[b])?
+        assert record_recovery(mut db,mut fresh,intent)?.is_empty()
+        let _=sync(mut db,mut fresh)?
+        assert away(fresh.projects[0],0)==ARCHIVED
+        assert fresh.projects[0].tasks[2].after==[b]
+        assert recovery_summary(fresh,fresh.projects[0],0).contains("owner superseded")
+        assert enqueue(mut db,a,Run {task:0,agent:"Claude",status:QUEUED})?==0
+        assert !record_recovery(mut db,mut fresh,intent)?.is_empty()
+    }
+}

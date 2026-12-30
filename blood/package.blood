@@ -1,6 +1,6 @@
 Package {
     name: "threadlane"
-    version: "0.2.3"
+    version: "0.2.4"
     entry: "threadlane.main"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
@@ -17,4 +17,5 @@ Package {
         macos: Link { c_sources: ["notify.m", "window.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit", "Foundation", "UserNotifications"] }
     }
     toolchain: "0.0.27"
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

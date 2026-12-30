@@ -49,6 +49,22 @@ namespace threadlane
     @std.Json(omit_empty) workspace_mode: str = ""
 }
 
+// Remote mappings outside Git are explicitly offered as read-only by enrollment.
+// A project-wide workspace preference must not silently broaden that mapping.
+priv fn remote_non_git(t: Ticket, vcs: VcsKind) -> bool {
+    t.node != "Local" && vcs is .None
+}
+
+priv fn worker_workspace(t: Ticket, vcs: VcsKind) -> WorkspaceMode {
+    if remote_non_git(t, vcs) || (t.tree.is_empty() && t.workspace_mode.is_empty()) { return .ReadOnly }
+    resolve_workspace_mode(t.workspace_mode, TASK, t.delegated, t.base, vcs)
+}
+
+priv fn readonly_ticket(mut t: Ticket) {
+    t.tree = ""
+    t.workspace_mode = "readonly"
+}
+
 /// A ticket with a worktree or in-place/copy workspace may edit it and `also`. Every other run only reads.
 fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> = []) -> std.sys.Command {
     if t.agent_spec is .Some(spec) && !spec.builtin {
@@ -250,8 +266,16 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     } else { .None }
     defer { if move tree_lock is .Some(held) { held.release() } }
     // The copy of a finished task may have been cleaned up. Its branch has the work.
-    if t.publish && !t.tree.is_empty() && git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE { let _ = prepare(home, cwd, t.tree, [], "") }
-    for b in t.also { if t.publish && !t.tree.is_empty() && git(b.dir, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE { let _ = prepare(annex(home, b), b.dir, t.tree, [], "") } }
+    if t.publish && !t.tree.is_empty() && git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE {
+        let prepared = prepare(home, cwd, t.tree, [], "", "", "$dir/stop")
+        if prepared.status != DONE { return if save_projects("$dir/result", std.json.encode(prepared)) { 0u8 } else { 2u8 } }
+    }
+    for b in t.also {
+        if t.publish && !t.tree.is_empty() && git(b.dir, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE {
+            let prepared = prepare(annex(home, b), b.dir, t.tree, [], "", "", "$dir/stop")
+            if prepared.status != DONE { return if save_projects("$dir/result", std.json.encode(prepared)) { 0u8 } else { 2u8 } }
+        }
+    }
     let kept = tree_path(home, t.tree)
     let at = if !t.tree.is_empty() && (std.sys.Fs.exists("$kept/.git") ?? false) { kept } else { cwd.clone() }
     let copies = parts_of(home, t, cwd, at)
@@ -326,8 +350,16 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let root = ""
     let place = cwd.clone()
     let vcs = detect_vcs(cwd)
-    let ws_mode = if t.tree.is_empty() && t.workspace_mode.is_empty() { WorkspaceMode.ReadOnly } else { resolve_workspace_mode(t.workspace_mode, TASK, t.delegated, t.base, vcs) }
-    if !(ws_mode is .ReadOnly) {
+    let ws_mode = worker_workspace(t, vcs)
+    if ws_mode is .ReadOnly {
+        if remote_non_git(t, vcs) {
+            if !t.delegated.is_empty() || t.existing || t.base.starts_with("pull/") {
+                return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Delegation, handoff or pull-request review requires a Git worktree." })) { 0u8 } else { 2u8 }
+            }
+            note = "Not a Git checkout, so the agent ran read-only.\n"
+        }
+        readonly_ticket(mut t)
+    } else {
         if ws_mode is .InPlace {
             if t.existing && t.workspace_mode != "inplace" {
                 return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Handoff requires the original Git worktree." })) { 0u8 } else { 2u8 }
@@ -345,7 +377,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             t.workspace_mode = "copy"
         } else {
             let prefix = git(cwd, ["rev-parse", "--show-prefix"])
-            let made = worker_checkout(home, cwd, t, prefix)
+            let made = worker_checkout(home, cwd, t, prefix, "$dir/stop")
             if made.status != DONE {
                 return if save_projects("$dir/result", std.json.encode(made)) { 0u8 } else { 2u8 }
             }
@@ -356,7 +388,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
                 root = made.output.clone()
                 place = std.path.normalize("$root/${prefix.output}")
                 for b in t.also {
-                    let more = if t.existing { existing_copy(annex(home, b), b.dir, t.tree) } else { prepare(annex(home, b), b.dir, t.tree, t.bases, b.base) }
+                    let more = if t.existing { existing_copy(annex(home, b), b.dir, t.tree) } else { prepare(annex(home, b), b.dir, t.tree, t.bases, b.base, "", "$dir/stop") }
                     if more.status == DONE { continue }
                     more.output = "${b.name}: ${more.output}"
                     return if save_projects("$dir/result", std.json.encode(more)) { 0u8 } else { 2u8 }
@@ -491,6 +523,10 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             let diff = git(place, ["diff", "HEAD"])
             if diff.status == DONE && !diff.output.is_empty() { reply.changes = short_label(diff.output, CHANGES_LIMIT) }
         }
+    }
+    // Review evidence names only a verified, clean single-worktree commit.
+    if reply.status == DONE && !reply.changes.trim().is_empty() && !t.tree.is_empty() && t.also.is_empty() && !advisory(t.delegated) && ws_mode is .Worktree {
+        reply.revision = clean_revision(home,cwd,t.tree)
     }
     if workspace_empty(reply) && t.agent == CODEX && !root.is_empty() && t.also.is_empty() && selected.name.is_empty() && t.delegated.is_empty() && reply.status.starts_with("Failed") {
         reply.revision = clean_revision(home, cwd, t.tree)
@@ -908,6 +944,19 @@ fn finish_unclaimed(dir: str, reply: Reply) -> bool needs { std.sys.Fs } {
 fn claim(dir: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.create_dir("$dir/claimed") ?? return false
     true
+}
+
+test "remote non-Git mappings remain read-only despite project workspace preferences" {
+    for mode in ["", "inplace", "copy", "worktree", "readonly"] {
+        let t = Ticket { node: "worker-1", agent: CODEX, prompt: "inspect", tree: "T-1-fixture", workspace_mode: mode.clone() }
+        assert worker_workspace(t, .None) is .ReadOnly
+        readonly_ticket(mut t)
+        let cmd = turn(t, "", "/plain")
+        assert cmd.args.contains("read-only") && !cmd.args.contains("workspace-write")
+    }
+    let t = Ticket { node: "Local", agent: CODEX, prompt: "inspect", tree: "T-1-fixture", workspace_mode: "inplace" }
+    assert worker_workspace(t, .None) is .InPlace
+    assert worker_workspace(Ticket { node: "worker-1", agent: CODEX, prompt: "inspect", tree: "T-1-fixture" }, .Git { root: "/repo", prefix: "", has_head: true }) is .Worktree
 }
 
 test "only a ticket with a worktree can edit, and never pushes by itself" {

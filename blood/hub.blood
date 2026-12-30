@@ -106,6 +106,7 @@ const TIMED_OUT: str = "Timed out"
     @std.Json(omit_empty) windows: Vec<Window> = []
     @std.Json(omit_empty) todo: Vec<Todo> = []
     @std.Json(omit_empty) refusal: Vec<ClaudeAccess> = []
+    @std.Json(omit_empty) images_sent: Vec<ImageReceipt> = []
 }
 
 fn tree_name(task: u64, job: str) -> str {
@@ -418,7 +419,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             let prompt = if r.tries > 0 && !r.session.is_empty() { "$CONTINUE${r.prompt}" } else if r.publish || p.tasks[r.task].kind != GOAL || !r.session.is_empty() { wake_prompt(r) } else {
                 let who = crew(s, p, r, auto_enabled(s, p.id, "plans") && can_delegate(s, p, r) && !r.auto)
                 let board = lead_context(s, i, r.task)
-                lead_prompt(r.prompt, who.names, r.agent, "${crew_notes(who)}${if board.is_empty() { "" } else { "\n\n$board" }}", "${routine_note(s, p, r.task)}${if r.routine > 0 { ROUTINE_RESULT_FORM } else { "" }}")
+                lead_prompt(r.prompt, who.names, r.agent, "${crew_notes(who)}${if board.is_empty() { "" } else { "\n\n$board" }}", "${routine_note(s, p, r.task)}${if r.routine > 0 && !r.prompt.contains(INVENTORY_FORM) { ROUTINE_RESULT_FORM } else { "" }}")
             }
             let guest = guest_of(s, r.node) > 0 || advisory(r.delegated)
             let night = !r.publish && is_dream(s, p.tasks[r.task].id)
@@ -497,12 +498,25 @@ fn lead_failure(reply: Reply) -> str {
     ""
 }
 
-fn finish(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn finish(mut db: bsqlite.Database, r: Run, reply: Reply, pending_action: bool = false) needs { std.sys.Fs } fails { bsqlite.Error } {
     let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
     let (kind, quiet, output) = classify_routine(mut db, r, reply)?
     let finished = run_sql(mut db, "UPDATE runs SET waiting = '', failure = ?, status = ?, output = ?, session = ?, changes = ?, routine_result = ?, routine_quiet = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
         [txt(lead_failure(reply)), txt(reply.status), txt(output), txt(session), txt(reply.changes), txt(kind), num(if quiet { 1 } else { 0 }), num(r.id)])?
-    if finished == 1 && r.routine > 0 && kind == "meaningful" && reply.status == DONE { record_finding(mut db,r,output)? }
+    if finished == 1 { settle_news_fix(mut db, r, reply)? }
+    if finished == 1 && r.publish { remember_image_receipts(mut db, r, reply.images_sent)? }
+    if finished == 1 && r.routine > 0 && reply.status == DONE {
+        if r.prompt.contains(INVENTORY_FORM) {
+            if kind == "partial" && !pending_action && r.auto && inventory_record(output) is .Some(record) {
+                let f = record.report
+                // Only a missing receipt can remain when admitting a finding.
+                let (coverage, _) = inventory_result(record,false)
+                if coverage == "meaningful" && inventory_ids(record.scan).contains(f.issue) {
+                    record_finding(mut db,r,std.json.encode(Finding { issue:f.issue,evidence:f.evidence.clone() }),true)?
+                }
+            }
+        } else if kind == "meaningful" { record_finding(mut db,r,output)? }
+    }
 }
 
 /// Store a result, then drop the job folder. The folder stays if the store fails.
@@ -608,7 +622,8 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     pending(mut job)
     let covered = !job.request.is_empty() && project_of(s, r.id) is .Some(i) && (r.delegated.is_empty() || can_delegate(s, s.projects[i], r)) && granted(s, s.projects[i], r.role, job.question)
     let delegated = r.request.is_empty() && !r.delegated.is_empty() && job.question.starts_with("Start ${agent_words(r.agent, r.model)} on ${r.node} in a worktree of ") && project_of(s, r.id) is .Some(i) && can_delegate(s, s.projects[i], r)
-    if !r.stop && option_of(s, "credit-run") != "${r.id}" && !job.request.is_empty() && (covered || delegated || (r.approved && r.delegated.is_empty())) {
+    let format_start = !job.request.is_empty() && format_launch_allowed(mut db,r,job.question)?
+    if !r.stop && option_of(s, "credit-run") != "${r.id}" && !job.request.is_empty() && (covered || delegated || format_start || (r.approved && r.delegated.is_empty())) {
         // Pressing Send in Chat was the person's own yes, unless the project starts everything by itself. A retry is Threadlane's.
         let sent = !r.auto && r.tries == 0 && project_of(s, r.id) is .Some(i) && s.projects[i].tasks[r.task].kind == CHAT && mode_for(s.team, s.projects[i], r.role) == 0
         // Describe the grant consumed here. A queued start can outlive a settings change.
@@ -618,6 +633,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
                 (if mode == 2 { "Automatic · Trust tools" } else { "Automatic · Auto tools" }, "This tool call only")
             } else { ("Automatic · Always allowed", rule_scope(job.question)) }
         } else if delegated { ("Automatic · delegated start", "This launch only") }
+        else if format_start { (FORMAT_START_SOURCE.clone(), "Existing launch policy only") }
         else if r.publish && reads_github(deeds_of(r)) { ("Automatic · read-only GitHub", "This GitHub batch only") }
         else if r.tries > 0 { ("Automatic · retry", "This launch only") }
         else if sent { ("Chat send", "This launch only") }
@@ -625,6 +641,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         // The person approved this launch earlier, or a rule covers this tool call. Record it like any answer, for this question only.
         db.transaction_immediate { mut tx =>
             // A client may have answered since watch read the worker's question.
+            if format_start && !format_launch_allowed(mut tx,r,job.question)? { return }
             let made = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto, source, scope) SELECT id, ?, ?, 'allow', ?, ?, ?, ? FROM runs WHERE id = ? AND rev = ? AND live = 1 AND stop = 0 AND job = ? AND request = ? AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.run = runs.id AND d.request = ?)",
                 [txt(job.request), txt(job.question), num(unix_now().to_u64()), num(if sent && !covered { 0 } else { 1 }), txt(source), txt(scope), num(r.id), num(r.rev), txt(dir), txt(r.request), txt(job.request)])?
             if made == 1 {
@@ -648,9 +665,36 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
 }
 
 fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
-    let rows = db.query("SELECT id, request, answer, run, question FROM decisions WHERE delivered = 0 ORDER BY id")?
+    let rows = db.query("SELECT id, request, answer, run, question, source FROM decisions WHERE delivered = 0 ORDER BY id")?
     for i in 0..rows.len() {
         let path = text_at(rows, i, 1)
+        if text_at(rows,i,5)==FORMAT_START_SOURCE {
+            db.transaction_immediate { mut tx =>
+                let id=num_at(rows,i,0)
+                let run=num_at(rows,i,3)
+                let pending=read_sql(mut tx,"SELECT 1 FROM decisions WHERE id=? AND delivered=0",[num(id)])?
+                if pending.is_empty() { return }
+                let current: Option<Run> = if project_of(s,run) is .Some(pi) { if run_in(s.projects[pi],run) is .Some(ri) { .Some(s.projects[pi].runs[ri].clone()) } else { .None } } else { .None }
+                let .Some(r)=current else { return }
+                let question=text_at(rows,i,4)
+                // Recovery after a crash must not claim that an already-written allow was denied.
+                let recorded=std.sys.Fs.read_text("$path/answer") ?? ""
+                if valid_answer(recorded) {
+                    let _=run_sql(mut tx,"UPDATE decisions SET delivered=1,answer=? WHERE id=?",[txt(recorded),num(id)])?
+                    return
+                }
+                if !(std.sys.Fs.exists(path) ?? false) || (std.sys.Fs.exists("$path/answer") ?? false) || (std.sys.Fs.read_text("$path/question") ?? "")!=question {
+                    let _=run_sql(mut tx,"UPDATE decisions SET delivered=2 WHERE id=?",[num(id)])?
+                    return
+                }
+                // A live, unconsumed launch is rechecked under the same database lock as revocation.
+                let allowed=format_launch_allowed(mut tx,r,question)?
+                let answer=if allowed { "allow" } else { "deny\nReport format continuation authority changed before launch. Review manually." }
+                if !save_projects("$path/answer",answer) { return }
+                let _=run_sql(mut tx,"UPDATE decisions SET delivered=1,answer=? WHERE id=?",[txt(answer),num(id)])?
+            }?
+            continue
+        }
         if path == PLAN_REQUEST {
             if accept_management(mut db, s, num_at(rows, i, 0), num_at(rows, i, 3), text_at(rows, i, 2))? { continue }
             accept_plan(mut db, s, num_at(rows, i, 0), num_at(rows, i, 3), text_at(rows, i, 2))?

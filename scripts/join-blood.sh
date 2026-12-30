@@ -83,6 +83,10 @@ mkdir "$there/tools"
 cat > "$there/tools/codex" <<'EOF'
 #!/bin/sh
 if [ "$1" = login ]; then [ -e "$HOME/signed" ]; exit; fi
+# A non-Git mapped folder must never receive a writable provider mode.
+if [ "$(pwd -P)" = "$HOME/plain" ]; then
+  case " $* " in *" --sandbox read-only "*) ;; *) echo 'Unsafe writable mapped folder' >&2; exit 1;; esac
+fi
 echo '{"type":"thread.started","thread_id":"s-1"}'
 printf '{"type":"item.completed","item":{"type":"agent_message","text":"I am in %s"}}\n' "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || pwd -P)"
 EOF

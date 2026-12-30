@@ -31,6 +31,9 @@ const PLAN_LIMIT: u64 = 12
     // Explicit request to hand off this delegated worktree to ordinary approvals.
     interactive: bool = false
     @std.Json(omit_empty) options: Vec<str> = []
+    @std.Json(omit_empty) preference: str = ""
+    @std.Json(omit_empty) report: str = ""
+    @std.Json(omit_empty) evidence: str = ""
     // The number of the choice the agent would take, from 1, and its reason. 0 when it has none.
     pick: u64 = 0
     @std.Json(omit_empty) why: str = ""
@@ -59,6 +62,8 @@ const PLAN_LIMIT: u64 = 12
 
 /// A lead's answer: what it says to the person, and the plan it wants approved, if any.
 struct Answer {
+    // Local input only. Validated rows become ordinary queued GitHub actions.
+    proposals: Vec<LabelProposal> = []
     message: str
     plan: Plan
     problem: str = ""
@@ -137,11 +142,16 @@ fn read_plan(text: str, team: Vec<Member>) -> Answer {
     if !plan.github.is_empty() {
         problem = if plan.tasks.is_empty() && plan.ask.trim().is_empty() { deeds_problem(plan.github) } else { "It mixes GitHub requests with a question or tasks." }
     }
+    if problem.is_empty() { problem = preference_problem(plan) }
     if problem.is_empty() { problem = board_problem(plan, team) }
     if problem.is_empty() { problem = management_problem(plan, team) }
     if problem.is_empty() && (plan.owner || plan.interactive) && (!just_asks(plan) || !plan.owner) { problem = "An owner decision must be one question without other actions." }
     if !problem.is_empty() { plan = Plan {} }
-    Answer { message, plan, problem }
+    let proposals = LabelInput {}
+    if rest.contains("labelProposals") {
+        proposals = std.json.decode<LabelInput>(rest[0..end].trim()) ?? return Answer { message, plan: Plan {}, problem: "Invalid labelProposals rows." }
+    }
+    Answer { message, plan, problem, proposals: proposals.labelProposals.clone() }
 }
 
 fn step_text(t: Step) -> str { if t.goal.trim().is_empty() { t.title.trim() } else { "${t.title.trim()}\n\n${t.goal.trim()}" } }
@@ -230,6 +240,10 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
     }
     if reply.status == DONE {
         let a = read_plan(reply.output, s.team)
+        if a.problem.is_empty() {
+            check_label_answer(s, r, mut a, mut reply)
+            if reply.status != DONE { settle(mut db, r, dir, reply)?; return }
+        }
         if a.plan.interactive { a.problem = "Only delegated work on its own worktree can request an ordinary-approval handoff." }
         if !a.problem.is_empty() && send_back(mut db, s, r, reply, a)? { discard(dir); return }
         if !a.problem.is_empty() {
