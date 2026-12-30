@@ -299,13 +299,6 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             }
             para(mut v, "always", "Agent questions also wait, except those the lead can answer in Auto. Team, machine and space limits can be stricter.", meta(mut v))
         }
-        group(mut v, "github", "GitHub", "Each repository requires its own owner grant.") { mut v =>
-            for n in 0..GITHUB_NAMES.len() {
-                option(mut v, "github$n", GITHUB_NAMES[n], "Ask") { mut v =>
-                    icon(mut v, "ask", "questionmark.circle.fill", 12.0, AMBER)
-                }
-            }
-        }
         group(mut v, "rules", "Always allowed", "Agents do these here without asking. Choose Always allow on a question in Inbox to add one.") { mut v =>
             let any = false
             for r in s.rules {
@@ -321,6 +314,13 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
                 }
             }
             if !any { v.row("none", ui.Box { pad: ui.Insets.all(10.0) }) { mut v => para(mut v, "words", "Nothing yet.", muted(mut v)) } }
+        }
+        group(mut v, "github", "GitHub", "Each repository requires its own owner grant.") { mut v =>
+            for n in 0..GITHUB_NAMES.len() {
+                option(mut v, "github$n", GITHUB_NAMES[n], "Ask") { mut v =>
+                    icon(mut v, "ask", "questionmark.circle.fill", 12.0, AMBER)
+                }
+            }
         }
         group(mut v, "automatic", "Automatic work", if now < 3 { "These count once this project is in Auto." } else if p.paused { "This project is paused, so nothing starts now." } else { "Agents can send project data to their providers, so use projects and accounts you trust." }) { mut v =>
             for i in 0..AUTO_FEATURES.len() {
