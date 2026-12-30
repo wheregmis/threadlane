@@ -497,6 +497,12 @@ fn asks_first(s: State) -> bool { mode_for(s.team, s.projects[s.project], s.view
 
 priv fn run_policy(s: State, lead: bool, mut v: ui.View<Msg>) {
     let quiet = meta(mut v)
+    let project = s.projects[s.project].id
+    let primary = option_of(s, fallback_key(project, s.view.role))
+    if !lead && !primary.is_empty() {
+        let pin = if s.view.route_default { route_for(s, project, s.view.role) } else { new_task_target(s) }
+        para(mut v, "placement", if pin.is_empty() { "Prefer ${worker_name(s, primary)} → Local Mac · Codex · shared workspace · new tasks only" } else { "Strict · ${worker_name(s, pin)} · no fallback" }, quiet)
+    }
     para(mut v, "policy", if lead { "The lead reads the project and proposes tasks. You approve the plan once in Inbox, and it reports back when they end." } else { "${if asks_first(s) { "You approve the launch first." } else { "It starts at once." }} The agent works on its own branch, in a separate copy of the project." }, quiet)
 }
 
@@ -527,6 +533,9 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
         }
         else if !run.prompt.is_empty() && run.prompt != s.projects[s.project].tasks[run.task].text { said(mut v, run.prompt) }
         sent_pictures(mut v, run.names)
+        if option_of(s, "interrupted:${s.projects[s.project].tasks[run.task].id}") == "${run.id}" {
+            para(mut v, "original", "Original run ${run.id} · ${worker_name(s, run.node)} · ${run.tree}", muted(mut v))
+        }
         if active_place(run) {
             let quiet = muted(mut v)
             para(mut v, "placement", placed_worker(s, s.projects[s.project].id, run), quiet)

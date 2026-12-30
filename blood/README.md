@@ -350,6 +350,14 @@ threadlane clis accounts codex disable personal
 ```
 The add command prints the CLI's own sign-in command for its private directory. Sign in separately and run check before it is eligible. Named Codex profiles require a file-backed ChatGPT sign-in exposing a stable account and user IDs (or a per-login owner ID); Claude profiles require a CLI status exposing account identity. The app hashes that identifier locally, checks it before each launch, and rejects a resume if the account has been replaced. The account pool is configured locally in each space (on an SSH / relay worker, configure it on that worker). Use only independently authorized accounts and respect provider plan limits. Higher priority is preferred; quota cooldowns are local and persistent. A named pool replaces implicit default selection for new sessions of that CLI. A native session remains tied to its original profile; disabling or changing eligibility does not switch that session to another account. Legacy sessions with no binding are not resumed through a named pool. If all eligible accounts are cooling down, an unstarted run waits without holding a worker slot. Profiles with missing sign-in require owner action. No account credentials or bindings are copied to the hub, a space export or the relay. Settings shows local profile summaries. Hub and workers must use matching builds: older hubs cannot interpret the new account-wait result safely.
 
+### Claude subscription access
+
+When Claude Code refuses subscription access, Threadlane keeps the failed turn and its worktree for review. The message does not establish a billing cause. There is no timed retry or automatic handoff. A native session still requires the original machine and account.
+
+Workers compare an opaque identifier derived from the verified login, so different profile names for that login share the hold. Unmanaged defaults have unknown identity and share one separate hold. A fresh task can still use another enabled, verified profile. The worker checks again after waiting for capacity. Already running turns are left alone.
+
+Use `threadlane clis access Claude` on the hub to list holds without contacting Claude. Match the hold ID in the failed turn. Verify access independently with the account owner before using `threadlane clis access Claude restored HOLD` with that ID. This clears only the matching hold. It does not restart failed work. Inspect partial edits before resuming or explicitly assigning a new task. Never paste credentials or payment details into a task.
+
 ## When an agent hits a limit or an outage
 
 A run that reaches a usage limit keeps its place and continues when the limit
@@ -962,6 +970,23 @@ sets it, and `any` restores the project's default. A new task defaults to the ro
 in its run options explicitly overrides it. New conversations use the route, existing sessions stay on their original
 worker. Cross-worker dependency worktrees must be merged first; automatic delegation retains its existing approval
 and pinned-project-worker gates and will not override a different role pin. The visual workflow remains local-only.
+
+**Prefer Linux with Local Mac fallback** is an opt-in setting for a project's Codex role under **Team placement**.
+Choose project routing for a new single-repository task without dependencies. A strict project, role or run selection
+takes precedence. Verify the same default account, workspace and available quota on both machines before recording
+availability in Machines. Owner confirmations expire after five minutes. A fresh roster missing Codex or a confirmed
+machine-only CLI outage can select Local Mac. Missing evidence, a busy destination, shared limits and named account
+pools hold the run. No provider query or account change is made to find capacity.
+
+After a workspace credit failure, verify restoration with the workspace owner on the reporting machine.
+Confirmation alone leaves the shared hold in place. Within five minutes, the owner can explicitly assign
+one new task to that same worker under manual approval. No probe runs. Only a later successful Codex turn
+on the same worker's default account clears that worker's report. Unknown account scope stays held for review.
+The interrupted task stays held. For an eligible original run, the reply box accepts a separate approval bound to
+its run ID and commit, followed by new instructions. Use it only after independently checking the handoff and
+confirming there were no external actions. The matching clean task branch must already exist in the project's
+Local worktree. Threadlane checks it at review and again under the worker lock. A prior publication, missing
+checkpoint, uncertain effects or a changed checkout requires manual review. The Linux session stays on Linux.
 
 ### On the desktop
 
