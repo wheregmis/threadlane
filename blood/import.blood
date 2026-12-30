@@ -233,6 +233,20 @@ fn bring(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64
     // More than one Rust project can come into the same folder.
     let dir = "$memory/$to/$space-$from"
     let start = "projects/$from/"
+    let removed = read_sql(mut old, "SELECT path FROM memory_files WHERE deleted = 1 AND (path GLOB ? OR path GLOB 'space/*')", [txt("projects/$from/*")])?
+    for i in 0..removed.len() {
+        let path = text_at(removed, i, 0)
+        let short = if path.starts_with(start) { path[start.len()..path.len()].clone() } else { path.clone() }
+        if short.contains("..") || short.starts_with("/") || short.is_empty() { continue }
+        let stale = "$dir/$short"
+        if std.sys.Fs.exists(stale) ?? false {
+            let prior = std.sys.Fs.read_text(stale) ?? fail bsqlite.Error.Io
+            let backup = "$memory-history/$to/$space-$from/replaced"
+            std.sys.Fs.make_dir_all(backup) ?? fail bsqlite.Error.Io
+            if !save_projects("$backup/${memory_key(short)}-${memory_key(prior)}", prior) { fail bsqlite.Error.Io }
+            std.sys.Fs.remove(stale) ?? fail bsqlite.Error.Io
+        }
+    }
     count = 0
     kept = 0
     let shared = false
@@ -295,6 +309,7 @@ test "a project comes over from the Rust app once, with nothing started" {
         assert said.contains("Team: 2 added.") && said.contains("Skipped Odd") && said.contains("Kept your Fullstack-Developer") && said.contains("Tasks: 6 added. 2 of them are in the archive.") && said.contains("could always use: shell.")
         assert !said.contains("no such schedule") && said.contains("paused: mon,fri 9:05 UTC") && said.contains("paused: monthly 1 10:00 UTC")
         assert (std.sys.Fs.list("/board/memory-history/1/space-2") ?? []).len() == 2
+        assert save_projects("/board/memory/1/space-2/notes/gone.md", "local edit")
         let again = std.text.join(bring(mut db, mut old, 2, 1, "/board/memory")?, "\n")
         assert again.contains("Team: 0 added, 2 already here.") && again.contains("Tasks: 0 added, 6 already here") && !again.contains("Routine added") && again.contains("Notes: 0 instructions")
         let s = State { projects: [] }
