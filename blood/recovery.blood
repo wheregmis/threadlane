@@ -507,6 +507,11 @@ test "restored routine handoff requires fresh approval and cannot replay an old 
         let tmp = std.test.TempDir.with_prefix("threadlane-recovery-handoff-")?
         defer tmp.close_quiet()
         let root = tmp.path()
+        assert git(root,["init","--quiet"]).status == DONE
+        assert git(root,["remote","add","origin","https://github.com/acme/repo.git"]).status == DONE
+        let fake = "$root/fake-gh"
+        assert save_projects(fake,"#!/bin/sh\n[ \"$$*\" = 'issue view 42 --repo acme/repo --json number,state,url,assignees' ] || exit 1\nprintf '%s\\n' '{\"number\":42,\"state\":\"OPEN\",\"url\":\"https://github.com/acme/repo/issues/42\",\"assignees\":[]}'\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status == DONE
         let home = space_home(root, MAIN)
         let routine = 0u64
         let workflow = 0u64
@@ -519,13 +524,13 @@ test "restored routine handoff requires fresh approval and cannot replay an old 
             let w = insert_workflow(mut db,1,software_workflow(),"Investigate")?
             workflow = w.tasks[0]
             let revision = workflow_revision(mut db,1,workflow)?
-            let _ = save_link(mut db,1,Management { act:"routine-bind",id:routine,text:"$workflow $revision" })?
+            let _ = save_link(mut db,1,Management { act:"routine-bind",id:routine,text:"$workflow $revision" },"acme/repo")?
             let s = State { projects: [], home: home.clone(), reads: Reads { known:true } }
             let _ = sync(mut db,mut s)?
             assert wake(mut db,s,s.routines[0])?
             let _ = sync(mut db,mut s)?
             let r = s.projects[0].runs[s.projects[0].runs.len()-1]
-            finish(mut db,r,Reply { status:DONE,output:std.json.encode(Finding { issue:42,evidence:"original verification" }) })?
+            finish(mut db,r,Reply { status:DONE,output:std.json.encode(Finding { issue:42,evidence:"original verification https://github.com/acme/repo/issues/42" }) })?
             assert db.query("SELECT source FROM findings WHERE queued=0")?.len() == 1
             assert backup_now(home).is_empty()
         }
@@ -541,7 +546,7 @@ test "restored routine handoff requires fresh approval and cannot replay an old 
             let _ = sync(mut copy,mut s)?
             let _ = copy.exec("UPDATE projects SET paused=0")?
             pause_routine(mut copy,s.routines[0],false)?
-            drain_findings(mut copy,s)?
+            drain_findings_with(mut copy,s,fake)?
             assert copy.query("SELECT id FROM runs WHERE routine=0")?.is_empty()
             assert handoff_link(mut copy,routine)?.workflow == 0
             assert copy.query("SELECT source FROM findings WHERE queued=0")?.is_empty()
@@ -555,14 +560,14 @@ test "restored routine handoff requires fresh approval and cannot replay an old 
             // Simulate a freshly owner-approved bind; the management fixture
             // separately proves this command cannot bypass the owner.
             let revision = workflow_revision(mut copy,1,workflow)?
-            let _ = save_link(mut copy,1,Management { act:"routine-bind",id:routine,text:"$workflow $revision" })?
-            drain_findings(mut copy,s)?
+            let _ = save_link(mut copy,1,Management { act:"routine-bind",id:routine,text:"$workflow $revision" },"acme/repo")?
+            drain_findings_with(mut copy,s,fake)?
             assert copy.query("SELECT id FROM runs WHERE routine=0")?.is_empty()
             assert wake(mut copy,s,s.routines[0])?
             let _ = sync(mut copy,mut s)?
             let r = s.projects[0].runs[s.projects[0].runs.len()-1]
-            finish(mut copy,r,Reply { status:DONE,output:std.json.encode(Finding { issue:42,evidence:"new verification" }) })?
-            drain_findings(mut copy,s)?
+            finish(mut copy,r,Reply { status:DONE,output:std.json.encode(Finding { issue:42,evidence:"new verification https://github.com/acme/repo/issues/42" }) })?
+            drain_findings_with(mut copy,s,fake)?
             assert copy.query("SELECT id FROM runs WHERE routine=0 AND prompt LIKE '%new verification%' AND approved=0")?.len() == 1
             assert copy.query("SELECT source FROM retired_findings WHERE issue=42")?.len() == 1
         }
@@ -570,7 +575,7 @@ test "restored routine handoff requires fresh approval and cannot replay an old 
             let db = open_store(home)?
             defer bsqlite.Database.close(move db)
             let s = State { projects: [],home:home.clone(),reads:Reads { known:true } }
-            drain_findings(mut db,s)?
+            drain_findings_with(mut db,s,fake)?
             assert db.query("SELECT id FROM runs WHERE routine=0")?.len() == 1
         }
     }

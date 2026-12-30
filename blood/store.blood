@@ -3,7 +3,7 @@ namespace threadlane
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
 // Older boards would try to use a stable worker ID as its hostname.
-const SCHEMA_VERSION: u64 = 34
+const SCHEMA_VERSION: u64 = 36
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -191,6 +191,16 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
             if !routine { for sql in SCHEMA_33 { let _ = tx.exec(sql)? } }
         }
         if found < 34 && num_at(tx.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='merge_queue'")?, 0, 0) == 0 { let _ = tx.exec(SCHEMA_34)? }
+        // Schema 35 is reserved for the decision provenance migration in
+        // the integration batch. Handoff storage uses the distinct 36.
+        if found < 36 {
+            for sql in [
+                "CREATE TABLE IF NOT EXISTS routine_links(routine INTEGER PRIMARY KEY, config TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS findings(project INTEGER, issue INTEGER, source INTEGER UNIQUE, binding TEXT, queued INTEGER DEFAULT 0, child INTEGER DEFAULT 0, PRIMARY KEY(project,issue))",
+                "CREATE TABLE IF NOT EXISTS retired_findings(project INTEGER, issue INTEGER, source INTEGER UNIQUE, binding TEXT, queued INTEGER, child INTEGER)",
+                "CREATE TABLE IF NOT EXISTS finding_checks(source INTEGER PRIMARY KEY, at INTEGER NOT NULL)"
+            ] { let _ = tx.exec(sql)? }
+        }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }

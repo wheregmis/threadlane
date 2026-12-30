@@ -248,7 +248,8 @@ priv fn retire_workflow(mut db: bsqlite.Database,w: WorkflowInstance) needs { st
 priv fn apply_management(mut db: bsqlite.Database,team: Vec<Member>,project: u64,run: u64,m: Management) -> str needs { std.sys.Fs,std.sys.Clock,std.sys.Process } fails { bsqlite.Error } {
     if m.act.starts_with("routine-") {
         if m.act == "routine-bind" || m.act == "routine-unbind" {
-            return save_link(mut db,project,m)?
+            let dir = text_at(read_sql(mut db,"SELECT directory FROM projects WHERE id=?",[num(project)])?,0,0)
+            return save_link(mut db,project,m,github_repo(dir))?
         }
         if m.act == "routine-create" || m.act == "routine-update" {
             let r = routine_target(mut db,team,project,run,m)?
@@ -676,13 +677,17 @@ test "management revisions preserve decimal digits and reject numeric input" {
 }
 
 test "handoff binding requires an owner decision even in Auto" {
-    provide { std.sys.MemFs,std.sys.Clock.Test,std.sys.Process.Test } {
-        std.sys.Fs.make_dir_all("/binding") ?? fail bsqlite.Error.Io
-        let db = open_store("/binding")?
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-binding-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        assert git(root,["init","--quiet"]).status == DONE
+        assert git(root,["remote","add","origin","https://github.com/acme/repo.git"]).status == DONE
+        let db = open_store("$root/board")?
         defer bsqlite.Database.close(move db)
-        add_project(mut db,"/code")?
+        add_project(mut db,root)?
         assert save_member(mut db,[],Member {name:LEAD,agent:"Codex",mode:3})?.is_empty()
-        let s = State {projects:[],home:"/binding"}
+        let s = State {projects:[],home:"$root/board"}
         let id = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Inspect",1)?
         let w = insert_workflow(mut db,1,software_workflow(),"Investigate")?
         let target = w.tasks[0]
