@@ -518,6 +518,8 @@ fn build_report(node: str, checked: Reply, read: Reply, verify: bool) -> str {
 }
 
 /// The hub selects an authenticated artifact compatible with itself; an older worker need not understand this protocol.
+fn worker_update_ok(words: str) -> bool { words.starts_with("Verified installation") || words.starts_with("Already up to date") }
+
 fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if cloud_registered(node) { return "Update Threadlane on the relay worker locally." }
     let pool = "${links_dir()}/$node"
@@ -534,13 +536,13 @@ fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Pro
             let platform = worker_target(said_there(checked.output, "system"), said_there(checked.output, "arch"))
             let _ = save_projects("$pool/update", "Checking trusted artifact for $platform · $VERSION $WORKER_BUILD and verifying worker…")
             let wrong = update_worker_link(node, endpoint, checked.output, true, stored_worker_artifacts())
-            if !wrong.is_empty() { wrong.clone() } else {
+            if !wrong.is_empty() && !wrong.starts_with("Already up to date") { wrong.clone() } else {
                 let result = inspect_build(node, endpoint, true)
                 let _ = save_projects("$pool/build-status-$RELAY_VERSION-$WORKER_BUILD", result)
-                if result.starts_with("Same build") { "Verified $VERSION $WORKER_BUILD after reconnect." } else { result.clone() }
+                if result.starts_with("Same build") { if wrong.is_empty() { "Verified installation of $VERSION $WORKER_BUILD after reconnect." } else { wrong.clone() } } else { result.clone() }
             }
         }
-    if !words.starts_with("Verified ") { let _ = save_projects("$pool/build-status-$RELAY_VERSION-$WORKER_BUILD", "Unconfirmed. Retry the check.") }
+    if !worker_update_ok(words) { let _ = save_projects("$pool/build-status-$RELAY_VERSION-$WORKER_BUILD", "Unconfirmed. Retry the check.") }
     let _ = save_projects("$pool/update", words)
     move words
 }

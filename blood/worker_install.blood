@@ -143,8 +143,16 @@ fn ensure_worker(endpoint: str, seen: str, force: bool = false, local_folder: st
         have.relay = card.relay
     }
     // "Update" is idempotent when the installed executable already proves its match.
-    if version == want.version && matches_worker(want, have) { return "" }
-    let _ = force
+    stage_worker(endpoint, seen, want, have, force, local_folder)
+}
+
+priv fn stage_worker(endpoint: str, seen: str, want: WorkerBuild, have: WorkerBuild, force: bool, local_folder: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if have.relay > want.relay || newer(have.version, want.version) {
+        return "Worker has a newer release or relay protocol. Update this app first. Worker unchanged."
+    }
+    if said_there(seen, "version") == want.version && matches_worker(want, have) {
+        return if force { "Already up to date. No installation needed." } else { "" }
+    }
     let target = worker_target(said_there(seen, "system"), said_there(seen, "arch"))
     if target.is_empty() { return "Cannot identify a supported target system for this worker." }
     if want.build.is_empty() { return "This app is an unstamped development build. Rebuild it using make build or the app bundle script so Threadlane can identify a matching worker artifact. Nothing was replaced." }
@@ -227,5 +235,18 @@ test "a rejected worker candidate preserves the previous worker symlink and conf
         let cmd = std.sys.argv_command(["/bin/sh", "-c", scenario, "threadlane", PUT_WORKER, std.json.encode(want), std.json.encode(wrong), quoted(std.json.encode(wrong)), quoted(std.json.encode(want))])
         let result = execute(cmd)
         assert result.status == DONE
+    }
+}
+
+test "newer relay and exact match stop before staging even on explicit update" {
+    provide { std.sys.Host } {
+    let want = WorkerBuild { version: "0.2.2", relay: 22, build: "af565674" }
+    let ahead = WorkerBuild { version: "0.2.2", relay: 23, build: "other" }
+    let seen = "tl:version=0.2.2"
+    // No target or artifact exists. Reaching staging would return unsupported target.
+    assert stage_worker("", seen, want, ahead, true, "").contains("Update this app first")
+    assert stage_worker("", seen, want, ahead, false, "").contains("Worker unchanged")
+    assert stage_worker("", seen, want, want, true, "").starts_with("Already up to date")
+    assert stage_worker("", seen, want, want, false, "").is_empty()
     }
 }
