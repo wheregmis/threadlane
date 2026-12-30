@@ -348,6 +348,14 @@ threadlane clis accounts codex disable personal
 ```
 The add command prints the CLI's own sign-in command for its private directory. Sign in separately and run check before it is eligible. Named Codex profiles require a file-backed ChatGPT sign-in exposing a stable account and user IDs (or a per-login owner ID); Claude profiles require a CLI status exposing account identity. The app hashes that identifier locally, checks it before each launch, and rejects a resume if the account has been replaced. The account pool is configured locally in each space (on an SSH / relay worker, configure it on that worker). Use only independently authorized accounts and respect provider plan limits. Higher priority is preferred; quota cooldowns are local and persistent. A named pool replaces implicit default selection for new sessions of that CLI. A native session remains tied to its original profile; disabling or changing eligibility does not switch that session to another account. Legacy sessions with no binding are not resumed through a named pool. If all eligible accounts are cooling down, an unstarted run waits without holding a worker slot. Profiles with missing sign-in require owner action. No account credentials or bindings are copied to the hub, a space export or the relay. Settings shows local profile summaries. Hub and workers must use matching builds: older hubs cannot interpret the new account-wait result safely.
 
+### Claude subscription access
+
+When Claude Code refuses subscription access, Threadlane keeps the failed turn and its worktree for review. The message does not establish a billing cause. There is no timed retry or automatic handoff. A native session still requires the original machine and account.
+
+Workers compare an opaque identifier derived from the verified login, so different profile names for that login share the hold. Unmanaged defaults have unknown identity and share one separate hold. A fresh task can still use another enabled, verified profile. The worker checks again after waiting for capacity. Already running turns are left alone.
+
+Use `threadlane clis access Claude` on the hub to list holds without contacting Claude. Match the hold ID in the failed turn. Verify access independently with the account owner before using `threadlane clis access Claude restored HOLD` with that ID. This clears only the matching hold. It does not restart failed work. Inspect partial edits before resuming or explicitly assigning a new task. Never paste credentials or payment details into a task.
+
 ## When an agent hits a limit or an outage
 
 A run that reaches a usage limit keeps its place and continues when the limit
