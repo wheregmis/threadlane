@@ -381,6 +381,14 @@ In the terminal: `threadlane usage`, `threadlane usage 30` or `threadlane usage 
 `threadlane feed` follows everything as it happens, in every project of the space.
 `threadlane history T-1` lists when each run of one task waited, asked, worked and ended.
 
+**Approvals → Past decisions** and `threadlane decisions` show the latest 40 answers in
+a project. Use the run number to match an answer to **Run history** or
+`threadlane history T-1`. The source identifies the channel or automatic rule,
+never a person. Scope describes the request or project rule at the time. Later
+settings changes leave that record intact. Older entries show unknown source
+and scope when the board did not record them. Update linked clients and the
+hub together for board schema 35 and linked protocol 33.
+
 ## Give agents a role
 
 **Team** holds agents with a role: a name, instructions, a CLI, a model and an effort.

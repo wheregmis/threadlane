@@ -474,10 +474,25 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     if !r.stop && !job.request.is_empty() && (covered || delegated || (r.approved && r.delegated.is_empty())) {
         // Pressing Send in Chat was the person's own yes, unless the project starts everything by itself. A retry is Threadlane's.
         let sent = !r.auto && r.tries == 0 && project_of(s, r.id) is .Some(i) && s.projects[i].tasks[r.task].kind == CHAT && mode_for(s.team, s.projects[i], r.role) == 0
+        // Describe the grant consumed here. A queued start can outlive a settings change.
+        let (source, scope) = if covered && project_of(s, r.id) is .Some(i) {
+            let mode = mode_for(s.team, s.projects[i], r.role)
+            if mode >= 2 && job.question.starts_with(TOOL_ASK) {
+                (if mode == 2 { "Automatic · Trust tools" } else { "Automatic · Auto tools" }, "This tool call only")
+            } else { ("Automatic · Always allowed", rule_scope(job.question)) }
+        } else if delegated { ("Automatic · delegated start", "This launch only") }
+        else if r.publish && reads_github(deeds_of(r)) { ("Automatic · read-only GitHub", "This GitHub batch only") }
+        else if r.tries > 0 { ("Automatic · retry", "This launch only") }
+        else if sent { ("Chat send", "This launch only") }
+        else { ("Automatic · preapproved start", "This launch only") }
         // The person approved this launch earlier, or a rule covers this tool call. Record it like any answer, for this question only.
         db.transaction_immediate { mut tx =>
-            let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto) VALUES(?, ?, ?, 'allow', ?, ?)", [num(r.id), txt(job.request), txt(job.question), num(unix_now().to_u64()), num(if sent && !covered { 0 } else { 1 })])?
-            let _ = run_sql(mut tx, "UPDATE runs SET approved = 0, status = '$APPROVED' WHERE id = ?", [num(r.id)])?
+            // A client may have answered since watch read the worker's question.
+            let made = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto, source, scope) SELECT id, ?, ?, 'allow', ?, ?, ?, ? FROM runs WHERE id = ? AND live = 1 AND stop = 0 AND job = ? AND request = ? AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.run = runs.id AND d.request = ?)",
+                [txt(job.request), txt(job.question), num(unix_now().to_u64()), num(if sent && !covered { 0 } else { 1 }), txt(source), txt(scope), num(r.id), txt(dir), txt(r.request), txt(job.request)])?
+            if made == 1 {
+                let _ = run_sql(mut tx, "UPDATE runs SET approved = 0, request = '', question = '', status = '$APPROVED' WHERE id = ?", [num(r.id)])?
+            }
         }?
         return
     }
@@ -831,6 +846,7 @@ test "a message you sent counts as your own yes, and other starts by themselves 
             assert save_projects("$job/.ask-1/question", "Start Codex on mac in /code?")
             hub_step(mut db, mut s)?
             assert decisions(mut db, 1)?[0].words.starts_with(if n == 0 { "Approved: " } else { "Allowed by your settings: " })
+            assert decisions(mut db, 1)?[0].provenance == if n == 0 { "Chat send · This launch only" } else { "Automatic · preapproved start · This launch only" }
             assert save_projects("$job/result", std.json.encode(Reply { status: "Done", output: "ok" }))
             hub_step(mut db, mut s)?
         }

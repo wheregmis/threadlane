@@ -40,6 +40,14 @@ fn rule_for(question: str) -> str {
     ""
 }
 
+// The matching key can contain command arguments. Only describe its reach in history.
+fn rule_scope(question: str) -> str {
+    if rule_for(question).is_empty() { return "This request only" }
+    if question.starts_with(NET_ASK) { return "This host in this project" }
+    if question.starts_with("${TOOL_ASK}run a command\n") { return "This exact command in this project" }
+    "This read tool on any file in this project"
+}
+
 /// The rule in words, for its button and the list.
 fn rule_label(text: str) -> str {
     if text.starts_with(NET_ASK) { return text[NET_ASK.len()..text.len() - 1].clone() }
@@ -121,18 +129,40 @@ fn load_rules(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs
 
 /// One answered question, in words.
 /// `verdict` and `asked` are the two halves of its words.
-@derive(std.Json) struct Decided { task: u64, when: str, words: str, verdict: str = "", asked: str = "" }
+@derive(std.Json) struct Decided { task: u64, when: str, words: str, verdict: str = "", asked: str = "", run: u64 = 0, provenance: str = "" }
+
+// Only display recorded metadata. Neither today's rules nor the question identify a past client.
+fn provenance(source: str, scope: str) -> str {
+    "${if source.is_empty() { "Unknown source" } else { source }} · ${if scope.is_empty() { "Unknown scope" } else { scope }}"
+}
+
+fn decision_detail(d: Decided) -> str {
+    if d.run == 0 { return "" }
+    "Run ${d.run} · ${d.provenance}"
+}
+
+// The run list walks newest first. Keep only metadata here, without prompts or answers.
+fn run_decisions(mut db: bsqlite.Database, project: u64) -> Vec<Decided> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = read_sql(mut db, "SELECT r.task, d.run, d.source, d.scope, CASE WHEN d.request = '$ASK_REQUEST' THEN 'Answered' WHEN d.answer LIKE 'deny%' THEN 'Declined' WHEN d.answer = 'later' THEN 'Saved' WHEN d.answer = 'allow' THEN 'Approved' WHEN d.answer LIKE '$ONLY%' THEN 'Partially approved' ELSE 'Answered' END AS outcome, COUNT(*) FROM decisions d JOIN runs r ON r.id = d.run JOIN tasks t ON t.id = r.task WHERE t.project = ? GROUP BY d.run, d.source, d.scope, outcome ORDER BY d.run DESC, MAX(d.id) DESC", [num(project)])?
+    let found: Vec<Decided> = []
+    for i in 0..rows.len() {
+        let count = num_at(rows, i, 5)
+        let outcome = text_at(rows, i, 4)
+        found.push(Decided { verdict: if count > 1 { "$outcome ×$count" } else { outcome }, task: num_at(rows, i, 0), run: num_at(rows, i, 1), provenance: provenance(text_at(rows, i, 2), text_at(rows, i, 3)), when: "", words: "" })
+    }
+    move found
+}
 
 const DECISIONS_SHOWN: u64 = 40
 
 /// The newest decisions of a project. For one task, only what the person said, without the yes that each start needs.
 fn decisions(mut db: bsqlite.Database, project: u64, task: u64 = 0) -> Vec<Decided> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let rows = read_sql(mut db, "SELECT r.task, d.at, d.auto, d.question, d.answer FROM decisions d JOIN runs r ON r.id = d.run JOIN tasks t ON t.id = r.task WHERE t.project = ? AND (? = 0 OR t.id = ?) AND (? = 0 OR (d.auto = 0 AND NOT (d.answer = 'allow' AND (d.question LIKE 'Start % on % in %?%' OR d.question LIKE 'Resume session %') AND d.question NOT LIKE 'Start these %' AND d.question NOT LIKE 'Start this task %'))) ORDER BY d.id DESC LIMIT $DECISIONS_SHOWN", [num(project), num(task), num(task), num(task)])?
+    let rows = read_sql(mut db, "SELECT r.task, d.at, d.auto, d.question, d.answer, d.run, d.source, d.scope FROM decisions d JOIN runs r ON r.id = d.run JOIN tasks t ON t.id = r.task WHERE t.project = ? AND (? = 0 OR t.id = ?) AND (? = 0 OR (d.auto = 0 AND NOT (d.answer = 'allow' AND (d.question LIKE 'Start % on % in %?%' OR d.question LIKE 'Resume session %') AND d.question NOT LIKE 'Start these %' AND d.question NOT LIKE 'Start this task %'))) ORDER BY d.id DESC LIMIT $DECISIONS_SHOWN", [num(project), num(task), num(task), num(task)])?
     let found: Vec<Decided> = []
     for i in 0..rows.len() {
         let at = num_at(rows, i, 1)
         let (question, said, auto) = (text_at(rows, i, 3), text_at(rows, i, 4), num_at(rows, i, 2) == 1)
-        found.push(Decided { task: num_at(rows, i, 0), when: if at == 0 { "" } else { day_label(at.to_i64()) }, words: decided_words(question, said, auto), verdict: verdict(said, auto), asked: asked_words(question, verdict(said, auto)) })
+        found.push(Decided { task: num_at(rows, i, 0), run: num_at(rows, i, 5), provenance: provenance(text_at(rows, i, 6), text_at(rows, i, 7)), when: if at == 0 { "" } else { day_label(at.to_i64()) }, words: decided_words(question, said, auto), verdict: verdict(said, auto), asked: asked_words(question, verdict(said, auto)) })
     }
     move found
 }
@@ -268,10 +298,11 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             let name = if d.asked.is_empty() { d.words.clone() } else { d.asked.clone() }
             let st = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(v, HOVER)), radius: 7.0, pad: ui.Insets.xy(10.0, 9.0) }
             let go: Msg = if spot(p, d.task) is .Some(k) { .Open(s.project, k) } else { .Refresh }
-            press(mut v, "decided$n", "T-${d.task}, ${d.words}", 0u8, ui.Box { gap: 12.0, align: .Center }, st, go) { mut v =>
+            press(mut v, "decided$n", "T-${d.task}, ${d.words}, ${decision_detail(d)}", 0u8, ui.Box { gap: 12.0, align: .Center }, st, go) { mut v =>
                 icon(mut v, "icon", symbol, 13.0, color)
                 v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                     para(mut v, "asked", name, body(mut v))
+                    if d.run != 0 { para(mut v, "source", decision_detail(d), meta(mut v)) }
                     para(mut v, "verdict", "${if d.verdict.is_empty() { "" } else { "${d.verdict} · " }}T-${d.task}${if d.when.is_empty() { "" } else { " · ${d.when}" }}", meta(mut v))
                 }
             }
@@ -305,5 +336,115 @@ test "approval summary represents the independent Chat and goal settings" {
         assert !paused[2].2 && !paused[3].2
         let trust = mode_effects(2, lead, plans, false)
         assert !trust[2].2 && !trust[3].2
+    }
+}
+
+priv fn competing_answers(home: str, client: str, mut s: State) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
+    let db = open_store(home)?
+    defer bsqlite.Database.close(move db)
+    add_project(mut db, "/code")?
+    let task = add_task(mut db, 1, "Draft", TASK, [])?
+    let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", publish: true })?
+    let _ = db.exec("UPDATE runs SET status = '$WAITING', request = '/exact', question = 'Publish draft?'")?
+    let _ = sync(mut db, mut s)?
+    let other = s.clone()
+    assert !answer(mut db, id, "/stale", true, "", "CLI")?
+    if client == "CLI" {
+        assert obey(mut db, mut s, ["approve", "T-1"], "/code")? == 0u8
+        act(mut db, mut other, .Answer(id, "/exact", false))?
+    } else {
+        if client == "Desktop" { act(mut db, mut s, .Answer(id, "/exact", true))? }
+        else { act(mut db, mut s, .Answer(id, "/exact", true), "Linked client")? }
+        assert !answer(mut db, id, "/exact", false, "", "CLI")?
+    }
+    id
+}
+
+test "decision provenance belongs to the first matching answer after restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test, std.sys.SystemStdio } {
+        for client in ["Desktop", "CLI", "Linked client"] {
+            let home = "/board-$client"
+            std.sys.Fs.make_dir_all(home) ?? fail bsqlite.Error.Io
+            let s = State { home: home.clone(), projects: [] }
+            let id = competing_answers(home, client, mut s)?
+            let again = open_store(home)?
+            defer bsqlite.Database.close(move again)
+            let rows = decisions(mut again, 1)?
+            assert rows.len() == 1 && rows[0].run == id && rows[0].verdict == "Approved"
+            assert rows[0].provenance == "$client · This draft PR only"
+            assert run_decisions(mut again, 1)?[0].provenance == rows[0].provenance
+            assert std.text.join(retrace(mut again, s.projects[0], 0)?, " ").contains(rows[0].provenance)
+            assert !answer(mut again, id, "/exact", true, "", "CLI")?
+            assert num_at(again.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
+        }
+    }
+}
+
+test "decision provenance distinguishes automatic local GitHub reads from requests held by Ask" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test } {
+        for mode in [0u64, 3] {
+            let home = "/board-$mode"
+            std.sys.Fs.make_dir_all(home) ?? fail bsqlite.Error.Io
+            let db = open_store(home)?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db, "/code")?
+            set_mode(mut db, 1, mode)?
+            let task = add_task(mut db, 1, "Check PR", TASK, [])?
+            let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", node: "mac", status: "" })?
+            let s = State { home: home.clone(), projects: [] }
+            let _ = sync(mut db, mut s)?
+            let plan = Plan { github: [Deed { act: "gh", args: ["pr", "list"] }] }
+            hand_over(mut db, s, s.projects[0].runs[0], "$home/old", Reply { status: DONE, output: "" }, Answer { message: "", plan })?
+            let dir = "$home/job"
+            std.sys.Fs.make_dir_all("$dir/.ask-1") ?? fail bsqlite.Error.Io
+            assert save_projects("$dir/ticket", "test") && save_projects("$dir/.ask-1/question", "Read PRs?")
+            let _ = run_sql(mut db, "UPDATE runs SET job = ? WHERE publish = 1", [txt(dir)])?
+            let _ = sync(mut db, mut s)?
+            let r = s.projects[0].runs[1]
+            watch(mut db, s, r, false)?
+            if mode == 0 {
+                assert decisions(mut db, 1)?.is_empty()
+                assert answer(mut db, r.id, "$dir/.ask-1", false, "", "CLI")?
+                assert decisions(mut db, 1)?[0].provenance == "CLI · This GitHub batch only"
+            } else {
+                set_mode(mut db, 1, 0)?
+                assert decisions(mut db, 1)?[0].provenance == "Automatic · read-only GitHub · This GitHub batch only"
+                assert !answer(mut db, r.id, "$dir/.ask-1", true, "", "CLI")?
+            }
+        }
+    }
+}
+
+test "one decision wins when a new rule covers an open tool request" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test } {
+        for manual in [true, false] {
+            let home = if manual { "/manual" } else { "/automatic" }
+            let dir = "$home/job"
+            let path = "$dir/.ask-1"
+            let q = "Claude wants to run a command\nnpm test"
+            std.sys.Fs.make_dir_all(path) ?? fail bsqlite.Error.Io
+            assert save_projects("$dir/ticket", "test") && save_projects("$path/question", q)
+            let db = open_store(home)?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db, "/code")?
+            set_mode(mut db, 1, 0)?
+            let task = add_task(mut db, 1, "Test", TASK, [])?
+            let id = enqueue(mut db, task, Run { task: 0, agent: "Claude", node: "mac", status: "" })?
+            let _ = run_sql(mut db, "UPDATE runs SET job = ?, request = ?, question = ?", [txt(dir), txt(path), txt(q)])?
+            add_rule(mut db, 1, q)?
+            let s = State { home: home.clone(), projects: [] }
+            let _ = sync(mut db, mut s)?
+            let stale = s.projects[0].runs[0]
+            if manual { assert answer(mut db, id, path, false, "", "CLI")? }
+            watch(mut db, s, stale, false)?
+            assert !answer(mut db, id, path, true, "", "Desktop")?
+            watch(mut db, s, stale, false)?
+            let rows = decisions(mut db, 1)?
+            assert rows.len() == 1
+            assert rows[0].provenance == (if manual { "CLI · This request only" } else { "Automatic · Always allowed · This exact command in this project" })
+            deliver(mut db, s)?
+            assert (std.sys.Fs.read_text("$path/answer") ?? "") == (if manual { "deny" } else { "allow" })
+        }
     }
 }

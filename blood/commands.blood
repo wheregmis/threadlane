@@ -470,7 +470,7 @@ priv fn chat_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>
     for x in 0..s.nodes.len() { if s.nodes[x] == node { s.target = x; s.view.route_default = false } }
     // The window's unsent message stays as it is.
     s.projects[i].draft = args[1].clone()
-    send_chat(mut db, mut s, false)?
+    send_chat(mut db, mut s, false, "CLI")?
     if !s.view.notice.is_empty() { return problem(s.view.notice) }
     let _ = sync(mut db, mut s)?
     for job in s.live { if job.project == i && s.projects[i].runs[job.index].status != NEXT && s.projects[i].tasks[s.projects[i].runs[job.index].task].kind == CHAT { say(tag(s.projects[i], s.projects[i].runs[job.index].task)) } }
@@ -484,7 +484,7 @@ priv fn decisions_command(mut db: bsqlite.Database, mut s: State, move args: Vec
     if n != 1 { return problem(usage) }
     if !enter(mut s, cwd) { return no_folder(cwd) }
     let rows = decisions(mut db, s.projects[s.project].id)?
-    for d in rows { say("${if d.when.is_empty() { "" } else { "${d.when}  " }}T-${d.task}  ${d.words}") }
+    for d in rows { say("${if d.when.is_empty() { "" } else { "${d.when}  " }}T-${d.task}  ${d.words}  ${decision_detail(d)}") }
     if rows.is_empty() { say("Nothing has been decided here yet.") }
     0u8
 }
@@ -996,7 +996,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         let r = p.runs[j]
         if verb == "unsend" {
             if !r.live { return problem("T-${p.tasks[k].id} has no message to take back.") }
-            if !take_back(mut db, r)? { return problem("${run_name(r)} has already started on it. Stop it with: threadlane stop T-${p.tasks[k].id}") }
+            if !take_back(mut db, r, "CLI")? { return problem("${run_name(r)} has already started on it. Stop it with: threadlane stop T-${p.tasks[k].id}") }
             let _ = ensure_hub(s.home)
             say("Taken back:\n${r.prompt}")
             return 0u8
@@ -1035,7 +1035,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
                 let wrong = if r.request == PLAN_REQUEST { only_problem(std.json.decode<Plan>(r.plan) ?? Plan {}, part) } else { "T-${p.tasks[k].id} does not suggest any tasks." }
                 if !wrong.is_empty() { return problem(wrong) }
             }
-            if !answer(mut db, r.id, r.request, verb == "approve", if !part.is_empty() { "$ONLY${std.json.encode(part)}" } else if later { if r.request != PLAN_REQUEST { return problem("T-${p.tasks[k].id} does not suggest any tasks.") }; "later" } else if n == 3 { args[2].clone() } else { "" })? { return problem("T-${p.tasks[k].id} has no open question.") }
+            if !answer(mut db, r.id, r.request, verb == "approve", if !part.is_empty() { "$ONLY${std.json.encode(part)}" } else if later { if r.request != PLAN_REQUEST { return problem("T-${p.tasks[k].id} does not suggest any tasks.") }; "later" } else if n == 3 { args[2].clone() } else { "" }, "CLI", if always { r.question.clone() } else { "" })? { return problem("T-${p.tasks[k].id} has no open question.") }
             let _ = ensure_hub(s.home)
             if always { add_rule(mut db, p.id, r.question)? }
             say(if verb == "approve" { "Approved." } else { "Declined." })
@@ -1067,7 +1067,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
             if !wrong.is_empty() { return problem(wrong) }
             if !model.is_empty() { s.projects[at.project].runs[x].model = model.clone() }
             let asked = s.projects[at.project].runs[x].request == ASK_REQUEST
-            resume_run(mut db, mut s, x)?
+            resume_run(mut db, mut s, x, "CLI")?
             if asked && s.view.follow.is_empty() {
                 say(if p.tasks[k].kind == RECOVERY_TASK { "Decision recorded." } else { "Answered. T-${p.tasks[k].id} continues." })
                 return if ensure_hub(s.home) { 0u8 } else { problem("The hub could not start.") }
