@@ -64,8 +64,12 @@ fn check_label_answer(s: State, r: Run, mut a: Answer, mut reply: Reply) {
     let p = s.projects[i]
     if r.task >= p.tasks.len() { return }
     for routine in s.routines {
-        if routine.task != p.tasks[r.task].id || !routine.github.starts_with(LABEL_HEADER) { continue }
+        if routine.task != p.tasks[r.task].id { continue }
         if r.routine == 0 && r.prompt != p.tasks[r.task].text && !r.prompt.starts_with(SENT_BACK) { continue }
+        if !routine.github.starts_with(LABEL_HEADER) {
+            if wants_labels(p.tasks[r.task].text) { a.problem = "Label proposals require a fresh routine inventory." }
+            continue
+        }
         let raw = routine.github.lines()[0]
         let all = std.json.decode<LabelInventory>(raw[LABEL_HEADER.len()..raw.len()]) ?? LabelInventory { problem: "Invalid issue inventory." }
         if !all.problem.is_empty() {
@@ -275,6 +279,19 @@ test "inventory and label proposals preserve the structured report and approval 
         let r = s.projects[0].runs[0]
         let all = LabelInventory { repo:"a/b",names:["bug"],issues:[LabelIssue { number:42,title:"Bug",labels:[] }] }
         s.routines[0].github = "$LABEL_HEADER${std.json.encode(all)}\nPR data"
+        let saved = s.routines[0].github.clone()
+        s.routines[0].github = ""
+        let gap = Reply { status:DONE, output:"checked" }
+        let blank = read_plan("checked",s.team)
+        check_label_answer(s,r,mut blank,mut gap)
+        assert !blank.problem.is_empty()
+        s.routines[0].github = saved
+        let retry = r.clone()
+        retry.prompt = "$SENT_BACK corrections"
+        let omitted = read_plan("checked",s.team)
+        let result = Reply { status:DONE,output:"checked" }
+        check_label_answer(s,retry,mut omitted,mut result)
+        assert omitted.problem.contains("#42")
         let report = InventoryReport { items:[InventoryItem { issue:42,checked:"reproduced",labels:"pending" }],review:"CI checked",handoff:"owned" }
         let label = LabelInput { labelProposals:[LabelProposal { number:42,labels:["bug"],reason:"repro" }] }
         settle_lead(mut db,s,r,"/gone",Reply { status:DONE,output:"${std.json.encode(report)}\n```threadlane\n${std.json.encode(label)}\n```" })?

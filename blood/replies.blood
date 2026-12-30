@@ -355,7 +355,7 @@ test "an agent's question waits for words, and its suggestions build on its work
 }
 
 test "a request that cannot be used goes back to the agent once" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
