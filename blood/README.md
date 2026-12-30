@@ -1250,7 +1250,15 @@ It brings over:
   one before `threadlane routine resume R-1`: its text can name tools that only
   the Rust app has. Each keeps its time zone.
 - Project and space instructions, as your notes. Notes that agents kept become
-  files in `~/.threadlane-blood/memory`, which every agent on this computer may read.
+  files under the destination space’s `memory` directory. Sandboxed runs get
+  read access to the project folder for imported notes. Shared source notes
+  are copied into that project too. Reimport to populate the scoped location.
+  Review previous copies separately before removing them.
+- Open the reported `memory-history` archive locally. Each JSON array contains
+  the source path, content and deletion flag in that order. Sort by numeric ID
+  before the first dash. To recover a revision with flag "0", save its decoded
+  content to a fresh local file, review the diff and back up the current file
+  before replacing it. Treat paths in the archive as labels only.
 
 A team member you already have stays as it is. The import names the ones whose
 instructions differ in the Rust app.

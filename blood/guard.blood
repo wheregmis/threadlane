@@ -21,7 +21,7 @@ const PROFILE: str = "(version 1)(allow default)(deny job-creation)(deny appleev
 (deny file-read-data (subpath (param \"HOME\")) (subpath (param \"BOARD\")) (subpath (param \"LINKS\")) (subpath (param \"POOL\")))
 (allow file-read-data (literal (param \"HOME\"))OPEN)
 (deny file-read-dataSHUT)
-(allow file-read-data (subpath (param \"PLACE\")) (subpath (param \"TOP\")) (subpath (param \"SHARED\")) (subpath (param \"JOB\")) (subpath (param \"TMP\")) (subpath (param \"NOTES\")) (subpath (param \"CACHE\"))
+(allow file-read-data (subpath (param \"PLACE\")) (subpath (param \"TOP\")) (subpath (param \"SHARED\")) (subpath (param \"JOB\")) (subpath (param \"TMP\")) (subpath (param \"CACHE\"))
  (subpath (param \"STORE1\")) (subpath (param \"STORE2\")) (subpath (param \"STORE3\")) (literal (param \"APP\"))ALSO1)
 (deny file-read-data (subpath (param \"SERVICE\")) (subpath (param \"SERVICE2\")))
 (allow file-write* (subpath \"/dev\") (subpath \"/private/tmp\") (subpath (param \"TMP\")) (subpath (param \"PLACE\")) (subpath (param \"CACHE\"))
@@ -268,7 +268,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
         // Under its own name, because show() follows links.
         let spot = if wide { place.clone() } else { root.clone() }
         let hooks = if shared.status == DONE { shared.output.trim() } else { "$spot/.git" }
-        let read: Vec<str> = [whole, hooks.clone(), memory_dir(), own_path()]
+        let read: Vec<str> = [whole, hooks.clone(), own_path()]
         let write: Vec<str> = [cache.clone()]
         if !wide { if edit { write.push(spot.clone()) } else { read.push(spot.clone()) } }
         for store in stores { write.push(store.clone()) }
@@ -301,7 +301,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
     let system = std.sys.argv_command(["/usr/bin/sw_vers", "-productVersion"])
     system.stdout = .Capture
     if trust_open(execute(system).output) { services = "$services (global-name \"$TRUST_SERVICE\")" }
-    let params: Vec<(str, str)> = [("HOME", home.clone()), ("TOP", whole), ("NOTES", memory_dir()), ("CACHE", cache.clone()), ("BOARD", root_dir()), ("LINKS", links_dir()), ("APP", std.sys.Process.self_path() ?? "/"), ("JOB", job.clone()), ("POOL", (std.path.parent(job) ?? job).clone()),
+    let params: Vec<(str, str)> = [("HOME", home.clone()), ("TOP", whole), ("CACHE", cache.clone()), ("BOARD", root_dir()), ("LINKS", links_dir()), ("APP", std.sys.Process.self_path() ?? "/"), ("JOB", job.clone()), ("POOL", (std.path.parent(job) ?? job).clone()),
         ("PLACE", place.clone()), ("GIT", "$place/.git"), ("SHARED", if shared.status == DONE { shared.output.trim() } else { "$place/.git" }), ("TMP", std.os.env("TMPDIR") ?? "/private/tmp"), ("MEMORY", "${stores[0]}/memory"), ("STORE1", stores[0].clone()), ("STORE2", stores[1].clone()), ("STORE3", stores[2].clone()),
         ("SERVICE", "$state/opencode/service.json"), ("SERVICE2", "$config/opencode/service.json")]
     for p in params {
