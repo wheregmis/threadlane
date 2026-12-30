@@ -108,6 +108,16 @@ fn old_projects(mut old: bsqlite.Database) -> Vec<(u64, str)> needs { std.sys.Fs
 
 /// Copy one project's work into project `to`. What is already there stays as it is, so this can run again.
 /// Returns what it did, a line for each kind.
+fn compare_rules(mut old: bsqlite.Database, from: u64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = read_sql(mut old, "SELECT printf('Rust project #%d rule #%d agent %s %s target %s (%s)', project_id, id, CASE WHEN agent_id IS NULL THEN 'project' ELSE printf('#%d',agent_id) END, CASE WHEN tool IN ('shell','github','git') THEN tool ELSE 'unsupported' END, CASE WHEN pattern = '{}' THEN 'empty' ELSE 'restricted or unknown' END, CASE WHEN revoked_at IS NULL THEN 'active' ELSE 'revoked' END) FROM standing_rules WHERE project_id = ? ORDER BY id", [num(from)])?
+    let lines: Vec<str> = []
+    for i in 0..rows.len() {
+        let scope = text_at(rows, i, 0)
+        lines.push("$scope. Disabled. Blood project rules cover all agents. Review each action separately. GitHub gates apply.")
+    }
+    move lines
+}
+
 fn bring(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64, memory: str, space: str = "space") -> Vec<str>
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let said: Vec<str> = []
@@ -233,11 +243,6 @@ fn bring(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64
         let also = if shared { " and $dir/space/notes/INDEX.md" } else { "" }
         let _ = add_note(mut db, to, 0, "Agents kept notes about this project in $dir. Before work that may depend on its history or on my preferences, read $dir/notes/INDEX.md$also, then only the notes that matter.", 4000)?
     }
-    // A rule there is for one agent, and one here is for all of them. Most cover GitHub, where this app always asks.
-    let rules = read_sql(mut old, "SELECT DISTINCT tool FROM standing_rules WHERE project_id = ? AND revoked_at IS NULL ORDER BY tool", [num(from)])?
-    let tools: Vec<str> = []
-    for i in 0..rules.len() { tools.push(text_at(rules, i, 0)) }
-    if !tools.is_empty() { said.push("Permissions are not copied, so you are asked again here. There, some agents could always use: ${std.text.join(tools, ", ")}.") }
     said.push("Notes: $count instructions added, $kept files copied.")
     move said
 }
@@ -268,8 +273,12 @@ test "a project comes over from the Rust app once, with nothing started" {
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
         add_project(mut db, "/shop")?
+        let preview = compare_rules(mut old, 2)?
+        assert preview.len() == 2
+        assert preview[0].contains("agent #2 shell target restricted") && !preview[0].contains("make")
+        assert preview[1].contains("revoked") && preview[1].contains("Disabled")
         let said = std.text.join(bring(mut db, mut old, 2, 1, "/board/memory")?, "\n")
-        assert said.contains("Team: 2 added.") && said.contains("Skipped Odd") && said.contains("Kept your Fullstack-Developer") && said.contains("Tasks: 6 added. 2 of them are in the archive.") && said.contains("could always use: shell.")
+        assert said.contains("Team: 2 added.") && said.contains("Skipped Odd") && said.contains("Kept your Fullstack-Developer") && said.contains("Tasks: 6 added. 2 of them are in the archive.") && !said.contains("could always use")
         assert !said.contains("no such schedule") && said.contains("paused: mon,fri 9:05 UTC") && said.contains("paused: monthly 1 10:00 UTC")
         let again = std.text.join(bring(mut db, mut old, 2, 1, "/board/memory")?, "\n")
         assert again.contains("Team: 0 added, 2 already here.") && again.contains("Tasks: 0 added, 6 already here") && !again.contains("Routine added") && again.contains("Notes: 0 instructions")
