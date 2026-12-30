@@ -20,9 +20,9 @@ fn tag(p: Project, k: u64) -> str { if k < p.tasks.len() { "T-${p.tasks[k].id}" 
 
 fn column(status: str) -> u64 {
     match status {
-        "Running" | "Approved" | "Declining" => 1u64
+        "Running" | "Declining" => 1u64
         "Done" => 3
-        "Queued" | "Not started" => 0
+        "Queued" | "Approved" | "Not started" => 0
         _ => 2
     }
 }
@@ -434,7 +434,7 @@ priv fn run_buttons(s: State, k: u64, running: bool, mut v: ui.View<Msg>) {
     if s.view.customizing { model_menu(s, mut v, true) }
     if running {
         v.row("busy", ui.Box { align: .Center, gap: 8.0, h: .Fixed(30.0) }) { mut v =>
-            spinner(mut v, "spin", 12.0, rgb(v, BLUE))
+            if before_start(state(p, k)) { icon(mut v, "wait", "clock", 12.0, MUTED) } else { spinner(mut v, "spin", 12.0, rgb(v, BLUE)) }
             let quiet = muted(mut v)
             // The small window has no room for this beside "Stopping…", and the title's badge says it too.
             if !narrow(mut v) { v.text("label", if state(p, k) == RUNNING { "In progress" } else { state(p, k) }, quiet) }

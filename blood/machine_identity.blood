@@ -36,6 +36,12 @@ fn worker_wait_words(s: State, saved: str) -> str {
         let split = tail.find(": ") ?? return saved.clone()
         return "Resource pressure: ${wait_machine(s, tail[0..split].clone())}${tail[split..tail.len()]}"
     }
+    let slot = "$SLOT_WAIT$WAIT_MACHINE"
+    if saved.starts_with(slot) {
+        let tail = saved[slot.len()..saved.len()]
+        let split = tail.find(" (") ?? return saved.clone()
+        return "$SLOT_WAIT${wait_machine(s, tail[0..split].clone())}${tail[split..tail.len()]}"
+    }
     if saved.starts_with("Benchmark ") {
         let mark = " on ${WAIT_MACHINE}"
         let split = saved.find(mark) ?? return saved.clone()
@@ -54,8 +60,12 @@ priv fn wait_machine(s: State, node: str) -> str {
 // worker resources while drawing. The hub supplies its last effective capacity.
 fn pending_placement(r: Run) -> bool { r.live && (r.status == QUEUED || r.status == NEXT) }
 
-fn active_place(r: Run) -> bool { pending_placement(r) || r.status == RUNNING }
-fn placed_worker(s: State, project: u64, r: Run) -> str { "${run_name(r)}${run_place(s, project, r)}" }
+fn active_place(r: Run) -> bool { pending_placement(r) || r.status == RUNNING || (r.live && r.status == APPROVED) }
+// An approved run has its machine already, and may still wait there for a slot.
+fn placed_worker(s: State, project: u64, r: Run) -> str {
+    let wait = if r.live && r.status == APPROVED && !r.waiting.is_empty() { " · ${worker_wait_words(s, r.waiting)}" } else { "" }
+    "${run_name(r)}${run_place(s, project, r)}$wait"
+}
 
 fn run_place(s: State, project: u64, r: Run) -> str {
     if !pending_placement(r) {

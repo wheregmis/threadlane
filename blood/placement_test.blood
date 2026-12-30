@@ -36,7 +36,7 @@ test "placement follows a one-slot SSH queue through rename and claim" {
         assert save_projects("$first/result", std.json.encode(Reply { status: DONE, output: "ok" }))
         hub_step(mut db, mut s)?
         let second = s.projects[0].runs[1].job.clone()
-        assert !second.is_empty() && save_projects("$second/claimed", "1")
+        assert !second.is_empty() && save_projects("$second/claimed", "1") && save_projects("$second/progress", AGENT_BEGAN)
         set_option(mut db, role_key(1, "Reporter"), "Local")?
         hub_step(mut db, mut s)?
         let running = describe(s.projects[0], 1, s)

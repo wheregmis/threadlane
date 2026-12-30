@@ -125,6 +125,23 @@ test "gallery renders Routines" {
     }
 }
 
+test "gallery renders an approved run that waits for a slot" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.os.env("THREADLANE_GALLERY") ?? return
+        let g = sample()
+        g.projects[0].runs.push(Run { id: 92, task: 5, agent: "Codex", node: "Local", status: APPROVED, live: true, job: "unused", waiting: "Waiting for a free slot on Local (4 at once)", prompt: "Rename the billing columns" })
+        g.live.push(Live { project: 0, index: 6, dir: "unused" })
+        for (page, name) in [(Page.Tasks, "slot-board"), (Page.Home, "slot-home"), (Page.History, "slot-history")] {
+            navigate(mut g, page)
+            shot(mut g, dir, name, 1240.0, 760.0)
+            shot(mut g, dir, "$name-small", 860.0, 560.0)
+        }
+        g.view.page = .Tasks
+        g.task = .Some(5)
+        shot(mut g, dir, "slot-task", 1240.0, 760.0)
+    }
+}
+
 test "gallery renders every screen to THREADLANE_GALLERY" {
     provide { std.sys.Host, ui.WindowHost } {
         let dir = std.os.env("THREADLANE_GALLERY") ?? return
