@@ -1,0 +1,69 @@
+--- a/blood/commands.blood
++++ b/blood/commands.blood
+@@ -1002,6 +1002,17 @@
+         if verb == "archive" || verb == "delete" { sweep_later("archived") }
+         say("Done.")
+         return 0u8
++    }
++    if verb == "stop" && away(p, k) > 0 {
++        for job in s.live {
++            if job.project != at.project { continue }
++            let turn = p.runs[job.index]
++            if turn.task == k && dormant(p, turn) {
++                if !cancel(mut db, turn.id)? { return problem("The queued turn changed. Refresh and try again.") }
++                say("Cancelled the archived turn.")
++                return 0u8
++            }
++        }
+     }
+     if away(p, k) > 0 { return problem("T-${p.tasks[k].id} is not on the board. Bring it back with: threadlane restore T-${p.tasks[k].id}") }
+     if verb == "assign" {
+--- a/blood/views.blood
++++ b/blood/views.blood
+@@ -501,7 +501,14 @@
+             if last_run(p, k) is .Some(j) { button(mut v, "stop", "stop.fill", if p.runs[j].stop { "Stopping…" } else { "Stop" }, .Secondary, .Stop(p.runs[j].id)) }
+         }
+         if last_run(p, k) is .Some(j) { give_button(s, j, mut v) }
+-    } else if away(p, k) > 0 {
++    } else if away(p, k) > 0 || p.gone_as > 0 {
++        for job in s.live {
++            if job.project != s.project { continue }
++            let turn = p.runs[job.index]
++            if turn.task == k && dormant(p, turn) {
++                button(mut v, "cancel-${turn.id}", "stop.fill", if turn.status == NEXT { "Cancel follow-up" } else { "Cancel queued run" }, .Secondary, .Stop(turn.id))
++            }
++        }
+         let quiet = muted(mut v)
+         para(mut v, "archived", if away(p, k) == LATER { "Set aside for later. Move it to the tasks to run it." } else { "Archived. Restore this task to work on it again. Delete removes its text and results for good, and leaves its branch." }, quiet)
+     } else {
+--- a/blood/desktop.blood
++++ b/blood/desktop.blood
+@@ -10,9 +10,14 @@
+         s.view.notice = "Restore ${tag(s.projects[i], k)} first. It is ${if away(s.projects[i], k) == LATER { "set aside for later" } else { "archived" }}."
+         return false
+     }
+-    clear_wait(mut db, s.projects[i].tasks[k].id)?
+-    if enqueue(mut db, s.projects[i].tasks[k].id, r, .Now, source)? == 0 {
+-        s.view.notice = "This task already has a run in progress."
++    let task = s.projects[i].tasks[k].id
++    if read_sql(mut db, "$OPEN_TASK_SQL AND t.id = ?", [num(task)])?.is_empty() {
++        s.view.notice = "This task or project is unavailable. Restore it before sending."
++        return false
++    }
++    clear_wait(mut db, task)?
++    if enqueue(mut db, task, r, .Now, source)? == 0 {
++        s.view.notice = if read_sql(mut db, "SELECT 1 FROM runs WHERE task = ? AND live = 1 AND status <> '$NEXT'", [num(task)])?.is_empty() { "Could not queue this run." } else { "This task already has a run in progress." }
+         return false
+     }
+     s.view.notice = ""
+--- a/blood/home.blood
++++ b/blood/home.blood
+@@ -248,6 +248,8 @@
+         let _ = run_sql(mut db, "UPDATE runs SET live=0, status='$DONE' WHERE id=?", [num(id)])?
+         assert sync(mut db, mut s)?
+         assert put_away(mut db, s, 0, 0, ARCHIVED)?.is_empty()
++        assert !queue(mut db, mut s, 0, 0, by)?
++        assert s.view.notice.contains("unavailable")
+         // A sender still holds the previous session.
+         assert enqueue(mut db, chat, by)? == 0
+         assert !(line_up(mut db, chat, by) ?? true)
