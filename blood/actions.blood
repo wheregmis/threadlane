@@ -38,6 +38,65 @@ const MERGES: [str; 3] = ["merge", "squash", "rebase"]
     keep: bool = false
 }
 
+// Shape only. Repository attachment and branch ownership require live evidence.
+enum GithubAction {
+    Ask
+    Comment
+    Title
+    Labels
+    CreateIssue
+    OpenPull
+    UpdateBranch
+}
+
+fn github_action(d: Deed, repo: str) -> GithubAction {
+    if d.repo != repo || !deeds_problem([d.clone()]).is_empty() { return GithubAction.Ask }
+    let shape = Deed { act: d.act.clone(), repo: repo.clone() }
+    let action = if d.act == "comment" && !rabbit_request(d) && !d.text.contains("@") && !d.text.trim().starts_with("/") {
+        shape.number = d.number
+        shape.text = d.text.clone()
+        GithubAction.Comment
+    } else if d.act == "edit" && !d.title.trim().is_empty() && !d.title.contains("\n") && !d.title.contains("\r") {
+        shape.number = d.number
+        shape.title = d.title.clone()
+        GithubAction.Title
+    } else if d.act == "label" {
+        shape.number = d.number
+        shape.labels = d.labels.clone()
+        shape.remove = d.remove.clone()
+        GithubAction.Labels
+    } else if d.act == "issue" || d.act == "pull_request" {
+        shape.title = d.title.clone()
+        shape.text = d.text.clone()
+        if d.act == "issue" { GithubAction.CreateIssue } else { GithubAction.OpenPull }
+    } else { return GithubAction.Ask }
+    if std.json.encode(shape) != std.json.encode(d) { return GithubAction.Ask }
+    action
+}
+
+test "GitHub grants reject extra fields and other repository selectors" {
+    let edit = Deed { act: "edit", number: 7, title: "New title" }
+    assert github_scope(edit, "") == "title"
+    assert github_action(edit, "other") is .Ask
+    edit.text = "Body"
+    assert github_action(edit, "") is .Ask
+    for act in ["merge", "close", "gh", "tag", "unknown"] {
+        assert github_action(Deed { act: act.clone(), number: 7 }, "") is .Ask
+    }
+}
+
+fn github_scope(d: Deed, repo: str) -> str {
+    match github_action(d, repo) {
+        .Comment => "comment"
+        .Title => "title"
+        .Labels => "labels"
+        .CreateIssue => "issue"
+        .OpenPull => "open"
+        .UpdateBranch => "update"
+        .Ask => ""
+    }
+}
+
 const NUMBERED: [str; 12] = ["label_unlabelled", "image", "comment", "ready", "merge", "close", "reopen", "label", "edit", "assign", "review", "resolve"]
 // Every command `gh` may run here. Others work on another repository, change this computer, or have a request of their own.
 const GH_ALLOWED: [str; 6] = [
@@ -925,6 +984,7 @@ test "a GitHub request ends the agent's run and waits, in every mode" {
 fn action_review(deeds: Vec<Deed>) -> str {
     if reads_github(deeds) { return if stays_here(deeds) { "Automatic review: read-only in this repository." } else { "Automatic review: this search may read outside the project." } }
     let risks: Vec<str> = []
+    if deeds.any(|d| github_scope(d, "") == "title") { risks.push("Check the issue or pull request number and replacement title.") }
     if deeds.any(|d| d.act == "merge" || d.act == "tag" || !d.base.is_empty()) { risks.push("Check the target branch and commit before changing repository history or the PR base.") }
     if deeds.any(|d| d.act == "retry_job") { risks.push("A job retry can execute dependent jobs. Approve only if you intend those effects.") }
     if deeds.any(|d| d.act == "gh") { risks.push("Check the full command and arguments for side effects.") }
