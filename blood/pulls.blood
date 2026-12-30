@@ -1174,7 +1174,7 @@ test "owned PR fix refuses successor and wrong branch while allowing eligible di
         assert owner_route_hold(s,project,r).is_empty()
         s.options.push(Choose {name:"paused:worker",value:"1"})
         assert !owner_route_hold(s,project,r).is_empty()
-        s.options.pop()
+        let _ = s.options.pop()?
         std.sys.Fs.make_dir_all(resource_pool(s,"worker")) ?? fail bsqlite.Error.Io
         assert save_projects(capacity_path(resource_pool(s,"worker"),"worker"),std.json.encode(Capacity {slots:0}))
         assert owner_route_hold(s,project,r).contains("capacity")
