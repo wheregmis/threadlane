@@ -407,7 +407,7 @@ a project. Use the run number to match an answer to **Run history** or
 never a person. Scope describes the request or project rule at the time. Later
 settings changes leave that record intact. Older entries show unknown source
 and scope when the board did not record them. Update linked clients and the
-hub together for board schema 36 and linked protocol 36.
+hub together for board schema 38 and linked protocol 38.
 
 ## Give agents a role
 
@@ -891,7 +891,7 @@ Enrollment and **Update Threadlane there** use the hub's build, not merely the l
 
 For clean development builds, `make build` stamps the exact commit. The normal Ubuntu CI job saves a Linux x86_64 worker for seven days, and a validation-only Blood dispatch can select a different platform (`publish=false`, `worker_target=linux-arm64` or `macos-arm64`); no additional CI runners are added to ordinary checks. The signed stable release still requires all three platform jobs. A dirty development build requires a matching source-tree build on the target platform: run `make build` there (or in your trusted build environment), then `scripts/worker-artifact.sh /absolute/output/dir`, and copy the generated binary and `.sha256` into the hub's selected **Worker updates** folder (or set `THREADLANE_WORKER_ARTIFACTS` for CLI use). Do not select an untrusted folder. Bare `blood build` is unstamped; use `make build` for managed worker installation.
 
-Schema 32 and linked protocol 24 introduced the separation between stable worker IDs and SSH aliases. The current board schema, linked-board protocol, and worker ticket protocol are all 36. Update linked boards and workers together. The Cloudflare relay transport remains separate and does not yet remotely install worker binaries.
+Schema 32 and linked protocol 24 introduced the separation between stable worker IDs and SSH aliases. The current board schema, linked-board protocol, and worker ticket protocol are all 38. Update linked boards and workers together. The Cloudflare relay transport remains separate and does not yet remotely install worker binaries.
 
 Open **Machines** and choose **Add machine**. Pick a computer from your SSH settings or type an address such as
 `you@192.168.1.50`, and choose the project. Threadlane then signs in there and
@@ -1325,7 +1325,7 @@ approvals. Threadlane presents its own fixed choices and verifies the same
 machine/worktree before applying an explicit answer. It never reuses the
 delegated session, changes the project, or grants a blanket exemption from
 action gates. If the original worktree or one of its linked copies is missing,
-the worker fails without creating a replacement. The current worker ticket and linked-board protocols are both 36; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
+the worker fails without creating a replacement. The current worker ticket and linked-board protocols are both 38; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
 
 This follows [Noop's decision workflow](https://github.com/huacnlee/noop/blob/03047dc/backend/src/runner.ts)
 (preparation first; pause and resume by decision) without copying its
