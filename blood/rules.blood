@@ -265,6 +265,7 @@ const GITHUB_SCOPES: [str; 6] = ["comment", "title", "labels", "issue", "open", 
 const GITHUB_NAMES: [str; 6] = ["Post comments", "Edit issue or PR titles", "Change labels", "Create issues", "Open draft pull requests", "Update an agent-owned PR branch"]
 
 fn github_setting(s: State, project: u64, repo: str, action: str) -> str {
+    let repo = repo.lower()
     if !grantable(action) || !outside_repo(repo) { return "Ask" }
     for r in s.rules {
         if r.project == project && r.text == "github:$repo:$action" { return "Allow" }
@@ -285,16 +286,20 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
         }
         group(mut v, "github", "GitHub", "Each repository requires its own owner grant.") { mut v =>
             let shown = false
-            for target in s.github_targets {
-                if target.0 != p.id { continue }
+            for target in s.view.github_targets {
+                if s.view.github_project != p.id { continue }
                 shown = true
-                let repo = target.1.clone()
+                let repo = target.clone()
                 v.text("repo$repo", repo, strong(mut v))
                 v.describe_heading()
                 for n in 0..3 {
                     let scope = GITHUB_SCOPES[n]
                     let on = github_setting(s, p.id, repo, scope) == "Allow"
                     let answer = if on { "Allow" } else { "Ask" }
+                    if !s.view.github_remote.is_empty() {
+                        para(mut v, "read$repo$n", "${GITHUB_NAMES[n]} · $answer · Owner only", muted(mut v))
+                        continue
+                    }
                     switch_row(mut v, "github$repo$n", "${GITHUB_NAMES[n]} · $answer", "", on, .GithubGrant(p.id, repo.clone(), scope.clone(), !on))
                 }
             }
@@ -323,7 +328,7 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
         group(mut v, "rules", "Always allowed", "Agents do these here without asking. Choose Always allow on a question in Inbox to add one.") { mut v =>
             let any = false
             for r in s.rules {
-                if r.project != p.id { continue }
+                if r.project != p.id || r.text.starts_with("github:") { continue }
                 if any { rule(mut v, "line${r.id}") }
                 any = true
                 let (symbol, sort) = rule_mark(r.text)

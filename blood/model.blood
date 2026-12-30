@@ -67,6 +67,9 @@ namespace threadlane
 /// What this window shows and what is being typed. A click for another computer takes all of it along and brings it back.
 /// The few places in lists here, such as review.run, hold there too, because both sides list work in the order of its numbers.
 @derive(std.Json) struct View {
+    github_project: u64 = 0
+    @std.Json(omit_empty) github_targets: Vec<str> = []
+    @std.Json(omit_empty) github_remote: str = ""
     @std.Json(omit_empty) home_news: str = ""
     pr_project: u64 = 0
     pr_status: u64 = 0
@@ -215,7 +218,6 @@ namespace threadlane
 
 /// The board of the space on screen, what belongs to this computer, and the view.
 struct State {
-    github_targets: Vec<(u64, str)> = []
     intake: Vec<Choose> = []
     link_review: Option<LinkReview> = .None
     followups: Vec<Followup> = []

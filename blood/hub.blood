@@ -384,7 +384,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
     let r = p.runs[j].clone()
     let born = if owner_started(r) { num_at(read_sql(mut db, "SELECT COALESCE(MIN(at), 0) FROM steps WHERE run = ?", [num(r.id)])?, 0, 0).to_i64() } else { 0 }
     let pick = choose(s, i, j, born)
-    if pick.node != "Local" && !bound_repo(r).is_empty() { return }
+    if !pick.node.is_empty() && pick.node != "Local" && !bound_repo(r).is_empty() { return }
     let pool = if pick.node == "Local" { "${s.home}/jobs" } else { route(s, pick.node) }
     if pick.reason.is_empty() {
         if pick.node == "Local" { std.sys.Fs.make_dir_all(pool) ?? {} }
@@ -656,7 +656,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     let format_start = !job.request.is_empty() && format_launch_allowed(mut db,r,job.question)?
     if !r.stop && option_of(s, "credit-run") != "${r.id}" && !job.request.is_empty() && (covered || delegated || format_start || (r.approved && r.delegated.is_empty())) {
         // Pressing Send in Chat was the person's own yes, unless the project starts everything by itself. A retry is Threadlane's.
-        let sent = !r.auto && r.tries == 0 && project_of(s, r.id) is .Some(i) && s.projects[i].tasks[r.task].kind == CHAT && mode_for(s.team, s.projects[i], r.role) == 0
+        let sent = !r.publish && !r.auto && r.tries == 0 && project_of(s, r.id) is .Some(i) && s.projects[i].tasks[r.task].kind == CHAT && mode_for(s.team, s.projects[i], r.role) == 0
         // Describe the grant consumed here. A queued start can outlive a settings change.
         let (source, scope) = if covered && project_of(s, r.id) is .Some(i) {
             let mode = mode_for(s.team, s.projects[i], r.role)

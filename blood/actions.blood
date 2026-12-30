@@ -630,6 +630,12 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Clock,
         let dir = if name.is_empty() { copies[0].path.clone() } else { "" }
         for b in t.also { if b.name == name { dir = b.dir.clone() } }
         if dir.is_empty() { return Request { problem: "This project has no other repository $name here." } }
+        if t.grant_run != 0 {
+            let repo = github_repo(dir)
+            if !outside_repo(repo) { return Request { problem: "Cannot verify the granted GitHub origin." } }
+            known.push((name.clone(), dir, repo))
+            continue
+        }
         let named = gh(dir, ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])
         if named.status != DONE { return Request { problem: "Cannot tell which GitHub repository ${if name.is_empty() { "this" } else { name.clone() }} is: ${gh_reason(named.output)}" } }
         known.push((name.clone(), dir, named.output.clone()))
@@ -1267,9 +1273,15 @@ test "owner settings admit an exact local batch and revocation stops effects" {
         let s = State { projects: [], home: home.clone() }
         let _ = sync(mut db, mut s)?
         act(mut db, mut s, .Go(.Approvals))?
-        assert s.github_targets == [(1u64, "acme/repo")]
+        assert s.view.github_targets == ["acme/repo"]
         act(mut db, mut s, .GithubGrant(1, "acme/repo", "comment", true), "Phone")?
         assert github_setting(s, 1, "acme/repo", "comment") == "Ask"
+        assert change_github(mut db, s, s.projects[0], "ACME/Repo", "labels", true)?
+        let _ = load_rules(mut db, mut s)?
+        assert github_setting(s, 1, "Acme/REPO", "labels") == "Allow"
+        assert change_github(mut db, s, s.projects[0], "Acme/Repo", "labels", false)?
+        let _ = load_rules(mut db, mut s)?
+        assert github_setting(s, 1, "acme/repo", "labels") == "Ask"
         let author = s.projects[0].runs[0].clone()
         let deeds: Vec<Deed> = [Deed { act: "comment", number: 7, text: "Thanks" }, Deed { act: "edit", number: 7, title: "New" }, Deed { act: "label", number: 7, labels: ["bug"] }]
         assert batch_permission(mut db, s, s.projects[0], author, deeds)?.is_empty()
@@ -1277,20 +1289,31 @@ test "owner settings admit an exact local batch and revocation stops effects" {
         assert github_setting(s, 1, "acme/repo", "comment") == "Allow"
         assert batch_permission(mut db, s, s.projects[0], author, deeds)?.is_empty()
         for scope in ["title", "labels"] {
-            assert approvals_command(mut db, mut s, ["approvals", "github", "acme/repo", scope.clone(), "allow"], dir)? == 0
+            assert approvals_command(mut db, mut s, ["approvals", "github", "ACME/Repo", scope.clone(), "allow"], dir)? == 0
         }
         assert approvals_command(mut db, mut s, ["approvals", "github"], dir)? == 0
         assert !change_github(mut db, s, s.projects[0], "other/repo", "comment", true)?
         hand_over(mut db, s, author, "$home/old", Reply { status: DONE, output: "" }, Answer { message: "", plan: Plan { github: deeds.clone() } })?
         let _ = run_sql(mut db, "UPDATE runs SET job = ? WHERE publish = 1", [txt(job)])?
         let _ = sync(mut db, mut s)?
-        let r = s.projects[0].runs[1]
+        let r = s.projects[0].runs[1].clone()
         std.sys.Fs.make_dir_all("$job/.ask-1")?
         assert save_projects("$job/ticket", "test") && save_projects("$job/.ask-1/question", "Write batch?")
+        set_mode(mut db, 1, 0)?
+        let _ = sync(mut db, mut s)?
         watch(mut db, s, r, false)?
+        set_mode(mut db, 1, 2)?
+        let _ = sync(mut db, mut s)?
         assert decisions(mut db, 1)?[0].provenance.contains("GitHub owner grant · acme/repo")
         assert bound_repo(r) == "acme/repo"
         let t = Ticket { node: "Local", agent: 0, prompt: "", grant_run: r.id, deeds: deeds.clone() }
+        let linked = s.view.clone()
+        linked.github_remote = "Linked"
+        let restored = std.json.decode<View>(std.json.encode(linked)) ?? fail bsqlite.Error.Io
+        assert restored.github_targets == ["acme/repo"] && restored.github_remote == "Linked"
+        let wrong = Seen { dir: dir.clone(), repo: "upstream/repo" }
+        assert perform_with_gh(home, t, Request { seen: [wrong.clone(), wrong.clone(), wrong.clone()] }, [], fake, job).status == DEED_FAILED
+        assert !(std.sys.Fs.exists("$dir/calls") ?? true)
         let seen = Seen { dir: dir.clone(), repo: "acme/repo" }
         let q = Request { seen: [seen.clone(), seen.clone(), seen.clone()] }
         let sent = perform_with_gh(home, t, q, [], fake, job)
@@ -1308,7 +1331,7 @@ test "owner settings admit an exact local batch and revocation stops effects" {
         let _ = sync(mut db, mut s)?
         let pending = s.projects[0].runs[3]
         assert pending.publish && !pending.approved
-        assert approvals_command(mut db, mut s, ["approvals", "github", "acme/repo", "labels", "allow"], dir)? == 0
+        assert approvals_command(mut db, mut s, ["approvals", "github", "ACME/Repo", "labels", "allow"], dir)? == 0
         let _ = sync(mut db, mut s)?
         assert !s.projects[0].runs[3].approved
     }

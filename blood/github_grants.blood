@@ -16,6 +16,7 @@ fn grant_targets(s: State, p: Project) -> Vec<str> needs { std.sys.Process } {
 }
 
 fn change_github(mut db: bsqlite.Database, s: State, p: Project, repo: str, scope: str, allow: bool) -> bool needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
+    let repo = repo.lower()
     if !grantable(scope) || !outside_repo(repo) || !grant_targets(s, p).contains(repo) { return false }
     let sql = if allow { "INSERT OR IGNORE INTO rules(project, text) VALUES(?, ?)" } else { "DELETE FROM rules WHERE project = ? AND text = ?" }
     let _ = run_sql(mut db, sql, [num(p.id), txt("github:$repo:$scope")])?
