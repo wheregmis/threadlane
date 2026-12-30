@@ -282,6 +282,23 @@ esac
         self.assertEqual(self.remote_ref(MAC), "")
         self.assertEqual(self.writes(), [])
 
+    def test_remote_moves_between_recheck_and_push(self):
+        # The new remote head is still an ancestor of the approved revision.
+        # A plain push would succeed, but the mismatched exact lease must stop it.
+        shim = self.root / "bin" / "git"
+        shim.write_text(f"""#!/bin/sh
+case " $* " in
+  *" push --quiet "*) /usr/bin/git --git-dir="$FIXTURE/origin.git" update-ref refs/heads/{LINUX} {self.main_sha} || exit $? ;;
+esac
+exec /usr/bin/git "$@"
+""")
+        shim.chmod(0o700)
+        result = self.attempt(answer="allow")
+        self.assertIn("Could not confirm", result["output"])
+        self.assertEqual(self.remote_ref(LINUX), self.main_sha)
+        self.assertEqual(self.remote_ref(MAC), "")
+        self.assertEqual(self.writes(), [])
+
     def test_push_failure_keeps_both_branches(self):
         hook = self.remote / "hooks" / "pre-receive"
         hook.write_text("#!/bin/sh\nexit 1\n")
