@@ -219,13 +219,13 @@ priv fn merge_preflight(q: MergeIntent, raw: str, now: u64) -> Option<MergeInten
     let keys = merge_check_keys(raw)
     for key in m.checkKeys { if !keys.contains(key) { return .Some(retry_merge(q,"An approved check is no longer reported: $key. Waiting for it or fresh approval.",now)) } }
     let n = count_checks(root)
-    if n.failed.len() > 0 { return .Some(retry_merge(q,"Failed checks: ${std.text.join(n.failed,", ")}.",now)) }
-    if n.busy > 0 { return .Some(retry_merge(q,"${check_words(n)}.",now)) }
+    if n.failed.len() > 0 { return .Some(retry_merge(q,"Failed checks: ${std.text.join(n.failed,", ")}.${cancelled_text(n,head)}",now)) }
+    if n.busy > 0 { return .Some(retry_merge(q,"${check_words(n)}.${cancelled_text(n,head)}",now)) }
     let review = read(raw,"reviewDecision")
     if review == "CHANGES_REQUESTED" || review == "REVIEW_REQUIRED" || m.requiredReview && review != "APPROVED" { return .Some(retry_merge(q,if review == "CHANGES_REQUESTED" { "Changes requested by a reviewer." } else { "Waiting for required reviews." },now)) }
     // Refuse even if a write-capable token could bypass a repository's rules.
     // Only GitHub's explicitly clean/mergeable state is attempted.
-    if mergeable != "MERGEABLE" || state_status != "CLEAN" { return .Some(retry_merge(q,"GitHub merge state: ${if state_status.is_empty() {"unknown"} else {state_status}}; waiting for repository requirements.${cancelled_text(n,head)}",now)) }
+    if mergeable != "MERGEABLE" || state_status != "CLEAN" || !n.cancelled.is_empty() { return .Some(retry_merge(q,"GitHub merge state: ${if state_status.is_empty() {"unknown"} else {state_status}}; waiting for repository requirements.${cancelled_text(n,head)}",now)) }
     .None
 }
 
@@ -477,11 +477,15 @@ test "merge intent pins head, base and project and blocks uncertain or protected
     assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED","[{\"name\":\"ci\",\"status\":\"IN_PROGRESS\"}]"),10) ?? q.clone()).status == MERGE_WAITING
     assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED","[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\"}]"),10) ?? q.clone()).reason.contains("Failed checks")
     // A cancelled check never lets a merge through, and the reason names it with the commit.
-    let lost = "[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"CANCELLED\"}]"
-    for state in ["UNSTABLE","BLOCKED"] {
+    let cancelled = "{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"CANCELLED\"}"
+    let lost = "[$cancelled]"
+    for state in ["CLEAN","UNSTABLE","BLOCKED"] {
         let held = merge_preflight(q,fixture_pr(m,"OPEN",state,"APPROVED",lost),10) ?? MergeIntent {approved:m.clone()}
         assert held.status == MERGE_WAITING && held.reason.contains(state) && held.reason.contains("for commit ${m.head}") && held.reason.contains("- ci")
     }
+    let mixed = "[$cancelled,{\"name\":\"linux\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\"}]"
+    let blocked = merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED",mixed),10) ?? q.clone()
+    assert blocked.status == MERGE_WAITING && blocked.reason.starts_with("Failed checks: linux.") && blocked.reason.contains("for commit ${m.head}") && blocked.reason.contains("- ci")
     assert (merge_preflight(q,fixture_pr(m,"CLOSED","CLEAN","APPROVED","[]"),10) ?? q.clone()).status == MERGE_FAILED
     assert (merge_preflight(q,fixture_pr(m,"MERGED","CLEAN","APPROVED","[]"),10) ?? q.clone()).status == MERGED
     assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","","[]"),10) ?? q.clone()).reason.contains("approved check")
