@@ -513,8 +513,11 @@ test "Chat opens at its newest message, follows new words, and leaves a reader a
         assert !s.view.back
         // A stationary first frame at the bottom is not a downward scroll.
         let bottom = scene.scroll_of(at)
-        assert bottom > 0.0
+        let .Some(range) = scene.scroll_range_of(at) else { assert false; return }
+        assert bottom > 0.0 && bottom == range.most
         on(mut s, .ReadBack, mut ui.Cmds.new<Msg>())
+        keep_latest(mut s, mut scene)
+        assert s.history_y == bottom
         keep_latest(mut s, mut scene)
         assert s.view.back && scene.scroll_of(at) == bottom
     }
