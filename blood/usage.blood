@@ -425,6 +425,8 @@ test "a run adds up its turns, and a follow-up counts only its own" {
         add_project(mut db, "/code")?
         let task = add_task(mut db, 1, "One", TASK, [])?
         let s = State { projects: [], home: "/board" }
+        // The worker sample at second 100 must not look future-dated to this board.
+        std.sys.Clock.sleep(std.time.seconds(101))
         for (raw, more) in [(100u64, false), (150u64, true)] {
             let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", session: if more { "t" } else { "" }, prompt: "x" })?
             let _ = sync(mut db, mut s)?
