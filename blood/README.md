@@ -407,7 +407,7 @@ a project. Use the run number to match an answer to **Run history** or
 never a person. Scope describes the request or project rule at the time. Later
 settings changes leave that record intact. Older entries show unknown source
 and scope when the board did not record them. Update linked clients and the
-hub together for board schema 39 and linked protocol 40.
+hub together for board schema 39 and linked protocol 41.
 
 ## Give agents a role
 
@@ -924,7 +924,7 @@ Enrollment and **Update Threadlane there** use the hub's build, not merely the l
 
 For clean development builds, `make build` stamps the exact commit. The normal Ubuntu CI job saves a Linux x86_64 worker for seven days, and a validation-only Blood dispatch can select a different platform (`publish=false`, `worker_target=linux-arm64` or `macos-arm64`); no additional CI runners are added to ordinary checks. The signed stable release still requires all three platform jobs. A dirty development build requires a matching source-tree build on the target platform: run `make build` there (or in your trusted build environment), then `scripts/worker-artifact.sh /absolute/output/dir`, and copy the generated binary and `.sha256` into the hub's selected **Worker updates** folder (or set `THREADLANE_WORKER_ARTIFACTS` for CLI use). Do not select an untrusted folder. Bare `blood build` is unstamped; use `make build` for managed worker installation.
 
-Schema 32 and linked protocol 24 introduced the separation between stable worker IDs and SSH aliases. The current board schema is 39, and the linked-board and worker ticket protocols are 40. Update linked boards and workers together. The Cloudflare relay transport remains separate and does not yet remotely install worker binaries.
+Schema 32 and linked protocol 24 introduced the separation between stable worker IDs and SSH aliases. The current board schema is 39, and the linked-board and worker ticket protocols are 41. Update linked boards and workers together. The Cloudflare relay transport remains separate and does not yet remotely install worker binaries.
 
 Open **Machines** and choose **Add machine**. Pick a computer from your SSH settings or type an address such as
 `you@192.168.1.50`, and choose the project. Threadlane then signs in there and
@@ -1358,7 +1358,7 @@ approvals. Threadlane presents its own fixed choices and verifies the same
 machine/worktree before applying an explicit answer. It never reuses the
 delegated session, changes the project, or grants a blanket exemption from
 action gates. If the original worktree or one of its linked copies is missing,
-the worker fails without creating a replacement. The current worker ticket and linked-board protocols are both 40; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
+the worker fails without creating a replacement. The current worker ticket and linked-board protocols are both 41; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
 
 This follows [Noop's decision workflow](https://github.com/huacnlee/noop/blob/03047dc/backend/src/runner.ts)
 (preparation first; pause and resume by decision) without copying its
@@ -1422,3 +1422,50 @@ rerun request. The run must still point at its current branch head in the same r
 be reconciled on GitHub, not blindly retried. GitHub may also run dependent jobs,
 including publication, so approve only with that intent. This is not permission
 to mark checks passed or a release gate satisfied. A retry request is not a result.
+
+### Explicit report format preferences (practice judge)
+
+This pilot starts in shadow mode. The agent may ask one owner question with
+`preference: "report-format"`, a stable `report` identifier, the full source
+`evidence` SHA (40 or 64 lowercase hex digits), and at least two distinct
+formats from CSV, JSON, Markdown, PDF, Plain text. Changed evidence, choices,
+project, worker, agent, role, model or routing policy mean no citation match.
+Only ordinary local work qualifies; permissions and other actions never do.
+The owner sees the question once and answers it normally. `threadlane judge`
+lists eligible decision IDs; `threadlane judge remember ID` explicitly saves
+that answer for evaluation and `threadlane judge revoke ID` retires it. A
+conflicting subsequent answer retires the old citation even if it is not
+saved; old superseded decisions cannot be remembered again. A restored board
+has no active preferences or shadow records. Hidden predictions are evaluated
+only after the person answers; the same scope and citation count once.
+
+After five exact cited agreements on different evidence revisions and zero
+incorrect matches in the same report family with unchanged routing and choices,
+`threadlane judge suggest ID` opts in to a **display-only** report-format hint
+on the owner question card. `threadlane judge shadow ID` switches it off without
+forgetting the preference. Revocation, correction, a stale citation, changed
+scope or an incorrect match immediately hides the suggestion. The person still
+chooses a reply in suggestion mode. A prediction must never act as approval;
+explicit automatic format-only execution is described below.
+The judge never reuses a one-time decision or bypasses a gated action.
+
+#### Explicit automatic report-format execution
+
+`threadlane judge automatic ID` is separate from remembering a citation or
+showing a hint. It requires the same five distinct evidence agreements and zero
+incorrect matches, an active direct-owner citation, and an independently
+permitted launch policy. It never changes the project's approval mode.
+Only an ordinary owned local task that already began and is waiting on one
+canonical format-only owner question ("Which report format?", "What report
+format should I use?", or "Choose the report format for REPORT.") qualifies.
+Exact evidence, choices, role, worker, project and policy scope must still
+match; a competing question, altered revision, stale receipt, pause, revoked
+citation or changed ceiling leaves the question with the owner. A valid
+response records an automatic decision with citation and revision and queues a
+fresh same-worktree continuation, **without preapproving it**. The exact launch
+request is independently checked against existing launch policy and the receipt
+again before it is delivered. It grants no tool, GitHub write, publication,
+credential, security, or irreversible-action permission. A changed authority
+before launch prevents automatic execution. `judge shadow ID` or `judge revoke
+ID` retires the opt-in; a contradictory owner answer also retires it. Restored
+boards do not inherit grants or unconsumed automatic execution receipts.

@@ -708,16 +708,26 @@ priv fn flags_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str
 priv fn judge_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
     let n = args.len()
+    if n == 3 && one_of(["remember", "revoke", "suggest", "shadow", "automatic"], args[1]) {
+        let id = std.text.parse_u64(args[2]) ?? 0
+        let reason = if args[1] == "remember" { remember_preference(mut db, id)? } else if args[1] == "revoke" { revoke_preference(mut db,id)? } else if args[1]=="automatic" { automatic_preference(mut db,id)? } else { suggest_preference(mut db,id,args[1]=="suggest")? }
+        if !reason.is_empty() { return problem(reason) }
+        say(if args[1] == "remember" { "Explicit report format preference saved for shadow evaluation only." } else if args[1]=="revoke" { "Preference revoked." } else if args[1]=="suggest" { "Display-only report format suggestion enabled; you still answer." } else if args[1]=="automatic" { "Automatic report format enabled for this cited preference only; current launch and action gates still apply." } else { "Returned to shadow mode." })
+        return 0u8
+    }
     if n > 2 { return problem(usage_of("judge")) }
     if n == 2 {
         let a = agent_index(args[1])
         if a == AGENTS.len() && args[1] != "off" { return problem("The judge is codex, claude, opencode or antigravity.") }
-        set_option(mut db, JUDGE, if a == AGENTS.len() { "" } else { AGENTS[a].clone() })?
+        if a == AGENTS.len() { db.transaction_immediate { mut tx => set_option(mut tx,JUDGE,"")?; let _=tx.exec("DELETE FROM options WHERE name LIKE 'judge-auto:%'")? }? }
+        else { set_option(mut db,JUDGE,AGENTS[a].clone())? }
     }
     let _ = sync(mut db, mut s)?
     say(if judge_of(s) is .Some(a) { "${AGENTS[a]} guesses your answers. It never answers for you." } else { "No agent guesses your answers." })
     say(score_words(s))
     for g in judged(s) { say("  ${guess_line(g)}") }
+    for line in preference_scores(s) { say(line) }
+    for line in preference_citations(s) { say(line) }
     0u8
 }
 
@@ -983,6 +993,8 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     if verb == "show" {
         say(describe(p, k, s))
         say(p.tasks[k].text)
+        let recovery = recovery_summary(s,p,k)
+        if !recovery.is_empty() { say(recovery) }
         if pending_followup(s, task) is .Some(q) {
             say("Queued follow-up ${q.id}: ${q.message}\n${follow_when(p, q)} Withdraw with threadlane withdraw T-$task ${q.id}")
         }
@@ -1006,6 +1018,17 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         if verb == "archive" || verb == "delete" { sweep_later("archived") }
         say("Done.")
         return 0u8
+    }
+    if verb == "stop" && away(p, k) > 0 {
+        for job in s.live {
+            if job.project != at.project { continue }
+            let turn = p.runs[job.index]
+            if turn.task == k && dormant(p, turn) {
+                if !cancel(mut db, turn.id)? { return problem("The queued turn changed. Refresh and try again.") }
+                say("Cancelled the archived turn.")
+                return 0u8
+            }
+        }
     }
     if away(p, k) > 0 { return problem("T-${p.tasks[k].id} is not on the board. Bring it back with: threadlane restore T-${p.tasks[k].id}") }
     if verb == "assign" {

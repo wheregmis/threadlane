@@ -304,7 +304,7 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
                     let plan = std.json.decode<Plan>(text_at(pending, i, 0)) ?? continue
                     for prior in plan.github {
                         if rabbit_request(prior) && a.plan.github.any(|d| rabbit_request(d) && d.number == prior.number && d.repo == prior.repo) {
-                            if reply.status == DONE { record_change_review(mut tx, s, r, reply.changes)? }
+                            if reply.status == DONE { record_change_review(mut tx, s, r, reply.changes,reply.revision)? }
                             reply.status = DEED_FAILED
                             reply.output = "CodeRabbit review already pending for #${prior.number}. Nothing was done. $INDEPENDENT_REVIEW"
                             finish(mut tx, r, reply)?
@@ -325,7 +325,7 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
             // The publication turn has no diff. Use the author while its
             // completion and the publication are still in one transaction.
             if reply.status == DONE {
-                record_change_review(mut tx, s, r, reply.changes)?
+                record_change_review(mut tx, s, r, reply.changes,reply.revision)?
             }
         }
     }?
@@ -607,12 +607,14 @@ fn perform(home: str, t: Ticket, q: Request, copies: Vec<Part>) -> Reply needs {
 
 priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, program: str) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let rows: Vec<str> = []
+    let images_sent: Vec<ImageReceipt> = []
     let opened = 0u64
     let independent = reads_github(t.deeds)
     let failed = false
     for i in 0..t.deeds.len() {
         let d = t.deeds[i]
         let r = do_deed(home, t, q, i, copies, opened, program)
+        if d.act == "image" && r.status == DONE { for receipt in r.images_sent { images_sent.push(receipt.clone()) } }
         if d.act == "pull_request" && r.status == DONE { opened = pull_number(r.output.lines()[0]) }
         if r.status != DONE {
             for url in opened_pulls(r.output) { rows.push("$PULL_LINE$url") }
@@ -620,7 +622,7 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
             rows.push("Failed: ${deed_words(d).lines()[0]}\n$reason")
             if independent { failed = true; continue }
             if i + 1 < t.deeds.len() { rows.push("The rest was not done:\n${deeds_text(t.deeds[i + 1..t.deeds.len()].to_vec())}") }
-            return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n") }
+            return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n"), images_sent: images_sent.clone() }
         }
         rows.push(match d.act {
             "pull_request" => "$PULL_LINE${r.output.replace("\n", "\n$PULL_LINE")}"
@@ -642,7 +644,7 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
             _ => "Created the tag ${d.tag}."
         })
     }
-    Reply { status: if failed { DEED_FAILED } else { DONE }, output: std.text.join(rows, "\n") }
+    Reply { status: if failed { DEED_FAILED } else { DONE }, output: std.text.join(rows, "\n"), images_sent: images_sent.clone() }
 }
 
 // What `gh` needs to sign in and connect. The worker's other variables can hold secrets.
@@ -892,13 +894,18 @@ test "a GitHub request ends the agent's run and waits, in every mode" {
             hub_step(mut db, mut s)?
             let .Some(t) = read_ticket(s.live[0].dir) else { assert false; return }
             assert t.prompt.contains("\"github\"") && t.prompt.contains("\"pull_request\"") == (kind == TASK)
-            let asked = Reply { status: "Done", output: "Done.\n```threadlane\n{\"github\":[{\"act\":\"comment\",\"number\":7,\"text\":\"Hi\"}]}\n```", session: "s-1", changes: "a.txt" }
+            let asked = Reply { status: "Done", output: "Done.\n```threadlane\n{\"github\":[{\"act\":\"comment\",\"number\":7,\"text\":\"Hi\"}]}\n```", session: "s-1", changes: "a.txt", revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
             assert save_projects("${s.live[0].dir}/result", std.json.encode(asked))
             hub_step(mut db, mut s)?
             hub_step(mut db, mut s)?
             let runs = s.projects[0].runs.clone()
             let work = runs[runs.len() - 2].clone()
-            assert work.status == "Done" && work.output == (if kind == TASK { "Done.\n\nAuto review: Skipped: The author run does not meet automatic delegation policy. After publication, use Review on the current pull request to request a fresh pinned review. A skipped review is not approval." } else { "Done." }) && work.session == "s-1" && runs[runs.len() - 1].publish
+            assert work.status == "Done" && work.output == (if kind == TASK { "Done.\n\nAuto review: Skipped: Author: The remote worker is not a pinned SSH worker for this project. After publication, use Review on the current pull request to request a fresh pinned review. A skipped review is not approval. · Author commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } else { "Done." }) && work.session == "s-1" && runs[runs.len() - 1].publish
+            if kind == TASK {
+                assert review_outcome_words(s,task,asked.revision).contains("This PR head aaaaaaaaaaaa")
+                assert review_outcome_words(s,task,"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").contains("not this PR head")
+                assert review_outcome_words(s,task,asked.revision).contains("The remote worker is not a pinned SSH worker for this project")
+            }
             let .Some(next) = read_ticket(s.live[0].dir) else { assert false; return }
             assert next.publish && next.deeds.len() == 1 && next.deeds[0].text == "Hi" && next.tree == t.tree
             // Its question waits, although this project approves everything else.

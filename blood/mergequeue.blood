@@ -5,6 +5,8 @@ namespace threadlane
 const MERGE_QUEUE_WAIT: i64 = 10
 const MERGE_QUEUE_LIFE: u64 = 21600
 const MERGE_QUEUE_TRIES: u64 = 96
+const REVIEW_BATCH_LIMIT: u64 = 4
+const REVIEW_BATCH_LIFE: u64 = 180
 const MERGE_POLICY: str = "clean-checks-reviews-resolved-threads-v1"
 const MERGE_QUEUED: str = "Queued"
 const MERGE_WAITING: str = "Waiting"
@@ -19,6 +21,8 @@ const MERGE_UNVERIFIED: str = "Check GitHub"
     id: u64 = 0
     approved: Merging = Merging {}
     reviewerId: str = ""
+    // Only the explicit, local owner batch confirmation can create this authority.
+    ownerBatch: bool = false
     policy: str = ""
     status: str = MERGE_QUEUED
     reason: str = ""
@@ -113,13 +117,15 @@ fn enqueue_merge(mut db: bsqlite.Database, m: Merging, now: u64) -> str needs { 
     insert_card(mut db,m,now,"","")?
 }
 
-priv fn insert_card(mut db: bsqlite.Database,m: Merging,now: u64,reviewer: str,expected: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn insert_card(mut db: bsqlite.Database,m: Merging,now: u64,reviewer: str,expected: str,owner_batch: bool = false,expiry: u64 = 0) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if owner_batch && (reviewer.is_empty() || expiry <= now || expiry > now + REVIEW_BATCH_LIFE) { return "The reviewed batch approval expired or is incomplete." }
     if m.way == "squash" && m.title.is_empty() { return "Refresh the pull request and approve its squash subject." }
     if m.checkKeys.is_empty() { return "No named checks reported. Refresh after CI starts." }
     let wrong = merge_target_problem(m)
     if !wrong.is_empty() { return wrong }
     db.transaction_immediate { mut tx =>
         if !merge_project_present(mut tx,m)? { return "This project is no longer active." }
+        if owner_batch && num_at(read_sql(mut tx,"SELECT paused FROM projects WHERE id=?",[num(m.project)])?,0,0)>0 { return "Project is paused." }
         let rows = read_sql(mut tx,"SELECT data FROM open_pulls WHERE project=? AND dir=?",[num(m.project),txt(m.dir)])?
         let x = std.json.decode<OpenRepo>(text_at(rows,0,0)) ?? return "That repository is no longer in the list."
         if x.repo.lower() != m.repo.lower() || !x.ways.contains(m.way) || !x.problem.is_empty() || x.seenAt<=0 || now.to_i64()<x.seenAt || now.to_i64()-x.seenAt>PR_STALE { return "Refresh this repository before approving its merge." }
@@ -137,7 +143,7 @@ priv fn insert_card(mut db: bsqlite.Database,m: Merging,now: u64,reviewer: str,e
         let stamp = consent_stamp(mut tx,m.project)?
         if stamp.is_empty() { return "Manual policy requires a direct merge decision." }
         if !reviewer.is_empty() && (!reviewed_enabled(mut tx,m.project)? || stamp!=expected || trusted_id(mut tx,m.project)?!=reviewer) { return "Consent changed" }
-        let q = MergeIntent { reviewerId:reviewer.clone(),approved:m.clone(),policy:stamp,at:now,deadline:now+MERGE_QUEUE_LIFE,next:now,parent,reason:"Approved; waiting for GitHub readiness." }
+        let q = MergeIntent { reviewerId:reviewer.clone(),ownerBatch:owner_batch,approved:m.clone(),policy:stamp,at:now,deadline:if owner_batch { expiry } else { now+MERGE_QUEUE_LIFE },next:now,parent,reason:if owner_batch { "Explicit owner batch approval; exact evidence will be checked again." } else { "Approved; waiting for GitHub readiness." } }
         let _ = run_sql(mut tx,"INSERT INTO merge_queue(url,data) VALUES(?,?)",[txt(m.url),txt(std.json.encode(q))])?
         q.id = tx.last_insert_rowid().to_u64()
         let _ = run_sql(mut tx,"UPDATE merge_queue SET data=? WHERE id=?",[txt(std.json.encode(q)),num(q.id)])?
@@ -344,6 +350,7 @@ fn reviewed_enabled(mut db: bsqlite.Database, project:u64) -> bool needs { std.s
 
 priv fn q_policy_changed(mut db: bsqlite.Database,q: MergeIntent) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     if !q.reviewerId.is_empty() && !reviewed_enabled(mut db,q.approved.project)? { return true }
+    if q.ownerBatch && num_at(read_sql(mut db,"SELECT paused FROM projects WHERE id=?",[num(q.approved.project)])?,0,0)>0 { return true }
     q.policy.is_empty() || q.policy != consent_stamp(mut db,q.approved.project)?
 }
 
@@ -424,20 +431,31 @@ priv fn advance_merge(mut db: bsqlite.Database, home: str, old: MergeIntent, now
             return
         }
     }
+    // The inspection itself can take longer than the remaining approval.
+    // Re-read the clock after all external reads, not before them.
+    let send_now = unix_now().to_u64()
+    if q.ownerBatch && q.deadline <= send_now {
+        let _ = replace_merge(mut db,q,retry_merge(q,"The reviewed batch expired during verification; no merge was sent.",send_now))?
+        return
+    }
     let send = MergeIntent {status:MERGE_SENDING,reason:"Sending the approved merge; awaiting GitHub verification.",..q.clone()}
     let claimed = db.transaction_immediate { mut tx =>
-        if q_policy_changed(mut tx,q)? || !merge_project_present(mut tx,m)? { return false }
+        if q_policy_changed(mut tx,q)? || !merge_project_present(mut tx,m)? || (q.ownerBatch && q.deadline <= unix_now().to_u64()) { return false }
         if !q.reviewerId.is_empty() && trusted_id(mut tx,m.project)?!=q.reviewerId { return false }
         replace_merge(mut tx,q,send)?
     }?
     if !claimed { return }
     // GitHub's PUT only pins the head; neither configuration nor an
     // independent inspection can make it bind the base and review atomically.
-    if !send.reviewerId.is_empty() {
+    if !send.reviewerId.is_empty() && !send.ownerBatch {
         let denial = routine_evidence(m,[send.reviewerId.clone()],send.policy,fake)
         let reason = if denial.is_empty() { "GitHub cannot bind the merge to this inspection. Direct owner review required." } else { denial.clone() }
         let _ = replace_merge(mut db,send,MergeIntent {status:MERGE_STALE,reason:reason.clone(),..send.clone()})?
         record_review(mut db,m,send.policy,send.reviewerId,reason)?
+        return
+    }
+    if send.ownerBatch && send.deadline <= unix_now().to_u64() {
+        let _ = replace_merge(mut db,send,retry_merge(send,"The reviewed batch expired before submission; no merge was sent.",unix_now().to_u64()))?
         return
     }
     let result = merge_call(home,merge_args(["api","--hostname","github.com","-X","PUT","repos/${pull_path(m.url)}/merge"],m.head,m.way,m.title),fake)
@@ -754,6 +772,52 @@ test "durable merge polling with fake GitHub waits for CI, handles paginated rev
         assert done.status==MERGED && (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
         advance_merge(mut db,home,done,done.next,fake)?
         assert (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
+        // The following owner batch is new, not a replay of the old card.
+        std.sys.Fs.remove("$home/sent")?
+        let batch_now = unix_now().to_u64()
+        let batch_repo = fixture_merge_repo(m)
+        batch_repo.seenAt = batch_now.to_i64()
+        batch_repo.rows[0].detailKnown = true
+        keep_open(mut db,batch_repo)?
+        assert save_projects("$home/pr",fixture_pr(m,"OPEN","CLEAN","APPROVED","[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]"))
+        assert save_projects("$home/evidence",evidence)
+        let board = State { projects: [],home:home.clone(),opens:[batch_repo.clone()],now:batch_now.to_i64() }
+        let batch = prepare_reviewed_batch(mut db,board,m.project,batch_now,fake)?
+        assert batch.candidates.len()==1 && batch.expires==batch_now+REVIEW_BATCH_LIFE
+        assert merge_records(mut db)?.len()==6 && !(std.sys.Fs.exists("$home/sent") ?? false)
+        assert confirm_reviewed_batch(mut db,batch,batch.expires)?.contains("No current")
+        assert save_merge_rule(mut db,0,APPROVED_QUEUE)?.is_empty()
+        assert confirm_reviewed_batch(mut db,batch,batch_now)?.contains("policy or reviewer changed")
+        assert save_merge_rule(mut db,0,REVIEWED_MERGE)?.is_empty()
+        let batch = prepare_reviewed_batch(mut db,board,m.project,batch_now,fake)?
+        assert confirm_reviewed_batch(mut db,batch,batch_now)?.contains("Queued")
+        let queued = merge_records(mut db)?[6].clone()
+        assert queued.ownerBatch && queued.deadline==batch.expires
+        assert save_projects("$home/pr",fixture_pr(m,"OPEN","CLEAN","APPROVED","[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]").replace(m.head,m.baseOid))
+        advance_merge(mut db,home,queued,queued.next,fake)?
+        assert merge_records(mut db)?[6].status==MERGE_STALE && !(std.sys.Fs.exists("$home/sent") ?? false)
+        assert save_projects("$home/pr",fixture_pr(m,"OPEN","CLEAN","APPROVED","[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]"))
+        let batch = prepare_reviewed_batch(mut db,board,m.project,batch_now,fake)?
+        assert confirm_reviewed_batch(mut db,batch,batch_now)?.contains("Queued")
+        let queued = merge_records(mut db)?[7].clone()
+        assert set_reviewer(mut db,m.project,"none")?.is_empty()
+        advance_merge(mut db,home,queued,queued.next,fake)?
+        assert merge_records(mut db)?[7].status==MERGE_STALE && !(std.sys.Fs.exists("$home/sent") ?? false)
+        assert set_reviewer(mut db,m.project,"R")?.is_empty()
+        let batch = prepare_reviewed_batch(mut db,board,m.project,batch_now,fake)?
+        assert confirm_reviewed_batch(mut db,batch,batch_now)?.contains("Queued")
+        let queued = merge_records(mut db)?[8].clone()
+        advance_merge(mut db,home,queued,queued.deadline,fake)?
+        assert merge_records(mut db)?[8].status==MERGE_EXPIRED && !(std.sys.Fs.exists("$home/sent") ?? false)
+        let batch = prepare_reviewed_batch(mut db,board,m.project,batch_now,fake)?
+        assert confirm_reviewed_batch(mut db,batch,batch_now)?.contains("Queued")
+        let queued = merge_records(mut db)?[9].clone()
+        assert confirm_reviewed_batch(mut db,batch,batch_now)?.contains("already has an approved merge")
+        advance_merge(mut db,home,queued,queued.next,fake)?
+        let sent = merge_records(mut db)?[9].clone()
+        assert sent.status==MERGE_SENDING && (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
+        advance_merge(mut db,home,sent,sent.next,fake)?
+        assert merge_records(mut db)?[9].status==MERGED && (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
     }
 }
 
@@ -809,4 +873,114 @@ priv fn reviewed_card(mut db: bsqlite.Database,m:Merging,now:u64,fake:str) -> st
     let result = if reason.is_empty() { insert_card(mut db,m,now,reviewer,stamp)? } else { reason.clone() }
     record_review(mut db,m,stamp,reviewer,if result.is_empty() {"Queued"} else {result.clone()})?
     result
+}
+
+// The preview is ephemeral and cannot itself authorize a GitHub write. Only
+// the separate local owner confirmation below creates short-lived intents.
+@derive(std.Json) struct BatchCandidate {
+    target: Merging = Merging {}
+    policy: str = ""
+    reviewer: str = ""
+}
+@derive(std.Json) struct ReviewedBatch {
+    project: u64 = 0
+    expires: u64 = 0
+    candidates: Vec<BatchCandidate> = []
+    excluded: Vec<str> = []
+}
+
+priv fn batch_problem(home: str, c: BatchCandidate, now: u64, fake: str) -> str needs { std.sys.Process } {
+    let m = c.target
+    let denial = routine_evidence(m,[c.reviewer.clone()],c.policy,fake)
+    if !denial.is_empty() { return denial }
+    let fresh = fresh_merge(home,m,fake)
+    if fresh.status != DONE { return "Cannot read the current GitHub checks." }
+    let q = MergeIntent {approved:m.clone(),reviewerId:c.reviewer.clone(),policy:c.policy.clone(),at:now,deadline:now+REVIEW_BATCH_LIFE}
+    if merge_preflight(q,fresh.output,now) is .Some(result) { return result.reason.clone() }
+    let names = m.repo.split("/")
+    let number = pull_path(m.url).split("/")[3].clone()
+    let threads = merge_call(home,["api","graphql","--hostname","github.com","--paginate","--slurp","-f","query=$MERGE_THREADS","-f","owner=${names[0]}","-f","name=${names[1]}","-F","number=$number"],fake)
+    if threads.status != DONE || unresolved_merge_threads(threads.output,m.head) != .Some(0u64) { return "Missing or unresolved review threads." }
+    ""
+}
+
+fn prepare_reviewed_batch(mut db: bsqlite.Database,s: State,project: u64,now: u64,fake: str = "") -> ReviewedBatch needs { std.sys.Fs,std.sys.Process } fails { bsqlite.Error } {
+    let out = ReviewedBatch {project,expires:now+REVIEW_BATCH_LIFE}
+    if !reviewed_enabled(mut db,project)? { out.excluded.push("Both the project and Space must explicitly select Reviewed evidence."); return out }
+    let policy = consent_stamp(mut db,project)?
+    let reviewer = trusted_id(mut db,project)?
+    if reviewer.is_empty() { out.excluded.push("Configure a trusted independent reviewer first."); return out }
+    if num_at(read_sql(mut db,"SELECT paused FROM projects WHERE id=?",[num(project)])?,0,0)>0 { out.excluded.push("Project is paused."); return out }
+    let attempted = 0u64
+    for x in s.opens {
+        if x.project != project || x.ways.is_empty() { continue }
+        for o in x.rows {
+            if o.state != "OPEN" || out.candidates.any(|c| c.target.url == o.url) { continue }
+            let reason = ""
+            if workspace_stale(s,x) || o.draft || o.conflict || o.review != "APPROVED" || o.failed > 0 || o.busy > 0 || o.checkKeys.is_empty() || !o.detailKnown || o.unresolved > 0 { reason = "Draft, stale, waiting, conflicted or lacks verified review/checks." }
+            else if attempted >= REVIEW_BATCH_LIMIT { reason = "Deferred: bounded preview limit." }
+            else {
+                attempted += 1
+                let m = merge_snapshot(x,o)
+                let c = BatchCandidate {target:m,reviewer:reviewer.clone(),policy:policy.clone()}
+                if !merge_target_problem(c.target).is_empty() { reason = "Incomplete pinned target." }
+                else { reason = batch_problem(s.home,c,now,fake) }
+                if reason.is_empty() { out.candidates.push(c) }
+            }
+            if !reason.is_empty() && out.excluded.len() < 24 { out.excluded.push("${o.url}: $reason") }
+        }
+    }
+    out
+}
+
+fn confirm_reviewed_batch(mut db: bsqlite.Database, batch: ReviewedBatch, now: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if batch.expires <= now || batch.expires > now + REVIEW_BATCH_LIFE || batch.candidates.is_empty() || batch.candidates.len() > REVIEW_BATCH_LIMIT { return "No current reviewed batch to approve. Prepare a new preview." }
+    let results: Vec<str> = []
+    for c in batch.candidates {
+        let m = c.target
+        let reason = if m.project != batch.project || !reviewed_enabled(mut db,m.project)? || trusted_id(mut db,m.project)? != c.reviewer || consent_stamp(mut db,m.project)? != c.policy { "Owner policy or reviewer changed." } else { "" }
+        // Only local approval is recorded here. The detached queue revalidates
+        // head/base, review evidence, checks and threads immediately before PUT.
+        let error = if reason.is_empty() { insert_card(mut db,m,now,c.reviewer,c.policy,true,batch.expires)? } else { reason.clone() }
+        record_review(mut db,m,c.policy,c.reviewer,if error.is_empty() { "Owner batch queued" } else { error.clone() })?
+        results.push("${m.url}: ${if error.is_empty() { "Queued" } else { error }}")
+    }
+    std.text.join(results,"\n")
+}
+
+@derive(std.Json) struct BatchPreviewRequest { project: u64 = 0, serial: u64 = 0, at: u64 = 0 }
+@derive(std.Json) struct BatchPreviewOutput { request: BatchPreviewRequest = BatchPreviewRequest {}, batch: ReviewedBatch = ReviewedBatch {} }
+
+priv fn batch_preview_path(home: str, project: u64) -> str { "$home/review-batch-preview-$project.json" }
+
+// Read-only, detached preview: no network operation blocks the desktop event loop.
+fn poll_review_batch_preview(raw: str) -> u8 needs { std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock } {
+    if from_agent() { return 2u8 }
+    let request = std.json.decode<BatchPreviewRequest>(raw) ?? return 2u8
+    let now = unix_now().to_u64()
+    if request.project == 0 || request.serial == 0 || request.at > now || now-request.at >= REVIEW_BATCH_LIFE { return 2u8 }
+    let home = base_dir()
+    if home.is_empty() || far_of(home).is_some() { return 2u8 }
+    let db = open_store(home) ?? return 2u8
+    defer bsqlite.Database.close(move db)
+    let board = State { projects: [],home:home.clone(),now:now.to_i64() }
+    let _ = load_opens(mut db,mut board) ?? return 2u8
+    let batch = prepare_reviewed_batch(mut db,board,request.project,request.at) ?? return 2u8
+    if save_projects(batch_preview_path(home,request.project),std.json.encode(BatchPreviewOutput {request,batch})) { 0u8 } else { 2u8 }
+}
+
+fn read_review_batch_preview(mut s: State) needs { std.sys.Fs,std.sys.Clock } {
+    let request = s.view.batchPreview
+    if request.serial == 0 { return }
+    let now = unix_now().to_u64()
+    if request.project != s.view.pr_project || now < request.at || now-request.at >= REVIEW_BATCH_LIFE {
+        s.view.batchPreview = BatchPreviewRequest {}
+        s.view.notice = "Reviewed batch preview expired or project changed. Prepare it again."
+        return
+    }
+    let out = std.json.decode<BatchPreviewOutput>(std.sys.Fs.read_text(batch_preview_path(s.home,request.project)) ?? "") ?? return
+    if out.request.serial != request.serial || out.request.project != request.project || out.request.at != request.at || out.batch.project != request.project || out.batch.expires != request.at+REVIEW_BATCH_LIFE { return }
+    s.view.batchPreview = BatchPreviewRequest {}
+    s.view.reviewedBatch = out.batch
+    s.view.notice = ""
 }
