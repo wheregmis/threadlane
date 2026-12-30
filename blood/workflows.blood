@@ -379,6 +379,7 @@ test "W-134 successful stop and deferred selection block dependent dispatch" {
             finish(mut db,run,Reply { status:DONE,output:output.clone() })?
             for attempt in 0..2 {
                 let fresh = State { projects:[],home:"/board" }
+                std.sys.Fs.make_dir_all("/board/far") ?? fail bsqlite.Error.Io
                 let _ = sync(mut db,mut fresh)?
                 let board = fresh.projects[0]
                 let expected = if stage == 0 { "Stopped at verification: no eligible issue" } else { "Stopped at selection: selection deferred" }
@@ -395,8 +396,7 @@ test "W-134 successful stop and deferred selection block dependent dispatch" {
                     act(mut db,mut fresh,.Run)?
                 } else {
                     let code = obey(mut db,mut fresh,["run","T-${w.tasks[stage+2]}",AGENTS[0].clone()],"/code")?
-                    // The disposable process host may reject hub startup after the queue write.
-                    assert code == 0 || (code == 2 && fresh.view.notice.is_empty())
+                    assert code == 0
                 }
                 let _ = sync(mut db,mut fresh)?
                 assert fresh.projects[0].runs.any(|entry| entry.task == stage+1+attempt && entry.live)

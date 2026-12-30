@@ -4,8 +4,7 @@ namespace threadlane
 fn home_page(s: State, mut v: ui.View<Msg>) {
     if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     let all = ended(s, 0xffffffffffffffffu64)
-    let visible: Vec<(u64,u64,bool)> = []
-    for n in 0..all.len() { if n < 12 || all[n].2 { visible.push(all[n]) } }
+    let visible = visible_results(s, all)
     let groups = grouped_news(s, all, visible)
     let needs = waiting(s)
     let flags = open_flags(s).len()
@@ -428,4 +427,63 @@ test "Home groups exact PR news, retains distinct recorded heads and mixed read 
     assert event_heads(home_news_event(s,s.projects[0],s.projects[0].runs[4]) ?? HomeNewsEvent {})=="Head not recorded"
     assert home_news_event(s,s.projects[0],s.projects[0].runs[3]).is_none()
     assert final_news_line(s.projects[0].runs[0].output)=="Final: merge blocked."
+}
+
+priv fn visible_results(s: State, all: Vec<(u64,u64,bool)>) -> Vec<(u64,u64,bool)> {
+    let visible: Vec<(u64,u64,bool)> = []
+    // Reserve one slot per PR. grouped_news restores every event for each
+    // selected URL, even when only an older event is unread.
+    let pending = Set.new<str>()
+    for x in s.pulls {
+        if needs_look(x) || (is_open(x) && (x.words.contains("conflicts") || x.words.contains("checks failed"))) {
+            let _ = pending.insert(x.url.lower())
+        }
+    }
+    let selected = Set.new<str>()
+    for (n,j,fresh) in all {
+        let p = s.projects[n]
+        if home_news_event(s,p,p.runs[j]) is .Some(event) {
+            let key = event.url.lower()
+            if visible.len() >= 12 && !fresh && !pending.contains(key) { continue }
+            if !selected.insert(key.clone()) { continue }
+        } else if visible.len() >= 12 && !fresh { continue }
+        visible.push((n,j,fresh))
+    }
+    move visible
+}
+
+test "Home retains actionable PR groups after ReadAll beyond the twelve result limit" {
+    provide { std.sys.MemFs } {
+        let url = "https://github.com/wheregmis/threadlane/pull/1225"
+        let next = "https://github.com/wheregmis/threadlane/pull/1228"
+        let p = Project {}
+        let s = State { home: "/board", reads: Reads { known: true, runs: [182,185] } }
+        for (id, link, text) in [(178u64,url.clone(),"Conflict"),(182,url.clone(),"Quota"),(185,url.clone(),"Failed checks"),(186,next.clone(),"Merged")] {
+            p.runs.push(Run { id, at:id, task:p.tasks.len(), delegated:"news", agent:"Codex", status:DONE, output:text.clone() })
+            p.tasks.push(Task { id })
+            s.options.push(Choose { name:"news-event:$id", value:std.json.encode(HomeNewsEvent { url:link.clone() }) })
+        }
+        for id in 187..198u64 {
+            p.runs.push(Run { id, at:id, task:p.tasks.len(), agent:"Codex", status:DONE })
+            p.tasks.push(Task { id })
+        }
+        s.projects = [move p]
+        s.pulls = [Pull { task:159, url:url.clone(), state:"OPEN", words:"Open, conflicts with main, 1 of 3 checks failed" }, Pull { task:159, url:next.clone(), state:"MERGED" }]
+        let before = ended(s, std.u64.MAX)
+        assert grouped_news(s, before, visible_results(s, before)).len() == 2
+        read_all(mut s)
+        let after = ended(s, std.u64.MAX)
+        let groups = grouped_news(s, after, visible_results(s, after))
+        assert groups.len() == 2 && groups[0].url == next && groups[1].url == url
+        assert groups[1].rows.len() == 3 && !groups[1].rows.any(|row| row.2)
+
+        // An owner decision alone also keeps the read group visible.
+        s.pulls[0].words = "Open"
+        s.pulls[0].news = [News { key: "review", text: "Changes requested" }]
+        read_all(mut s)
+        assert needs_look(s.pulls[0]) && s.pulls[0].news[0].key == "review"
+        assert grouped_news(s, after, visible_results(s, after)).len() == 2
+        s.pulls[0].news = []
+        assert grouped_news(s, after, visible_results(s, after)).len() == 1
+    }
 }
