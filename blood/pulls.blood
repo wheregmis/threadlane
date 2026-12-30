@@ -963,7 +963,7 @@ test "failed pre-launch Fix allows fresh PR news again without replaying old tex
         let task = add_task(mut db, 1, "Owner", TASK, [])?
         let p = Pull { task, url: "https://github.com/a/b/pull/9", state: "OPEN", news: [News { key: "checks a", text: "Old head" }] }
         let _ = run_sql(mut db, "INSERT INTO pulls(task,url,state,seen) VALUES(?,?,?,?)", [num(task),txt(p.url),txt(p.state),txt("[\"checks a\",\"dismissed\"]")])?
-        set_option(mut db, "news-fix:7", std.json.encode([p.clone()]))?
+        set_option(mut db, "news-fix:7", std.json.encode([p.clone()].to_vec()))?
         settle_news_fix(mut db, Run { id: 7, task: 0, agent: "Codex", status: APPROVED }, Reply { status: NO_START, output: "No capacity" })?
         assert text_at(read_sql(mut db, "SELECT seen FROM pulls WHERE task=?", [num(task)])?,0,0) == "[\"dismissed\"]"
         // The next read must decide what is still current, not replay old text.
@@ -982,7 +982,7 @@ test "head-specific PR actions refuse stale or changed GitHub readings" {
         let home = "/board"
         let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         let other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-        let p = GithubPull { number: 9, state: "OPEN", headRefOid: sha.clone(), meta_at: 100, detail_at: 100, statusCheckRollup: [GhCheck { name: "CI", status: "COMPLETED", conclusion: "FAILURE" }] }
+        let p = GithubPull { number: 9, state: "OPEN", headRefOid: sha, meta_at: 100, detail_at: 100, statusCheckRollup: [GhCheck { name: "CI", status: "COMPLETED", conclusion: "FAILURE" }] }
         p.detail_mark = detail_mark(p)
         let shown = read_pull(std.json.encode(p), "[]")
         shown.url = "https://github.com/a/b/pull/9"
@@ -993,7 +993,7 @@ test "head-specific PR actions refuse stale or changed GitHub readings" {
         assert !news_head_current(home, shown, 131, true)
         p.headRefOid = other
         p.detail_mark = detail_mark(p)
-        assert save_projects(cache_path(home, "a/b"), std.json.encode(GithubCache { repo: "a/b", rows: [p.clone()] }))
+        assert save_projects(cache_path(home, "a/b"), std.json.encode(GithubCache { repo: "a/b", rows: [p] }))
         assert !news_head_current(home, shown, 100, true)
     }
 }
