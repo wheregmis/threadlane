@@ -1310,3 +1310,13 @@ test "workflow tasks retain stage order, actual dependencies and unrelated tasks
     assert start_detail(p, 2, "Not started") == "Waiting for T-4"
     assert workflow_labels(p, [w]).lookup(2) == .Some("W-1 · 2/3 · 0 finished")
 }
+
+test "combined task metadata retains workflow ordering, recovery and dependency state" {
+    let w = WorkflowInstance { project:1, template:software_workflow(), goal:"Goal", tasks:[1,2] }
+    let p = Project { id:1, tasks:[Task { id:1,kind:TASK },Task { id:2,kind:TASK,after:[1] },Task { id:3,kind:TASK }],runs:[Run { id:7,task:0,agent:"Codex",status:"Worker failed" }] }
+    let s = State { projects:[p.clone()],options:[Choose { name:workflow_key(1),value:std.json.encode(w) },Choose { name:recovery_key(1),value:std.json.encode(RecoveryLink { target:3,failed:7 }) }] }
+    let rows = task_displays(p,200,s)
+    assert rows[0].status == "Worker failed" && rows[0].workflow.starts_with("W-1 · 1/2")
+    assert rows[0].recovery.contains("T-1 → T-3") && rows[0].recovery.contains("Recovery awaiting start")
+    assert rows[1].status == "Not started" && rows[1].dependency == "Waiting for T-1" && rows[1].workflow.starts_with("W-1 · 2/2")
+}
