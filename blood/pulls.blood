@@ -818,6 +818,7 @@ test "work that is not on GitHub yet waits for the person until it is pushed" {
 // A read-only summary is not a decision about owning work. Keep its own durable
 // receipt so repeat polls do not create another advisory task for the same event.
 @derive(std.Json) struct NewsSummary { run: u64 = 0, events: Vec<News> = [] }
+@derive(std.Json) struct NewsEvent { url: str = "", events: Vec<News> = [] }
 priv fn summary_key(p: Pull) -> str { "news-summary:${p.task}:${p.url}" }
 priv fn summary_receipt(mut db: bsqlite.Database, p: Pull) -> NewsSummary needs { std.sys.Fs } fails { bsqlite.Error } {
     std.json.decode<NewsSummary>(text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt(summary_key(p))])?, 0, 0)) ?? NewsSummary {}
@@ -876,6 +877,7 @@ fn forward_news(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
                 let run = enqueue(mut tx, id, by)?
                 if run == 0 { fail bsqlite.Error.Io }
                 set_option(mut tx, summary_key(x), std.json.encode(NewsSummary { run, events: x.news.clone() }))?
+                set_option(mut tx, "news-event:$run", std.json.encode(NewsEvent { url: x.url.clone(), events: current.news.clone() }))?
             }?
             break
         }
