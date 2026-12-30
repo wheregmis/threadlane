@@ -17,7 +17,8 @@ namespace threadlane
 // v31 adds the durable owner-approved merge intent and cancellation.
 // v32 adds the start of a long chat, more of a long list and the answer to copy.
 // v33 carries recorded decision provenance and run IDs in history.
-const FAR_VERSION: u64 = 33
+// v35 binds responses to the run revision shown on the linked board.
+const FAR_VERSION: u64 = 35
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -407,9 +408,9 @@ fn for_board(msg: Msg) -> bool {
         .SettingsTab(_, fresh) => fresh
         .Go(page) => page == .Machines || page == .Settings || page == .Usage || page == .Pulls || page == .Approvals || page == .History
         .AddMachine(_) | .DetachProject(_, _) | .Join(_) | .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Switch(_) | .Unlink(_) | .UpdateMachine(_) | .RunTeam | .Auto
-            | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(_) | .HoldAll(_) | .Run
-            | .Submit | .AddRepos(_) | .MainRepo(_) | .MakeProject | .After(_) | .Plan | .Stop(_) | .StopAll(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .RoutineNotify(_, _) | .SaveProject | .PutProject(_)
-            | .UpdateCli(_) | .SaveCli | .Option(_, _) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _) | .Mode(_) | .Always(_, _) | .Merge | .CancelMerge(_) | .CloseFlag(_, _)
+            | .Resume(_, _) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(_) | .HoldAll(_) | .Run
+            | .ChatReply(_, _) | .Submit | .AddRepos(_) | .MainRepo(_) | .MakeProject | .After(_) | .Plan | .Stop(_) | .StopAll(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .RoutineNotify(_, _) | .SaveProject | .PutProject(_)
+            | .UpdateCli(_) | .SaveCli | .Option(_, _) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _, _) | .Mode(_) | .Always(_, _, _) | .Merge | .CancelMerge(_) | .CloseFlag(_, _)
             | .Forget(_) | .Login | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .AddNote
             | .RevertPage(_, _) | .SaveDraft | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep
             | .SyncModels | .Period(_) | .SaveBase => true
@@ -544,7 +545,10 @@ test "a linked space has the other computer's board, and a click is done there" 
         assert s.projects[0].tasks.len() == 2 && s.projects[0].tasks[1].text == "Second" && s.home == "/here" && num_at(here.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
         let run = enqueue(mut there, one, Run { task: 0, agent: "Codex", status: "", publish: true })?
         let _ = there.exec("UPDATE runs SET request = '/draft', question = 'Publish?' WHERE id = $run")?
-        let _ = do_wish(mut there, mut far, std.json.encode(wish_of(s, .Answer(run, "/draft", true))))?
+        take_part(mut here, "/here", mut c, news_for(mut there, "/there", c)?)?
+        let _ = sync(mut here, mut s)?
+        let j = run_in(s.projects[0], run) ?? fail bsqlite.Error.Corrupt
+        let _ = do_wish(mut there, mut far, std.json.encode(wish_of(s, .Answer(run, s.projects[0].runs[j].rev, "/draft", true))))?
         let history = std.json.decode<Wish>(do_wish(mut there, mut far, std.json.encode(wish_of(s, .Go(.Approvals))))?) ?? fail bsqlite.Error.Corrupt
         assert history.view.decided[0].provenance == "Linked client · This draft PR only"
         // The other computer can count its projects differently. A click for one that it does not have does nothing.
@@ -587,6 +591,45 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "33 9077523522929331598"
+        dbg(hash_of(all))
+        assert "$FAR_VERSION ${hash_of(all)}" == "34 4928242169075935814"
+    }
+}
+
+test "decision race on a linked board accepts one response after revision" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Stdio.Null } {
+        for dir in ["/there/far", "/here"] { std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io }
+        let there = open_store("/there")?
+        defer bsqlite.Database.close(move there)
+        let here = open_store("/here")?
+        defer bsqlite.Database.close(move here)
+        add_project(mut there, "/code")?
+        let task = add_task(mut there, 1, "Export", TASK, [])?
+        let id = enqueue(mut there, task, Run { task: 0, agent: "Codex", status: "", node: "Local" })?
+        let _ = run_sql(mut there, "UPDATE runs SET request = '/q', question = 'Start?' WHERE id = ?", [num(id)])?
+        let c = Call {}
+        let board = State { projects: [], home: "/here" }
+        let host = State { projects: [], home: "/there" }
+        take_part(mut here, "/here", mut c, news_for(mut there, "/there", c)?)?
+        let _ = sync(mut here, mut board)?
+        let old = board.projects[0].runs[0].clone()
+        let late = std.json.encode(wish_of(board, approval(board, board.live[0]) ?? fail bsqlite.Error.Corrupt))
+        let _ = run_sql(mut there, "UPDATE runs SET question = 'Start revised work?' WHERE id = ?", [num(id)])?
+        let _ = do_wish(mut there, mut host, late)?
+        assert there.query("SELECT run FROM decisions")?.is_empty()
+        assert obey(mut there, mut host, ["approve", "T-1", "--decision", decision_id(old)], "/code")? != 0
+        assert obey(mut there, mut host, ["approve", "T-1"], "/code")? != 0
+        take_part(mut here, "/here", mut c, news_for(mut there, "/there", c)?)?
+        let _ = sync(mut here, mut board)?
+        let current = board.projects[0].runs[0].clone()
+        let yes = std.json.encode(wish_of(board, approval(board, board.live[0]) ?? fail bsqlite.Error.Corrupt))
+        let no = Msg.Answer(id, current.rev, "/q", false)
+        let _ = do_wish(mut there, mut host, yes)?
+        act(mut there, mut host, no)?
+        assert obey(mut there, mut host, ["decline", "T-1", "--decision", decision_id(current)], "/code")? != 0
+        let _ = do_wish(mut there, mut host, yes)?
+        let rows = there.query("SELECT question, answer FROM decisions")?
+        assert decisions(mut there, 1, task)?[0].provenance == "Linked client · This request only"
+        assert rows.len() == 1 && text_at(rows, 0, 0) == "Start revised work?" && text_at(rows, 0, 1) == "allow"
     }
 }

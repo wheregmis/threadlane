@@ -144,7 +144,7 @@ fn close_recovery(mut db: bsqlite.Database, run: u64, answer: str, automatic: bo
 fn reply_recovery(mut db: bsqlite.Database, task: u64, r: Run, text: str, direct: bool, source: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if !direct || !one_of([RECOVERY_KEEP, RECOVERY_STOP], text.trim()) { return false }
     db.transaction_immediate { mut tx =>
-        let rows = read_sql(mut tx, "SELECT r.prompt FROM runs r JOIN tasks t ON t.id = r.task WHERE r.id = ? AND r.task = ? AND t.chat = $RECOVERY_TASK AND r.agent = '$RECOVERY_AGENT' AND r.live = 1 AND r.request = '$ASK_REQUEST' AND r.stop = 0", [num(r.id), num(task)])?
+        let rows = read_sql(mut tx, "SELECT r.prompt FROM runs r JOIN tasks t ON t.id = r.task WHERE r.id = ? AND r.task = ? AND t.chat = $RECOVERY_TASK AND r.agent = '$RECOVERY_AGENT' AND r.live = 1 AND r.request = '$ASK_REQUEST' AND r.stop = 0 AND r.rev = ?", [num(r.id), num(task), num(r.rev)])?
         if rows.is_empty() || text_at(rows, 0, 0) != r.prompt { return false }
         let g = std.json.decode<RecoveryGroup>(r.prompt) ?? return false
         if !recovery_matches(mut tx, g)? {

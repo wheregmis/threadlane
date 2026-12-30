@@ -391,7 +391,7 @@ test "in Auto a message to the lead starts its tasks, one report comes back, and
         settle_turn(mut db, s, s.projects[0].runs[3].clone(), "/none", done.clone())?
         let _ = sync(mut db, mut s)?
         assert s.projects[0].tasks.len() == 3 && s.projects[0].runs[3].request == PLAN_REQUEST
-        assert answer(mut db, s.projects[0].runs[3].id, PLAN_REQUEST, true)?
+        assert fixture_answer(mut db, s.projects[0].runs[3].id, PLAN_REQUEST, true)?
         deliver(mut db, s)?
         let _ = sync(mut db, mut s)?
         // Everything from that message stops, and the lead does not report it.
