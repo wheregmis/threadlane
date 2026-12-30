@@ -326,6 +326,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         let problem = guard_problem()
         if !problem.is_empty() { return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: move problem })) { 0u8 } else { 2u8 } }
     }
+    let quota_before = if selected.name.is_empty() { default_quota_account(t.agent) } else { selected.clone() }
     let kept_to = if root.is_empty() { place.clone() } else { root.clone() }
     let limit = (if t.hours >= 1 && t.hours <= 24 { t.hours } else { 2 }) * 3600000000000
     let bare = t.agent != CLAUDE && t.agent != OPENCODE
@@ -343,8 +344,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     unpack(mut reply, t.agent)
     if !reply.windows.is_empty() {
         reply.quota_at = unix_now()
-        if !selected.folder.is_empty() && !selected.identity.is_empty() {
-            reply.quota_profile = quota_alias(base_dir(), selected.folder, selected.identity)
+        let quota_after = if selected.name.is_empty() { default_quota_account(t.agent) } else { selected.clone() }
+        if !quota_before.folder.is_empty() && !quota_before.identity.is_empty() && quota_before.folder == quota_after.folder && quota_before.identity == quota_after.identity && init_accounts(base_dir()) {
+            reply.quota_profile = quota_alias(base_dir(), quota_before.folder, quota_before.identity)
         }
     }
     judge(mut reply)

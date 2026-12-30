@@ -241,6 +241,27 @@ fn account_auth(a: u64, folder: str) -> str needs { std.sys.Process, std.sys.Fs 
     account_id(a, "", std.text.from_utf8_lossy(auth.view_of()))
 }
 
+// An unmanaged session may still use a verified local subscription. Never infer
+// a shared identity from a default home, an API key, or a provider override.
+fn default_quota_account(a: u64) -> AccountPick needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if a >= 2 { return AccountPick {} }
+    for name in ACCOUNT_SECRET { if !(std.os.env(name) ?? "").is_empty() { return AccountPick {} } }
+    for raw in std.os.environ_bytes() {
+        let pair = std.text.from_utf8_lossy(raw.view_of())
+        let name = pair[0..pair.find("=") ?? pair.len()]
+        if name.starts_with("AZURE_OPENAI_") || name.starts_with("AWS_") { return AccountPick {} }
+    }
+    let home = std.os.env("HOME") ?? ""
+    if !home.starts_with("/") { return AccountPick {} }
+    let configured = std.os.env(FOLDER_VARS[a]) ?? ""
+    let folder = if configured.is_empty() { "$home/${if a == CODEX { ".codex" } else { ".claude" }}" } else { configured.clone() }
+    if !folder.starts_with("/") || !(std.sys.Fs.exists(folder) ?? false) { return AccountPick {} }
+    let actual = real_path(folder)
+    let identity = account_auth(a, actual)
+    if identity.is_empty() { return AccountPick {} }
+    AccountPick { folder: actual, identity }
+}
+
 fn profile_login_words(a: u64, folder: str) -> str {
     let prefix = "/usr/bin/env"
     for k in ACCOUNT_SECRET { prefix = "$prefix -u $k" }

@@ -501,7 +501,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .NoteName(value) => { s.view.notice = ""; s.view.note_name = move value }
         .Role(name) => pick_agent(mut s, name)
         .MemberMachine(node) => { s.view.member_machine = move node; s.view.notice = "" }
-        .MemberName(value) => { s.view.notice = ""; s.view.member.name = move value; s.view.member_machine = role_home_of(s, s.view.member_project, s.view.member.name.trim()) }
+        .MemberName(value) => { s.view.notice = ""; s.view.member.name = move value }
         .MemberAbout(value) => { s.view.notice = ""; s.view.member.about = move value }
         .MemberBackup(value) => s.view.member.backup = move value
         .CliPath(text) => s.view.cli_path = move text
@@ -715,4 +715,11 @@ fn chosen_folder(mut s: State, typed: str) -> str needs { std.sys.Fs } {
         return ""
     }
     move path
+}
+
+
+test "typing a new agent name preserves the explicitly selected machine" {
+    let s = State { view: View { member_machine: "OfficeLinux", member_project: 1 } }
+    on(mut s, .MemberName("Reviewer"), mut ui.Cmds.new<Msg>())
+    assert s.view.member.name == "Reviewer" && s.view.member_machine == "OfficeLinux"
 }

@@ -445,6 +445,9 @@ fn load_machines(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys
     s.nodes = move nodes
     s.ssh = move ssh
     s.machines.clear()
+    s.capacities.clear()
+    s.updates.clear()
+    s.view.limits.clear()
     true
 }
 
@@ -764,4 +767,17 @@ test "chat catches up across the batch boundary and reloads the same IDs" {
 priv fn fixture_answer(mut db: bsqlite.Database, run: u64, request: str, ok: bool, note: str = "", source: str = "") -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let rev = num_at(read_sql(mut db, "SELECT rev FROM runs WHERE id = ?", [num(run)])?, 0, 0)
     answer(mut db, run, rev, request, ok, note, source)?
+}
+
+
+test "removing a machine invalidates all position-indexed quota and worker displays" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("INSERT INTO machines(node, pool) VALUES('Remaining', '')")?
+        let s = State { nodes: ["Local", "Removed", "Remaining"], ssh: ["Removed", "Remaining"], machines: ["Codex", "Claude", "Codex"], capacities: ["one", "two", "three"], updates: ["a", "b", "c"], view: View { limits: [Limits { at: 1 }] } }
+        assert load_machines(mut db, mut s)?
+        assert s.nodes == ["Local", "Remaining"] && s.view.limits.is_empty() && s.machines.is_empty() && s.capacities.is_empty() && s.updates.is_empty()
+    }
 }

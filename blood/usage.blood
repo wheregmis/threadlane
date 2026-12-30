@@ -17,11 +17,11 @@ namespace threadlane
 @derive(std.Json) struct Window { name: str = "", percent: u64 = 0, resets: i64 = 0 }
 @derive(std.Json) struct Reading { profile: u64, at: i64, windows: Vec<Window> }
 
-fn remember_quota(mut rows: Vec<Reading>, sample: Reading) {
-    if sample.profile == 0 || sample.at <= 0 || sample.windows.is_empty() || sample.windows.len() > 8 { return }
+fn remember_quota(mut rows: Vec<Reading>, sample: Reading, now: i64) {
+    if sample.profile == 0 || sample.at <= 0 || sample.at > now || sample.windows.is_empty() || sample.windows.len() > 8 { return }
     for i in 0..rows.len() {
         if rows[i].profile == sample.profile {
-            if sample.at > rows[i].at { rows[i] = sample.clone() }
+            if rows[i].at > now || sample.at > rows[i].at { rows[i] = sample.clone() }
             return
         }
     }
@@ -97,10 +97,7 @@ fn both(a: Used, b: Used) -> Used { Used { input: a.input + b.input, output: a.o
 fn note_use(mut db: bsqlite.Database, home: str, r: Run, reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let agent = agent_index(r.agent)
     if agent < 2 && !r.node.is_empty() && reply.quota_profile > 0 && reply.quota_at > 0 {
-        let path = plan_path(home, r.node, agent)
-        let rows = std.json.decode<Vec<Reading>>(std.sys.Fs.read_text(path) ?? "[]") ?? []
-        remember_quota(mut rows, Reading { profile: reply.quota_profile, at: reply.quota_at, windows: reply.windows.clone() })
-        let _ = save_projects(path, std.json.encode(rows))
+        let _ = store_quota(home, r.node, agent, Reading { profile: reply.quota_profile, at: reply.quota_at, windows: reply.windows.clone() }, unix_now())
     }
     let now = reply.used
     let spent = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)) ?? Spent {}
@@ -171,7 +168,7 @@ fn use_since(period: u64) -> i64 needs { std.sys.Clock } {
 fn show_usage(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
     s.view.use_now = unix_now()
     s.view.use_from = use_since(s.view.period)
-    s.view.limits = if far_of(s.home).is_none() { stored_limits(s.home, s.nodes) } else { [] }
+    if far_of(s.home).is_none() { s.view.limits = stored_limits(s.home, s.nodes) }
 }
 
 fn group_line(g: Group) -> str {
@@ -182,6 +179,16 @@ fn group_line(g: Group) -> str {
 /// The limits each CLI last reported. Codex answers when asked, Claude says it with every run.
 fn plan_path(home: str, node: str, a: u64) -> str {
     "$home/scoped-${hash_of(node)}-$a.json"
+}
+
+fn store_quota(home: str, node: str, agent: u64, sample: Reading, now: i64) -> bool needs { std.sys.Fs } {
+    if sample.profile == 0 || sample.at <= 0 || sample.at > now || sample.windows.is_empty() || sample.windows.len() > 8 { return false }
+    let path = plan_path(home, node, agent)
+    let .Some(hold) = std.sys.Fs.try_lock_path("$path.lock") ?? return false else { return false }
+    defer hold.release()
+    let rows = std.json.decode<Vec<Reading>>(std.sys.Fs.read_text(path) ?? "[]") ?? []
+    remember_quota(mut rows, sample, now)
+    save_projects(path, std.json.encode(rows))
 }
 
 test "legacy local readings cannot fill a remote worker" {
@@ -221,11 +228,17 @@ fn read_codex_limits(raw: str) -> Vec<Window> {
 /// Ask Codex for its limits, with its own login. A process of its own, because it goes over the network.
 fn save_limits() -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let home = base_dir()
-    if home.is_empty() { return 2u8 }
+    if home.is_empty() || far_of(home).is_some() { return 2u8 }
+    let pick = default_quota_account(CODEX)
+    if pick.identity.is_empty() { return 1u8 }
     let raw = converse(["codex", "app-server"], "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"threadlane\",\"version\":\"$VERSION\"}}}\n{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"account/rateLimits/read\"}\n", "\"id\":2,")
     let windows = read_codex_limits(raw)
-    if windows.is_empty() { return 1u8 }
-    if save_projects("$home/plan-0.json", std.json.encode(Limits { at: unix_now(), windows })) { 0u8 } else { 2u8 }
+    let after = default_quota_account(CODEX)
+    if windows.is_empty() || after.identity != pick.identity || after.folder != pick.folder { return 1u8 }
+    if !init_accounts(home) { return 2u8 }
+    let profile = quota_alias(home, pick.folder, pick.identity)
+    let at = unix_now()
+    if store_quota(home, "Local", CODEX, Reading { profile, at, windows }, at) { 0u8 } else { 2u8 }
 }
 
 /// What the terminal prints.
@@ -458,11 +471,40 @@ test "a run adds up its turns, and a follow-up counts only its own" {
 test "profile order does not reassign balances and reconnect cannot refresh old quota" {
     let rows: Vec<Reading> = []
     for (profile, at, percent) in [(22u64, 110i64, 60u64), (11, 120, 0), (22, 90, 100), (0, 150, 20), (11, 120, 80)] {
-        remember_quota(mut rows, Reading { profile, at, windows: [Window { name: "Week", percent, resets: 5000 }] })
+        remember_quota(mut rows, Reading { profile, at, windows: [Window { name: "Week", percent, resets: 5000 }] }, 2000)
     }
     assert rows.len() == 2
     assert rows[0].profile == 22 && rows[0].at == 110 && rows[0].windows[0].percent == 60
     assert rows[1].profile == 11 && rows[1].windows[0].percent == 0
     let words = quota_words(Limits { profiles: rows }, 2000)
     assert words.contains("Profile 1 ·") && words.contains("Profile 2 ·") && !words.contains("Profile 22") && words.contains("Stale")
+}
+
+
+test "quota rejects future samples and repairs poisoned timestamps on a later valid reading" {
+    let windows: Vec<Window> = [Window { name: "Week", percent: 60, resets: 5000 }]
+    let rows: Vec<Reading> = [Reading { profile: 22, at: 9000, windows: windows.clone() }]
+    remember_quota(mut rows, Reading { profile: 22, at: 2000, windows: windows.clone() }, 1000)
+    assert rows[0].at == 9000
+    remember_quota(mut rows, Reading { profile: 22, at: 990, windows: windows.clone() }, 1000)
+    assert rows[0].at == 990
+    remember_quota(mut rows, Reading { profile: 22, at: 900, windows: windows.clone() }, 1000)
+    assert rows[0].at == 990
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        assert store_quota("/board", "Local", CODEX, Reading { profile: 11, at: 990, windows }, 1000)
+        let limits = stored_limits("/board", ["Local", "Other"])
+        assert limits[0].profiles.len() == 1 && limits[AGENTS.len()].profiles.is_empty()
+    }
+}
+
+
+test "linked usage refresh retains mirrored quota rather than reading local accounts" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/linked") ?? fail bsqlite.Error.Io
+        assert save_projects("/linked/far", std.json.encode(Far { host: "owner" }))
+        let s = State { home: "/linked", view: View { limits: [Limits { profiles: [Reading { profile: 1, at: 1, windows: [Window { name: "Week", percent: 40, resets: 5000 }] }] }] } }
+        show_usage(mut s)
+        assert s.view.limits.len() == 1 && s.view.limits[0].profiles[0].profile == 1
+    }
 }
