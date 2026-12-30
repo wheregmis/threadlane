@@ -1,12 +1,12 @@
 namespace threadlane
 
-fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run, source: str = "") -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     if away(s.projects[i], k) > 0 {
         s.view.notice = "Restore ${tag(s.projects[i], k)} first. It is ${if away(s.projects[i], k) == LATER { "set aside for later" } else { "archived" }}."
         return false
     }
     clear_wait(mut db, s.projects[i].tasks[k].id)?
-    if (db.transaction_immediate { mut tx => enqueue(mut tx, s.projects[i].tasks[k].id, r)? }?) == 0 {
+    if (db.transaction_immediate { mut tx => enqueue(mut tx, s.projects[i].tasks[k].id, r, .Now, source)? }?) == 0 {
         s.view.notice = "This task already has a run in progress."
         return false
     }
@@ -28,7 +28,7 @@ fn start(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys.Fs }
     if !model_ready(mut s) { return }
     let run = Run { task: k, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), status: QUEUED, node: node.clone(), prompt: s.projects[i].tasks[k].text.clone(), tree, approved: mode_for(s.team, s.projects[i], s.view.role) > 0 }
     run.images = packed(s)
-    if queue(mut db, mut s, i, k, run)? { drop_pictures(mut s) }
+    if queue(mut db, mut s, i, k, run, "run choice")? { drop_pictures(mut s) }
 }
 
 /// What starts without a question starts a moment later, see take_back.
@@ -86,7 +86,8 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
         return
     }
     if !pressed && !model_ready(mut s) { return }
-    let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: if pressed { talk_model(s) } else { picked(s) }, status: QUEUED, node: chat_machine(s), prompt: text.clone(), approved: if pressed { send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) } else { mode_for(s.team, p, s.view.role) > 0 } }
+    let (machine, source) = chat_placement(s)
+    let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: if pressed { talk_model(s) } else { picked(s) }, status: QUEUED, node: machine, prompt: text.clone(), approved: if pressed { send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) } else { mode_for(s.team, p, s.view.role) > 0 } }
     hold_back(mut run)
     // Keep a conversation on the same project and machine, with the same member or CLI. `seat` decides which CLI a member has.
     let known: Option<u64> = .None
@@ -103,7 +104,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
             }
             if !r.request.is_empty() { s.view.notice = "Answer ${chosen(s)}'s question first."; return }
             run.images = packed(s)
-            line_up(mut db, p.tasks[r.task].id, run)?
+            line_up(mut db, p.tasks[r.task].id, run, source)?
             s.view.notice = ""
             s.projects[i].draft = ""
             drop_pictures(mut s)
@@ -121,7 +122,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
     }
     run.task = k
     run.images = packed(s)
-    if queue(mut db, mut s, i, k, run)? { s.projects[i].draft = ""; drop_pictures(mut s) }
+    if queue(mut db, mut s, i, k, run, source)? { s.projects[i].draft = ""; drop_pictures(mut s) }
 }
 
 /// Make the open task wait for an earlier one, or stop waiting. Earlier only, so no two can wait for each other.

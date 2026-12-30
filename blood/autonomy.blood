@@ -246,11 +246,11 @@ fn start_team(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys
     if runs.is_empty() { s.view.notice = "Enable a team member for this project first."; return }
     let ok = db.transaction_immediate { mut tx =>
         clear_wait(mut tx, t.id)?
-        if enqueue(mut tx, t.id, runs[0])? == 0 { return false }
+        if enqueue(mut tx, t.id, runs[0], .Now, "run choice")? == 0 { return false }
         for j in 1..runs.len() {
             let id = add_task(mut tx, p.id, "${runs[j].role} · ${t.text}", TASK, t.after, t.goal)?
             let _ = run_sql(mut tx, "UPDATE tasks SET base = ? WHERE id = ?", [txt(t.base), num(id)])?
-            let _ = enqueue(mut tx, id, runs[j])?
+            let _ = enqueue(mut tx, id, runs[j], .Now, "run choice")?
         }
         true
     }?
