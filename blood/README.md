@@ -1410,3 +1410,15 @@ are not passes; a candidate-only failure needs investigation. A timeout or
 interrupted run is incomplete. Do not grant a reviewer wider permissions or
 waive required native checks to get a green result. Compare with exact-head
 executed CI steps and obtain all missing release validation before publishing.
+
+#### Retrying a hosted runner that did not start
+
+When a workflow reports that a job ended before any steps ran, the agent can ask
+for `retry_job` with the workflow run ID (`number`), full `at` commit SHA, and
+`args` containing the numeric job ID and run attempt as strings. The owner sees
+this exact identity. Threadlane verifies explicitly empty steps and a failed or
+cancelled completed job before asking and again before sending GitHub's single-job
+rerun request. The run must still point at its current branch head in the same repository; fork retries require owner-managed handling. A new attempt needs a new approval; uncertain delivery is reserved and must
+be reconciled on GitHub, not blindly retried. GitHub may also run dependent jobs,
+including publication, so approve only with that intent. This is not permission
+to mark checks passed or a release gate satisfied. A retry request is not a result.

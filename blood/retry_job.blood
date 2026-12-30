@@ -1,0 +1,108 @@
+namespace threadlane
+
+// A distinct deed, so older workers reject it rather than issue an unguarded rerun.
+// Its ID, attempt and commit are immutable parts of the owner-visible question.
+priv fn retry_number(s: str) -> bool { let n = std.text.parse_u64(s) ?? 0; n > 0 && "$n" == s }
+fn valid_retry_deed(d: Deed) -> bool {
+    d.number > 0 && valid_merge_oid(d.at) && d.args.len() == 2 && retry_number(d.args[0]) && retry_number(d.args[1])
+}
+
+priv fn retry_num(raw: str, key: str) -> u64 {
+    let bytes = std.bytes.of_str(raw)
+    let f = std.json.Cursor.new(bytes.view_of()).field(key) ?? return 0
+    let data = f.raw() ?? return 0
+    std.json.decode<u64>(std.bytes.to_str(data) ?? "") ?? 0
+}
+
+priv fn retry_eligible(d: Deed, run: str, job: str) -> bool {
+    if !valid_retry_deed(d) { return false }
+    let attempt = std.text.parse_u64(d.args[1]) ?? 0
+    let id = std.text.parse_u64(d.args[0]) ?? 0
+    if retry_num(run,"id") != d.number || retry_num(job,"id") != id || retry_num(job,"run_id") != d.number || retry_num(run,"run_attempt") != attempt || retry_num(job,"run_attempt") != attempt { return false }
+    if read(run,"head_sha") != d.at || read(job,"head_sha") != d.at || read(run,"status") != "completed" || read(job,"status") != "completed" { return false }
+    if !one_of(["cancelled", "failure", "timed_out", "startup_failure"], read(job,"conclusion")) { return false }
+    let .Some(steps) = job_steps(job) else { return false }
+    steps.is_empty()
+}
+
+const RETRY_UNVERIFIED: str = "Cannot verify the exact missing job and current attempt. Nothing was retried."
+
+fn see_retry(dir: str, repo: str, d: Deed, program: str) -> Seen needs { std.sys.Process } {
+    let bad = Seen { problem: RETRY_UNVERIFIED.clone() }
+    if !valid_retry_deed(d) { return bad }
+    let run = execute(gh_command(dir, ["api", "repos/$repo/actions/runs/${d.number}"], .None, program))
+    let job = execute(gh_command(dir, ["api", "repos/$repo/actions/jobs/${d.args[0]}"], .None, program))
+    if run.status != DONE || job.status != DONE || !retry_eligible(d, run.output, job.output) { return bad }
+    // Require the current same-repository branch head. Forks need a separate
+    // owner-managed retry because their branch identity is outside this project.
+    let event = read(run.output,"event")
+    if !one_of(["pull_request", "push", "workflow_dispatch"], event) { return bad }
+    {
+        let bytes = std.bytes.of_str(run.output)
+        let source = std.json.Cursor.new(bytes.view_of()).field("head_repository") ?? return bad
+        if value(source,"full_name").lower() != repo.lower() { return bad }
+        let branch = read(run.output,"head_branch")
+        if !valid_ref(branch) || branch.is_empty() { return bad }
+        let head = execute(gh_command(dir, ["api", "repos/$repo/git/ref/heads/$branch", "--jq", ".object.sha"], .None, program))
+        if head.status != DONE || head.output.trim() != d.at { return bad }
+    }
+    Seen { about: "${headline(read(job.output, "name"),120)} ($event)", sha: d.at.clone() }
+}
+
+fn retry_missing_job(home: str, target: Seen, d: Deed, program: str) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    let refused = Reply { status: DEED_FAILED, output: RETRY_UNVERIFIED.clone() }
+    if !valid_retry_deed(d) || target.sha != d.at { return refused }
+    let path = "$home/retry-job-${hash_of("${target.repo.lower()}/${d.number}/${d.args[0]}/${d.args[1]}")}"
+    let lock = std.sys.Fs.try_lock_path("$path.lock") ?? return refused
+    let .Some(gate) = lock else { return refused }
+    defer gate.release()
+    if std.sys.Fs.exists(path) ?? true { return Reply { status: DEED_FAILED, output: "A retry for this exact job and attempt was already requested; check GitHub before asking again." } }
+    let current = see_retry(target.dir,target.repo,d,program)
+    if !current.problem.is_empty() || current.about != target.about || current.sha != target.sha { return refused }
+    // Reserve before sending: delivery can be uncertain. A new attempt has a new key.
+    if !save_projects(path, "requested") { return refused }
+    execute(gh_command(target.dir,["api","-X","POST","repos/${target.repo}/actions/jobs/${d.args[0]}/rerun"],.None,program))
+}
+
+test "missing job retry requires same exact job run attempt and SHA with explicit empty steps" {
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let d = Deed { act: "retry_job", number: 12, at: sha.clone(), args: ["34","2"] }
+    let run = "{\"id\":12,\"run_attempt\":2,\"head_sha\":\"$sha\",\"status\":\"completed\"}"
+    let job = "{\"id\":34,\"run_id\":12,\"run_attempt\":2,\"head_sha\":\"$sha\",\"status\":\"completed\",\"conclusion\":\"cancelled\",\"steps\":[]}"
+    assert retry_eligible(d,run,job)
+    assert !reads_github([d.clone()]) && deeds_problem([d.clone()]).is_empty()
+    assert deed_words(d).contains(sha) && deed_words(d).contains("dependent jobs")
+    assert !deeds_problem([d.clone(),d.clone()]).is_empty()
+    for change in [job.replace("[]","null"),job.replace("[]","[{}]"),job.replace("cancelled","success"),job.replace("34","35"),job.replace("12","13"),job.replace("attempt\":2","attempt\":3")] { assert !retry_eligible(d,run,change) }
+    assert !retry_eligible(d,run.replace("completed","in_progress"),job)
+    assert !retry_eligible(d,run.replace(sha,"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),job)
+    assert !retry_eligible(d,run.replace("attempt\":2","attempt\":3"),job)
+}
+
+test "guarded retry rechecks branch and attempt and reserves uncertain delivery" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-retry-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path().clone()
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let d = Deed { act: "retry_job", number: 12, at: sha.clone(), args: ["34","2"] }
+        let fake = "$dir/gh"
+        assert save_projects(fake,"#!/bin/sh\nset -eu\ncase \"$$*\" in\n*jobs/34/rerun) echo called >> called; exit 1;;\n*runs/12) if test -f changed; then attempt=3; else attempt=2; fi; echo '{\"id\":12,\"run_attempt\":'\"$$attempt\"',\"head_sha\":\"$sha\",\"status\":\"completed\",\"head_branch\":\"main\",\"head_repository\":{\"full_name\":\"acme/repo\"},\"event\":\"workflow_dispatch\"}';;\n*jobs/34) echo '{\"id\":34,\"run_id\":12,\"run_attempt\":2,\"head_sha\":\"$sha\",\"status\":\"completed\",\"conclusion\":\"cancelled\",\"name\":\"Mac\",\"steps\":[]}';;\n*git/ref/heads/main*) if test -f stale; then echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb; else echo $sha; fi;;\n*) exit 1;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status == DONE
+        let seen = see_retry(dir,"acme/repo",d,fake)
+        assert seen.problem.is_empty()
+        seen.dir = dir.clone()
+        seen.repo = "acme/repo"
+        assert save_projects("$dir/stale","1")
+        assert retry_missing_job(dir,seen,d,fake).status == DEED_FAILED
+        assert !(std.sys.Fs.exists("$dir/called") ?? true)
+        std.sys.Fs.remove("$dir/stale")?
+        assert save_projects("$dir/changed","1")
+        assert retry_missing_job(dir,seen,d,fake).status == DEED_FAILED
+        assert !(std.sys.Fs.exists("$dir/called") ?? true)
+        std.sys.Fs.remove("$dir/changed")?
+        assert retry_missing_job(dir,seen,d,fake).status != DONE
+        assert retry_missing_job(dir,seen,d,fake).output.contains("already requested")
+        assert std.sys.Fs.read_text("$dir/called")? == "called\n"
+    }
+}
