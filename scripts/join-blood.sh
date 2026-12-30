@@ -48,7 +48,8 @@ git -C "$root/My app" -c user.name=t -c user.email=t@localhost commit --quiet --
 mkdir "$root/plain"
 
 echo 'PATH=/usr/bin:/bin:/usr/sbin:/sbin' > "$here/.bash_profile"
-threadlane() { (cd "$1" && shift && env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin SHELL=/bin/bash HOME="$here" THREADLANE_BLOOD_HOME="$here/board" THREADLANE_SSH_CONFIG="$here/config" "$program" "$@" 2>&1) || true; }
+threadlane_status() { (cd "$1" && shift && env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin SHELL=/bin/bash HOME="$here" THREADLANE_BLOOD_HOME="$here/board" THREADLANE_SSH_CONFIG="$here/config" "$program" "$@" 2>&1); }
+threadlane() { threadlane_status "$@" || true; }
 says() { if ! grep -qF -- "$1" <<<"$out"; then echo "Expected '$1' in: $out" >&2; exit 1; fi; echo "ok: $1"; }
 endpoint="$(id -un)@127.0.0.1:$port"
 label='Office Linux'
@@ -236,7 +237,7 @@ cp "$root/old-worker" "$there/.local/bin/stale-new"
 mv "$there/.local/bin/stale-new" "$there/.local/bin/threadlane-blood"
 mkdir -p "$there/.threadlane-jobs/.job-test-updating"
 touch "$there/.threadlane-jobs/.job-test-updating/ticket"
-if out=$(threadlane "$root/My app" machines update "$label"); then
+if out=$(threadlane_status "$root/My app" machines update "$label"); then
     echo "Busy worker update unexpectedly succeeded" >&2
     exit 1
 fi
@@ -244,7 +245,7 @@ says "unfinished work"
 cmp "$root/old-worker" "$there/.local/bin/threadlane-blood"
 cmp "$root/station-before-update" "$there/.threadlane-worker.json"
 rm -rf "$there/.threadlane-jobs/.job-test-updating"
-out=$(threadlane "$root/My app" machines update "$label"); says "Verified installation"
+out=$(threadlane_status "$root/My app" machines update "$label"); says "Verified installation"
 cmp "$program" "$there/.local/bin/threadlane-blood"
 cmp "$root/station-before-update" "$there/.threadlane-worker.json"
 for _ in {1..60}; do
