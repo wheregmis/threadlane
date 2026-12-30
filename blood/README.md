@@ -523,7 +523,12 @@ To keep an agent out of one project, switch it off under **Approvals**, or with
 `threadlane project off codex`. It gets no new work there, a lead does not plan with it,
 and it does not step in for another agent. What it is doing goes on.
 
-GitHub changes always wait for you. Agent questions also wait, except those the
+GitHub changes ask by default. In Approvals → GitHub, the owner can allow comments,
+title-only edits and label changes for each attached GitHub repository. Run
+`threadlane approvals github` to list settings or `threadlane approvals github owner/repo comment allow`
+to change one. Use `title` or `labels` for the other scopes and `ask` to revoke.
+Only Local runs above Ask can use a grant. Revocation stops subsequent automatic
+writes. Existing manual requests keep their original approval path. Agent questions also wait, except those the
 lead can answer in Auto. The automatic review on GitHub requests is a rules-based warning about the proposed actions.
 It cannot approve them.
 

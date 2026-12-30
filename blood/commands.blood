@@ -339,8 +339,8 @@ priv fn skills_command(mut db: bsqlite.Database, mut s: State, move args: Vec<st
     0u8
 }
 
-priv fn approvals_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { bsqlite.Error } {
+fn approvals_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { bsqlite.Error } {
     let n = args.len()
     let usage = usage_of("approvals")
     if n == 3 && (args[1] == "ceiling" || args[1] == "default") {
@@ -352,9 +352,19 @@ priv fn approvals_command(mut db: bsqlite.Database, mut s: State, move args: Vec
         say(if ceiling { "Space approval ceiling set to ${args[2]}." } else { "New projects will use ${args[2]}." })
         return 0u8
     }
-    if n > 3 { return problem(usage) }
     if !enter(mut s, cwd) { return no_folder(cwd) }
     let id = s.projects[s.project].id
+    if n >= 2 && args[1] == "github" {
+        if n == 5 {
+            if !listed(["ask", "allow"], args[4]) || !change_github(mut db, s, s.projects[s.project], args[2], args[3], args[4] == "allow")? { return problem("Use an attached owner/repo, comment|title|labels and ask|allow.") }
+            let _ = load_rules(mut db, mut s)?
+        } else if n != 2 { return problem(usage) }
+        for repo in grant_targets(s, s.projects[s.project]) {
+            for k in 0..3 { say("$repo ${GITHUB_SCOPES[k]} ${github_setting(s, id, repo, GITHUB_SCOPES[k])}") }
+        }
+        return 0u8
+    }
+    if n > 3 { return problem(usage) }
     if n == 3 && listed(AUTO_FEATURES, args[1]) {
         if args[2] != "on" && args[2] != "off" { return problem(usage) }
         set_option(mut db, "auto-${args[1]}:$id", if args[2] == "on" { "1" } else { "0" })?

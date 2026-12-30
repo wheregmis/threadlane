@@ -16,6 +16,8 @@ namespace threadlane
     existing: bool = false
     publish: bool = false
     @std.Json(omit_empty) drafts: Vec<PriorDraft> = []
+    // Local owner grant. Zero follows the ordinary approval path.
+    grant_run: u64 = 0
     // What an agent asked for on GitHub. A publish ticket without any opens a draft pull request.
     @std.Json(omit_empty) deeds: Vec<Deed> = []
     @std.Json(omit_empty) model: str = ""
@@ -319,7 +321,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         return 2u8
     }
     if t.publish || !t.deeds.is_empty() {
-        let done = if !t.deeds.is_empty() { perform(home, t, wanted, copies) }
+        let done = if !t.deeds.is_empty() { perform_with_gh(home, t, wanted, copies, "gh", dir) }
             else if !t.drafts.is_empty() { send_update(home, t, copies, wanted.update) }
             else { publish(home, t, draft, "", copies, "", wanted.draft) }
         return if save_projects("$dir/result", std.json.encode(done)) { 0u8 } else { 2u8 }

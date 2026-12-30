@@ -5,7 +5,7 @@ namespace threadlane
 // Raise this whenever a worker of an earlier build would do something else with the same ticket.
 // v38 combines prior draft identity, verified fallback and quota/refusal holds.
 const MIN_RELAY_VERSION: u64 = 38
-const RELAY_VERSION: u64 = 41
+const RELAY_VERSION: u64 = 42
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
 
@@ -730,8 +730,8 @@ test "a change to what workers receive comes with a new version" {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "41\nTicket node agent prompt session title asked review delegated tree existing publish drafts deeds model bases base also place titles hours build_slots unattended heavy budget_off shelf owner_at access verified_until revision sandbox agent_id agent_spec workspace_mode\nDeed act repo number replace title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used quota_at quota_profile revision default_at windows todo refusal images_sent\nExchange version node id ticket request answer ack stop cleanup\nUpdate version node id installed resources capabilities measurement request question result progress todo cleanup"
-        assert compatible_relay(38) && compatible_relay(39) && compatible_relay(40) && compatible_relay(41) && !compatible_relay(37)
+        assert std.text.join(rows, "\n") == "42\nTicket node agent prompt session title asked review delegated tree existing publish drafts grant_run deeds model bases base also place titles hours build_slots unattended heavy budget_off shelf owner_at access verified_until revision sandbox agent_id agent_spec workspace_mode\nDeed act repo number replace title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used quota_at quota_profile revision default_at windows todo refusal images_sent\nExchange version node id ticket request answer ack stop cleanup\nUpdate version node id installed resources capabilities measurement request question result progress todo cleanup"
+        assert compatible_relay(38) && compatible_relay(39) && compatible_relay(40) && compatible_relay(41) && compatible_relay(42) && !compatible_relay(37)
     }
 }
 

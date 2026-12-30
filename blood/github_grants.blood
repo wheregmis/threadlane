@@ -1,0 +1,70 @@
+namespace threadlane
+
+const GRANT_SOURCE: str = "Automatic · GitHub owner grant"
+
+fn grantable(scope: str) -> bool { scope == "comment" || scope == "title" || scope == "labels" }
+
+fn grant_targets(s: State, p: Project) -> Vec<str> needs { std.sys.Process } {
+    let repos: Vec<str> = []
+    let main = github_repo(p.directory)
+    if !main.is_empty() { repos.push(main.clone()) }
+    for b in besides(s, p) {
+        let repo = github_repo(b.dir)
+        if !repo.is_empty() && !repos.contains(repo) { repos.push(repo.clone()) }
+    }
+    move repos
+}
+
+fn change_github(mut db: bsqlite.Database, s: State, p: Project, repo: str, scope: str, allow: bool) -> bool needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
+    if !grantable(scope) || !outside_repo(repo) || !grant_targets(s, p).contains(repo) { return false }
+    let sql = if allow { "INSERT OR IGNORE INTO rules(project, text) VALUES(?, ?)" } else { "DELETE FROM rules WHERE project = ? AND text = ?" }
+    let _ = run_sql(mut db, sql, [num(p.id), txt("github:$repo:$scope")])?
+    true
+}
+
+fn batch_permission(mut db: bsqlite.Database, s: State, p: Project, r: Run, deeds: Vec<Deed>) -> str needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
+    if deeds.is_empty() || p.paused || p.gone_as != 0 || mode_for(s.team, p, r.role) == 0 || mode_for_with(s, p, r.role) == 0 || !switched_off(p, r.agent, r.role).is_empty() { return "" }
+    let name = deeds[0].repo
+    let dir = if name.is_empty() { p.directory.clone() } else { "" }
+    for b in besides(s, p) { if b.name == name { dir = b.dir.clone() } }
+    if dir.is_empty() { return "" }
+    let repo = github_repo(dir)
+    if !outside_repo(repo) { return "" }
+    for d in deeds {
+        let scope = github_scope(d, name)
+        if !grantable(scope) { return "" }
+        let rows = read_sql(mut db, "SELECT id FROM rules WHERE project = ? AND text = ?", [num(p.id), txt("github:$repo:$scope")])?
+        if rows.len() != 1 { return "" }
+    }
+    move repo
+}
+
+fn bound_repo(r: Run) -> str {
+    if !r.publish || r.node != "Local" || !r.delegated.is_empty() { return "" }
+    let plan = std.json.decode<Plan>(r.plan) ?? return ""
+    plan.github_bound.clone()
+}
+
+// Only a local worker can consult the owner's board. Re-read the live run and
+// policy before every effect, including the second write of an approved batch.
+fn still_granted(job: str, t: Ticket, q: Request, i: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if t.node != "Local" || q.seen.len() != t.deeds.len() || i >= t.deeds.len() { return false }
+    let pool = std.path.parent(job) ?? return false
+    let root = std.path.parent(pool) ?? return false
+    if pool != "$root/jobs" { return false }
+    let db = connect_store("$root/threadlane.db")?
+    defer bsqlite.Database.close(move db)
+    let s = State { home: root.clone(), projects: [] }
+    let _ = sync(mut db, mut s)?
+    let answers = read_sql(mut db, "SELECT id FROM decisions WHERE run = ? AND answer = 'allow' AND source = ?", [num(t.grant_run), txt(GRANT_SOURCE)])?
+    if answers.is_empty() { return false }
+    let .Some(k) = project_of(s, t.grant_run) else { return false }
+    let p = s.projects[k]
+    for r in p.runs {
+        if r.id != t.grant_run || !r.live || r.stop || r.job != job || std.json.encode(deeds_of(r)) != std.json.encode(t.deeds) { continue }
+        let repo = bound_repo(r)
+        if repo.is_empty() || q.seen[i].repo.lower() != repo || github_repo(q.seen[i].dir) != repo { return false }
+        return batch_permission(mut db, s, p, r, t.deeds)? == repo
+    }
+    false
+}

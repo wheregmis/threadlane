@@ -292,7 +292,7 @@ test "inventory persists outstanding issues and retries only missing evidence" {
 priv fn result_marker_for_inventory() -> str { "```routine-result\n{\"kind\":\"unchanged\"}\n```" }
 
 test "inventory links label approval to its publication run and rejects invented references" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/labels") ?? fail bsqlite.Error.Io
         let db = open_store("/labels")?
         defer bsqlite.Database.close(move db)
