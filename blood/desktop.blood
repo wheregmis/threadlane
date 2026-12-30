@@ -371,7 +371,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             if !assign(mut db, s.team, s.projects[i], s.projects[i].runs[j], to)? { s.view.notice = "It has already started. Stop it, then run it with another agent." }
         }
         .FixPull(task, shown) => fix_shown_news(mut db, mut s, task, shown, false)?
-        .SkipNews(url) => { for p in s.pulls { if pull_key(p) == url { settle_news(mut db, p)? } } }
+        .SkipNews(url) => { for p in s.pulls { if dismiss_key(p) == url { settle_displayed_news(mut db,p)? } } }
         .AddNote => {
             let project = if s.view.note_all { 0 } else { s.projects[i].id }
             if !s.view.note_name.trim().is_empty() { s.view.notice = save_page(mut db, project, 0, NotePage { name: s.view.note_name.clone(), text: s.view.note.clone() })? }

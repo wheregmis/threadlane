@@ -7,7 +7,7 @@ const DETAIL_BATCH: u64 = 5
 const CACHE_FRESH: i64 = 30
 const DETAIL_FRESH: i64 = 600
 const GH_PAGE_LIMIT: u64 = 100
-const META_FIELDS: str = "number title url state isDraft headRefOid baseRefOid baseRefName headRefName isCrossRepository headRepository{nameWithOwner} mergeable reviewDecision updatedAt author{login} comments(first:1){totalCount} reviews(first:1){totalCount} reviewThreads(first:1){totalCount} commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage endCursor} nodes{... on CheckRun{name status conclusion detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}"
+const META_FIELDS: str = "number title url state closingIssuesReferences(first:5){pageInfo{hasNextPage} nodes{state closedByPullRequestsReferences(first:5,includeClosedPrs:true){pageInfo{hasNextPage} nodes{url state}}}} isDraft headRefOid baseRefOid baseRefName headRefName isCrossRepository headRepository{nameWithOwner} mergeable reviewDecision updatedAt author{login} comments(first:1){totalCount} reviews(first:1){totalCount} reviewThreads(first:1){totalCount} commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage endCursor} nodes{... on CheckRun{name status conclusion detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}"
 const COMMENT_FIELDS: str = "id updatedAt author{login} authorAssociation body"
 const REVIEW_FIELDS: str = "id updatedAt author{login} authorAssociation body state commit{oid}"
 const THREAD_FIELDS: str = "id isResolved"
@@ -21,6 +21,7 @@ const DETAIL_FIELDS: str = "number headRefOid updatedAt comments(first:100){tota
 /// The fields understood by read_pull/read_thread, plus freshness and exact
 /// identity. No raw untrusted comment body is kept; its id still counts as news.
 @derive(std.Json) struct GithubPull {
+    ownership_hold: str = "Waiting for linked issues."
     number: u64 = 0
     title: str = ""
     url: str = ""
@@ -97,6 +98,30 @@ priv fn need_details(r: GithubPull,now: i64) -> bool {
 
 priv fn raw_json(c: std.json.Cursor) -> str { std.bytes.to_str(c.raw() ?? return "") ?? "" }
 priv fn raw_field(c: std.json.Cursor,key: str) -> str { raw_json(c.field(key) ?? return "") }
+// A closing-issue link is GitHub metadata, not instructions in a comment.
+// Never infer replacement from a title; incomplete pages cannot prove ownership.
+priv fn linked_work(c: std.json.Cursor, url: str) -> str {
+    let unknown = "Could not verify linked work."
+    let issues = c.field("closingIssuesReferences") ?? return unknown
+    if !valid_page(issues) || has_next(issues) { return unknown }
+    let hold = ""
+    for row in rows_of(issues, "nodes") {
+        let bytes = std.bytes.of_str(row)
+        let issue = std.json.Cursor.new(bytes.view_of())
+        let others = issue.field("closedByPullRequestsReferences") ?? return unknown
+        if !valid_page(others) || has_next(others) { return unknown }
+        if value(issue,"state") != "OPEN" { hold = "A linked issue is closed." }
+        for pr in rows_of(others,"nodes") {
+            let other = read(pr,"url")
+            if github_url(other).is_none() { return unknown }
+            if other == url { continue }
+            if read(pr,"state") == "MERGED" { return "Possible successor already merged: $other" }
+            if read(pr,"state") == "OPEN" { hold = "Check overlapping work: $other" }
+        }
+    }
+    move hold
+}
+
 priv fn valid_page(c: std.json.Cursor) -> bool {
     let info=c.field("pageInfo") ?? return false
     let next=raw_field(info,"hasNextPage")
@@ -191,7 +216,7 @@ priv fn parse_meta(raw: str,repo: str,number: u64,now: i64) -> Option<GithubPull
     if !valid_page(checks) || raw_field(c,"comments")=="" || raw_field(c,"reviews")=="" || raw_field(c,"reviewThreads")=="" { return .None }
     let list: Vec<GhCheck> = []
     for node in rows_of(checks,"nodes") { let check=parse_check(node); if check.name.is_empty() && check.context.is_empty() || !check.name.is_empty() && check.status.is_empty() || !check.context.is_empty() && check.state.is_empty() { return .None }; list.push(check) }
-    .Some(GithubPull {number,title:value(c,"title"),url,author:GhPerson {login:who(raw,"author")},state,isDraft:c.bool_or("isDraft",false) ?? false,headRefOid:head,baseRefOid:value(c,"baseRefOid"),baseRefName:value(c,"baseRefName"),headRefName:value(c,"headRefName"),headRepository:value(c.field("headRepository") ?? return .None,"nameWithOwner"),isCrossRepository:c.bool_or("isCrossRepository",true) ?? true,mergeable:value(c,"mergeable"),reviewDecision:value(c,"reviewDecision"),updatedAt:value(c,"updatedAt"),statusCheckRollup:list,review_count:count_field(c,"reviews"),comment_count:count_field(c,"comments"),thread_count:count_field(c,"reviewThreads"),meta_at:now,meta_attempt:now})
+    .Some(GithubPull {number,ownership_hold:linked_work(c,url),title:value(c,"title"),url,author:GhPerson {login:who(raw,"author")},state,isDraft:c.bool_or("isDraft",false) ?? false,headRefOid:head,baseRefOid:value(c,"baseRefOid"),baseRefName:value(c,"baseRefName"),headRefName:value(c,"headRefName"),headRepository:value(c.field("headRepository") ?? return .None,"nameWithOwner"),isCrossRepository:c.bool_or("isCrossRepository",true) ?? true,mergeable:value(c,"mergeable"),reviewDecision:value(c,"reviewDecision"),updatedAt:value(c,"updatedAt"),statusCheckRollup:list,review_count:count_field(c,"reviews"),comment_count:count_field(c,"comments"),thread_count:count_field(c,"reviewThreads"),meta_at:now,meta_attempt:now})
 }
 
 /// Complete check context pages against the same exact head; no missing page
@@ -606,4 +631,15 @@ test "CodeRabbit edits replace a draft skip and inform other agents until expiry
         assert rabbit_context(s, Project { id: 2 }, 119).is_empty()
         assert rabbit_context(s, Project { id: 1 }, 120).is_empty()
     }
+}
+
+
+test "linked issue metadata identifies a merged successor and holds incomplete pages" {
+    let url = "https://github.com/a/b/pull/9"
+    let page = "\"pageInfo\":{\"hasNextPage\":false}"
+    let raw = "{\"closingIssuesReferences\":{$page,\"nodes\":[{\"state\":\"CLOSED\",\"closedByPullRequestsReferences\":{$page,\"nodes\":[{\"url\":\"$url\",\"state\":\"OPEN\"},{\"url\":\"https://github.com/a/b/pull/10\",\"state\":\"MERGED\"}]}}]}}"
+    let bytes = std.bytes.of_str(raw)
+    assert linked_work(std.json.Cursor.new(bytes.view_of()),url).ends_with("/10")
+    let partial = std.bytes.of_str(raw.replace("false","true"))
+    assert !linked_work(std.json.Cursor.new(partial.view_of()),url).is_empty()
 }
