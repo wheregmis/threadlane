@@ -137,7 +137,8 @@ fn queue_labels(mut db: bsqlite.Database, task: u64, r: Run, deeds: Vec<Deed>) -
     if !remaining.is_empty() {
         let id = enqueue(mut db, task, Run { task: 0, agent: r.agent.clone(), status: "", node: r.node.clone(), tree: r.tree.clone(), publish: true, prompt: deeds_text(label_batch(remaining)) })?
         if id == 0 { return "Label proposals could not be queued." }
-        let _ = run_sql(mut db, "UPDATE runs SET plan = ? WHERE id = ?", [txt(std.json.encode(Plan { github: move remaining })), num(id)])?
+        let _ = run_sql(mut db, "UPDATE runs SET plan = ? WHERE id = ?", [txt(std.json.encode(Plan { github: remaining.clone() })), num(id)])?
+        inventory_proposals(mut db,r,id,remaining)?
     }
     if skipped.is_empty() { "" } else { "Already pending: ${std.text.join(skipped, ", ")}" }
 }

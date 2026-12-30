@@ -311,14 +311,15 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
                     }
                 }
             }
-            finish(mut tx, r, reply)?
+            finish(mut tx, r, reply, true)?
             if proposal_batch(a.plan.github) {
                 let note = queue_labels(mut tx, task, r, a.plan.github)?
-                if !note.is_empty() { let _ = run_sql(mut tx, "UPDATE runs SET output = output || ? WHERE id = ?", [txt("\n$note"), num(r.id)])? }
+                if !note.is_empty() && !r.prompt.contains(INVENTORY_FORM) { let _ = run_sql(mut tx, "UPDATE runs SET output = output || ? WHERE id = ?", [txt("\n$note"), num(r.id)])? }
                 return
             }
             let id = enqueue(mut tx, task, Run { task: 0, agent: r.agent.clone(), status: "", node: r.node.clone(), prompt: words, tree: r.tree.clone(), publish: true, approved: free })?
             let _ = run_sql(mut tx, "UPDATE runs SET plan = ? WHERE id = ?", [txt(std.json.encode(a.plan)), num(id)])?
+            inventory_proposals(mut tx,r,id,a.plan.github)?
             // The publication turn has no diff. Use the author while its
             // completion and the publication are still in one transaction.
             if reply.status == DONE {
@@ -346,7 +347,7 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
         if proposal_batch(plan.github) {
             if reply.status == DONE && plan.github.len() > DEED_LIMIT {
                 let note = queue_labels(mut tx, num_at(current,0,1), r, plan.github[DEED_LIMIT..plan.github.len()].to_vec())?
-                if !note.is_empty() { let _ = run_sql(mut tx, "UPDATE runs SET output = output || ? WHERE id = ?", [txt("\n$note"), num(r.id)])? }
+                if !note.is_empty() && !r.prompt.contains(INVENTORY_FORM) { let _ = run_sql(mut tx, "UPDATE runs SET output = output || ? WHERE id = ?", [txt("\n$note"), num(r.id)])? }
             }
             return
         }
