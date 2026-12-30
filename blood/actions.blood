@@ -657,22 +657,65 @@ priv fn run_gh_action(cmd: std.sys.Command, checks: bool) -> Reply needs { std.s
     Reply { status: DEED_FAILED, output: if err.is_empty() { move body } else { move err } }
 }
 
+priv fn post_comment(dir: str, at: str, d: Deed, program: str) -> Reply needs { std.sys.Clock, std.sys.Process } {
+    let posted = execute(gh_command(dir, ["api", "$at/issues/${d.number}/comments", "-f", "body=${d.text}", "--jq", ".html_url"], .None, program))
+    posted.output = posted.output.trim()
+    move posted
+}
+
+// Serialize workers sharing the board. Keep an uncertain write reserved across
+// restarts. A matching review closes the request and a new head gets a new key.
+priv fn post_rabbit(home: str, target: Seen, d: Deed, program: str) -> Reply needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let refused = Reply { status: DEED_FAILED, output: RABBIT_UNVERIFIED.clone() }
+    if target.sha.is_empty() { return refused }
+    let key = "${target.repo.lower()}#${d.number}@${target.sha}"
+    let path = "$home/rabbit-${hash_of(key)}"
+    let lock = std.sys.Fs.try_lock_path("$path.lock") ?? return refused
+    let .Some(gate) = lock else { return refused }
+    defer gate.release()
+    let check = rabbit_check(target.dir, target.repo, d.number, target.sha, program)
+    if !check.problem.is_empty() {
+        if check.sha == target.sha && (std.sys.Fs.exists(path) ?? false) {
+            std.sys.Fs.remove(path) ?? return refused
+        }
+        return Reply { status: DEED_FAILED, output: check.problem.clone() }
+    }
+    let now = unix_now()
+    if std.sys.Fs.exists(path) ?? return refused {
+        let raw = std.sys.Fs.read_text(path) ?? return refused
+        let started = std.json.decode<i64>(raw) ?? 0
+        if started > 0 && started <= now && now - started < 3600 {
+            return Reply { status: DEED_FAILED, output: "CodeRabbit review already pending for $key. $INDEPENDENT_REVIEW" }
+        }
+        // Give legacy and interrupted writes one reconciliation window.
+        if started <= 0 || started > now {
+            if !save_projects(path, "$now") { return refused }
+            return Reply { status: DEED_FAILED, output: "CodeRabbit review already pending for $key. $INDEPENDENT_REVIEW" }
+        }
+    }
+    if !save_projects(path, "$now") { return refused }
+    let current = rabbit_head(target.dir, target.repo, d.number, target.sha, program)
+    if !current.problem.is_empty() {
+        std.sys.Fs.remove(path) ?? return refused
+        return Reply { status: DEED_FAILED, output: current.problem.clone() }
+    }
+    let result = post_comment(target.dir, "repos/${target.repo}", d, program)
+    // gh can print the API response on stdout before its stderr diagnostic.
+    // A transport failure or timeout leaves delivery uncertain.
+    let rejected = result.output.starts_with("gh: ") || result.output.contains("\ngh: ")
+    if result.status != DONE && result.status != TIMED_OUT && rejected && (result.output.ends_with("(HTTP 422)") || result.output.ends_with("(HTTP 403)")) {
+        std.sys.Fs.remove(path) ?? return refused
+    }
+    move result
+}
+
 priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, opened: u64, program: str) -> Reply needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let d = t.deeds[i]
     let dir = q.seen[i].dir.clone()
-    if rabbit_request(d) {
-        if q.seen[i].sha.is_empty() { return Reply { status: DEED_FAILED, output: RABBIT_UNVERIFIED.clone() } }
-        let check = rabbit_check(dir, q.seen[i].repo, d.number, q.seen[i].sha, program)
-        if !check.problem.is_empty() { return Reply { status: DEED_FAILED, output: check.problem.clone() } }
-    }
     let at = "repos/${q.seen[i].repo}"
     match d.act {
         "pull_request" => if !t.drafts.is_empty() { send_update(home, t, copies, q.update) } else { publish(home, t, d.title, d.text, copies, d.base, q.draft) }
-        "comment" => {
-            let posted = execute(gh_command(dir, ["api", "$at/issues/${d.number}/comments", "-f", "body=${d.text}", "--jq", ".html_url"], .None, program))
-            posted.output = posted.output.trim()
-            move posted
-        }
+        "comment" => if rabbit_request(d) { post_rabbit(home, q.seen[i], d, program) } else { post_comment(dir, at, d, program) }
         "image" => post_image(copies[0].path, q.seen[i].repo, d, q.seen[i].sha, if d.number == 0 { opened } else { d.number })
         "issue" | "report" => gh(dir, ["api", "$at/issues", "-f", "title=${d.title}", "-f", "body=${d.text}", "--jq", ".html_url"])
         "ready" => gh(dir, ["pr", "ready", "${d.number}", "--repo", q.seen[i].repo.clone()])
@@ -926,9 +969,9 @@ test "CodeRabbit rechecks across paired PRs after approval and pins the head" {
         let dir = tmp.path().clone()
         let fake = "$dir/gh"
         let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        assert save_projects(fake, "#!/bin/sh\nset -eu\ncase \"$$*\" in\n*issues/comments*) if test -f posted; then echo '{\"id\":\"first\",\"updatedAt\":\"2026-12-30T04:01:12Z\",\"body\":\"Review rate limited\"}'; fi;;\n*/reviews*) exit 0;;\n*pulls/*) echo $sha;;\n*issues/*/comments*) echo posted >> posted;;\n*) exit 1;;\nesac\n")
+        assert save_projects(fake, "#!/bin/sh\nset -eu\ncase \"$$*\" in\n*issues/comments*) if test -f posted; then echo '{\"id\":\"first\",\"updatedAt\":\"2026-12-30T04:01:12Z\",\"body\":\"Review rate limited\"}'; fi;;\n*/reviews*) if test -f complete; then echo review; fi; exit 0;;\n*pulls/*) echo $sha;;\n*issues/*/comments*) if test -f reject; then echo '{}'; echo 'gh: Invalid (HTTP 422)' >&2; exit 1; fi; echo posted >> posted; if test -f timeout; then exit 1; fi;;\n*) exit 1;;\nesac\n")
         assert execute(std.sys.argv_command(["/bin/chmod", "700", fake.clone()])).status == DONE
-        let target = Seen { dir: dir.clone(), repo: "acme/repo", sha }
+        let target = Seen { dir: dir.clone(), repo: "acme/repo", sha: sha.clone() }
         let q = Request { seen: [target.clone(), target.clone()] }
         let first = Deed { act: "comment", number: 1205, text: "@coderabbitai review" }
         let second = Deed { act: "comment", number: 1212, text: "Related. @coderabbitai review\nPlease review" }
@@ -937,8 +980,45 @@ test "CodeRabbit rechecks across paired PRs after approval and pins the head" {
         let t = Ticket { node: "test", agent: 0, prompt: "", deeds: [first, second] }
         assert deeds_problem(t.deeds).is_empty()
         assert rabbit_check(dir, target.repo, 1205, "old", fake).problem.contains("Head changed")
+        let stale = target.clone()
+        assert save_projects("$dir/race", "#!/bin/sh\ncase \"$$*\" in\n*/reviews*) touch changed;;\n*pulls/*) if test -f changed; then echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb; else echo $sha; fi;;\n*issues/*/comments*) echo posted >> posted;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", "$dir/race"])).status == DONE
+        assert post_rabbit(dir, stale, t.deeds[0], "$dir/race").output.contains("Head changed")
+        assert !(std.sys.Fs.exists("$dir/posted") ?? true)
+        let key = "acme/repo#1205@$sha"
+        let path = "$dir/rabbit-${hash_of(key)}"
+        let .Some(gate) = std.sys.Fs.try_lock_path("$path.lock")? else { assert false; return }
+        assert post_rabbit(dir, target, t.deeds[0], fake).status == DEED_FAILED
+        gate.release()
+        assert save_projects("$dir/reject", "1")
+        assert post_rabbit(dir, target, t.deeds[0], fake).output.contains("HTTP 422")
+        assert !std.sys.Fs.exists(path)?
+        std.sys.Fs.remove("$dir/reject")?
+        // A definite rejection must allow an immediate retry on the same SHA.
+        assert post_rabbit(dir, target, t.deeds[0], fake).status == DONE
+        assert std.sys.Fs.read_text("$dir/posted")? == "posted\n"
+        std.sys.Fs.remove("$dir/posted")?
+        std.sys.Fs.remove(path)?
+        assert save_projects("$dir/timeout", "1")
+        assert post_rabbit(dir, target, t.deeds[0], fake).status != DONE
+        std.sys.Fs.remove("$dir/timeout")?
+        std.sys.Fs.remove("$dir/posted")?
+        assert post_rabbit(dir, target, t.deeds[0], fake).output.contains("already pending")
+        assert !std.sys.Fs.exists("$dir/posted")?
+        assert save_projects(path, "${unix_now() - 3600}")
         let result = perform_with_gh(dir, t, q, [], fake)
         assert result.status == DEED_FAILED && result.output.contains("reset unknown")
+        // The publishing run has ended. A different agent sees the reservation
+        // even with no quota comment or completed review visible yet.
+        std.sys.Fs.remove("$dir/posted")?
+        let retry = Deed { act: "comment", number: 1205, text: "@coderabbitai review" }
+        assert post_rabbit(dir, target, retry, fake).output.contains("already pending")
+        assert !(std.sys.Fs.exists("$dir/posted") ?? true)
+        assert save_projects("$dir/complete", "1")
+        assert post_rabbit(dir, target, retry, fake).output.contains("already reviewed")
+        assert !std.sys.Fs.exists(path)?
+        std.sys.Fs.remove("$dir/complete")?
+        assert post_rabbit(dir, target, t.deeds[1], fake).status == DONE
         assert (std.sys.Fs.read_text("$dir/posted") ?? "") == "posted\n"
     }
 }
