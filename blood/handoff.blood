@@ -316,7 +316,7 @@ test "handoff checks project ownership and current approval before immediate del
         assert save_projects("$q/question","Start?")
         hub_step(mut db,mut s)?
         let run = s.projects[0].runs[s.live[0].index].id
-        assert answer(mut db,run,q,false)?
+        assert fixture_answer(mut db,run,q,false)?
         hub_step(mut db,mut s)?
         assert (std.sys.Fs.read_text("$q/answer") ?? "") == "deny"
     }
