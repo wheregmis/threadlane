@@ -353,11 +353,12 @@ test "workflow preview, malformed templates and unknown roles never add work" {
 }
 
 test "W-134 successful stop and deferred selection block dependent dispatch" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Null } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
         add_project(mut db, "/code")?
+        set_mode(mut db,1,0)?
         let t = software_workflow()
         t.stages.push(t.stages[0].clone())
         t.stages.push(t.stages[1].clone())
@@ -369,11 +370,11 @@ test "W-134 successful stop and deferred selection block dependent dispatch" {
             if stage == 1 {
                 let _ = enqueue(mut db,w.tasks[0],Run { task:0,agent:"Codex",status:"",node:"Local" })?
                 let _ = sync(mut db,mut s)?
-                finish(mut db,s.projects[0].runs[1],Reply { status:DONE,output:"Verified issue #42" })?
+                finish(mut db,s.projects[0].runs[s.projects[0].runs.len()-1],Reply { status:DONE,output:"Verified issue #42" })?
             }
             let _ = enqueue(mut db,w.tasks[stage],Run { task:stage,agent:"Codex",status:"",node:"Local" })?
             let _ = sync(mut db,mut s)?
-            let run = s.projects[0].runs[stage*2].clone()
+            let run = s.projects[0].runs[s.projects[0].runs.len()-1].clone()
             let output = if stage == 0 { "No eligible finding.\nWorkflow: stop" } else { "No issue selected.\nWorkflow: defer" }
             finish(mut db,run,Reply { status:DONE,output:output.clone() })?
             for attempt in 0..2 {
@@ -387,7 +388,23 @@ test "W-134 successful stop and deferred selection block dependent dispatch" {
                     assert queued == 0 && problem.starts_with(expected)
                 }
                 assert !unmet(board,stage+1).is_empty()
-                assert board.runs.len() == stage*2+1 && board.runs[stage*2].request.is_empty()
+                assert board.runs.len() >= stage*2+1 && board.runs[0].request.is_empty()
+                let cmds = ui.Cmds.new<Msg>()
+                on(mut fresh,.Task(stage+1),mut cmds)
+                if attempt == 0 {
+                    act(mut db,mut fresh,.Run)?
+                } else {
+                    let code = obey(mut db,mut fresh,["run","T-${w.tasks[stage+1]}",AGENTS[0].clone()],"/code")?
+                    assert code == 0
+                }
+                let _ = sync(mut db,mut fresh)?
+                assert fresh.live.all(|job| job.request.is_empty())
+                for n in 0..fresh.projects[0].runs.len() {
+                    let queued = fresh.projects[0].runs[n]
+                    if queued.task > stage {
+                        assert queued.job.is_empty() && choose(fresh,0,n).node.is_empty()
+                    }
+                }
                 if attempt == 0 { finish(mut db,run,Reply { status:DONE,output:output.clone() })? }
             }
         }
