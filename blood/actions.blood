@@ -984,6 +984,7 @@ test "a GitHub request ends the agent's run and waits, in every mode" {
 fn action_review(deeds: Vec<Deed>) -> str {
     if reads_github(deeds) { return if stays_here(deeds) { "Automatic review: read-only in this repository." } else { "Automatic review: this search may read outside the project." } }
     let risks: Vec<str> = []
+    if deeds.any(|d| github_scope(d, "") == "title") { risks.push("Check the issue or pull request number and replacement title.") }
     if deeds.any(|d| d.act == "merge" || d.act == "tag" || !d.base.is_empty()) { risks.push("Check the target branch and commit before changing repository history or the PR base.") }
     if deeds.any(|d| d.act == "retry_job") { risks.push("A job retry can execute dependent jobs. Approve only if you intend those effects.") }
     if deeds.any(|d| d.act == "gh") { risks.push("Check the full command and arguments for side effects.") }
