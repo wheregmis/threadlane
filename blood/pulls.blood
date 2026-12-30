@@ -936,7 +936,7 @@ test "image receipt filtering preserves edited comments, replies, other authors,
         let image = GhComment { id: receipt.id.clone(), updatedAt: receipt.at.clone(), author: GhPerson { login: receipt.author.clone() }, authorAssociation: "OWNER", body: receipt.body.clone() }
         let same_author = GhComment { id: "IC_reply", body: "Please fix the layout", ..image.clone() }
         let another = GhComment { id: "IC_other", author: GhPerson { login: "reviewer" }, ..image.clone() }
-        let p = GithubPull { number: 72, state: "OPEN", comments: [image.clone(), same_author.clone(), another.clone()], reviews: [GhComment { id: "R_review", state: "CHANGES_REQUESTED", authorAssociation: "OWNER", author: GhPerson { login: "owner" } }] }
+        let p = GithubPull { number: 72, state: "OPEN", comments: [image.clone(), same_author, another], reviews: [GhComment { id: "R_review", state: "CHANGES_REQUESTED", authorAssociation: "OWNER", author: GhPerson { login: "owner" } }] }
         let filtered = p.clone()
         without_publication_images(mut db, "acme/repo", mut filtered)?
         assert filtered.comments.len() == 2 && filtered.comments[0].id == "IC_reply" && filtered.comments[1].id == "IC_other"
