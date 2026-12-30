@@ -325,6 +325,13 @@ test "portable PR reviews wait for their role worker and dispatch once" {
         keep_open(mut db, OpenRepo { project: 1, dir: repo.clone(), repo: "acme/repo", rows: [open], seenAt: unix_now(), ways: [] })?
         workspace_work(mut db, mut s, 1, url, head, base, false)?
         let _ = sync(mut db, mut s)?
+        // A repeat click cannot create a second live review of the exact same commits.
+        assert s.projects[0].runs.len() == 2 && s.view.notice.contains("already pending")
+        // The owner may request a fresh review after the previous one settles.
+        db.transaction_immediate { mut tx => finish(mut tx, r, Reply { status:DONE, output:"Review finished" })? }?
+        let _ = sync(mut db, mut s)?
+        workspace_work(mut db, mut s, 1, url, head, base, false)?
+        let _ = sync(mut db, mut s)?
         assert s.projects[0].runs.len() == 3
         s.live = []
         dispatch(mut db, s, 0, 2)?
