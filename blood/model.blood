@@ -260,6 +260,7 @@ struct State {
     space_name: str = ""
     // The computer whose board gets linked, as typed, and the space and computer while that runs.
     space_host: str = ""
+    pending_review: Option<PendingReview> = .None
     linking: str = ""
     linking_to: str = ""
     // The click that another computer has not answered yet.

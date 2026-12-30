@@ -140,6 +140,10 @@ fn worker_checkout(home: str, cwd: str, t: Ticket, prefix: Reply) -> Reply needs
         git(path, ["cat-file", "-e", "$base^{commit}"]).status != DONE || clean.status != DONE || !clean.output.is_empty() {
         return Reply { status: NO_START, output: "The worktree does not match the approved pull request. Refresh $repo#$number and request a new review." }
     }
+    // The three-dot review diff needs shared history, even when both tips exist.
+    if git(path, ["merge-base", base, head]).status != DONE {
+        return Reply { status: NO_START, output: "No merge base for $repo#$number. Deepen the worker's shallow clone or use a full checkout, then retry. If the histories are unrelated, check the PR base." }
+    }
     made
 }
 
