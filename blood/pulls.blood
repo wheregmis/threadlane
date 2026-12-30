@@ -936,7 +936,7 @@ test "finished work without a pull request waits for the person" {
 
 
 test "failed pre-launch Fix allows fresh PR news again without replaying old text" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
