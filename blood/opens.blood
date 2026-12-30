@@ -250,12 +250,18 @@ fn workspace_work(mut db: bsqlite.Database,mut s: State,project: u64,url: str,he
     by.approved=mode_for(s.team,s.projects[i],by.role)>0
     by.prompt=if fix { "$words\n\nFix the relevant failures, conflicts or review feedback in this separate copy. Run relevant tests and report exactly what changed. Leave the original PR branch untouched.\n\n$feedback" } else { "$words\n\n$REVIEW_FORM\n\n$feedback" }
     let title="${if fix { "Fix in copy" } else { "Review" }} $repo#$n: ${o.title}"
-    db.transaction_immediate { mut tx =>
+    let pin="pull/$n/$head/$base/$repo"
+    let added = db.transaction_immediate { mut tx =>
+        if !fix {
+            let pending=read_sql(mut tx,"SELECT t.id FROM tasks t JOIN runs r ON r.task=t.id WHERE t.project=? AND t.base=? AND t.gone=0 AND r.live=1 AND r.stop=0 ORDER BY r.id LIMIT 1",[num(project),txt(pin)])?
+            if !pending.is_empty() { s.view.notice="A review of these exact commits is already pending."; return false }
+        }
         let task=add_task(mut tx,project,title,TASK,[])?
         let _=run_sql(mut tx,"UPDATE tasks SET base=? WHERE id=?",[txt(if fix { "pull/$n/$head/$base" } else { "pull/$n/$head/$base/$repo" }),num(task)])?
         let _=enqueue(mut tx,task,by)?
+        true
     }?
-    navigate(mut s,.Tasks)
+    if added { navigate(mut s,.Tasks) }
 }
 
 /// The place of an open pull request, as repository and row.
@@ -427,7 +433,11 @@ priv fn open_row(s: State, x: OpenRepo, o: OpenPull, mut v: ui.View<Msg>) {
         }
         if narrow && offer { button(mut v,"merge-narrow","","Merge",if stage(o)==0 { .Primary } else { .Secondary },.AskMerge(o.url.clone(),"")) }
         for n in 0..s.projects.len() { for t in s.pulls {
-            if (s.view.pr_project==0 || s.view.pr_project==s.projects[n].id) && t.url==o.url && !t.follow && spot(s.projects[n],t.task) is .Some(k) && away(s.projects[n],k)==0 { row_button(mut v,"task$n-$k","Open ${tag(s.projects[n],k)} · ${project_name(s.projects[n])}","Open related task and its worktree",.Open(n,k)) }
+            if (s.view.pr_project==0 || s.view.pr_project==s.projects[n].id) && t.url==o.url && !t.follow && spot(s.projects[n],t.task) is .Some(k) && away(s.projects[n],k)==0 {
+                row_button(mut v,"task$n-$k","Open ${tag(s.projects[n],k)} · ${project_name(s.projects[n])}","Open related task and its worktree",.Open(n,k))
+                let outcome=review_outcome_words(s,t.task,o.head)
+                if !outcome.is_empty() { para(mut v,"review-outcome-$n-$k",outcome,meta(mut v)) }
+            }
         } }
         if !o.trouble.is_empty() { para(mut v, "trouble", o.trouble, face(mut v, 12.0, ui.FACE_REGULAR, RED)) }
         if !asked { return }
@@ -551,6 +561,10 @@ test "workspace filters duplicate repositories, closed and draft rows and refuse
         assert s.projects[0].tasks.len()==2 && s.projects[0].tasks[1].base=="pull/1/$head/$base/acme/repo"
         let review=s.projects[0].runs[1]
         assert review.role=="Reviewer" && review.node.is_empty() && !review.approved && !review.publish
+        workspace_work(mut db,mut s,1,open.url,head,base,false)?
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].tasks.len()==2 && s.view.notice.contains("already pending")
+
     }
 }
 
