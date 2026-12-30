@@ -412,3 +412,34 @@ test "W-134 successful stop and deferred selection block dependent dispatch" {
         }
     }
 }
+
+test "workflow capacity goes to Lead once while owner decisions remain visible" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let w = create_workflow(mut db,1,software_workflow(),"Capacity")?
+        for owner in [false,true] {
+            let task = w.tasks[0]
+            let id = enqueue(mut db,task,Run { task:0,agent:"Codex",status:"",node:"Local" })?
+            let s = State { projects:[],home:"/board" }
+            let _ = sync(mut db,mut s)?
+            let run = s.projects[0].runs[run_in(s.projects[0],id) ?? fail bsqlite.Error.Io]
+            let question = if owner { "Approve additional cost?" } else { "What is current capacity?" }
+            let plan = Plan { ask:question.clone(),owner }
+            settle_turn(mut db,s,run,"/none",Reply { status:DONE,output:"```threadlane\n${std.json.encode(plan)}\n```" })?
+            let fresh = State { projects:[],home:"/board" }
+            let _ = sync(mut db,mut fresh)?
+            let p = fresh.projects[0].clone()
+            let ask = p.runs[run_in(p,id) ?? fail bsqlite.Error.Io]
+            assert ask.request == ASK_REQUEST && ask.output.contains(question)
+            assert waiting(fresh) == (if owner { 1 } else { 0 })
+            assert reply_to(mut db,task,ask,"One slot",[],false)? == !owner
+            let _ = sync(mut db,mut fresh)?
+            assert !reply_to(mut db,task,ask,"One slot",[],false)?
+            assert fresh.projects[0].runs.len() == (if owner { 3 } else { 2 })
+            if !owner { finish(mut db,fresh.projects[0].runs[1],Reply { status:DONE,output:"Done" })? }
+        }
+    }
+}
