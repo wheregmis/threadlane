@@ -349,6 +349,10 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         if !problem.is_empty() { return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: move problem })) { 0u8 } else { 2u8 } }
     }
     let quota_before = if selected.name.is_empty() { default_quota_account(t.agent) } else { selected.clone() }
+    if std.sys.Fs.exists("$dir/stop") ?? false { return if save_projects("$dir/result", std.json.encode(Reply { status: STOPPED, output: "Stopped before agent launch." })) { 0u8 } else { 2u8 } }
+    if t.verified_until != 0 && (quota_before.identity.is_empty() || !default_available(base_dir(), t.verified_until)) {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: ACCOUNT_BLOCKED, output: "Default subscription identity or confirmation could not be verified. No launch." })) { 0u8 } else { 2u8 }
+    }
     let kept_to = if root.is_empty() { place.clone() } else { root.clone() }
     let limit = (if t.hours >= 1 && t.hours <= 24 { t.hours } else { 2 }) * 3600000000000
     let started_at = unix_now()
@@ -365,8 +369,8 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         supervise(cmd, dir, t.agent, limit)
     }
     unpack(mut reply, t.agent)
-    if !reply.windows.is_empty() {
-        reply.quota_at = unix_now()
+    if !reply.windows.is_empty() || (t.agent == CODEX && selected.name.is_empty() && (workspace_empty(reply) || successful_turn(reply))) {
+        if !reply.windows.is_empty() { reply.quota_at = unix_now() }
         let quota_after = if selected.name.is_empty() { default_quota_account(t.agent) } else { selected.clone() }
         if !quota_before.folder.is_empty() && !quota_before.identity.is_empty() && quota_before.folder == quota_after.folder && quota_before.identity == quota_after.identity && init_accounts(base_dir()) {
             reply.quota_profile = quota_alias(base_dir(), quota_before.folder, quota_before.identity)
@@ -405,7 +409,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if workspace_empty(reply) && t.agent == CODEX && !root.is_empty() && t.also.is_empty() && selected.name.is_empty() && t.delegated.is_empty() && reply.status.starts_with("Failed") {
         reply.revision = clean_revision(home, cwd, t.tree)
     }
-    if t.agent == CODEX && selected.name.is_empty() && (workspace_empty(reply) || successful_turn(reply)) {
+    if t.agent == CODEX && selected.name.is_empty() && reply.quota_profile > 0 && (workspace_empty(reply) || successful_turn(reply)) {
         reply.default_at = if workspace_empty(reply) { unix_now() } else { started_at }
     }
     if !note.is_empty() { reply.output = "$note${reply.output}" }
