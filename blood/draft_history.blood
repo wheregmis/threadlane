@@ -1,0 +1,195 @@
+namespace threadlane
+
+// A publication result belongs to a task, even when its next checkout has another name.
+// Preserve the first publishing tree across updates from a different machine.
+@derive(std.Json) struct PriorDraft {
+    url: str = ""
+    tree: str = ""
+    node: str = ""
+    pending: bool = false
+}
+
+fn wants_draft(r: Run) -> bool {
+    r.publish && (r.plan.is_empty() || deeds_of(r).any(|d| d.act == "pull_request"))
+}
+
+fn prior_drafts(runs: Vec<Run>, current: Run) -> Vec<PriorDraft> {
+    let known: Vec<PriorDraft> = []
+    for r in runs {
+        if r.task != current.task || r.id >= current.id || !wants_draft(r) { continue }
+        let urls = opened_pulls(r.output)
+        let replaces = 0u64
+        for d in deeds_of(r) { if d.act == "pull_request" { replaces = d.replace } }
+        for url in urls {
+            if known.any(|x| x.url == url) { continue }
+            let item = PriorDraft { url: url.clone(), tree: r.tree.clone(), node: r.node.clone() }
+            if known.len() == 1 && known[0].url.is_empty() {
+                // A successful reconciliation on another machine still names the first branch.
+                known[0].url = url.clone()
+            } else if known.len() == 1 && replaces > 0 && pull_number(known[0].url) == replaces {
+                known[0] = move item
+            } else { known.push(move item) }
+        }
+        // A lost create response on another worker must be reconciled by its branch.
+        if urls.is_empty() && known.is_empty() && !r.tree.is_empty() && r.status != DECLINED && r.status != NO_START {
+            known.push(PriorDraft { tree: r.tree.clone(), node: r.node.clone() })
+        }
+    }
+    let out: Vec<PriorDraft> = []
+    for x in known {
+        // A retry in the same checkout can still use the normal first-publish path.
+        if x.url.is_empty() && x.tree == current.tree && x.node == current.node { continue }
+        let item = x.clone()
+        let latest = ""
+        let sent = ""
+        for r in runs {
+            if r.task != current.task || r.id >= current.id || (r.tree == current.tree && r.node == current.node) || r.tree != x.tree || r.node != x.node { continue }
+            if wants_draft(r) && (opened_pulls(r.output).contains(x.url) || x.url.is_empty()) { sent = latest.clone(); item.pending = false }
+            if !r.publish && !advisory(r.delegated) {
+                if !r.changes.is_empty() { latest = r.changes.clone() }
+                if r.live || latest != sent { item.pending = true }
+            }
+        }
+        out.push(move item)
+    }
+    move out
+}
+
+struct DraftUpdate {
+    note: str = ""
+    problem: str = ""
+    remote: str = ""
+    old: str = ""
+    head: str = ""
+    name: str = ""
+    url: str = ""
+    replacement_base: str = ""
+    repo: str = ""
+}
+
+fn check_update(home: str, t: Ticket, parts: Vec<Part>) -> DraftUpdate needs { std.sys.Process, std.sys.Fs } {
+    let prior = t.drafts[0]
+    let name = branch(prior.tree)
+    let original = "${prior.url} ($name on ${prior.node})"
+    if t.drafts.len() != 1 || parts.len() != 1 {
+        let refs: Vec<str> = []
+        for x in t.drafts { refs.push("${x.url} ${branch(x.tree)}") }
+        return DraftUpdate { problem: "Review the task’s draft targets separately before publishing: ${std.text.join(refs, ", ")}. Existing pull requests remain unchanged." }
+    }
+    if prior.pending { return DraftUpdate { problem: "Recover unpublished work from $original before publishing. Both copies are kept." } }
+    let path = parts[0].path.clone()
+    let local = branch(t.tree)
+    let copy = existing_copy(home, parts[0].cwd, t.tree)
+    let head = git(path, ["rev-parse", "--verify", "HEAD"])
+    let dirty = git(path, ["status", "--porcelain", "--untracked-files=normal", "--", ".", ":(exclude,top)$IMAGES_DIR"])
+    let owned = git(path, ["config", "--get", "branch.$local.threadlane-owned"])
+    if owned.status != DONE { owned = git(path, ["config", "--get", "branch.$local.threadlane-base"]) }
+    if !safe_component(prior.tree, "") || !safe_component(t.tree, "") || copy.status != DONE || copy.output != path ||
+        head.status != DONE || !hex_commit(head.output) || dirty.status != DONE || !dirty.output.is_empty() ||
+        (local != name && (owned.status != DONE || !hex_commit(owned.output))) {
+        return DraftUpdate { problem: "Check the task checkout $local and preserve any uncommitted work before updating $original." }
+    }
+    let origin = git(path, ["remote", "get-url", "--all", "origin"])
+    let push = git(path, ["remote", "get-url", "--push", "--all", "origin"])
+    let repo = github_id(origin.output).lower()
+    let (owner, _) = github_url(prior.url) ?? ("", 0u64)
+    let refused = DraftUpdate { problem: "Cannot verify ownership or write access for $original. Check origin and GitHub permissions. No replacement will be opened." }
+    if origin.status != DONE || push.status != DONE || repo.is_empty() || github_id(push.output).lower() != repo || (!prior.url.is_empty() && owner != repo) { return refused }
+    let access = gh(path, ["repo", "view", "github.com/$repo", "--json", "viewerPermission", "--jq", ".viewerPermission"])
+    if access.status != DONE || !one_of(["ADMIN", "MAINTAIN", "WRITE"], access.output) { return refused }
+    let found = gh(path, ["pr", "list", "--repo", "github.com/$repo", "--head", name.clone(), "--state", "open", "--limit", "2", "--json", "url,headRefName,headRefOid,baseRefName,isCrossRepository,state"])
+    let rows = std.json.decode<Vec<GithubPull>>(found.output) ?? return refused
+    if found.status != DONE || rows.len() != 1 { return refused }
+    let row = rows[0]
+    let (actual, _) = github_url(row.url) ?? ("", 0u64)
+    if row.state != "OPEN" || actual != repo || (!prior.url.is_empty() && row.url != prior.url) || row.isCrossRepository || row.headRefName != name || !valid_ref(row.baseRefName) || !hex_commit(row.headRefOid) { return refused }
+    let old = row.headRefOid.clone()
+    let remote = git(path, ["ls-remote", "--exit-code", "--refs", push.output.clone(), "refs/heads/$name"])
+    if remote.status != DONE || remote.output != "$old\trefs/heads/$name" { return refused }
+    let base = row.baseRefName.clone()
+    let published = git(path, ["ls-remote", "--exit-code", "--refs", push.output.clone(), "refs/heads/$base"])
+    let base_head = published.output.split("\t")[0].clone()
+    if published.status != DONE || !hex_commit(base_head) || published.output != "$base_head\trefs/heads/$base" { return refused }
+    let ancestry = git(path, ["merge-base", "--is-ancestor", old.clone(), head.output.clone()])
+    let replacement = 0u64
+    for d in t.deeds {
+        if d.act != "pull_request" { continue }
+        if !d.base.is_empty() && d.base != row.baseRefName { return DraftUpdate { problem: "${row.url} targets ${row.baseRefName}. Review a base change separately." } }
+        replacement = d.replace
+    }
+    if replacement > 0 {
+        if ancestry.status != "Failed (exit 1)" || local == name || prior.url != row.url || pull_number(row.url) != replacement { return refused }
+        let dest = git(path, ["ls-remote", "--exit-code", "--refs", push.output.clone(), "refs/heads/$local"])
+        // A replacement needs a fresh destination and a published starting history.
+        if dest.status != "Failed (exit 2)" ||
+            git(path, ["merge-base", "--is-ancestor", owned.output.clone(), base_head.clone()]).status != DONE ||
+            git(path, ["merge-base", base_head.clone(), head.output.clone()]).status != DONE ||
+            git(path, ["merge-base", "--is-ancestor", head.output.clone(), base_head.clone()]).status != "Failed (exit 1)" { return refused }
+        let existing = gh(path, ["pr", "list", "--repo", "github.com/$repo", "--head", local.clone(), "--state", "open", "--json", "url"])
+        if existing.status != DONE || existing.output != "[]" { return refused }
+        return DraftUpdate { note: "Open a separate replacement draft in $repo from $local at ${head.output} into $base at $base_head. ${row.url} on $name at $old will remain open and unchanged.", remote: push.output.clone(), name: local, head: head.output.clone(), url: row.url.clone(), replacement_base: base, repo }
+    }
+    if ancestry.status != DONE {
+        return DraftUpdate { problem: "Cannot update ${row.url} on $name at $old. Recover that exact commit and merge it into $local without dropping unpublished work. A replacement would open a separate draft and leave ${row.url} open. Request it separately." }
+    }
+    // The new checkout must not bring along a local-only parent (#1133).
+    if local != name && git(path, ["merge-base", "--is-ancestor", owned.output.clone(), old.clone()]).status != DONE &&
+        git(path, ["merge-base", "--is-ancestor", owned.output.clone(), base_head.clone()]).status != DONE {
+        return DraftUpdate { problem: "Check the starting history of $local. Its parent is not covered by ${row.url} or $base." }
+    }
+    let spec = "${head.output}:refs/heads/$name"
+    if git(path, ["push", "--dry-run", "--no-verify", "--no-follow-tags", "--recurse-submodules=no", push.output.clone(), spec]).status != DONE { return refused }
+    DraftUpdate { note: "Update ${row.url} on $repo:$name from $old to ${head.output} from $local on ${t.node}, targeting $base at $base_head. No replacement will be opened.", remote: push.output.clone(), old, name, head: head.output.clone(), url: row.url.clone() }
+}
+
+fn send_update(home: str, t: Ticket, parts: Vec<Part>, approved: DraftUpdate) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    let now = check_update(home, t, parts)
+    if !now.problem.is_empty() || now.note != approved.note || now.remote != approved.remote {
+        return Reply { status: "Publish failed", output: "The approved draft changed. Review it again. ${now.problem}" }
+    }
+    // Push a pinned object ID only. Never let a new checkout or a moving HEAD
+    // decide the source, or fall back to creation after a failed update.
+    // The exact lease closes the race between rechecking and sending. The
+    // earlier ancestry test permits only a fast-forward; a new replacement
+    // must still have no remote destination.
+    let pushed = git(parts[0].path, ["push", "--quiet", "--no-follow-tags", "--recurse-submodules=no", "--force-with-lease=refs/heads/${now.name}:${now.old}", now.remote.clone(), "${now.head}:refs/heads/${now.name}"])
+    if pushed.status != DONE { return Reply { status: "Publish failed", output: "Could not confirm the update to ${now.url}. Your work is kept locally. Retry to verify the original branch." } }
+    let confirmed = git(parts[0].path, ["ls-remote", "--exit-code", "--refs", now.remote.clone(), "refs/heads/${now.name}"])
+    if confirmed.status != DONE || confirmed.output != "${now.head}\trefs/heads/${now.name}" {
+        return Reply { status: "Publish failed", output: "Cannot confirm the pushed revision on ${now.name}. Review ${now.url} before retrying." }
+    }
+    if !now.replacement_base.is_empty() {
+        let d = t.deeds[0]
+        let made = gh(parts[0].path, ["pr", "create", "--repo", "github.com/${now.repo}", "--draft", "--head", now.name.clone(), "--base", now.replacement_base.clone(), "--title", d.title.trim(), "--body", d.text.clone()])
+        let (repo, _) = github_url(made.output) ?? ("", 0u64)
+        if made.status != DONE || repo != now.repo || made.output == now.url {
+            return Reply { status: "Publish failed", output: "Check ${now.name} on GitHub before retrying. The replacement could not be confirmed. ${now.url} remains open." }
+        }
+        return move made
+    }
+    Reply { status: DONE, output: now.url.clone() }
+}
+
+test "T-48 retains the Linux draft through Mac requests, retries and updates" {
+    let url = "https://github.com/fixture/repo/pull/1147"
+    let linux = Run { id: 1, task: 48, agent: "Codex", node: "Office-Linux", tree: "T-48-linux", status: DONE, output: "$PULL_LINE$url", publish: true }
+    let mac = Run { id: 4, node: "Local", tree: "T-48-mac", output: "", plan: std.json.encode(Plan { github: [Deed { act: "pull_request", title: "Retry" }] }), ..linux.clone() }
+    let other = Run { task: 7, ..linux.clone() }
+    let fresh = Run { publish: false, plan: "", ..mac.clone() }
+    let context = github_results(Project { runs: [linux.clone(), fresh] }, 1)
+    assert context.contains(url) && context.contains(branch(linux.tree))
+    let read = Run { plan: std.json.encode(Plan { github: [Deed { act: "gh", args: ["pr", "view", "7"] }] }), ..linux.clone() }
+    assert prior_drafts([other, read], mac).is_empty()
+    let work = Run { id: 2, changes: "local only", publish: false, output: "", ..linux.clone() }
+    let dirty = prior_drafts([linux.clone(), work], mac)
+    assert dirty.len() == 1 && dirty[0].pending
+    let retry = Run { id: 2, status: DEED_FAILED, ..mac.clone() }
+    let updated = Run { id: 3, output: "$PULL_LINE$url", ..mac.clone() }
+    let known = prior_drafts([linux.clone(), retry, updated.clone()], mac)
+    assert known.len() == 1 && known[0].url == url && known[0].tree == linux.tree && !known[0].pending
+    let lost = Run { output: "response lost", status: DEED_FAILED, ..linux.clone() }
+    let missing = prior_drafts([lost.clone()], mac)
+    assert missing.len() == 1 && missing[0].url.is_empty() && missing[0].tree == linux.tree
+    let recovered = prior_drafts([lost, updated], mac)
+    assert recovered.len() == 1 && recovered[0].tree == linux.tree && recovered[0].url == url
+}
