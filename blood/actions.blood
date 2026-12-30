@@ -900,11 +900,11 @@ test "a GitHub request ends the agent's run and waits, in every mode" {
             hub_step(mut db, mut s)?
             let runs = s.projects[0].runs.clone()
             let work = runs[runs.len() - 2].clone()
-            assert work.status == "Done" && work.output == (if kind == TASK { "Done.\n\nAuto review: Skipped: Author: Automatic delegation to other agents or workers is off. After publication, use Review on the current pull request to request a fresh pinned review. A skipped review is not approval. · Author commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } else { "Done." }) && work.session == "s-1" && runs[runs.len() - 1].publish
+            assert work.status == "Done" && work.output == (if kind == TASK { "Done.\n\nAuto review: Skipped: Author: The remote worker is not a pinned SSH worker for this project. After publication, use Review on the current pull request to request a fresh pinned review. A skipped review is not approval. · Author commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } else { "Done." }) && work.session == "s-1" && runs[runs.len() - 1].publish
             if kind == TASK {
                 assert review_outcome_words(s,task,asked.revision).contains("This PR head aaaaaaaaaaaa")
                 assert review_outcome_words(s,task,"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").contains("not this PR head")
-                assert review_outcome_words(s,task,asked.revision).contains("Automatic delegation to other agents or workers is off")
+                assert review_outcome_words(s,task,asked.revision).contains("The remote worker is not a pinned SSH worker for this project")
             }
             let .Some(next) = read_ticket(s.live[0].dir) else { assert false; return }
             assert next.publish && next.deeds.len() == 1 && next.deeds[0].text == "Hi" && next.tree == t.tree
