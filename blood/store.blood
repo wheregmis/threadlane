@@ -574,7 +574,39 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
         if s.view.page == .History && s.project < s.projects.len() { s.view.decided = run_decisions(mut db, s.projects[s.project].id)? }
     }
     if load_options(mut db, mut s)? { changed = true }
+    for setting in s.options {
+        if !setting.name.starts_with("workflow:") { continue }
+        let w = std.json.decode<WorkflowInstance>(setting.value) ?? continue
+        if w.tasks.is_empty() || setting.name != "workflow:${w.tasks[0]}" { continue }
+        for i in 0..s.projects.len() {
+            if s.projects[i].id != w.project { continue }
+            for id in w.tasks {
+                if spot(s.projects[i],id) is .Some(k) { s.projects[i].tasks[k].workflow_stage = .Some(true) }
+            }
+        }
+    }
     if load_rules(mut db, mut s)? { changed = true }
+    for j in 0..s.live.len() {
+        let job = s.live[j].clone()
+        if job.request != ASK_REQUEST { continue }
+        let p = s.projects[job.project]
+        let pending = p.runs[job.index]
+        if pending.task >= p.tasks.len() || p.tasks[pending.task].workflow_stage.is_none() { continue }
+        let fact = std.json.decode<Plan>(pending.plan) ?? continue
+        if fact.owner || fact.interactive || !just_asks(fact) { continue }
+        for g in 0..p.tasks.len() {
+            if p.tasks[g].kind != CHAT || away(p,g) > 0 { continue }
+            let .Some(n) = last_work(p,g) else { continue }
+            if !may_follow(s,p,p.runs[n]) { continue }
+            let goal = p.tasks[g].id
+            if !pending.told || p.runs[n].live && p.runs[n].auto && root_of(p,p.runs[n]).prompt.contains("\n## ${tag(p,pending.task)} ") {
+                s.live[j].request = ""
+                s.live[j].question = ""
+            }
+            s.projects[job.project].tasks[pending.task].goal = goal
+            break
+        }
+    }
     if load_notes(mut db, mut s)? { changed = true }
     if load_skills(mut db, mut s)? { changed = true }
     // The list of open pull requests says which projects are on GitHub.
@@ -589,7 +621,7 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
         for w in project_workflows(s,p.id) {
             rows.push(Choose { name:"${w.tasks[0]}",value:intake_summary(mut db,s,p,w.tasks[0])? })
         }
-        if std.json.encode(rows) != std.json.encode(s.intake) { s.intake = move rows; changed = true }
+    if std.json.encode(rows) != std.json.encode(s.intake) { s.intake = move rows; changed = true }
     }
     if load_choices(mut db, mut s)? { changed = true }
     // Another window may have archived the project whose settings are open here.
