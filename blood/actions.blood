@@ -100,15 +100,22 @@ priv fn gh_problem(args: Vec<str>) -> str {
     let known = false
     if args.len() >= 2 && args.len() <= 40 { for row in GH_ALLOWED { let words = row.split(" "); if words[0] == args[0] && args[1] != args[0] && words.contains(args[1]) { known = true } } }
     if !known { return "Threadlane does not run gh ${short_label(std.text.join(args, " "), 60)}. $GH_ONLY" }
+    let comments = false
+    let json = false
     for n in 2..args.len() {
         let a = args[n]
         let flag = a[0..a.find("=") ?? a.len()].clone()
+        if flag == "--comments" || flag == "-c" { comments = true }
+        if flag == "--json" { json = true }
         // Short flags can be joined to each other or to a value, which would hide one.
         // `-t` is a title when `gh` writes, and a template when it reads.
         if one_of(GH_FLAGS, flag) || (flag == "-t" && one_of(GH_READS, args[1])) || (a.starts_with("-") && !a.starts_with("--") && a.len() > 2) { return "gh with $flag is not allowed." }
         let text = a.contains("=") && one_of(GH_TEXT, flag)
         if !text && (a.contains("://") || a.lower().contains("github.com") || (a.contains("/") && a.contains("#"))) { return "gh takes numbers here, not links, so that it stays in this repository. Text with a link has to be one word, such as --body=TEXT." }
         if args[0] == "release" && (a.starts_with("/") || a.starts_with("~") || a.contains("..")) { return "A release can only have files from the project." }
+    }
+    if args[1] == "view" && one_of(["issue", "pr"], args[0]) && comments && json {
+        return "Choose either --comments (-c) or --json. For comments in JSON, use --json title,body,comments,state."
     }
     ""
 }
@@ -350,11 +357,40 @@ fn opened_pulls(output: str) -> Vec<str> {
 /// What one target is now, in words, or the reason GitHub gave.
 struct Seen { about: str = "", sha: str = "", pull: bool = false, problem: str = "", dir: str = "", repo: str = "" }
 
-/// `gh` prints GitHub's raw answer first and says what went wrong last.
+/// Keep public endpoints in network errors. Drop URLs with userinfo, queries
+/// or fragments before scanning the rest of the diagnostic for credentials.
+priv fn redact_gh_urls(line: str) -> str {
+    if !line.contains("://") { return line.clone() }
+    let words: Vec<str> = []
+    for word in line.split(" ") {
+        if word.contains("://") && (word.contains("@") || word.contains("?") || word.contains("#")) {
+            words.push("[URL redacted]")
+        } else { words.push(word.clone()) }
+    }
+    std.text.join(words, " ")
+}
+
+/// Skip raw API responses and stop before gh's usage and flag listings.
 fn gh_reason(output: str) -> str {
-    let last = ""
-    for line in std.text.lines(output) { if !line.trim().is_empty() { last = short_label(line.trim(), 200) } }
-    move last
+    for raw in std.text.lines(output) {
+        let text = raw.trim()
+        if text.is_empty() || text.starts_with("{") || text.starts_with("[") || text.starts_with("\"") || text == "}" || text == "]" { continue }
+        // publish reports drafts already opened before the next repository failed.
+        if text.starts_with(PULL_LINE) || (text.starts_with("https://github.com/") && !pull_path(text).is_empty()) { continue }
+        let line = redact_gh_urls(text)
+        let lower = line.lower()
+        if lower.starts_with("usage:") || lower.starts_with("flags:") || line.starts_with("-") { break }
+        // Withhold the whole line so a clipped or quoted value cannot leak.
+        if has_key(line) || lower.contains("token ") { return "GitHub CLI error (credentials redacted)." }
+        for mark in ["ghu_", "ghr_", "authorization", "bearer ", "token=", "token:", "password", "secret=", "cookie:", "api_key", "api-key"] {
+            if lower.contains(mark) { return "GitHub CLI error (credentials redacted)." }
+        }
+        for c in line.chars() {
+            if c < 32 || (c >= 127 && c <= 159) { return "GitHub CLI error (control characters removed)." }
+        }
+        return short_label(line, 197)
+    }
+    "GitHub CLI failed without a diagnostic."
 }
 
 priv fn has(row: std.json.Cursor, key: str) -> bool {
@@ -530,7 +566,7 @@ priv fn gh_env() -> Vec<str> needs { std.sys.Env } {
 
 // gh reserves exit 8 for pending checks. Exit 1 also covers request errors,
 // so require a failed bucket in gh's non-interactive tab-separated stdout.
-priv fn read_checks(cmd: std.sys.Command) -> Reply needs { std.sys.Process } {
+priv fn run_gh_action(cmd: std.sys.Command, checks: bool) -> Reply needs { std.sys.Process } {
     let result = std.sys.run_bytes(cmd, CAPTURE) ?? return Reply { status: NO_START, output: NO_LAUNCH.clone() }
     let out = std.text.from_utf8_lossy(result.stdout.view_of()).trim()
     let err = std.text.from_utf8_lossy(result.stderr.view_of()).trim()
@@ -538,14 +574,15 @@ priv fn read_checks(cmd: std.sys.Command) -> Reply needs { std.sys.Process } {
     let code = match result.status { .Code { code: n } => n.to_i64(), _ => -1 }
     let body = if result.truncated { "$out\n[Output truncated]" } else { out.clone() }
     if code == 0 { return Reply { status: DONE, output: if body.is_empty() { err.clone() } else { move body } } }
-    if code == 8 { return Reply { status: DONE, output: "Checks pending\n$body" } }
-    if code == 1 && err.is_empty() {
+    if checks && code == 8 { return Reply { status: DONE, output: "Checks pending\n$body" } }
+    if checks && code == 1 && err.is_empty() {
         for line in std.text.lines(out) {
             let fields = line.split("\t")
             if fields.len() >= 2 && fields[1] == "fail" { return Reply { status: DONE, output: "Checks failed\n$body" } }
         }
     }
-    Reply { status: DEED_FAILED, output: "$body\n$err" }
+    // Partial stdout can contain unrelated rows ahead of the real diagnostic.
+    Reply { status: DEED_FAILED, output: if err.is_empty() { move body } else { move err } }
 }
 
 priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, opened: u64, program: str) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
@@ -594,10 +631,7 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
             args.push("--repo")
             args.push(q.seen[i].repo.clone())
             let cmd = gh_command(dir, args, .Some(if program == "gh" { gh_env() } else { [] }), program)
-            if args[0] == "pr" && args[1] == "checks" && reads_github(t.deeds) { return read_checks(cmd) }
-            let r = execute(cmd)
-            r.output = r.output.trim()
-            move r
+            run_gh_action(cmd, args[0] == "pr" && args[1] == "checks" && reads_github(t.deeds))
         }
         "label" => {
             // The API would create a label that does not exist. These commands refuse it.
@@ -780,7 +814,7 @@ test "PR checks keep independent GitHub reads and stop before writes" {
         defer tmp.close_quiet()
         let dir = tmp.path().clone()
         let fake = "$dir/gh"
-        assert save_projects(fake, "#!/bin/sh\nset -eu\necho \"$$*\" >> calls\ncase \"$$1 $$2 $$3\" in\n'pr checks 7') printf 'Linux\\tpending\\t0s\\nMac\\tpass\\t1s\\n'; exit 8;;\n'pr view 7') echo title;;\n'pr checks 8') printf 'Linux\\tpass\\t1s\\n';;\n'pr checks 9') printf 'Linux\\tfail\\t1s\\nMac\\tpass\\t1s\\n'; exit 1;;\n'pr checks 10') echo 'invalid PR' >&2; exit 1;;\n'pr checks 11') echo 'access denied' >&2; exit 1;;\n'pr checks 12') echo 'network timeout' >&2; exit 1;;\n'issue close 9') exit 8;;\n*) exit 99;;\nesac\n")
+        assert save_projects(fake, "#!/bin/sh\nset -eu\necho \"$$*\" >> calls\ncase \"$$1 $$2 $$3\" in\n'pr checks 7') printf 'Linux\\tpending\\t0s\\nMac\\tpass\\t1s\\n'; exit 8;;\n'pr view 7') echo title;;\n'pr checks 8') printf 'Linux\\tpass\\t1s\\n';;\n'pr checks 9') printf 'Linux\\tfail\\t1s\\nMac\\tpass\\t1s\\n'; exit 1;;\n'pr checks 10') echo 'invalid PR' >&2; exit 1;;\n'pr checks 11') echo 'access denied' >&2; exit 1;;\n'pr checks 12') echo 'network timeout' >&2; exit 1;;\n'issue view 13') echo partial; echo 'unknown flag: --bad' >&2; echo 'Usage: gh issue view' >&2; echo '  --web' >&2; exit 1;;\n'issue close 9') exit 8;;\n*) exit 99;;\nesac\n")
         assert execute(std.sys.argv_command(["/bin/chmod", "700", fake.clone()])).status == DONE
         let target = Seen { dir: dir.clone(), repo: "acme/repo" }
         let q = Request { seen: [target.clone(), target.clone()] }
@@ -799,6 +833,20 @@ test "PR checks keep independent GitHub reads and stop before writes" {
             if id == "9" { assert got.output.contains("Mac\tpass") && got.output.contains("Checks failed") }
             calls = "${calls}pr checks $id --repo acme/repo\npr view 7 --repo acme/repo\n"
         }
+        let bad = Deed { act: "gh", args: ["issue", "view", "13", "--bad"] }
+        for next in [view.clone(), write.clone()] {
+            t.deeds = [bad.clone(), next.clone()]
+            let failed = perform_with_gh(dir, t, q, [], fake)
+            assert failed.status == DEED_FAILED && failed.output.contains("unknown flag: --bad")
+            assert !failed.output.contains("partial") && !failed.output.contains("--web")
+            calls.push("issue view 13 --bad --repo acme/repo\n")
+            if next.args[1] == "view" {
+                assert failed.output.contains("title")
+                calls.push("pr view 7 --repo acme/repo\n")
+            } else {
+                assert failed.output.contains("The rest was not done") && failed.output.contains("issue close 9")
+            }
+        }
         for first in [checks.clone(), Deed { act: "gh", args: ["pr", "checks", "9"] }, write.clone()] {
             t.deeds = [first.clone(), write.clone()]
             assert !stays_here(t.deeds) && !reads_github(t.deeds)
@@ -808,4 +856,52 @@ test "PR checks keep independent GitHub reads and stop before writes" {
         }
         assert (std.sys.Fs.read_text("$dir/calls") ?? "") == calls
     }
+}
+
+test "gh view rejects conflicting output flags before dispatch" {
+    for kind in ["issue", "pr"] {
+        for flags in [["--comments", "--json", "title,body,comments,state"].to_vec(), ["--json=comments", "-c"].to_vec(), ["--comments=true", "--json=title"].to_vec()] {
+            let args = [kind.clone(), "view", "7"].to_vec()
+            for flag in flags { args.push(flag.clone()) }
+            assert deeds_problem([Deed { act: "gh", args: args.clone() }]).contains("--json title,body,comments,state")
+        }
+        for flag in ["--comments", "-c", "--json=comments"] {
+            let args = [kind.clone(), "view", "7", flag.clone()].to_vec()
+            assert gh_problem(args).is_empty() && stays_here([Deed { act: "gh", args: args.clone() }])
+        }
+    }
+}
+
+test "gh errors keep the first useful line and hide credentials" {
+    let why = "specify only one of --comments or --json"
+    let help = "\n$why\n\nUsage: gh issue view NUMBER\nFlags:\n"
+    for _ in 0..500 { help.push("  --flag   some more help\n") }
+    assert gh_reason("$help  -w, --web   Open an issue in the browser") == why
+    assert gh_reason("{\"message\":\"private\"}\ngh: Not Found (HTTP 404)") == "gh: Not Found (HTTP 404)"
+    for secret in ["ghp_example", "github_pat_example", "Authorization: Bearer example", "GH_TOKEN=example", "https://user:example@host/path"] {
+        let reason = gh_reason("error: $secret\nUsage: gh issue view")
+        assert !reason.is_empty() && !reason.contains("example") && !reason.contains("Usage")
+    }
+    let long = "error: "
+    for _ in 0..100 { long.push("界") }
+    assert gh_reason(long).starts_with("error: ") && gh_reason(long).len() <= 200
+}
+
+test "gh diagnostic skips completed drafts on partial publication" {
+    let url = "https://github.com/acme/app/pull/7"
+    let error = "worker: failed to push branch"
+    let output = "$PULL_LINE$url\n${PULL_LINE}https://github.com/acme/lib/pull/8\n$error"
+    assert opened_pulls(output).len() == 2
+    assert gh_reason(output) == error
+    assert gh_reason("$url\n$error") == error
+}
+
+test "gh diagnostic keeps network failures without URL credentials" {
+    let dns = "Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host"
+    assert gh_reason(dns) == dns
+    let timeout = "context deadline exceeded"
+    let reason = gh_reason("Get \"https://user:ghp_example@api.github.com/repos?token=private#fragment\": $timeout")
+    assert reason.contains(timeout) && !reason.contains("user") && !reason.contains("example") && !reason.contains("private") && !reason.contains("fragment")
+    let multiple = gh_reason("request https://host/path?key=first redirected to https://host/path#second: i/o timeout")
+    assert multiple.contains("i/o timeout") && !multiple.contains("first") && !multiple.contains("second")
 }
