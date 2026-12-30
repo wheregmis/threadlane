@@ -506,8 +506,7 @@ fn take_slot(dir: str, node: str = "Local", seats: u64 = 1, owner_at: u64 = 0) -
             std.sys.Fs.remove("${entry.path()}/turn") ?? {}
             holding(dir, WAKE_WAIT)
         } else {
-            // Retry a busy gate within the poll so simultaneous workers do not
-            // repeatedly miss registration on the same half-second boundary.
+            // A busy admission gate is normal contention; a failed probe is not.
             let .Some(gate) = (std.sys.Fs.try_lock_path("$turns/admission") ?? return .None) else {
                 holding(dir, "Waiting to check slot availability")
                 std.sys.Clock.sleep(std.time.millis(500))
@@ -554,7 +553,7 @@ priv fn poll_slot(turns: str, entry: str, request: SlotRequest) -> Option<std.sy
         let path = "$queue/${item.name}"
         if path == entry { continue }
         let other = std.json.decode<SlotTurn>(std.sys.Fs.read_text("$path/turn") ?? "") ?? continue
-        let probe = std.sys.Fs.try_lock_path("$path/live")?
+        let probe = std.sys.Fs.try_lock_path("$path/live") catch { e => { if !(std.sys.Fs.exists(path) ?? true) { continue }; fail e } }
         if move probe is .Some(dead) {
             dead.release()
             std.sys.Fs.remove_tree(path) ?? {}
