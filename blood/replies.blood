@@ -170,7 +170,9 @@ fn send_back(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, a: Answer
     if !r.delegated.is_empty() || session.is_empty() || r.prompt.starts_with(SENT_BACK) { return false }
     let done = reply.clone()
     done.output = "${a.message}\n\nIts request could not be used, so it was asked to correct it. ${a.problem}".trim()
-    let next = Run { task: 0, auto: true, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session, tree: r.tree.clone(), changes: reply.changes.clone(), prompt: "$SENT_BACK${a.problem} Correct it, or say what is in the way.", approved: mode_for(s.team, p, r.role) > 0 }
+    let inventory = r.routine != 0 && r.prompt.contains(INVENTORY_FORM) && wants_labels(p.tasks[r.task].text)
+    let form = if inventory { INVENTORY_FORM.clone() } else { "" }
+    let next = Run { task: 0, routine: if inventory { r.routine } else { 0 }, auto: true, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session, tree: r.tree.clone(), changes: reply.changes.clone(), prompt: "$SENT_BACK${a.problem} Correct it, or say what is in the way.$form", approved: mode_for(s.team, p, r.role) > 0 }
     db.transaction_immediate { mut tx =>
         if !may_go_on(mut tx, p.tasks[r.task].id)? { return false }
         finish(mut tx, r, done)?
