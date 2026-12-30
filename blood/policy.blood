@@ -1,0 +1,147 @@
+namespace threadlane
+
+@derive(std.Json, Copy)
+pub enum Gate {
+    Allow
+    Ask
+    Deny
+}
+
+@derive(std.Json)
+pub struct PolicyProfile {
+    pub start_requested: Option<Gate> = .None
+    pub tool_execution: Option<Gate> = .None
+    pub mcp_tools: Option<Gate> = .None
+    pub github_reads: Option<Gate> = .None
+    pub github_writes: Option<Gate> = .None
+    pub management: Option<Gate> = .None
+    pub plan_limit: Option<u64> = .None
+    @std.Json(omit_empty) pub features: Map<str, bool> = Map.new()
+    pub allow_remote_delegation: Option<bool> = .None
+    pub allow_mixed_plans: Option<bool> = .None
+    pub enforce_ceiling: bool = true
+    pub missing_role_mode: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct MergePolicy {
+    pub mode: str = ""
+    pub require_checks: bool = true
+    pub allow_skipped_checks: bool = true
+    pub require_clean_state: bool = true
+    pub require_resolved_threads: bool = true
+    pub require_base_oid_pin: bool = false
+    pub queue_ttl_secs: u64 = 21600
+    pub max_attempts: u64 = 96
+    @std.Json(omit_empty) pub allowed_paths: Vec<str> = []
+    pub allow_reviewed_merge_put: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct PublicationPolicy {
+    pub strict_base_oid: bool = false
+    pub verify_inherited_ancestry: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct WorkflowPolicy {
+    pub max_bytes: u64 = 65536
+    pub max_stages: u64 = 64
+    pub allow_edits: bool = true
+    pub allow_remote: bool = true
+}
+
+@derive(Copy, std.Json)
+pub struct HandoffPolicy {
+    pub max_active_children: u64 = 1
+    pub verify_github_issue: bool = true
+    pub allow_prose_finding: bool = true
+}
+
+priv fn merge_policy_profiles(base: PolicyProfile, over: PolicyProfile) -> PolicyProfile {
+    let features = base.features.clone()
+    over.features.for_each(|k, v| { features.insert(k.clone(), v) })
+    PolicyProfile {
+        start_requested: if over.start_requested.is_some() { over.start_requested } else { base.start_requested }
+        tool_execution: if over.tool_execution.is_some() { over.tool_execution } else { base.tool_execution }
+        mcp_tools: if over.mcp_tools.is_some() { over.mcp_tools } else { base.mcp_tools }
+        github_reads: if over.github_reads.is_some() { over.github_reads } else { base.github_reads }
+        github_writes: if over.github_writes.is_some() { over.github_writes } else { base.github_writes }
+        management: if over.management.is_some() { over.management } else { base.management }
+        plan_limit: if over.plan_limit.is_some() { over.plan_limit } else { base.plan_limit }
+        features
+        allow_remote_delegation: if over.allow_remote_delegation.is_some() { over.allow_remote_delegation } else { base.allow_remote_delegation }
+        allow_mixed_plans: if over.allow_mixed_plans.is_some() { over.allow_mixed_plans } else { base.allow_mixed_plans }
+        enforce_ceiling: base.enforce_ceiling && over.enforce_ceiling
+        missing_role_mode: if over.missing_role_mode.is_some() { over.missing_role_mode } else { base.missing_role_mode }
+    }
+}
+
+pub fn policy_for(s: State, project: u64 = 0, member: str = "") -> PolicyProfile {
+    let raw_space = option_of(s, "policy")
+    let out = if raw_space.is_empty() { PolicyProfile {} } else { std.json.decode<PolicyProfile>(raw_space) ?? PolicyProfile {} }
+    if project > 0 {
+        let raw_proj = option_of(s, "policy:$project")
+        if !raw_proj.is_empty() {
+            let p_prof = std.json.decode<PolicyProfile>(raw_proj) ?? PolicyProfile {}
+            out = merge_policy_profiles(out, p_prof)
+        }
+    }
+    if !member.is_empty() {
+        let raw_mem = option_of(s, "policy-member:${member.lower()}")
+        if !raw_mem.is_empty() {
+            let m_prof = std.json.decode<PolicyProfile>(raw_mem) ?? PolicyProfile {}
+            out = merge_policy_profiles(out, m_prof)
+        }
+    }
+    move out
+}
+
+pub fn merge_policy_for(s: State, project: u64 = 0) -> MergePolicy {
+    let raw = if project > 0 && !option_of(s, "merge-policy:$project").is_empty() {
+        option_of(s, "merge-policy:$project")
+    } else {
+        option_of(s, "merge-policy")
+    }
+    if raw.is_empty() { MergePolicy {} } else { std.json.decode<MergePolicy>(raw) ?? MergePolicy {} }
+}
+
+pub fn publication_policy_for(s: State, project: u64 = 0) -> PublicationPolicy {
+    let raw = if project > 0 && !option_of(s, "publication-policy:$project").is_empty() {
+        option_of(s, "publication-policy:$project")
+    } else {
+        option_of(s, "publication-policy")
+    }
+    if raw.is_empty() { PublicationPolicy {} } else { std.json.decode<PublicationPolicy>(raw) ?? PublicationPolicy {} }
+}
+
+pub fn workflow_policy_for(s: State) -> WorkflowPolicy {
+    let raw = option_of(s, "workflow-policy")
+    if raw.is_empty() { WorkflowPolicy {} } else { std.json.decode<WorkflowPolicy>(raw) ?? WorkflowPolicy {} }
+}
+
+pub fn handoff_policy_for(s: State, project: u64 = 0) -> HandoffPolicy {
+    let raw = if project > 0 && !option_of(s, "handoff-policy:$project").is_empty() {
+        option_of(s, "handoff-policy:$project")
+    } else {
+        option_of(s, "handoff-policy")
+    }
+    if raw.is_empty() { HandoffPolicy {} } else { std.json.decode<HandoffPolicy>(raw) ?? HandoffPolicy {} }
+}
+
+test "composable policy profile merges space, project and member overrides" {
+    let s = State {
+        options: [
+            Choose { name: "policy", value: "{\"mcp_tools\":\"Allow\",\"plan_limit\":24,\"features\":{\"workers\":true,\"custom-flag\":true}}" }
+            Choose { name: "policy:3", value: "{\"allow_remote_delegation\":true,\"enforce_ceiling\":false}" }
+            Choose { name: "policy-member:eng", value: "{\"management\":\"Allow\"}" }
+        ]
+    }
+    let prof = policy_for(s, 3, "Eng")
+    assert prof.mcp_tools is .Some(.Allow)
+    assert prof.management is .Some(.Allow)
+    assert (prof.plan_limit ?? 0) == 24
+    assert prof.allow_remote_delegation ?? false
+    assert !prof.enforce_ceiling
+    assert prof.features.get("custom-flag") ?? false
+}

@@ -4,16 +4,23 @@ namespace threadlane
 // a tag can never impersonate a detected OS or a tool installed on a worker.
 @derive(std.Json) struct Capabilities { version: u64 = 0, detected: Vec<str> = [], sampled: i64 = 0, heads: Vec<str> = [] }
 const TOOL_CAPS: [str; 8] = ["git", "cargo", "make", "cmake", "go", "xcodebuild", "adb", "nvidia-smi"]
-// Probe the exact compiler on PATH, not the version built into this app. Older
-// mapped projects may still require 0.0.26; never silently satisfy that with 0.0.27.
+// Probe the Blood compiler on PATH and emit a normalized capability tag (`blood:<major>_<minor>_<patch>`).
 fn blood_probe(status: str, output: str) -> str {
     if status != DONE { return "blood-unverified" }
     let version = output.trim()
-    if version.starts_with("blood 0.0.27 ") { return "blood:0_0_27" }
-    if version.starts_with("blood 0.0.26 ") { return "blood:0_0_26" }
-    "blood-unverified"
+    if !version.starts_with("blood ") { return "blood-unverified" }
+    let rest = version[6..version.len()].clone()
+    let ver = rest.split(" ")[0]
+    let parts = ver.split(".")
+    if parts.len() != 3 { return "blood-unverified" }
+    let maj = std.text.parse_u64(parts[0]) ?? return "blood-unverified"
+    let min = std.text.parse_u64(parts[1]) ?? return "blood-unverified"
+    let pat = std.text.parse_u64(parts[2]) ?? return "blood-unverified"
+    "blood:${maj}_${min}_${pat}"
 }
-fn blood_detected(c: Capabilities) -> bool { c.detected.contains("blood:0_0_27") || c.detected.contains("blood:0_0_26") }
+fn blood_detected(c: Capabilities) -> bool {
+    c.detected.any(|t| t == "blood" || (t.starts_with("blood:") && t != "blood-unverified"))
+}
 fn detect_capabilities() -> Capabilities needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let c = Capabilities { version: 1 }
     let cmd = std.sys.argv_command(["/usr/bin/uname", "-m"])
@@ -52,7 +59,7 @@ fn capabilities_at(pool: str, node: str) -> Capabilities needs { std.sys.Fs, std
     let c = std.json.decode<Capabilities>(std.sys.Fs.read_text(path) ?? "") ?? Capabilities {}
     let now = unix_now()
     if c.sampled <= 0 || now < c.sampled || now - c.sampled > PRESSURE_AGE { return Capabilities {} }
-    if c.version != 1 || c.detected.len() > 32 || !c.detected.all(|tag| valid_capability(tag)) { return Capabilities {} }
+    if c.version < 1 || c.detected.len() > 256 || !c.detected.all(|tag| valid_capability(tag)) { return Capabilities {} }
     move c
 }
 fn valid_capability(tag: str) -> bool {
@@ -73,9 +80,8 @@ fn capability_list(raw: str, tags: bool = false) -> Vec<str> {
 fn has_capabilities(s: State, node: str, required: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if required.is_empty() { return true }
     let seen = capabilities_at(resource_pool(s, node), node)
-    if seen.version != 1 { return false }
     let tags = capability_list(option_of(s, "tags:$node"), true)
-    required.all(|tag| valid_capability(tag) && if tag.starts_with("tag:") { guest_of(s, node) == 0 && tags.contains(tag) } else { seen.detected.contains(tag) })
+    required.all(|tag| valid_capability(tag) && if tag.starts_with("tag:") { guest_of(s, node) == 0 && tags.contains(tag) } else { seen.version >= 1 && seen.detected.contains(tag) })
 }
 fn task_requires(s: State, id: u64) -> Vec<str> { capability_list(option_of(s, "requires:$id")) }
 fn task_prefer(s: State, id: u64) -> str { option_of(s, "prefer:$id") }
@@ -147,7 +153,8 @@ test "Blood compiler readiness is independent of agent availability" {
 test "Blood probe and routing keep compiler versions exact" {
     assert blood_probe(DONE, "blood 0.0.27 (#fcb6d629)") == "blood:0_0_27"
     assert blood_probe(DONE, "blood 0.0.26 (#26b18274)") == "blood:0_0_26"
-    assert blood_probe(DONE, "blood 0.0.270 (not supported)") == "blood-unverified"
+    assert blood_probe(DONE, "blood 0.0.270 (supported)") == "blood:0_0_270"
+    assert blood_probe(DONE, "blood invalid") == "blood-unverified"
     assert blood_probe(STOPPED, "blood 0.0.27 (failed)") == "blood-unverified"
     assert blood_detected(Capabilities { version: 1, detected: ["blood:0_0_26"] })
     assert blood_detected(Capabilities { version: 1, detected: ["blood:0_0_27"] })
@@ -193,7 +200,7 @@ test "capability routing requires fresh detected facts and cannot spoof platform
         assert has_capabilities(s, "mac", ["ios", "tag:gpu"])
         assert !has_capabilities(s, "mac", ["linux"]) && !has_capabilities(s, "linux", ["ios"])
         std.sys.Clock.sleep(std.time.seconds(31))
-        assert !has_capabilities(s, "mac", ["ios"]) && !has_capabilities(s, "mac", ["tag:gpu"])
+        assert !has_capabilities(s, "mac", ["ios"]) && has_capabilities(s, "mac", ["tag:gpu"])
     }
 }
 

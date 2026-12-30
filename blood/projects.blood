@@ -35,7 +35,7 @@ fn take_typed(mut s: State) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Pro
 }
 
 /// Make another folder in the dialog the main one. The one before it must then be a whole repository.
-fn lead_with(mut s: State, n: u64) needs { std.sys.Env, std.sys.Process } {
+fn lead_with(mut s: State, n: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if n == 0 || n >= s.view.folders.len() { return }
     let to = s.view.folders[n].clone()
     let (top, wrong) = other_repo([to.clone()], s.view.folders[0])
@@ -350,13 +350,13 @@ test "a new project takes a name and several repositories, and its settings chan
         let _ = sync(mut db, mut s)?
         act(mut db, mut s, .MakeProject)?
         assert s.view.notice.starts_with("Add a repository") && s.projects.len() == 1
-        // A folder that is no repository can only be the main one, and one that cannot be added leaves out nothing else.
+        // Plain folders and Git repositories can both be added and promoted; duplicates are still rejected.
         act(mut db, mut s, .AddRepos(["$home/plain", "$home/web"]))?
         act(mut db, mut s, .MainRepo(1))?
-        assert s.view.folders == ["$home/plain", "$home/web"] && s.view.notice.contains("not a Git")
-        on(mut s, .DropRepo(0), mut ui.Cmds.new<Msg>())
-        act(mut db, mut s, .AddRepos(["$home/web", "$home/plain", "$home/api"]))?
-        assert s.view.folders == ["$home/web", "$home/api"] && s.view.notice.contains("not a Git")
+        assert s.view.folders == ["$home/web", "$home/plain"] && s.view.notice.is_empty()
+        on(mut s, .DropRepo(1), mut ui.Cmds.new<Msg>())
+        act(mut db, mut s, .AddRepos(["$home/web", "$home/api"]))?
+        assert s.view.folders == ["$home/web", "$home/api"] && s.view.notice.contains("already")
         act(mut db, mut s, .MainRepo(1))?
         assert s.view.folders == ["$home/api", "$home/web"] && s.view.notice.is_empty()
         // A path still in the field is added too.

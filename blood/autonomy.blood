@@ -24,27 +24,35 @@ fn auto_words(feature: str) -> str {
 }
 
 fn auto_enabled(s: State, id: u64, feature: str) -> bool {
+    let prof = policy_for(s, id)
+    if prof.features.lookup(feature) is .Some(flag) { return flag }
     let value = option_of(s, "auto-$feature:$id")
     if value.is_empty() { return feature == "lead" || feature == "plans" || feature == "reviews" }
     value == "1"
 }
 
-// Never fall back to another CLI or worker.
+// Check delegation eligibility using composable PolicyProfile and AgentSpec capabilities.
 fn can_delegate(s: State, p: Project, r: Run) -> bool {
-    if r.stop || r.publish || agent_index(r.agent) >= AGENTS.len() || r.node.is_empty() || p.paused || p.gone_as != 0 || away(p, r.task) != 0 { return false }
+    let reg = load_registry(s)
+    let spec_opt = resolve_agent(reg, r.agent)
+    if r.stop || r.publish || spec_opt.is_none() || r.node.is_empty() || p.paused || p.gone_as != 0 || away(p, r.task) != 0 { return false }
+    let prof = policy_for(s, p.id, r.role)
+    let allow_remote = prof.allow_remote_delegation ?? false
     let home = home_of(s, p.id)
     let role_node = role_home_of(s, p.id, r.role)
     if !role_node.is_empty() && role_node != r.node { return false }
     if (r.node != "Local" || r.agent != "Codex") && !auto_enabled(s, p.id, "workers") { return false }
-    if r.node != "Local" && (!s.ssh.contains(r.node) || home != r.node) { return false }
-    if !home.is_empty() && home != r.node || guest_of(s, r.node) != 0 || is_paused(s, r.node) { return false }
+    if !allow_remote && r.node != "Local" && (!s.ssh.contains(r.node) || home != r.node) { return false }
+    if (!allow_remote && !home.is_empty() && home != r.node) || (!allow_remote && guest_of(s, r.node) != 0) || is_paused(s, r.node) { return false }
     if r.delegated == "work" && !auto_enabled(s, p.id, if from_chat(p, r.task) { "lead" } else { "plans" }) { return false }
     if r.delegated == "review" && !auto_enabled(s, p.id, "reviews") { return false }
     if r.delegated == "news" && !auto_enabled(s, p.id, "news") { return false }
-    if advisory(r.delegated) && r.agent == "Antigravity" { return false }
+    if advisory(r.delegated) {
+        if spec_opt is .Some(sp) && !sp.caps.supports_advisory { return false }
+    }
     // In Chat the backup may have the conversation for now.
     if find_member(s.team, r.role) is .Some(m) && m.agent != r.agent && (m.backup != r.agent || p.tasks[r.task].kind != CHAT) { return false }
-    mode_for(s.team, p, r.role) == 3 && switched_off(p, r.agent, r.role).is_empty()
+    mode_for_with(s, p, r.role) == 3 && switched_off(p, r.agent, r.role).is_empty()
 }
 
 /// Whether a task is a chat, or came from one.
@@ -62,8 +70,12 @@ fn delegate_goal(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, a: An
     let i = project_of(s, r.id) ?? return false
     let p = s.projects[i]
     let plan = a.plan
+    let prof = policy_for(s, p.id, r.role)
+    let max_tasks = prof.plan_limit ?? PLAN_LIMIT
+    let allow_mixed = prof.allow_mixed_plans ?? false
     if !auto_enabled(s, p.id, "plans") || !can_delegate(s, p, r) || r.auto || !r.session.is_empty() || p.tasks[r.task].kind != GOAL || !a.problem.is_empty() { return false }
-    if plan.tasks.is_empty() || plan.tasks.len() > PLAN_LIMIT || !plan.ask.is_empty() || !plan.board.is_empty() || !plan.github.is_empty() || !plan.wake.is_empty() || !plan.until.is_empty() || !plan.flag.is_empty() || !plan.remember.is_empty() || !plan.forget.is_empty() || !plan.pages.is_empty() || !plan.suggest.is_empty() { return false }
+    if plan.tasks.is_empty() || plan.tasks.len() > max_tasks { return false }
+    if !allow_mixed && (!plan.ask.is_empty() || !plan.board.is_empty() || !plan.github.is_empty() || !plan.wake.is_empty() || !plan.until.is_empty() || !plan.flag.is_empty() || !plan.remember.is_empty() || !plan.forget.is_empty() || !plan.pages.is_empty() || !plan.suggest.is_empty()) { return false }
     let goal = p.tasks[r.task].id
     for t in plan.tasks {
         let by = step_run(t, r, s.team)

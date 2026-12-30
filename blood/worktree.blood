@@ -6,10 +6,27 @@ const DENIED: [str; 40] = ["git push", "gh pr create", "gh pr merge", "gh pr clo
     "gh label", "gh repo", "gh release", "gh secret", "gh variable", "gh auth", "gh gist", "gh project", "gh api", "gh workflow run", "gh workflow enable", "gh workflow disable", "gh run rerun", "gh run cancel", "gh run delete", "gh pr lock", "gh pr unlock",
     "gh pr update-branch", "gh pr revert", "gh issue lock", "gh issue pin", "gh issue transfer", "gh issue develop", "pkill", "killall"]
 
-fn denied(before: str, after: str) -> str {
+fn effective_denied(policy: CommandPolicy) -> Vec<str> {
+    let rules: Vec<str> = []
+    if policy.use_default_denies {
+        for rule in DENIED {
+            if !policy.allow.contains(rule) { rules.push(rule.clone()) }
+        }
+    }
+    for rule in policy.deny {
+        if !rule.is_empty() && !policy.allow.contains(rule) && !rules.contains(rule) { rules.push(rule.clone()) }
+    }
+    move rules
+}
+
+fn denied_with(policy: CommandPolicy, before: str, after: str) -> str {
     let rows: Vec<str> = []
-    for rule in DENIED { rows.push("$before$rule$after") }
+    for rule in effective_denied(policy) { rows.push("$before$rule$after") }
     std.text.join(rows, ",")
+}
+
+fn denied(before: str, after: str) -> str {
+    denied_with(CommandPolicy {}, before, after)
 }
 
 fn git(dir: str, args: Vec<str>) -> Reply needs { std.sys.Process } {

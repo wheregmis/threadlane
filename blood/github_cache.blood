@@ -58,15 +58,10 @@ const DETAIL_FIELDS: str = "number headRefOid updatedAt comments(first:100){tota
 struct GhRead { body: str = "", problem: str = "" }
 
 fn github_repo(dir: str) -> str needs { std.sys.Process } {
-    let got = git(dir,["remote","get-url","origin"])
-    if got.status != DONE { return "" }
-    let url = got.output.trim()
-    let repo = ""
-    for prefix in ["https://github.com/","http://github.com/","git@github.com:","ssh://git@github.com/"] {
-        if url.starts_with(prefix) { repo = url[prefix.len()..url.len()].clone(); break }
+    match detect_forge(dir) {
+        .GitHub { repo, .. } => repo
+        _ => ""
     }
-    if repo.ends_with(".git") { repo = repo[0..repo.len()-4].clone() }
-    if outside_repo(repo) { repo.lower() } else { "" }
 }
 
 fn github_url(url: str) -> Option<(str,u64)> {

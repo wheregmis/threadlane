@@ -55,13 +55,39 @@ fn rule_label(text: str) -> str {
     text[at + 1..text.len()].clone()
 }
 
-/// Whether the project's mode or one of its rules already answers this question.
+priv fn rule_matches(rule_text: str, question: str) -> bool {
+    if rule_text.starts_with("prefix:") {
+        let cmd_prefix = rule_text[7..rule_text.len()]
+        let body = if question.starts_with("${TOOL_ASK}run a command\n") { question["${TOOL_ASK}run a command\n".len()..question.len()] } else { "" }
+        return !cmd_prefix.is_empty() && !body.is_empty() && body.starts_with(cmd_prefix)
+    }
+    if rule_text.starts_with("tool:") {
+        let tool_name = rule_text[5..rule_text.len()]
+        return !tool_name.is_empty() && question.starts_with("${TOOL_ASK}use $tool_name")
+    }
+    if rule_text.starts_with("mcp:") {
+        let server = rule_text[4..rule_text.len()]
+        return !server.is_empty() && question.starts_with("${TOOL_ASK}use mcp__${server}__")
+    }
+    false
+}
+
+/// Whether the project's mode, policy profile, or one of its rules already answers this question.
 fn granted(s: State, p: Project, role: str, question: str) -> bool {
     if !question.starts_with(TOOL_ASK) && !question.starts_with(NET_ASK) { return false }
-    // Claude starts without connectors. If one appears anyway, it reaches other accounts, so it always asks.
-    if mode_for(s.team, p, role) >= 2 && question.starts_with(TOOL_ASK) { return !question.starts_with("${TOOL_ASK}use mcp__") }
+    let prof = policy_for(s, p.id, role)
+    if question.starts_with("${TOOL_ASK}use mcp__") {
+        if prof.mcp_tools is .Some(.Allow) { return true }
+        if prof.mcp_tools is .Some(.Deny) { return false }
+    } else if question.starts_with(TOOL_ASK) {
+        if prof.tool_execution is .Some(.Allow) { return true }
+        if prof.tool_execution is .Some(.Deny) { return false }
+        if mode_for_with(s, p, role) >= 2 { return true }
+    }
     let text = rule_for(question)
-    for r in s.rules { if r.project == p.id && !text.is_empty() && r.text == text { return true } }
+    for r in s.rules {
+        if r.project == p.id && ((!text.is_empty() && r.text == text) || rule_matches(r.text, question)) { return true }
+    }
     false
 }
 

@@ -346,10 +346,10 @@ fn quota_words(l: Limits, now: i64) -> str {
 fn roster_status(label: str, agent: str) -> str {
     if label == "Offline" { return "Offline" }
     if label == "No agent CLIs found" { return "Missing CLI" }
+    if label == "Checking…" || label.ends_with("…") || label.contains("...") { return "Roster unknown" }
     let entries = label.split(", ")
     for entry in entries {
-        let known = false; for name in AGENTS { if name == entry { known = true } }
-        if !known { return "Roster unknown" }
+        if entry.trim().is_empty() || !valid_label(entry.trim().replace(" ", "-")) { return "Roster unknown" }
     }
     if entries.contains(agent) { "Detected · Sign-in unknown" } else { "Not advertised" }
 }
