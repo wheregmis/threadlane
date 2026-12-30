@@ -334,8 +334,8 @@ priv fn request_management(mut db: bsqlite.Database,mut s: State,project: u64,m:
 }
 
 priv fn confirm_management(mut db: bsqlite.Database,mut s: State,id: u64,ok: bool = true) needs { std.sys.Fs,std.sys.Clock,std.sys.Process } fails { bsqlite.Error } {
-    assert answer(mut db,id,PLAN_REQUEST,ok)?
-    assert !answer(mut db,id,PLAN_REQUEST,ok)?
+    assert fixture_answer(mut db,id,PLAN_REQUEST,ok)?
+    assert !fixture_answer(mut db,id,PLAN_REQUEST,ok)?
     deliver(mut db,s)?
     deliver(mut db,s)?
     let _ = sync(mut db,mut s)?
@@ -363,7 +363,7 @@ test "lead management creates a Toronto weekday routine through the hub exactly 
         assert s.routines.is_empty() && s.projects[0].tasks.len()==1 && s.projects[0].runs[0].request==PLAN_REQUEST
         assert s.projects[0].runs[0].question.contains("gpt-6#medium") && s.projects[0].runs[0].question.contains("America/Toronto") && s.projects[0].runs[0].question.contains("on mac")
         assert s.projects[0].runs[0].output.contains("not saved yet")
-        let .Some(.Answer(run,request,ok)) = approval(s,s.live[0]) else { assert false; return }
+        let .Some(.Answer(run, _,request,ok)) = approval(s,s.live[0]) else { assert false; return }
         assert run==id && request==PLAN_REQUEST && ok
         // Use the actual system date implementation for the Toronto zone, but
         // keep the board and fake worker in memory.
@@ -404,7 +404,7 @@ test "lead management validates scope, revision, live work, duplicates and appro
         confirm_management(mut db,mut s,denied,false)?
         assert s.routines.is_empty()
         let declined = request_management(mut db,mut s,1,m)?
-        assert answer(mut db,declined,PLAN_REQUEST,false,"Use weekdays instead")?
+        assert fixture_answer(mut db,declined,PLAN_REQUEST,false,"Use weekdays instead")?
         deliver(mut db,s)?
         deliver(mut db,s)?
         let _ = sync(mut db,mut s)?
@@ -425,7 +425,7 @@ test "lead management validates scope, revision, live work, duplicates and appro
         let revision = routine_revision(mut db,1,routine.id)?
         let remove = Management {act:"routine-delete",id:routine.id,revision}
         let foreign = request_management(mut db,mut s,2,remove)?
-        assert !answer(mut db,foreign,PLAN_REQUEST,true)?
+        assert !fixture_answer(mut db,foreign,PLAN_REQUEST,true)?
         let stale = request_management(mut db,mut s,1,remove)?
         let _ = run_sql(mut db,"UPDATE tasks SET title='New goal' WHERE id=?", [num(routine.task)])?
         confirm_management(mut db,mut s,stale)?
@@ -445,7 +445,7 @@ test "lead management validates scope, revision, live work, duplicates and appro
         let live = enqueue(mut db,routine.task,Run {task:0,agent:"Codex",status:"",node:"Local"})?
         let remove = Management {act:"routine-delete",id:routine.id,revision:routine_revision(mut db,1,routine.id)?}
         let busy = request_management(mut db,mut s,1,remove)?
-        assert !answer(mut db,busy,PLAN_REQUEST,true)?
+        assert !fixture_answer(mut db,busy,PLAN_REQUEST,true)?
         let _ = run_sql(mut db,"UPDATE runs SET live=0,status='$DONE',output='Preserved' WHERE id=?", [num(live)])?
         let deletion = request_management(mut db,mut s,1,Management {act:"routine-delete",id:routine.id,revision:routine_revision(mut db,1,routine.id)?})?
         confirm_management(mut db,mut s,deletion)?
@@ -472,7 +472,7 @@ test "lead workflow management preserves snapshots and history, and refuses acti
         let revision = workflow_revision(mut db,1,first)?
         let update = Management {act:"workflow-update",id:first,revision,text:"Ship carefully",template:.Some(software_workflow())}
         let foreign = request_management(mut db,mut s,2,update)?
-        assert !answer(mut db,foreign,PLAN_REQUEST,true)?
+        assert !fixture_answer(mut db,foreign,PLAN_REQUEST,true)?
         let changed = request_management(mut db,mut s,1,update)?
         confirm_management(mut db,mut s,changed)?
         let fresh = project_workflows(s,1)[0]
@@ -546,7 +546,7 @@ test "coding, scheduled and advisory agents get decision cards rather than direc
         let j = run_in(s.projects[0],guest) ?? fail bsqlite.Error.Io
         settle_turn(mut db,s,s.projects[0].runs[j],"/none",management_reply(m))?
         let _ = sync(mut db,mut s)?
-        assert !answer(mut db,guest,PLAN_REQUEST,true)? && project_workflows(s,1).is_empty()
+        assert !fixture_answer(mut db,guest,PLAN_REQUEST,true)? && project_workflows(s,1).is_empty()
     }
 }
 
@@ -599,7 +599,7 @@ test "a fast approved worker result keeps its management card and original code 
             assert s.routines.is_empty() && s.projects[0].tasks.len()==2
             // A stale duplicate result never reopens or erases an existing card.
             settle_turn(mut db,s,approved,approved.job,reply.clone())?
-            assert answer(mut db,run,PLAN_REQUEST,outcome=="approve",if outcome=="approve" { "" } else { "Prefer weekdays" })?
+            assert fixture_answer(mut db,run,PLAN_REQUEST,outcome=="approve",if outcome=="approve" { "" } else { "Prefer weekdays" })?
             deliver(mut db,s)?
             deliver(mut db,s)?
             let _ = sync(mut db,mut s)?

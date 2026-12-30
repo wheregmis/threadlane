@@ -160,6 +160,7 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "Inbox") && tap(mut h, mut db, mut scene, mut sh, "Always allow this command here")
     assert h.s.rules.len() == 1 && h.s.live[0].request.is_empty() && granted(h.s, h.s.projects[0], "", "Claude wants to run a command\nnpm test")
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Approvals") && tap(mut h, mut db, mut scene, mut sh, "Start")
+    assert decision_detail(h.s.view.decided[0]) == "Run 4 · Desktop · This exact command in this project"
     // The list is below the edge of the smallest window.
     look(h, mut scene, mut sh)
     send(mut h, mut scene, .Move { x: 600.0, y: 300.0 })
@@ -812,7 +813,7 @@ test "a phone has every page behind its tabs, and answers a question" {
         let .Some((x, y)) = find_label(scene, "Approve once", h.high) else { assert false; return }
         send(mut h, mut scene, .Down { x, y })
         send(mut h, mut scene, .Up { x, y })
-        assert h.sent.len() == 1 && h.sent[0] is .Answer(1, _, true)
+        assert h.sent.len() == 1 && h.sent[0] is .Answer(1, _, _, true)
         h.sent = []
         assert tap(mut h, mut db, mut scene, mut sh, "Tasks") && tap(mut h, mut db, mut scene, mut sh, "T-1") && h.s.task == .Some(0)
         assert tap(mut h, mut db, mut scene, mut sh, "Back to Tasks") && h.s.task is .None

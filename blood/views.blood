@@ -366,9 +366,9 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 let box = framed(mut v, 8.0)
                 v.row("reply", ui.Box { align: .Center, gap: 8.0, style: box }) { mut v =>
                     let who = if p.runs[j].role.is_empty() { p.runs[j].agent.clone() } else { p.runs[j].role.clone() }
-                    talk(s, mut v, "follow", REPLY_BOX, if asked { "Answer $who…" } else { "Ask $who for a change…" }, s.view.follow, .Resume(p.runs[j].id)) { move text => .Follow(move text) }
+                    talk(s, mut v, "follow", REPLY_BOX, if asked { "Answer $who…" } else { "Ask $who for a change…" }, s.view.follow, .Resume(p.runs[j].id, p.runs[j].rev)) { move text => .Follow(move text) }
                     if !phone(mut v) { button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics) }
-                    button(mut v, "send", "arrow.up", if asked { "Answer" } else if phone(mut v) { "Send" } else { "Resume ${short_label(who, 14)}" }, .Primary, .Resume(p.runs[j].id))
+                    button(mut v, "send", "arrow.up", if asked { "Answer" } else if phone(mut v) { "Send" } else { "Resume ${short_label(who, 14)}" }, .Primary, .Resume(p.runs[j].id, p.runs[j].rev))
                 }
             }
             // Where the reply was written, because the cards below can be long.
@@ -512,7 +512,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             if !active_place(run) && run.node != "Local" && !run.node.is_empty() { v.text("where", "on ${worker_name(s, run.node)}", quiet) }
             if !run.model.is_empty() && !phone(mut v) { v.text("model", model_words(run.model), quiet) }
             push(mut v)
-            if resumable && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(run.id)) }
+            if resumable && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(run.id, run.rev)) }
             let when = if run.live { "" } else { ago(s.now, run.at) }
             if !when.is_empty() { v.text("when", when, quiet) }
             copy_button(s, run, mut v)
@@ -671,16 +671,16 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
                 if !context.is_empty() { para(mut v, "context", context, muted(mut v)) }
             }
             let (pick, why) = recommended(run)
-            v.col("choices", ui.Box { gap: 6.0 }) { mut v => for n in 0..offered.len() { answer_row(mut v, offered[n], if n < 9 && many > 0 { n + 1 } else { 0 }, n + 1 == pick, if n + 1 == pick { why.clone() } else { "" }, .Reply(run.id, offered[n].clone())) } }
+            v.col("choices", ui.Box { gap: 6.0 }) { mut v => for n in 0..offered.len() { answer_row(mut v, offered[n], if n < 9 && many > 0 { n + 1 } else { 0 }, n + 1 == pick, if n + 1 == pick { why.clone() } else { "" }, .Reply(run.id, run.rev, offered[n].clone())) } }
             if pick > 0 && !owner_asks(run) && !advisory(run.delegated) { para(mut v, "saved", "Another choice is saved in Notes, so later agents know.", meta(mut v)) }
             if many == 0 || recovery { return }
             if writing {
                 let box = framed(mut v, 8.0)
                 v.row("reason", ui.Box { style: box, gap: 8.0, align: .Center }) { mut v =>
                     entry(mut v, "text", "Answer ${run_name(run)}…", s.view.why) { move text => .WhyText(move text) }
-                    v.on_key(.Enter, ui.Mods {}, .Reply(run.id, s.view.why.clone()))
+                    v.on_key(.Enter, ui.Mods {}, .Reply(run.id, run.rev, s.view.why.clone()))
                     button(mut v, "cancel", "", "Cancel", .Quiet, .Why(name.clone()))
-                    button(mut v, "send", "arrow.up", "Answer", .Primary, .Reply(run.id, s.view.why.clone()))
+                    button(mut v, "send", "arrow.up", "Answer", .Primary, .Reply(run.id, run.rev, s.view.why.clone()))
                 }
                 return
             }
@@ -693,7 +693,7 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
         }
         v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
             if approval(s, job) is .Some(yes) { button(mut v, "Approve once", "checkmark", if cleared.is_empty() { "Approve once" } else { "Approve ${steps.len() - cleared.len()} of ${steps.len()}" }, .Primary, yes.clone()) }
-            button(mut v, "Decline", "", "Decline", .Secondary, .Answer(run.id, job.request.clone(), false))
+            button(mut v, "Decline", "", "Decline", .Secondary, .Answer(run.id, run.rev, job.request.clone(), false))
             button(mut v, "why", "", if writing { "Cancel" } else { "Say why" }, .Quiet, .Why(name.clone()))
             if !phone(mut v) { more_answers(s, job, mut v) }
         }
@@ -702,8 +702,8 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
             let box = framed(mut v, 8.0)
             v.row("reason", ui.Box { style: box, gap: 8.0, align: .Center }) { mut v =>
                 entry(mut v, "text", "Tell the agent what to do instead…", s.view.why) { move text => .WhyText(move text) }
-                v.on_key(.Enter, ui.Mods {}, .Refuse(run.id, job.request.clone()))
-                button(mut v, "send", "", if phone(mut v) { "Decline" } else { "Decline with this note" }, .Primary, .Refuse(run.id, job.request.clone()))
+                v.on_key(.Enter, ui.Mods {}, .Refuse(run.id, run.rev, job.request.clone()))
+                button(mut v, "send", "", if phone(mut v) { "Decline" } else { "Decline with this note" }, .Primary, .Refuse(run.id, run.rev, job.request.clone()))
             }
         } else if many > 0 { hint(mut v, "⌘↩ approves, ⌘⌫ declines${if many > 1 { ", ↑ and ↓ move between questions" } else { "" }}") }
     }
@@ -714,12 +714,12 @@ priv fn more_answers(s: State, job: Live, mut v: ui.View<Msg>) {
     let run = s.projects[job.project].runs[job.index]
     if job.request == PLAN_REQUEST && cleared_of(s, job).is_empty() && run.plan.contains("\"title\"") && (std.json.decode<Plan>(run.plan) ?? Plan {}).manage.is_none() {
         push(mut v)
-        button(mut v, "later", "", "Later", .Quiet, .Save(run.id))
-        button(mut v, "never", "", "Never suggest", .Quiet, .Never(run.id))
+        button(mut v, "later", "", "Later", .Quiet, .Save(run.id, run.rev))
+        button(mut v, "never", "", "Never suggest", .Quiet, .Never(run.id, run.rev))
     }
     if !rule_for(job.question).is_empty() {
         push(mut v)
-        button(mut v, "always", "", if job.question.starts_with("${TOOL_ASK}run") { "Always allow this command here" } else { "Always allow ${rule_label(rule_for(job.question))}" }, .Quiet, .Always(run.id, job.request.clone()))
+        button(mut v, "always", "", if job.question.starts_with("${TOOL_ASK}run") { "Always allow this command here" } else { "Always allow ${rule_label(rule_for(job.question))}" }, .Quiet, .Always(run.id, run.rev, job.request.clone()))
     }
 }
 
@@ -920,6 +920,7 @@ fn history(s: State, mut v: ui.View<Msg>) {
     v.scroll("runs", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         let room = 100 * (s.view.more + 1)
         let shown = 0u64
+        let decision = 0u64
         for n in 0..p.runs.len() {
             let j = p.runs.len() - 1 - n
             let run = p.runs[j]
@@ -951,6 +952,13 @@ fn history(s: State, mut v: ui.View<Msg>) {
                 let used = use_words(run.used)
                 if !narrow(mut v) && !used.is_empty() { v.text("used", used, small) }
                 run_columns(mut v, who, if run.live { "" } else { ago(s.now, run.at) }, run.status)
+            }
+            while decision < s.view.decided.len() && s.view.decided[decision].run >= run.id {
+                let d = s.view.decided[decision]
+                if d.run == run.id && d.task == p.tasks[run.task].id {
+                    para(mut v, "decision$decision", "${d.verdict} · ${decision_detail(d)}", meta(mut v))
+                }
+                decision += 1
             }
         }
     }

@@ -127,7 +127,11 @@ fn summary(s: State, k: u64, mut v: ui.View<Msg>) {
             v.col("choices", ui.Box { gap: 6.0 }) { mut v =>
                 for n in chosen {
                     v.row("choice$n", ui.Box { align: .Start, gap: 12.0 }) { mut v =>
-                        para(mut v, "words", s.choices[n].words, ink)
+                        let d = s.choices[n]
+                        v.col("decision", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                            para(mut v, "words", d.words, ink)
+                            if d.run != 0 { para(mut v, "source", decision_detail(d), quiet) }
+                        }
                         v.text("when", s.choices[n].when, quiet)
                     }
                 }

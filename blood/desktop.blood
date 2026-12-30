@@ -38,7 +38,7 @@ priv fn hold_back(mut r: Run) needs { std.sys.Clock } {
     r.waiting = SOON
 }
 
-fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64, source: str = "Desktop") needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let i = s.project
     if j >= s.projects[i].runs.len() { return }
     let r = s.projects[i].runs[j].clone()
@@ -49,7 +49,7 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs
     }
     let text = "${quotes(s)}${s.view.follow.trim()}"
     if r.request == ASK_REQUEST {
-        if reply_to(mut db, s.projects[i].tasks[r.task].id, r, text, packed(s))? { s.view.follow = ""; s.view.review = Review {}; drop_pictures(mut s) }
+        if reply_to(mut db, s.projects[i].tasks[r.task].id, r, text, packed(s), true, source)? { s.view.follow = ""; s.view.review = Review {}; drop_pictures(mut s) }
         else { s.view.notice = "This decision changed or is no longer open. Review the current card in Inbox." }
         return
     }
@@ -94,8 +94,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
         if r.status == NEXT && p.runs.any(|x| x.task == r.task && x.live && x.id != r.id) { continue }
         if r.live && !waits_only(r) {
             if r.request == ASK_REQUEST {
-                if reply_to(mut db, p.tasks[r.task].id, r, text, packed(s))? { s.projects[i].draft = ""; drop_pictures(mut s) }
-                else { s.view.notice = "This decision changed or is no longer open. Review the current card in Inbox." }
+                s.view.notice = "Answer this decision through Inbox or threadlane reply T-${p.tasks[r.task].id} --decision ${decision_id(r)} TEXT."
                 return
             }
             if !r.request.is_empty() { s.view.notice = "Answer ${chosen(s)}'s question first."; return }
@@ -153,14 +152,14 @@ priv fn load_settings(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Pro
 }
 
 /// Apply the messages that change shared work. Everything else only moves around the window.
-fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+fn act(mut db: bsqlite.Database, mut s: State, msg: Msg, source: str = "Desktop") needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
     let i = s.project
     let before = draft_text(s.projects[i])
-    board_action(mut db, mut s, msg)?
+    board_action(mut db, mut s, msg, source)?
     save_drafts(mut db, before, s.projects[i])?
 }
 
-priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
     tell_time(mut db)
     let i = s.project
     match msg {
@@ -180,12 +179,16 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
         .Run => start(mut db, mut s, new_task_target(s))?
         .RunTeam => start_team(mut db, mut s, new_task_target(s))?
         .Auto => start(mut db, mut s, "")?
-        .Resume(id) => resume_run(mut db, mut s, run_in(s.projects[i], id) ?? return)?
+        .Resume(id, rev) => {
+            let j = run_in(s.projects[i], id) ?? return
+            if s.projects[i].runs[j].rev != rev { s.view.notice = STALE_DECISION.clone(); return }
+            resume_run(mut db, mut s, j, source)?
+        }
         .DropPic(n) => drop_picture(mut s, n)
         .TakeBack(id) => {
             let j = run_in(s.projects[i], id) ?? return
             let r = s.projects[i].runs[j].clone()
-            if !take_back(mut db, r)? { s.view.notice = "${run_name(r)} has already started on it. Stop it instead."; return }
+            if !take_back(mut db, r, source)? { s.view.notice = "${run_name(r)} has already started on it. Stop it instead."; return }
             bring_back(mut s, pictures_of(mut db, r.id)?)
             // Back into the box it came from, above what was written since.
             if s.projects[i].tasks[r.task].kind == CHAT && s.task is .None { s.projects[i].draft = joined(r.prompt, s.projects[i].draft) } else { s.view.follow = joined(r.prompt, s.view.follow) }
@@ -213,6 +216,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
             if page == .Machines { show_usage(mut s); sweep_later("look") }
             if page == .Pulls { let _ = own_process("--opens", "") }
             if page == .Approvals { s.view.decided = decisions(mut db, s.projects[i].id)? }
+            if page == .History { s.view.decided = run_decisions(mut db, s.projects[i].id)? }
             if page == .Usage {
                 show_usage(mut s)
                 s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)?
@@ -420,47 +424,51 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
         .Pause(id) => { if find_routine(s, id) is .Some(r) { pause_routine(mut db, r, !r.paused)? } }
         .Drop(id) => { drop_routine(mut db, id)?; s.view.routine_open = false; s.view.routine_edit = 0 }
         .After(id) => toggle_after(mut db, mut s, spot(s.projects[i], id) ?? return)?
-        .Answer(id, path, ok) => { let _ = answer(mut db, id, path, ok)? }
-        .Refuse(id, path) => {
+        .Answer(id, rev, path, ok) => { if !answer(mut db, id, rev, path, ok, "", source)? { s.view.notice = STALE_DECISION.clone() } }
+        .Refuse(id, rev, path) => {
             if !s.view.why.trim().is_empty() {
-                let _ = answer(mut db, id, path, false, s.view.why)?
+                if !answer(mut db, id, rev, path, false, s.view.why, source)? { s.view.notice = STALE_DECISION.clone(); return }
                 s.view.why = ""
                 s.view.why_for = ""
             }
         }
-        .Save(id) => { let _ = answer(mut db, id, PLAN_REQUEST, true, "later")? }
-        .StartOnly(id, only) => {
+        .Save(id, rev) => { if !answer(mut db, id, rev, PLAN_REQUEST, true, "later", source)? { s.view.notice = STALE_DECISION.clone() } }
+        .StartOnly(id, rev, only) => {
             let n = project_of(s, id) ?? return
             let j = run_in(s.projects[n], id) ?? return
             let plan = std.json.decode<Plan>(s.projects[n].runs[j].plan) ?? return
             s.view.notice = only_problem(plan, only)
-            if s.view.notice.is_empty() { let _ = answer(mut db, id, PLAN_REQUEST, true, "$ONLY${std.json.encode(only)}")? }
+            if s.view.notice.is_empty() && !answer(mut db, id, rev, PLAN_REQUEST, true, "$ONLY${std.json.encode(only)}", source)? { s.view.notice = STALE_DECISION.clone() }
         }
-        .Never(id) => {
+        .Never(id, rev) => {
             let n = project_of(s, id) ?? return
             let j = run_in(s.projects[n], id) ?? return
             let p = s.projects[n]
             let titles: Vec<str> = []
             for t in (std.json.decode<Plan>(p.runs[j].plan) ?? Plan {}).tasks { titles.push(t.title.trim()) }
-            if answer(mut db, id, PLAN_REQUEST, false)? { let _ = add_note(mut db, p.id, 0, "Do not suggest tasks like these: ${std.text.join(titles, "; ")}")? }
+            if answer(mut db, id, rev, PLAN_REQUEST, false, "", source)? { let _ = add_note(mut db, p.id, 0, "Do not suggest tasks like these: ${std.text.join(titles, "; ")}")? }
+            else { s.view.notice = STALE_DECISION.clone() }
         }
         .Hold(paused) => set_paused(mut db, s.projects[i].id, paused)?
         .HoldAll(paused) => { for p in s.projects { set_paused(mut db, p.id, paused)? } }
         .Mode(m) => set_mode(mut db, s.projects[i].id, m)?
         .Switch(name) => { let _ = switch_agent(mut db, s, s.projects[i], name, s.projects[i].off.contains(name))? }
         .Forget(id) => { let _ = drop_rule(mut db, s.projects[i].id, id)? }
-        .Always(id, path) => {
+        .Always(id, rev, path) => {
             let n = project_of(s, id) ?? return
             let j = run_in(s.projects[n], id) ?? return
+            if s.projects[n].runs[j].rev != rev { s.view.notice = STALE_DECISION.clone(); return }
             // The rule covers the question that was on screen, and only if it is still the open one.
-            if answer(mut db, id, path, true)? { add_rule(mut db, s.projects[n].id, s.projects[n].runs[j].question)? }
+            let question = s.projects[n].runs[j].question
+            if answer(mut db, id, rev, path, true, "", source, question)? { add_rule(mut db, s.projects[n].id, question)? }
+            else { s.view.notice = STALE_DECISION.clone() }
         }
-        .Reply(id, text) => {
+        .Reply(id, rev, text) => {
             let n = project_of(s, id) ?? return
             let j = run_in(s.projects[n], id) ?? return
             let p = s.projects[n]
             let r = p.runs[j]
-            if reply_to(mut db, p.tasks[r.task].id, r, text)? { s.view.why = ""; s.view.why_for = "" }
+            if r.rev == rev && reply_to(mut db, p.tasks[r.task].id, r, text, [], true, source)? { s.view.why = ""; s.view.why_for = "" }
             else { s.view.notice = "This decision changed or is no longer open. Review the current card in Inbox." }
         }
         .FollowLink => {
@@ -489,6 +497,15 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
         .SendReview(id) => {
             let k = spot(s.projects[i], id) ?? return
             if send_review(mut db, mut s, i, k)? { s.task = .Some(spot(s.projects[i], s.projects[i].tasks[k].after[0]) ?? k) }
+        }
+        .ChatReply(id, rev) => {
+            let p = s.projects[i]
+            let j = run_in(p, id) ?? return
+            let r = p.runs[j]
+            if r.rev == rev && talk_with(s) == .Some(r.task) && reply_to(mut db, p.tasks[r.task].id, r, p.draft, packed(s), true, source)? {
+                s.projects[i].draft = ""
+                drop_pictures(mut s)
+            } else { s.view.notice = STALE_DECISION.clone() }
         }
         .Submit => {
             if s.view.creating {
@@ -982,7 +999,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 else if state.view.notice.is_empty() { state.view.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
             }
             if msg is .Tick { show_badge(mut state); alert(mut db, mut state, state.space, unix_now(), true) }
-            let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) | .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
+            let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) | .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_, _) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(false) | .HoldAll(false) | .ChatReply(_, _) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             // A window can stay open for weeks, and a CLI's new models should not wait for the next start: every six hours.
@@ -1155,7 +1172,8 @@ test "the window queues work, keeps one chat session and orders tasks" {
         let _ = run_sql(mut db, "UPDATE runs SET status = '$WAITING', session = 'chat-1', request = '$ASK_REQUEST', question = 'Which?', plan = '{\"ask\":\"Which?\"}' WHERE id = 4", [])?
         let _ = sync(mut db, mut s)?
         on(mut s, .Edit("The first"), mut cmds)
-        act(mut db, mut s, .Submit)?
+        let card = Msg.ChatReply(4, s.projects[0].runs[3].rev)
+        act(mut db, mut s, card)?
         assert s.projects[0].runs[4].prompt == "The first" && s.projects[0].runs[4].task == 2 && !s.projects[0].runs[3].live && s.projects[0].draft.is_empty()
         // Lines marked in the review go in front of the reply.
         settle(mut db, Run { id: 2, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "ok" })?
@@ -1164,7 +1182,8 @@ test "the window queues work, keeps one chat session and orders tasks" {
         on(mut s, .Review(0, 0), mut cmds)
         on(mut s, .Mark(1, false), mut cmds)
         on(mut s, .Follow("Why?"), mut cmds)
-        act(mut db, mut s, .Resume(1))?
+        let rev = s.projects[0].runs[0].rev
+        act(mut db, mut s, .Resume(1, rev))?
         assert s.projects[0].runs[5].prompt == "x, line 1:\n> +x\n\nWhy?" && s.view.follow.is_empty() && !s.view.review.open
         // Another folder is its own project, and it is not added twice. A path still in the field counts.
         for (path, made) in [("/code/missing", false), ("/code/next", true), ("/code/", false), ("/code/next/", false), ("", false)] {

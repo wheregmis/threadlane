@@ -242,7 +242,7 @@ fn start_asked(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut a: 
     if !why.is_empty() { a.message = "${a.message}\n\nThis waits for your yes, because $why.".trim(); return false }
     let chat = p.tasks[r.task].id
     db.transaction_immediate { mut tx =>
-        if run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto, delivered) SELECT id, '$PLAN_REQUEST', ?, 'allow', ?, 1, 1 FROM runs WHERE id = ? AND live = 1 AND stop = 0", [txt(plan_question(plan, r, s.team)), num(unix_now().to_u64()), num(r.id)])? != 1 { return false }
+        if run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto, delivered, source, scope) SELECT id, '$PLAN_REQUEST', ?, 'allow', ?, 1, 1, 'Automatic · Lead chat plan', 'This plan only' FROM runs WHERE id = ? AND live = 1 AND stop = 0", [txt(plan_question(plan, r, s.team)), num(unix_now().to_u64()), num(r.id)])? != 1 { return false }
         let done = reply.clone()
         done.output = a.message.clone()
         finish(mut tx, r, done)?
@@ -474,7 +474,7 @@ test "in Auto a message to the lead starts its tasks, one report comes back, and
         settle_turn(mut db, s, s.projects[0].runs[3].clone(), "/none", done.clone())?
         let _ = sync(mut db, mut s)?
         assert s.projects[0].tasks.len() == 3 && s.projects[0].runs[3].request == PLAN_REQUEST
-        assert answer(mut db, s.projects[0].runs[3].id, PLAN_REQUEST, true)?
+        assert fixture_answer(mut db, s.projects[0].runs[3].id, PLAN_REQUEST, true)?
         deliver(mut db, s)?
         let _ = sync(mut db, mut s)?
         // Everything from that message stops, and the lead does not report it.

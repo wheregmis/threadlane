@@ -125,9 +125,9 @@ fn retrace(mut db: bsqlite.Database, s: State, p: Project, k: u64) -> Vec<str> n
         for i in 0..rows.len() { if !answered(text_at(rows, i, 1)) { all.push(Moment { at: num_at(rows, i, 0).to_i64(), text: text_at(rows, i, 1) }) } }
         // A run from before these were kept.
         if all.is_empty() { all.push(Moment { at: r.at.to_i64(), text: r.status.clone() }) }
-        let said = read_sql(mut db, "SELECT at, question, answer, auto FROM decisions WHERE run = ? ORDER BY id", [num(r.id)])?
+        let said = read_sql(mut db, "SELECT at, question, answer, auto, source, scope FROM decisions WHERE run = ? ORDER BY id", [num(r.id)])?
         for i in 0..said.len() {
-            put_moment(mut all, Moment { at: num_at(said, i, 0).to_i64(), text: decided_words(text_at(said, i, 1), text_at(said, i, 2), num_at(said, i, 3) == 1) })
+            put_moment(mut all, Moment { at: num_at(said, i, 0).to_i64(), text: "${provenance(text_at(said, i, 4), text_at(said, i, 5))}  ${decided_words(text_at(said, i, 1), text_at(said, i, 2), num_at(said, i, 3) == 1)}" })
         }
         for m in all { out.push("  ${if m.at == 0 { "               " } else { clock_label(m.at) }}  ${m.text}") }
         if r.live && r.status == APPROVED && !r.waiting.is_empty() { out.push("                   ${worker_wait_words(s, r.waiting)}") }

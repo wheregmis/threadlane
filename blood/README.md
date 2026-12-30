@@ -381,6 +381,14 @@ In the terminal: `threadlane usage`, `threadlane usage 30` or `threadlane usage 
 `threadlane feed` follows everything as it happens, in every project of the space.
 `threadlane history T-1` lists when each run of one task waited, asked, worked and ended.
 
+**Approvals → Past decisions** and `threadlane decisions` show the latest 40 answers in
+a project. Use the run number to match an answer to **Run history** or
+`threadlane history T-1`. The source identifies the channel or automatic rule,
+never a person. Scope describes the request or project rule at the time. Later
+settings changes leave that record intact. Older entries show unknown source
+and scope when the board did not record them. Update linked clients and the
+hub together for board schema 35 and linked protocol 33.
+
 ## Give agents a role
 
 **Team** holds agents with a role: a name, instructions, a CLI, a model and an effort.
@@ -545,15 +553,17 @@ When Claude asks to run a command, **Always allow this command here** also answe
 requests for exactly the same command in this project. For Read, Grep and Glob it covers
 the tool, on any file the agent can read. The Approvals tab lists what you
 allowed and can remove it. In the terminal, use `threadlane approvals` and
-`threadlane approve T-1 --always`.
+`threadlane approve T-1 --decision 42-r87 --always`.
 
 ## Questions and suggestions from agents
 
 An agent that needs a decision stops and asks. Inbox shows its question with the
 choices it offers, or choose **Write an answer** to use your own words. In the terminal,
-use the command printed by `threadlane inbox`, for example
-`threadlane reply T-1 --decision 42-381760819 "CSV"`. The decision ID prevents a late
-reply from becoming a follow-up. Ordinary choices send text. They cannot
+use the command from `threadlane inbox`, for example `threadlane reply T-1 --decision 42-r87 "CSV"`.
+Copy the current ID for each approval, decline or answer. If the run changes or stops,
+the command expires. Check Inbox again before answering. A reply without an ID
+is for a session follow-up when no question is open.
+Ordinary choices send text. They cannot
 move a session or grant access. Delegated work starts a fresh session on
 the same worker and worktree. Only the explicit normal-approvals choice
 changes its scope. The other choice continues with existing restrictions.
@@ -773,7 +783,7 @@ Imported spaces do not inherit queued merge approvals.
 An agent can ask to open its draft pull request, comment, open an issue, change labels,
 mark a pull request ready, merge or close it, or create a tag. Inbox shows the repository,
 the full text and the targets' titles, and one approval covers the whole list. In the
-terminal, use `threadlane approve T-1` or `threadlane decline T-1`.
+terminal, use `threadlane approve T-1 --decision ID` or `threadlane decline T-1 --decision ID` with the ID from `threadlane inbox`.
 
 - The machine that ran the agent does it, with the `gh` login there. The agent gets no
   access itself, and hears the result only if you tell it.
@@ -1131,7 +1141,7 @@ keeps going when the window closes, and there is one per account.
 ./blood/threadlane add "Test the export" --after T-1
 ./blood/threadlane run T-1 codex
 ./blood/threadlane inbox
-./blood/threadlane approve T-1
+./blood/threadlane approve T-1 --decision 42-r87  # use the ID from inbox
 ./blood/threadlane wait T-1
 ```
 

@@ -51,7 +51,7 @@ priv fn fixture_schema_32(mut db: bsqlite.Database) needs { std.sys.Fs } fails {
 
 test "integrated board migrations preserve schema32 and both candidate schema33 shapes" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        for variant in ["fresh", "32", "routine33", "queue33"] {
+        for variant in ["fresh", "32", "routine33", "queue33", "34"] {
             let db = bsqlite.Database.open_rw_trusted("/$variant.db")?
             defer bsqlite.Database.close(move db)
             if variant != "fresh" {
@@ -60,6 +60,12 @@ test "integrated board migrations preserve schema32 and both candidate schema33 
                 let _ = db.exec("INSERT INTO tasks(id,project,title,rev) VALUES(1,1,'Previous task',0)")?
                 let _ = db.exec("INSERT INTO routines(id,project,task,rule,agent,node,due,next) VALUES(1,1,1,'every 1h','Codex','Local',123,'')")?
                 let _ = db.exec("INSERT INTO runs(id,task,agent,status,node,session,job,prompt,tree,changes,publish,output,request,question,waiting,live,rev) VALUES(1,1,'Codex','$DONE','Local','','','previous','','',0,'kept output','','','',0,0)")?
+                if variant == "34" {
+                    for sql in SCHEMA_33 { let _ = db.exec(sql)? }
+                    let _ = db.exec(SCHEMA_34)?
+                    let _ = db.exec("INSERT INTO decisions(run,request,question,answer) VALUES(1,'old','Start?', 'allow')")?
+                    let _ = db.exec("PRAGMA user_version=34")?
+                }
                 if variant == "routine33" {
                     for sql in SCHEMA_33 { let _ = db.exec(sql)? }
                     let _ = db.exec("UPDATE routines SET notify_all=1 WHERE id=1")?
@@ -74,7 +80,8 @@ test "integrated board migrations preserve schema32 and both candidate schema33 
             }
             setup(mut db)?
             setup(mut db)?
-            assert num_at(db.query("PRAGMA user_version")?,0,0)==34
+            if variant == "34" { assert decisions(mut db, 1)?[0].provenance == "Unknown source · Unknown scope" }
+            assert num_at(db.query("PRAGMA user_version")?,0,0)==SCHEMA_VERSION
             assert num_at(db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('routine_decision','routine_terminal','merge_queue')")?,0,0)==3
             if variant != "fresh" {
                 assert text_at(db.query("SELECT output FROM runs WHERE id=1")?,0,0)=="kept output"
