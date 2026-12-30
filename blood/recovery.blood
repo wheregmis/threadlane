@@ -227,6 +227,10 @@ priv fn pause_restored(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Er
             "UPDATE decisions SET delivered = 2 WHERE delivered = 0",
             "DELETE FROM machines", "DELETE FROM rules",
             "DELETE FROM options WHERE name LIKE 'machine:%' OR name LIKE 'machine-name:%' OR name LIKE 'role-machine:%' OR name LIKE 'prefer:%' OR name LIKE 'ssh-endpoint:%' OR name LIKE 'cloud:%' OR name LIKE 'place:%' OR name LIKE 'managed:%' OR name LIKE 'guest:%' OR name LIKE 'slots:%' OR name LIKE 'paused:%' OR name LIKE 'auto-%' OR name LIKE 'limit:%' OR name IN ('tidy', 'judge')"] { let _ = tx.exec(sql)? }
+        // A recovered board is a separate space, not a restart. Retire
+        // its copied handoff grants and archive pending receipts before
+        // ordinary unpause can make their source configuration match again.
+        retire_restored_handoffs(mut tx)?
         // Keep the approved targets and completed outcomes. A send may have
         // reached GitHub before the snapshot, so its outcome is unknown.
         let rows = tx.query("SELECT id, data FROM merge_queue")?
@@ -495,5 +499,84 @@ test "recovery retires worker approvals and merge intents across hub restarts" {
         let source = merge_records(mut db)?
         for i in 0..statuses.len() { assert source[i].status == statuses[i] }
         assert verify_snapshot(dir, id) is .Ok(_)
+    }
+}
+
+test "restored routine handoff requires fresh approval and cannot replay an old finding" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-recovery-handoff-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        assert git(root,["init","--quiet"]).status == DONE
+        assert git(root,["remote","add","origin","https://github.com/acme/repo.git"]).status == DONE
+        let fake = "$root/fake-gh"
+        assert save_projects(fake,"#!/bin/sh\n[ \"$$*\" = 'issue view 42 --repo acme/repo --json number,state,url,assignees' ] || exit 1\nprintf '%s\\n' '{\"number\":42,\"state\":\"OPEN\",\"url\":\"https://github.com/acme/repo/issues/42\",\"assignees\":[]}'\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status == DONE
+        let home = space_home(root, MAIN)
+        let routine = 0u64
+        let workflow = 0u64
+        {
+            let db = open_store(home)?
+            defer bsqlite.Database.close(move db)
+            set_option(mut db,"default-mode","ask")?
+            add_project(mut db,root)?
+            routine = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Inspect",1)?
+            let w = insert_workflow(mut db,1,software_workflow(),"Investigate")?
+            workflow = w.tasks[0]
+            let revision = workflow_revision(mut db,1,workflow)?
+            let _ = save_link(mut db,1,Management { act:"routine-bind",id:routine,text:"$workflow $revision" },"acme/repo")?
+            let s = State { projects: [], home: home.clone(), reads: Reads { known:true } }
+            let _ = sync(mut db,mut s)?
+            assert wake(mut db,s,s.routines[0])?
+            let _ = sync(mut db,mut s)?
+            let r = s.projects[0].runs[s.projects[0].runs.len()-1]
+            finish(mut db,r,Reply { status:DONE,output:std.json.encode(Finding { issue:42,evidence:"original verification https://github.com/acme/repo/issues/42" }) })?
+            assert db.query("SELECT source FROM findings WHERE queued=0")?.len() == 1
+            assert backup_now(home).is_empty()
+        }
+        let dir = recovery_dir(home)
+        let id = snapshot_names(dir)[0].clone()
+        let .Ok(m) = verify_snapshot(dir,id) else { assert false; return }
+        assert restore_snapshot(root,home,RestoreAsk { id:id.clone(),name:"Recovered",checksum:m.checksum.clone() }).is_empty()
+        let recovered = space_home(root,"Recovered")
+        for _ in 0..2u64 {
+            let copy = open_store(recovered)?
+            defer bsqlite.Database.close(move copy)
+            let s = State { projects: [], home:recovered.clone(),reads:Reads { known:true } }
+            let _ = sync(mut copy,mut s)?
+            let _ = copy.exec("UPDATE projects SET paused=0")?
+            pause_routine(mut copy,s.routines[0],false)?
+            drain_findings_with(mut copy,s,fake)?
+            assert copy.query("SELECT id FROM runs WHERE routine=0")?.is_empty()
+            assert handoff_link(mut copy,routine)?.workflow == 0
+            assert copy.query("SELECT source FROM findings WHERE queued=0")?.is_empty()
+            assert copy.query("SELECT source FROM retired_findings WHERE issue=42")?.len() == 1
+        }
+        {
+            let copy = open_store(recovered)?
+            defer bsqlite.Database.close(move copy)
+            let s = State { projects: [],home:recovered.clone(),reads:Reads { known:true } }
+            let _ = sync(mut copy,mut s)?
+            // Simulate a freshly owner-approved bind; the management fixture
+            // separately proves this command cannot bypass the owner.
+            let revision = workflow_revision(mut copy,1,workflow)?
+            let _ = save_link(mut copy,1,Management { act:"routine-bind",id:routine,text:"$workflow $revision" },"acme/repo")?
+            drain_findings_with(mut copy,s,fake)?
+            assert copy.query("SELECT id FROM runs WHERE routine=0")?.is_empty()
+            assert wake(mut copy,s,s.routines[0])?
+            let _ = sync(mut copy,mut s)?
+            let r = s.projects[0].runs[s.projects[0].runs.len()-1]
+            finish(mut copy,r,Reply { status:DONE,output:std.json.encode(Finding { issue:42,evidence:"new verification https://github.com/acme/repo/issues/42" }) })?
+            drain_findings_with(mut copy,s,fake)?
+            assert copy.query("SELECT id FROM runs WHERE routine=0 AND prompt LIKE '%new verification%' AND approved=0")?.len() == 1
+            assert copy.query("SELECT source FROM retired_findings WHERE issue=42")?.len() == 1
+        }
+        for _ in 0..2u64 {
+            let db = open_store(home)?
+            defer bsqlite.Database.close(move db)
+            let s = State { projects: [],home:home.clone(),reads:Reads { known:true } }
+            drain_findings_with(mut db,s,fake)?
+            assert db.query("SELECT id FROM runs WHERE routine=0")?.len() == 1
+        }
     }
 }

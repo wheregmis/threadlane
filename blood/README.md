@@ -381,6 +381,14 @@ In the terminal: `threadlane usage`, `threadlane usage 30` or `threadlane usage 
 `threadlane feed` follows everything as it happens, in every project of the space.
 `threadlane history T-1` lists when each run of one task waited, asked, worked and ended.
 
+**Approvals → Past decisions** and `threadlane decisions` show the latest 40 answers in
+a project. Use the run number to match an answer to **Run history** or
+`threadlane history T-1`. The source identifies the channel or automatic rule,
+never a person. Scope describes the request or project rule at the time. Later
+settings changes leave that record intact. Older entries show unknown source
+and scope when the board did not record them. Update linked clients and the
+hub together for board schema 36 and linked protocol 36.
+
 ## Give agents a role
 
 **Team** holds agents with a role: a name, instructions, a CLI, a model and an effort.
@@ -388,6 +396,9 @@ In the terminal: `threadlane usage`, `threadlane usage 30` or `threadlane usage 
 wherever you pick a CLI: for a task, a goal, Chat or a routine. Threadlane puts the
 instructions before the first message of each session. A lead sees your team and
 can give each task to the member that fits. The plan you approve names them.
+It also sees each member's CLI, the machine its work runs on and whether that machine is
+busy, paused or offline, and why a member cannot take work. A plan for a member with another
+machine than the lead's always waits for your approval.
 
 A member can have a backup CLI. When a new run reaches a usage limit, the backup takes
 over at once in the same worktree, with the same instructions and its own default
@@ -542,15 +553,17 @@ When Claude asks to run a command, **Always allow this command here** also answe
 requests for exactly the same command in this project. For Read, Grep and Glob it covers
 the tool, on any file the agent can read. The Approvals tab lists what you
 allowed and can remove it. In the terminal, use `threadlane approvals` and
-`threadlane approve T-1 --always`.
+`threadlane approve T-1 --decision 42-r87 --always`.
 
 ## Questions and suggestions from agents
 
 An agent that needs a decision stops and asks. Inbox shows its question with the
 choices it offers, or choose **Write an answer** to use your own words. In the terminal,
-use the command printed by `threadlane inbox`, for example
-`threadlane reply T-1 --decision 42-381760819 "CSV"`. The decision ID prevents a late
-reply from becoming a follow-up. Ordinary choices send text. They cannot
+use the command from `threadlane inbox`, for example `threadlane reply T-1 --decision 42-r87 "CSV"`.
+Copy the current ID for each approval, decline or answer. If the run changes or stops,
+the command expires. Check Inbox again before answering. A reply without an ID
+is for a session follow-up when no question is open.
+Ordinary choices send text. They cannot
 move a session or grant access. Delegated work starts a fresh session on
 the same worker and worktree. Only the explicit normal-approvals choice
 changes its scope. The other choice continues with existing restrictions.
@@ -770,7 +783,7 @@ Imported spaces do not inherit queued merge approvals.
 An agent can ask to open its draft pull request, comment, open an issue, change labels,
 mark a pull request ready, merge or close it, or create a tag. Inbox shows the repository,
 the full text and the targets' titles, and one approval covers the whole list. In the
-terminal, use `threadlane approve T-1` or `threadlane decline T-1`.
+terminal, use `threadlane approve T-1 --decision ID` or `threadlane decline T-1 --decision ID` with the ID from `threadlane inbox`.
 
 - The machine that ran the agent does it, with the `gh` login there. The agent gets no
   access itself, and hears the result only if you tell it.
@@ -845,7 +858,7 @@ Enrollment and **Update Threadlane there** use the hub's build, not merely the l
 
 For clean development builds, `make build` stamps the exact commit. The normal Ubuntu CI job saves a Linux x86_64 worker for seven days, and a validation-only Blood dispatch can select a different platform (`publish=false`, `worker_target=linux-arm64` or `macos-arm64`); no additional CI runners are added to ordinary checks. The signed stable release still requires all three platform jobs. A dirty development build requires a matching source-tree build on the target platform: run `make build` there (or in your trusted build environment), then `scripts/worker-artifact.sh /absolute/output/dir`, and copy the generated binary and `.sha256` into the hub's selected **Worker updates** folder (or set `THREADLANE_WORKER_ARTIFACTS` for CLI use). Do not select an untrusted folder. Bare `blood build` is unstamped; use `make build` for managed worker installation.
 
-Schema 32 and linked protocol 24 prevent older apps from treating stable worker IDs as SSH aliases. Update linked boards together. The current worker ticket protocol is 22. The Cloudflare relay transport remains separate and does not yet remotely install worker binaries.
+Schema 32 and linked protocol 24 introduced the separation between stable worker IDs and SSH aliases. The current board schema, linked-board protocol, and worker ticket protocol are all 36. Update linked boards and workers together. The Cloudflare relay transport remains separate and does not yet remotely install worker binaries.
 
 Open **Machines** and choose **Add machine**. Pick a computer from your SSH settings or type an address such as
 `you@192.168.1.50`, and choose the project. Threadlane then signs in there and
@@ -944,7 +957,7 @@ No project is copied merely by connecting a machine. Detach removes only the loc
 machines detach HOST`); it leaves the machine and remote files intact, and refuses while that project's runs are live.
 
 In Machines, select the project and a worker, then pin all work for the project there or choose any eligible machine.
-Under **Team placement** assign particular roles to workers for that project; `threadlane machines role MEMBER HOST`
+In **Team → Edit → Machine** assign particular roles to workers for that project; `threadlane machines role MEMBER HOST`
 sets it, and `any` restores the project's default. A new task defaults to the role/project route; selecting a machine
 in its run options explicitly overrides it. New conversations use the route, existing sessions stay on their original
 worker. Cross-worker dependency worktrees must be merged first; automatic delegation retains its existing approval
@@ -1095,7 +1108,16 @@ keeps going when the window closes, and there is one per account.
 - Runs queue instead of being refused. This computer runs two agents at a time, and a
   machine over SSH one. Choose 1 to 8 in **Machines**, or up to 16 with
   `threadlane machines slots Local 3`. Every question shows in the Inbox at once, and
-  approved runs take turns. A machine that shares a folder always runs one.
+  approved runs take turns. One that waits for its turn stays **Approved**, counts as queued
+  and says why it waits. It turns **Running** when its agent starts. A machine over SSH does
+  not say that it is full, only that the agent has not started. A machine that shares a
+  folder always runs one.
+  After approval and the account check, workers register for a slot on the computer.
+  The earliest eligible request goes first, even across spaces and hub restarts.
+  Local waits show the occupied slots and effective limit, a hold such as a benchmark,
+  or how many eligible requests are ahead. A paused worker or one that cannot
+  use the available slot lets other work through. A worker that stops checking
+  for five seconds no longer holds up others. Running agents keep their slots.
 - **Pause** a machine in **Machines**, or with `threadlane machines pause NAME`. What
   runs there goes on, and nothing new starts until you resume it.
 - With more than one machine, **Always run here** keeps a project's work on one of them.
@@ -1119,7 +1141,7 @@ keeps going when the window closes, and there is one per account.
 ./blood/threadlane add "Test the export" --after T-1
 ./blood/threadlane run T-1 codex
 ./blood/threadlane inbox
-./blood/threadlane approve T-1
+./blood/threadlane approve T-1 --decision 42-r87  # use the ID from inbox
 ./blood/threadlane wait T-1
 ```
 
@@ -1196,7 +1218,46 @@ The Rust app looks at the latest release too. Each release therefore carries the
 v0.1.84, its last version, so that it stays there and shows no error.
 
 Each release needs a new version. Change it in both `package.blood` and `updates.blood`, and
-merge that first. The workflow fails if that version is already published.
+update `RELEASE.md` with merged fixes, then get review and merge first. Check tags, drafts,
+stable releases and the archives on `blood`. Treat 0.2.2 as spent. Its signed beta update
+and three archives were exposed by [run 52557101019](https://github.com/wheregmis/threadlane/actions/runs/52557101019).
+Never replace them with a rebuild or rerun that job.
+
+### Publication and recovery
+
+Validate the exact reviewed main commit with publishing disabled on all three platforms.
+Check upgrade from an existing installation, preservation of hub tasks and saved decisions,
+and enrollment, reconnect and task execution on both Linux worker architectures.
+Obtain separate release approval. Keep main still through publication. A stale target with
+different workflow files can trigger a [GitHub authorization failure](https://docs.github.com/en/rest/releases/releases#create-a-release)
+even with contents write. If main moves, stop and validate the new head. Never retarget a
+build, change credentials or relax a rule to retry.
+
+The job checks for conflicts and saves the old beta pair before creating stable. It checks
+the published tag SHA, latest release and all twelve asset digests before mirroring to
+`blood`. Only the two unversioned beta pointers may be replaced. GitHub cannot update
+them atomically. Clients reject mismatches. The job attempts to restore the saved pair
+on an upload error, but interruption or a second failure may require repair.
+
+After any failure, stop other dispatches and inspect the run, tags, drafts, latest and
+`blood` before requesting an approved recovery.
+
+- No tag, draft or exposure on either channel? Resolve the failure and revalidate main.
+  For a 403 compare the target and default branch workflows, then check rules and audit
+  evidence with the owner if still unexplained.
+- A tag or draft exists without a complete stable release? Stop for owner review of the SHA and exact uploaded bytes.
+  Do not delete, move, clobber or assume that a failed command made no changes.
+- Stable succeeded but the mirror failed? Verify latest and its tag against the approved
+  SHA. Verify both manifest signatures against the pinned update key, all six archive
+  hashes and the unchanged v0.1.84 Rust pair. After approval, retry the release job
+  at the same main SHA. When latest already matches the version and tag SHA, the job
+  downloads all twelve stable files and verifies their digests. It skips identical beta
+  archives and uploads missing ones individually from stable, ignoring rebuilt bytes.
+  A conflicting or incomplete archive stops recovery before any uploads. After checking
+  all three remote digests it updates the signature and manifest last. A complete mirror
+  needs no writes. If either pointer is missing, stop for owner-assisted repair. Verify both channels by downloading again. If an
+  archive conflicts, provenance is uncertain or latest has moved, stop for review and
+  use a fresh patch for changed content. Never rebuild to repair an exposed version.
 
 
 ### Decisions when an agent is blocked
@@ -1214,8 +1275,7 @@ approvals. Threadlane presents its own fixed choices and verifies the same
 machine/worktree before applying an explicit answer. It never reuses the
 delegated session, changes the project, or grants a blanket exemption from
 action gates. If the original worktree or one of its linked copies is missing,
-the worker fails without creating a replacement. This requires worker protocol
-22 and linked board protocol 29; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
+the worker fails without creating a replacement. The current worker ticket and linked-board protocols are both 36; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
 
 This follows [Noop's decision workflow](https://github.com/huacnlee/noop/blob/03047dc/backend/src/runner.ts)
 (preparation first; pause and resume by decision) without copying its

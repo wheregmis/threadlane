@@ -31,7 +31,7 @@ priv fn fixture_report(mut db: bsqlite.Database, workflow: u64, output: str, sta
         if binding.is_empty() { return }
         let finding = std.json.decode<FixtureFinding>(output) ?? return
         if finding.issue == 0 || finding.evidence.trim().is_empty() || std.json.encode(finding) != output { return }
-        let _ = run_sql(mut tx, "INSERT OR IGNORE INTO findings(issue, source, binding) SELECT ?,id,? FROM runs WHERE id=? AND live=0 AND stop=0 AND routine=1 AND status=? AND routine_result='meaningful' AND routine_quiet=0 AND EXISTS (SELECT 1 FROM options WHERE name='fixture-binding' AND value=?)", [num(finding.issue), txt(binding), num(id), txt(DONE), txt(binding)])?
+        let _ = run_sql(mut tx, "INSERT OR IGNORE INTO fixture_findings(issue, source, binding) SELECT ?,id,? FROM runs WHERE id=? AND live=0 AND stop=0 AND routine=1 AND status=? AND routine_result='meaningful' AND routine_quiet=0 AND EXISTS (SELECT 1 FROM options WHERE name='fixture-binding' AND value=?)", [num(finding.issue), txt(binding), num(id), txt(DONE), txt(binding)])?
     }?
 }
 
@@ -44,10 +44,10 @@ priv fn fixture_drain(workflow: u64, issue: u64, interrupt: bool = false) -> u64
     let _ = sync(mut db, mut s)?
     db.transaction_immediate { mut tx =>
         let binding = fixture_binding(mut tx, workflow)?
-        let rows = read_sql(mut tx, "SELECT source, queued FROM findings WHERE issue=? AND binding=? AND binding=(SELECT value FROM options WHERE name='fixture-binding')", [num(issue), txt(binding)])?
+        let rows = read_sql(mut tx, "SELECT source, queued FROM fixture_findings WHERE issue=? AND binding=? AND binding=(SELECT value FROM options WHERE name='fixture-binding')", [num(issue), txt(binding)])?
         if rows.is_empty() { return 0u64 }
         if num_at(rows, 0, 1) > 0 { return num_at(rows, 0, 1) }
-        if !read_sql(mut tx, "SELECT 1 FROM owners WHERE issue=? UNION ALL SELECT 1 FROM findings WHERE active=1", [num(issue)])?.is_empty() { return 0u64 }
+        if !read_sql(mut tx, "SELECT 1 FROM owners WHERE issue=? UNION ALL SELECT 1 FROM fixture_findings WHERE active=1", [num(issue)])?.is_empty() { return 0u64 }
         if taken(s, "Local", "") >= effective_slots(s, "Local").slots { return 0u64 }
         let w = get_workflow(mut tx, workflow)? ?? fail bsqlite.Error.Io
         let p = s.projects[0]
@@ -58,7 +58,7 @@ priv fn fixture_drain(workflow: u64, issue: u64, interrupt: bool = false) -> u64
         let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), status: QUEUED, node: "Local", tree: "*", prompt: workflow_text(copy.template, copy.goal, 0), approved: mode_for(s.team, p, s.view.role) > 0 }
         let queued = enqueue(mut tx, copy.tasks[0], run)?
         if interrupt || queued == 0 { fail bsqlite.Error.Io }
-        if run_sql(mut tx, "UPDATE findings SET queued=?, active=1 WHERE issue=? AND queued=0", [num(queued), num(issue)])? != 1 { fail bsqlite.Error.Io }
+        if run_sql(mut tx, "UPDATE fixture_findings SET queued=?, active=1 WHERE issue=? AND queued=0", [num(queued), num(issue)])? != 1 { fail bsqlite.Error.Io }
         queued
     }?
 }
@@ -73,7 +73,7 @@ test "routine handoff defers without work and recovers one approval-gated stage"
             let _ = insert_routine(mut db, Routine { project: 1, rule: "every 1h", agent: "Codex", node: "Local" }, "Inspect", 1)?
             let w = create_workflow(mut db, 1, software_workflow(), "Investigate")?
             let target = w.tasks[0]
-            let _ = db.exec("CREATE TABLE findings(issue INTEGER PRIMARY KEY, source INTEGER UNIQUE, binding TEXT, queued INTEGER DEFAULT 0, active INTEGER DEFAULT 0)")?
+            let _ = db.exec("CREATE TABLE fixture_findings(issue INTEGER PRIMARY KEY, source INTEGER UNIQUE, binding TEXT, queued INTEGER DEFAULT 0, active INTEGER DEFAULT 0)")?
             let _ = db.exec("CREATE TABLE owners(issue INTEGER PRIMARY KEY, ref TEXT)")?
             let report = std.json.encode(FixtureFinding { issue: 42, evidence: "repro A" })
             fixture_report(mut db, target, report)?
@@ -83,11 +83,11 @@ test "routine handoff defers without work and recovers one approval-gated stage"
             fixture_report(mut db, target, report, "Failed")?
             fixture_report(mut db, target, "Issue 42")?
             fixture_report(mut db, target, result_marker("unchanged"))?
-            assert read_sql(mut db, "SELECT * FROM findings", [])?.is_empty()
+            assert read_sql(mut db, "SELECT * FROM fixture_findings", [])?.is_empty()
             fixture_report(mut db, target, report)?
             fixture_report(mut db, target, std.json.encode(FixtureFinding { issue: 42, evidence: "new wording" }))?
             assert fixture_binding(mut db, target)? == approved
-            assert read_sql(mut db, "SELECT * FROM findings", [])?.len() == 1
+            assert read_sql(mut db, "SELECT * FROM fixture_findings", [])?.len() == 1
             let _ = db.exec("INSERT INTO owners VALUES(42,'PR-8')")?
             target
         }

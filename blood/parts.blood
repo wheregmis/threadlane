@@ -235,10 +235,10 @@ fn badge(mut v: ui.View<Msg>, count: u64) {
 fn tone(status: str) -> (str, u32) {
     match status {
         "Not started" | "Archived" | "Later" => ("circle.dashed", MUTED)
-        "Queued" => ("clock", MUTED)
+        "Queued" | "Approved" => ("clock", MUTED)
         "Paused" => ("pause.fill", MUTED)
         "Guest" => ("person.2", MUTED)
-        "Running" | "Approved" | "Declining" => ("play.fill", BLUE)
+        "Running" | "Declining" => ("play.fill", BLUE)
         "Waiting on you" => ("questionmark.circle.fill", AMBER)
         "Done" => ("checkmark", GREEN)
         _ => ("exclamationmark.triangle.fill", RED)

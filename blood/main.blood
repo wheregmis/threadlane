@@ -49,6 +49,7 @@ pub fn main() -> u8 {
             say(std.json.encode(found))
             return if found.problem.is_empty() { 0u8 } else { 1u8 }
         }
+        if args.len() == 2 && args[0] == "--inspect-worker" { refresh_worker_build(args[1]); return 0u8 }
         if args.len() == 2 && args[0] == "--update-machine" { let _ = update_machine(args[1]); return 0u8 }
         if args.len() == 2 && args[0] == "--add-machine" { return run_join(args[1]) }
         if args.len() == 1 && args[0] == "--station" { say(station_card()); return 0u8 }
@@ -141,8 +142,10 @@ fn sidebar_live(s: State) -> SidebarLive {
     let busy = Set.new<str>()
     for job in s.live {
         if job.project >= s.projects.len() { continue }
-        if job.request.is_empty() { running[job.project] = true } else { asks[job.project] += 1 }
-        if !job.dir.is_empty() && job.index < s.projects[job.project].runs.len() {
+        let known = job.index < s.projects[job.project].runs.len()
+        let idle = known && before_start(s.projects[job.project].runs[job.index].status)
+        if !job.request.is_empty() { asks[job.project] += 1 } else if !idle { running[job.project] = true }
+        if !job.dir.is_empty() && known && !idle {
             let _ = busy.insert(s.projects[job.project].runs[job.index].node.clone())
         }
     }
@@ -217,7 +220,7 @@ fn going(s: State) -> Vec<u64> {
         for n in 0..s.live.len() {
             let r = s.projects[s.live[n].project].runs[s.live[n].index]
             if r.status == NEXT { continue }
-            let place = if !s.live[n].request.is_empty() { 0u64 } else if r.status == QUEUED { 2 } else { 1 }
+            let place = if !s.live[n].request.is_empty() { 0u64 } else if before_start(r.status) { 2 } else { 1 }
             if place == turn { out.push(n) }
         }
     }
@@ -408,7 +411,7 @@ test "sidebar waiting rows open the exact question, even from another project" {
     s.live = [Live { project: 1, index: 0, dir: "", request: "ask-1" }, Live { project: 1, index: 1, dir: "" }]
     let cmds = ui.Cmds.new<Msg>()
     on(mut s, going_action(s, 0), mut cmds)
-    assert s.view.page == .Inbox && s.view.ask == "12-ask-1" && !s.view.ask_ready
+    assert s.view.page == .Inbox && s.view.ask == "12-r0" && !s.view.ask_ready
     on(mut s, going_action(s, 1), mut cmds)
     assert s.project == 1 && s.view.page == .Tasks && s.task == .Some(0)
 }

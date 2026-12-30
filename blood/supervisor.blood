@@ -66,7 +66,7 @@ fn recovery_cause(s: State, p: Project, r: Run) -> str needs { std.sys.Fs, std.s
         if r.status == TIMED_OUT { return "Execution timed out: ${r.node}" }
         return "Task failed: ${r.agent} on ${r.node}"
     }
-    if r.due > unix_now().to_u64() || r.waiting == WAKE_WAIT || r.status == APPROVED { return "" }
+    if r.due > unix_now().to_u64() || r.waiting == WAKE_WAIT || awaits_slot(r) { return "" }
     if !r.job.is_empty() {
         if r.node != "Local" && offline_long(s.sleep, r.node) { return "Existing work waits for its original worker: ${r.node}" }
         if !stuck_words(p, r, s.sleep).is_empty() { return "No observed progress on ${r.node}" }
@@ -133,18 +133,18 @@ fn recovery_matches(mut db: bsqlite.Database, g: RecoveryGroup) -> bool needs { 
     true
 }
 
-fn close_recovery(mut db: bsqlite.Database, run: u64, answer: str, automatic: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let _ = run_sql(mut db, "INSERT INTO decisions(run, request, question, answer, delivered, at, auto) SELECT id, request, question, ?, 1, ?, ? FROM runs WHERE id = ? AND live = 1 AND request = '$ASK_REQUEST'", [txt(answer), num(unix_now().to_u64()), num(if automatic { 1 } else { 0 }), num(run)])?
+fn close_recovery(mut db: bsqlite.Database, run: u64, answer: str, automatic: bool, source: str = "Automatic withdrawal") needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = run_sql(mut db, "INSERT INTO decisions(run, request, question, answer, delivered, at, auto, source, scope) SELECT id, request, question, ?, 1, ?, ?, ?, 'This recovery group only' FROM runs WHERE id = ? AND live = 1 AND request = '$ASK_REQUEST'", [txt(answer), num(unix_now().to_u64()), num(if automatic { 1 } else { 0 }), txt(source), num(run)])?
     let _ = run_sql(mut db, "UPDATE runs SET status = ?, request = '', question = '', plan = '', live = 0, output = trim(output || ?) WHERE id = ? AND live = 1 AND request = '$ASK_REQUEST'", [txt(if automatic { CANCELLED } else { DONE }), txt("\n\n$answer"), num(run)])?
 }
 
 // Acknowledgement does not restart tasks. Cancelling only unstarted attempts is an
 // explicit owner choice against the entire exact group. Transaction prevents any
 // partial cancellation or duplicate answer if another client or the hub races it.
-fn reply_recovery(mut db: bsqlite.Database, task: u64, r: Run, text: str, direct: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn reply_recovery(mut db: bsqlite.Database, task: u64, r: Run, text: str, direct: bool, source: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if !direct || !one_of([RECOVERY_KEEP, RECOVERY_STOP], text.trim()) { return false }
     db.transaction_immediate { mut tx =>
-        let rows = read_sql(mut tx, "SELECT r.prompt FROM runs r JOIN tasks t ON t.id = r.task WHERE r.id = ? AND r.task = ? AND t.chat = $RECOVERY_TASK AND r.agent = '$RECOVERY_AGENT' AND r.live = 1 AND r.request = '$ASK_REQUEST' AND r.stop = 0", [num(r.id), num(task)])?
+        let rows = read_sql(mut tx, "SELECT r.prompt FROM runs r JOIN tasks t ON t.id = r.task WHERE r.id = ? AND r.task = ? AND t.chat = $RECOVERY_TASK AND r.agent = '$RECOVERY_AGENT' AND r.live = 1 AND r.request = '$ASK_REQUEST' AND r.stop = 0 AND r.rev = ?", [num(r.id), num(task), num(r.rev)])?
         if rows.is_empty() || text_at(rows, 0, 0) != r.prompt { return false }
         let g = std.json.decode<RecoveryGroup>(r.prompt) ?? return false
         if !recovery_matches(mut tx, g)? {
@@ -155,7 +155,7 @@ fn reply_recovery(mut db: bsqlite.Database, task: u64, r: Run, text: str, direct
             if !recoverable_cancel(g) { return false }
             for x in g.items { let _ = cancel(mut tx, x.run)? }
         }
-        close_recovery(mut tx, r.id, text.trim(), false)?
+        close_recovery(mut tx, r.id, text.trim(), false, source)?
         true
     }?
 }

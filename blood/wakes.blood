@@ -49,7 +49,7 @@ fn says_ready(text: str) -> bool {
 }
 
 /// Whether a report should wait for this task's review. One that cannot start now does not hold it up.
-fn review_runs(p: Project, k: u64) -> bool { if review_of(p, k) is .Some(n) { p.runs[n].live && p.runs[n].waiting.is_empty() } else { false } }
+fn review_runs(p: Project, k: u64) -> bool { if review_of(p, k) is .Some(n) { p.runs[n].live && (p.runs[n].waiting.is_empty() || !p.runs[n].job.is_empty()) } else { false } }
 
 /// How often work was sent back for the message that this task came from.
 fn rounds(p: Project, k: u64) -> u64 {
@@ -92,7 +92,7 @@ fn stuck_words(p: Project, r: Run, w: SleepWatch = SleepWatch {}, s: State = Sta
         return "It has not started for ${time_words((if now - r.since < observed { now - r.since } else { observed }).to_i64())}: ${worker_wait_words(s, r.waiting)} You can \"run\" it with another \"agent\" that can start. If only the person can change this, tell them what to do."
     }
     // It may start, and its worker waits for a free place on this computer.
-    if r.status == APPROVED { return "" }
+    if awaits_slot(r) { return "" }
     let seen = stamp("${r.job}/progress") / 1000000000
     if seen > now.to_i64() { return "" }
     let sign = if seen > 0 { seen.to_u64() } else { 0 }
@@ -229,10 +229,11 @@ fn follow_through(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut 
             if news && num_at(read_sql(mut tx, "SELECT reported FROM tasks WHERE id = ?", [num(c.task)])?, 0, 0) == STAYS_STOPPED { said.push("$name stays stopped, because you stopped it."); continue }
             let asked = false
             if last_work(p, next[n].task) is .Some(j) && p.runs[j].live && p.runs[j].request == ASK_REQUEST {
-                let pending = read_sql(mut tx, "SELECT plan FROM runs WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [num(p.runs[j].id)])?
-                if !pending.is_empty() && (std.json.decode<Plan>(text_at(pending, 0, 0)) ?? Plan {}).owner { said.push("$name needs the person's own decision; its question is still in Inbox."); continue }
+                let pending = read_sql(mut tx, "SELECT plan FROM runs WHERE id = ? AND rev = ? AND request = '$ASK_REQUEST' AND live = 1 AND stop = 0", [num(p.runs[j].id), num(p.runs[j].rev)])?
+                if pending.is_empty() { said.push("$name no longer has the same question."); continue }
+                if (std.json.decode<Plan>(text_at(pending, 0, 0)) ?? Plan {}).owner { said.push("$name needs the person's own decision; its question is still in Inbox."); continue }
                 if words.is_empty() { said.push("$name waits for an answer, so it was not started again."); continue }
-                let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, delivered, at, auto) SELECT id, request, question, ?, 1, ?, 1 FROM runs WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [txt(c.text.trim()), num(unix_now().to_u64()), num(p.runs[j].id)])?
+                let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, delivered, at, auto, source, scope) SELECT id, request, question, ?, 1, ?, 1, 'Lead · automatic reply', 'This question only' FROM runs WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [txt(c.text.trim()), num(unix_now().to_u64()), num(p.runs[j].id)])?
                 asked = run_sql(mut tx, "UPDATE runs SET status = '$DONE', plan = '', request = '', question = '', live = 0 WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [num(p.runs[j].id)])? == 1
             }
             // One that cannot start gives way to one that can.

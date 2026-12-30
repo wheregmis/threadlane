@@ -36,13 +36,19 @@ fn edit_task(mut db: bsqlite.Database, p: Project, k: u64, text: str) -> str nee
 /// A yes for an agent that only reads does not cover Antigravity, which cannot be limited to that.
 fn assign(mut db: bsqlite.Database, team: Vec<Member>, p: Project, run: Run, to: Run, source: str = "run choice") -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate { mut tx =>
-        if run_sql(mut tx, "UPDATE runs SET agent = ?, role = ?, model = ?, node = CASE WHEN ? = '' THEN node ELSE ? END, approved = ?, waiting = '', due = 0, tries = 0, delegated = CASE WHEN delegated = 'work' THEN '' ELSE delegated END WHERE id = ? AND live = 1 AND job = '' AND session = '' AND publish = 0 AND plan = ''",
-            [txt(to.agent), txt(to.role), txt(to.model), txt(to.node), txt(to.node), num(if run.approved && (to.agent != AGENTS[ANTIGRAVITY] || !run.tree.is_empty()) && mode_for(team, Project { mode: 1 }, to.role) > 0 || mode_for(team, p, to.role) > 0 { 1 } else { 0 }), num(run.id)])? == 0 { return false }
+        // A Lead changing a role must release its earlier implicit assignment.
+        // Explicit run choices (including those written since this snapshot) stay pinned.
+        let prior = read_sql(mut tx, "SELECT o.value FROM runs r JOIN options o ON o.name = 'placement:' || r.id || ':' || r.node WHERE r.id = ?", [num(run.id)])?
+        let old_source = if prior.is_empty() { "" } else { text_at(prior, 0, 0) }
+        let clear = source == "lead assignment" && old_source == "lead assignment" && to.node.is_empty()
+        let node = if source == "lead assignment" && old_source == "run choice" { "" } else { to.node.clone() }
+        if run_sql(mut tx, "UPDATE runs SET agent = ?, role = ?, model = ?, node = CASE WHEN ? = 1 THEN '' WHEN ? = '' THEN node ELSE ? END, approved = ?, waiting = '', due = 0, tries = 0, delegated = CASE WHEN delegated = 'work' THEN '' ELSE delegated END WHERE id = ? AND live = 1 AND job = '' AND session = '' AND publish = 0 AND plan = ''",
+            [txt(to.agent), txt(to.role), txt(to.model), num(if clear { 1 } else { 0 }), txt(node), txt(node), num(if run.approved && (to.agent != AGENTS[ANTIGRAVITY] || !run.tree.is_empty()) && mode_for(team, Project { mode: 1 }, to.role) > 0 || mode_for(team, p, to.role) > 0 { 1 } else { 0 }), num(run.id)])? == 0 { return false }
         // Agent-only assignment retains the stored node and its source, even
         // when the caller's snapshot predates another assignment.
-        if !to.node.is_empty() {
+        if clear || !node.is_empty() {
             let _ = run_sql(mut tx, "DELETE FROM options WHERE name GLOB ?", [txt("placement:${run.id}:*")])?
-            set_option(mut tx, "placement:${run.id}:${to.node}", source)?
+            if !node.is_empty() { set_option(mut tx, "placement:${run.id}:$node", source)? }
         }
         true
     }?
