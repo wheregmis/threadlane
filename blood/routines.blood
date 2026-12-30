@@ -274,10 +274,24 @@ fn poll_routines() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys
     defer guard.release()
     let db = open_store(home) ?? return 2u8
     defer bsqlite.Database.close(move db)
-    let s = State { projects: [] }
+    let s = routine_poll_state(home)
     let _ = sync(mut db, mut s) ?? return 2u8
     fire_routines(mut db, s) ?? return 2u8
     0u8
+}
+
+// This worker runs outside the desktop/hub. Carry its selected board home
+// into admission checks; an empty home would read /jobs instead.
+priv fn routine_poll_state(home: str) -> State { State { projects: [],home:home.clone() } }
+
+test "routine poll uses the selected board resource pressure" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board/jobs") ?? fail bsqlite.Error.Io
+        assert save_projects(capacity_path("/board/jobs","Local"),std.json.encode(Capacity { slots:0,sampled:unix_now() }))
+        let s = routine_poll_state("/board")
+        assert resource_pool(s,"Local") == "/board/jobs"
+        assert effective_slots(s,"Local").slots == 0
+    }
 }
 
 /// A project as a routine finds it. The mark is empty if a part could not be read, and `calm` says that its last run ended well.

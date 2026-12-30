@@ -54,13 +54,29 @@ fn handoff_status(mut db: bsqlite.Database,b: LinkConfig) -> str needs { std.sys
     "enabled"
 }
 
+// The management decision and receipt retirement share one transaction.
+// Cancel only unqueued receipts belonging to the old routine; queued work
+// remains the dedupe record for that issue, even after another approval.
+priv fn retire_pending_binding(mut db: bsqlite.Database,project: u64,routine: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = read_sql(mut db,"SELECT source,binding FROM findings WHERE project=? AND queued=0",[num(project)])?
+    for i in 0..rows.len() {
+        let binding = std.json.decode<LinkConfig>(text_at(rows,i,1)) ?? continue
+        if binding.project != project || binding.routine != routine { continue }
+        let source = num_at(rows,i,0)
+        let _ = run_sql(mut db,"INSERT OR IGNORE INTO retired_findings SELECT project,issue,source,binding,queued,child FROM findings WHERE source=? AND queued=0",[num(source)])?
+        let _ = run_sql(mut db,"DELETE FROM findings WHERE source=? AND queued=0",[num(source)])?
+    }
+}
+
 fn save_link(mut db: bsqlite.Database,p: u64,m: Management,repo: str = "") -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     if m.act == "routine-unbind" {
+        retire_pending_binding(mut db,p,m.id)?
         let _ = run_sql(mut db,"DELETE FROM routine_links WHERE routine=?",[num(m.id)])?
         return "Disabled R-${m.id} handoff."
     }
     let source = source_config(mut db,p,m.id)?
     if !outside_repo(repo) || source.is_empty() || binding_revision(m).is_empty() || workflow_revision(mut db,p,binding_target(m))? != binding_revision(m) { return "Stale handoff." }
+    retire_pending_binding(mut db,p,m.id)?
     let _ = run_sql(mut db,"DELETE FROM routine_links WHERE routine=?",[num(m.id)])?
     let since = num_at(read_sql(mut db,"SELECT COALESCE(MAX(id),0) FROM runs",[])?,0,0)
     let config = LinkConfig { project:p,routine:m.id,workflow:binding_target(m),source,target:binding_revision(m).clone(),since,repo:repo.lower() }
@@ -113,6 +129,7 @@ fn drain_findings(mut db: bsqlite.Database,s: State) needs { std.sys.Fs,std.sys.
 }
 
 fn drain_findings_with(mut db: bsqlite.Database,s: State,program: str) needs { std.sys.Fs,std.sys.Clock,std.sys.Process } fails { bsqlite.Error } {
+    if !s.home.starts_with("/") { return }
     if read_sql(mut db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='findings'",[])?.is_empty() { return }
     let now = unix_now()
     let pending = read_sql(mut db,"SELECT f.source,f.binding,f.issue,p.directory,r.output FROM findings f JOIN projects p ON p.id=f.project JOIN runs r ON r.id=f.source LEFT JOIN finding_checks c ON c.source=f.source WHERE f.queued=0 AND p.paused=0 AND (c.at IS NULL OR c.at<=?) ORDER BY f.source",[num(if now > 30 { (now-30).to_u64() } else { 0 })])?
@@ -157,6 +174,9 @@ test "handoff accepts only a fresh matching open unassigned GitHub issue" {
 }
 
 priv fn drain_checked(mut db: bsqlite.Database,s: State,source: u64,dir: str,repo: str) needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+        // Never infer capacity from /jobs (or another relative pool) when
+        // the caller did not identify its actual board.
+        if !s.home.starts_with("/") { return }
         db.transaction_immediate { mut tx =>
             let rows = read_sql(mut tx,"SELECT f.binding,f.issue,r.output FROM findings f JOIN runs r ON r.id=f.source WHERE f.source=? AND f.queued=0",[num(source)])?
             if rows.is_empty() { return }
@@ -232,6 +252,14 @@ test "handoff persists a scheduled result and only queues a new first stage once
                 if i == 0 { assert handoff_link(mut db,id)?.workflow == 0 }
             }
             assert read_sql(mut db,"SELECT source FROM findings",[])?.len() == 1
+            drain_handoff_fixture(mut db,State { projects: [] })?
+            assert read_sql(mut db,"SELECT id FROM runs WHERE routine=0",[])?.is_empty()
+            std.sys.Fs.make_dir_all("/handoff/jobs") ?? fail bsqlite.Error.Io
+            let pressure = capacity_path("/handoff/jobs","Local")
+            assert save_projects(pressure,std.json.encode(Capacity { slots:0,sampled:unix_now() }))
+            drain_handoff_fixture(mut db,s)?
+            assert read_sql(mut db,"SELECT id FROM runs WHERE routine=0",[])?.is_empty()
+            assert save_projects(pressure,std.json.encode(Capacity { slots:1,sampled:unix_now() }))
             pause_machine(mut db,"Local",true)?
             drain_handoff_fixture(mut db,s)?
             assert read_sql(mut db,"SELECT id FROM runs WHERE routine=0",[])?.is_empty()
@@ -319,5 +347,55 @@ test "handoff checks project ownership and current approval before immediate del
         assert fixture_answer(mut db,run,q,false)?
         hub_step(mut db,mut s)?
         assert (std.sys.Fs.read_text("$q/answer") ?? "") == "deny"
+    }
+}
+
+
+test "reapproved routine handoff retires only pending receipts and accepts fresh evidence" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/binding-refresh") ?? fail bsqlite.Error.Io
+        let db = open_store("/binding-refresh")?
+        defer bsqlite.Database.close(move db)
+        set_option(mut db,"default-mode","ask")?
+        add_project(mut db,"/code")?
+        let s = State { projects:[],home:"/binding-refresh",reads:Reads { known:true } }
+        let routine = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Inspect",1)?
+        let w = insert_workflow(mut db,1,software_workflow(),"Investigate")?
+        let target = w.tasks[0]
+        let revision = workflow_revision(mut db,1,target)?
+        let bind = Management { act:"routine-bind",id:routine,text:"$target $revision" }
+        assert save_link(mut db,1,bind,"acme/repo")?.contains("Enabled")
+        for issue in [41u64,42u64] {
+            let _ = sync(mut db,mut s)?
+            assert wake(mut db,s,s.routines[0])?
+            let _ = sync(mut db,mut s)?
+            let r = s.projects[0].runs[s.projects[0].runs.len()-1]
+            finish(mut db,r,Reply { status:DONE,output:std.json.encode(Finding { issue,evidence:"old evidence $issue" }) })?
+            if issue == 41 { drain_handoff_fixture(mut db,s)? }
+        }
+        let old = read_sql(mut db,"SELECT source,queued FROM findings WHERE issue=42",[])?
+        assert old.len() == 1 && num_at(old,0,1) == 0
+        assert read_sql(mut db,"SELECT source FROM findings WHERE issue=41 AND queued>0",[])?.len() == 1
+        // Both a direct rebind and an unbind/rebind retire the superseded
+        // pending receipts, never the already-queued workflow receipt.
+        assert save_link(mut db,1,bind,"acme/repo")?.contains("Enabled")
+        assert read_sql(mut db,"SELECT source FROM findings WHERE issue=42",[])?.is_empty()
+        assert read_sql(mut db,"SELECT source FROM retired_findings WHERE issue=42",[])?.len() == 1
+        for issue in [42u64,41u64] {
+            let _ = sync(mut db,mut s)?
+            assert wake(mut db,s,s.routines[0])?
+            let _ = sync(mut db,mut s)?
+            let r = s.projects[0].runs[s.projects[0].runs.len()-1]
+            finish(mut db,r,Reply { status:DONE,output:std.json.encode(Finding { issue,evidence:"fresh evidence $issue" }) })?
+        }
+        let renewed = read_sql(mut db,"SELECT source FROM findings WHERE issue=42 AND queued=0",[])?
+        assert renewed.len() == 1 && num_at(renewed,0,0) > num_at(old,0,0)
+        assert read_sql(mut db,"SELECT source FROM findings WHERE issue=41 AND queued>0",[])?.len() == 1
+        assert save_link(mut db,1,Management { act:"routine-unbind",id:routine })?.contains("Disabled")
+        assert save_link(mut db,1,bind,"acme/repo")?.contains("Enabled")
+        assert read_sql(mut db,"SELECT source FROM findings WHERE issue=42",[])?.is_empty()
+        assert read_sql(mut db,"SELECT source FROM retired_findings WHERE issue=42",[])?.len() == 2
+        drain_handoff_fixture(mut db,s)?
+        assert read_sql(mut db,"SELECT id FROM runs WHERE routine=0",[])?.len() == 1
     }
 }
