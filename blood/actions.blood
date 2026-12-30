@@ -490,7 +490,7 @@ fn opened_pulls(output: str) -> Vec<str> {
 }
 
 /// What one target is now, in words, or the reason GitHub gave.
-struct Seen { subject: str = "", about: str = "", sha: str = "", pull: bool = false, problem: str = "", dir: str = "", repo: str = "" }
+struct Seen { deferred: str = "", subject: str = "", about: str = "", sha: str = "", pull: bool = false, problem: str = "", dir: str = "", repo: str = "" }
 
 /// Keep public endpoints in network errors. Drop URLs with userinfo, queries
 /// or fragments before scanning the rest of the diagnostic for credentials.
@@ -642,7 +642,9 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Clock,
             let check = rabbit_check(known[at].1, known[at].2, d.number, "", "gh")
             if !check.problem.is_empty() { return Request { problem: check.problem.clone() } }
             s.sha = check.sha.clone()
-            s.about.push(" at ${s.sha}. $INDEPENDENT_REVIEW")
+            s.deferred = check.deferred.clone()
+            if s.deferred.is_empty() { s.about.push(" at ${s.sha}. $INDEPENDENT_REVIEW") }
+            else { s.about.push(" (deferred: ${s.deferred})") }
         }
         s.dir = known[at].1.clone()
         s.repo = known[at].2.clone()
@@ -672,7 +674,15 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
     let failed = false
     for i in 0..t.deeds.len() {
         let d = t.deeds[i]
+        if rabbit_request(d) && !q.seen[i].deferred.is_empty() {
+            rows.push("Deferred CodeRabbit #${d.number}: ${q.seen[i].deferred}")
+            continue
+        }
         let r = do_deed(home, t, q, i, copies, opened, program)
+        if r.status == "Deferred" {
+            rows.push("Deferred CodeRabbit #${d.number}: ${r.output}")
+            continue
+        }
         if d.act == "image" && r.status == DONE { for receipt in r.images_sent { images_sent.push(receipt.clone()) } }
         if d.act == "pull_request" && r.status == DONE { opened = pull_number(r.output.lines()[0]) }
         if r.status != DONE {
@@ -756,6 +766,7 @@ priv fn post_rabbit(home: str, target: Seen, d: Deed, program: str) -> Reply nee
     let .Some(gate) = lock else { return refused }
     defer gate.release()
     let check = rabbit_check(target.dir, target.repo, d.number, target.sha, program)
+    if !check.deferred.is_empty() { return Reply { status: "Deferred", output: check.deferred.clone() } }
     if !check.problem.is_empty() {
         if check.sha == target.sha && (std.sys.Fs.exists(path) ?? false) {
             std.sys.Fs.remove(path) ?? return refused
@@ -1098,7 +1109,7 @@ test "CodeRabbit rechecks across paired PRs after approval and pins the head" {
         assert !std.sys.Fs.exists("$dir/posted")?
         assert save_projects(path, "${unix_now() - 3600}")
         let result = perform_with_gh(dir, t, q, [], fake)
-        assert result.status == DEED_FAILED && result.output.contains("reset unknown")
+        assert result.status == DONE && result.output.contains("reset unknown")
         // The publishing run has ended. A different agent sees the reservation
         // even with no quota comment or completed review visible yet.
         std.sys.Fs.remove("$dir/posted")?
