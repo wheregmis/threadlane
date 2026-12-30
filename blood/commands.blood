@@ -719,7 +719,8 @@ priv fn judge_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str
     if n == 2 {
         let a = agent_index(args[1])
         if a == AGENTS.len() && args[1] != "off" { return problem("The judge is codex, claude, opencode or antigravity.") }
-        set_option(mut db, JUDGE, if a == AGENTS.len() { "" } else { AGENTS[a].clone() })?
+        if a == AGENTS.len() { db.transaction_immediate { mut tx => set_option(mut tx,JUDGE,"")?; let _=tx.exec("DELETE FROM options WHERE name LIKE 'judge-auto:%'")? }? }
+        else { set_option(mut db,JUDGE,AGENTS[a].clone())? }
     }
     let _ = sync(mut db, mut s)?
     say(if judge_of(s) is .Some(a) { "${AGENTS[a]} guesses your answers. It never answers for you." } else { "No agent guesses your answers." })

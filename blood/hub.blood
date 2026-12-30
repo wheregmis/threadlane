@@ -677,10 +677,20 @@ fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock
                 let current: Option<Run> = if project_of(s,run) is .Some(pi) { if run_in(s.projects[pi],run) is .Some(ri) { .Some(s.projects[pi].runs[ri].clone()) } else { .None } } else { .None }
                 let .Some(r)=current else { return }
                 let question=text_at(rows,i,4)
-                // The worker has not consumed a revoked format continuation's start.
-                let allowed=format_launch_allowed(mut tx,r,question)? && (std.sys.Fs.read_text("$path/question") ?? "")==question
+                // Recovery after a crash must not claim that an already-written allow was denied.
+                let recorded=std.sys.Fs.read_text("$path/answer") ?? ""
+                if valid_answer(recorded) {
+                    let _=run_sql(mut tx,"UPDATE decisions SET delivered=1,answer=? WHERE id=?",[txt(recorded),num(id)])?
+                    return
+                }
+                if !(std.sys.Fs.exists(path) ?? false) || (std.sys.Fs.exists("$path/answer") ?? false) || (std.sys.Fs.read_text("$path/question") ?? "")!=question {
+                    let _=run_sql(mut tx,"UPDATE decisions SET delivered=2 WHERE id=?",[num(id)])?
+                    return
+                }
+                // A live, unconsumed launch is rechecked under the same database lock as revocation.
+                let allowed=format_launch_allowed(mut tx,r,question)?
                 let answer=if allowed { "allow" } else { "deny\nReport format continuation authority changed before launch. Review manually." }
-                if (std.sys.Fs.exists(path) ?? false) && !(std.sys.Fs.exists("$path/answer") ?? false) { if !save_projects("$path/answer",answer) { return } }
+                if !save_projects("$path/answer",answer) { return }
                 let _=run_sql(mut tx,"UPDATE decisions SET delivered=1,answer=? WHERE id=?",[txt(answer),num(id)])?
             }?
             continue
