@@ -35,11 +35,11 @@ test "merge ceiling fails closed and approval binds both revisions" {
     let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     let review = DiffApproval {reviewer:"2",commit:head.clone(),state:"APPROVED",body:"I inspected the diff $base...$head"}
-    assert inspected_diff(review.clone(),["2"],"1",base.clone(),head.clone())
-    assert !inspected_diff(review.clone(),["2"],"2",base.clone(),head.clone())
-    assert !inspected_diff(review.clone(),["3"],"1",base.clone(),head.clone())
-    assert !inspected_diff(review.clone(),["2"],"1",head.clone(),base.clone())
-    assert !inspected_diff(DiffApproval {body:"LGTM",..review.clone()},["2"],"1",base.clone(),head.clone())
+    assert inspected_diff(review,["2"],"1",base,head)
+    assert !inspected_diff(review,["2"],"2",base,head)
+    assert !inspected_diff(review,["3"],"1",base,head)
+    assert !inspected_diff(review,["2"],"1",head,base)
+    assert !inspected_diff(DiffApproval {body:"LGTM",..review.clone()},["2"],"1",base,head)
 }
 
 @derive(std.Json) struct MergeRuleRow {

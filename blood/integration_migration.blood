@@ -110,7 +110,7 @@ test "schema36 handoff and provenance survive the operator followup migration" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         let db = open_store("/migration")?
         defer bsqlite.Database.close(move db)
-        let _ = db.exec("DROP TABLE followups")?
+        for table in ["followups", "merge_rules", "merge_trust", "merge_history"] { let _ = db.exec("DROP TABLE $table")? }
         let _ = db.exec("PRAGMA user_version=36")?
         let _ = db.exec("INSERT INTO decisions(run,request,question,answer,source,scope) VALUES(1,'old','Start?','allow','Desktop','This request only')")?
         let _ = db.exec("INSERT INTO findings(project,issue,source,binding,queued,child) VALUES(1,42,1,'kept receipt',1,2)")?
@@ -119,6 +119,9 @@ test "schema36 handoff and provenance survive the operator followup migration" {
         assert text_at(db.query("SELECT source FROM decisions")?,0,0)=="Desktop"
         assert text_at(db.query("SELECT binding FROM findings")?,0,0)=="kept receipt"
         assert db.query("SELECT id FROM followups")?.is_empty()
+        assert db.query("SELECT project FROM merge_rules")?.is_empty()
+        assert db.query("SELECT reviewer FROM merge_trust")?.is_empty()
+        assert db.query("SELECT id FROM merge_history")?.is_empty()
         assert num_at(db.query("PRAGMA user_version")?,0,0)==SCHEMA_VERSION
     }
 }

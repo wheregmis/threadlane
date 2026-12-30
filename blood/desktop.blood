@@ -267,8 +267,8 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
         .Option(name, value) => {
             if name == "credit-review" {
                 db.transaction_immediate { mut tx =>
-                    let source = text_at(tx.query("SELECT value FROM options WHERE name = 'codex-credits'")?, 0, 0)
-                    if source.is_empty() || source != value || guest_of(s, source) > 0 { return }
+                    let credit_source = text_at(tx.query("SELECT value FROM options WHERE name = 'codex-credits'")?, 0, 0)
+                    if credit_source.is_empty() || credit_source != value || guest_of(s, credit_source) > 0 { return }
                     let after = num_at(tx.query("SELECT COALESCE(MAX(id),0) FROM runs")?, 0, 0)
                     set_option(mut tx, name, std.json.encode(CreditReview { after, at: unix_now() }))?
                 }?
