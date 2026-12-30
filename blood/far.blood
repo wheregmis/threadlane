@@ -16,7 +16,7 @@ namespace threadlane
 // v30 adds the scoped pull request workspace and its exact revision work request.
 // v31 adds the durable owner-approved merge intent and cancellation.
 // v32 adds the start of a long chat, more of a long list and the answer to copy.
-const FAR_VERSION: u64 = 32
+const FAR_VERSION: u64 = 33
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -581,6 +581,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "32 6704205105397854248"
+        assert "$FAR_VERSION ${hash_of(all)}" == "33 7490102213623905551"
     }
 }

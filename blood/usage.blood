@@ -15,7 +15,20 @@ namespace threadlane
 
 /// How much of a plan's limit is used, such as Claude's five hours.
 @derive(std.Json) struct Window { name: str = "", percent: u64 = 0, resets: i64 = 0 }
-@derive(std.Json) struct Limits { at: i64 = 0, windows: Vec<Window> = [] }
+@derive(std.Json) struct Reading { profile: u64, at: i64, windows: Vec<Window> }
+
+fn remember_quota(mut rows: Vec<Reading>, sample: Reading) {
+    if sample.profile == 0 || sample.at <= 0 || sample.windows.is_empty() || sample.windows.len() > 8 { return }
+    for i in 0..rows.len() {
+        if rows[i].profile == sample.profile {
+            if sample.at > rows[i].at { rows[i] = sample.clone() }
+            return
+        }
+    }
+    if rows.len() < 16 { rows.push(sample.clone()) }
+}
+
+@derive(std.Json) struct Limits { profiles: Vec<Reading> = [], at: i64 = 0, windows: Vec<Window> = [] }
 
 const PERIODS: [str; 3] = ["7 days", "30 days", "All time"]
 const PERIOD_DAYS: [i64; 3] = [7, 30, 0]
@@ -83,7 +96,12 @@ fn both(a: Used, b: Used) -> Used { Used { input: a.input + b.input, output: a.o
 /// Add a turn to its run. A run has more than one when it was tried again or asked something.
 fn note_use(mut db: bsqlite.Database, home: str, r: Run, reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let agent = agent_index(r.agent)
-    if !reply.windows.is_empty() && reply.windows.len() <= 8 && !r.node.is_empty() && agent < 2 { let _ = save_projects(plan_path(home, r.node, agent), std.json.encode(Limits { at: reply.quota_at, windows: reply.windows.clone() })) }
+    if agent < 2 && !r.node.is_empty() && reply.quota_profile > 0 && reply.quota_at > 0 {
+        let path = plan_path(home, r.node, agent)
+        let rows = std.json.decode<Vec<Reading>>(std.sys.Fs.read_text(path) ?? "[]") ?? []
+        remember_quota(mut rows, Reading { profile: reply.quota_profile, at: reply.quota_at, windows: reply.windows.clone() })
+        let _ = save_projects(path, std.json.encode(rows))
+    }
     let now = reply.used
     let spent = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)) ?? Spent {}
     if now.input + now.output + now.cost > 0 {
@@ -163,11 +181,11 @@ fn group_line(g: Group) -> str {
 
 /// The limits each CLI last reported. Codex answers when asked, Claude says it with every run.
 fn plan_path(home: str, node: str, a: u64) -> str {
-    if node == "Local" { "$home/plan-$a.json" } else { "$home/plan-${hash_of(node)}-$a.json" }
+    "$home/scoped-${hash_of(node)}-$a.json"
 }
 
 test "legacy local readings cannot fill a remote worker" {
-    assert plan_path("demo", "Local", 0) == "demo/plan-0.json"
+    assert plan_path("demo", "Local", 0) != "demo/plan-0.json"
     assert plan_path("demo", "OfficeLinux", 0) != plan_path("demo", "Local", 0)
     assert plan_path("demo", "OfficeLinux", 0) != plan_path("demo", "OfficeLinux", 1)
 }
@@ -176,7 +194,8 @@ fn stored_limits(home: str, nodes: Vec<str>) -> Vec<Limits> needs { std.sys.Fs }
     let all: Vec<Limits> = []
     for node in nodes {
         for a in 0..AGENTS.len() {
-            all.push(std.json.decode<Limits>(std.sys.Fs.read_text(plan_path(home, node, a)) ?? "{}") ?? Limits {})
+            let profiles = std.json.decode<Vec<Reading>>(std.sys.Fs.read_text(plan_path(home, node, a)) ?? "[]") ?? []
+            all.push(Limits { profiles })
         }
     }
     move all
@@ -285,6 +304,15 @@ fn usage_page(s: State, mut v: ui.View<Msg>) {
 }
 
 fn quota_words(l: Limits, now: i64) -> str {
+    if !l.profiles.is_empty() {
+        let words: Vec<str> = []
+        for row in l.profiles {
+            if words.len() >= 16 { break }
+            let detail = quota_words(Limits { at: row.at, windows: row.windows.clone() }, now)
+            words.push("Profile ${row.profile} · $detail")
+        }
+        return std.text.join(words, " · ")
+    }
     if l.at <= 0 || l.at > now || l.windows.is_empty() { return "Quota unavailable" }
     let age = now - l.at
     let rows: Vec<str> = []
@@ -391,7 +419,7 @@ test "a run adds up its turns, and a follow-up counts only its own" {
             if !more {
                 let worker = r.clone()
                 worker.node = "Office-Linux"
-                let denied = Reply { status: "Failed (exit 1)", output: "", error: "Workspace credits exhausted", quota_at: 100, windows: [Window { name: "Week", percent: 40, resets: unix_now() + 3600 }] }
+                let denied = Reply { status: "Failed (exit 1)", output: "", error: "Workspace credits exhausted", quota_at: 100, quota_profile: 7, windows: [Window { name: "Week", percent: 40, resets: unix_now() + 3600 }] }
                 let legacy = std.json.decode<Reply>("{\"status\":\"Done\",\"output\":\"\"}") ?? Reply { status: "Invalid", output: "" }
                 assert legacy.status == "Done" && legacy.quota_at == 0
                 let wire = std.json.encode(denied)
@@ -403,8 +431,8 @@ test "a run adds up its turns, and a follow-up counts only its own" {
                 s.nodes = ["Local", "Office-Linux"]
                 let samples = stored_limits("/board", s.nodes)
                 assert samples[0].windows.is_empty()
-                assert samples[AGENTS.len()].windows.len() == 1
-                assert samples[AGENTS.len()].at == 100
+                assert samples[AGENTS.len()].profiles.len() == 1
+                assert samples[AGENTS.len()].profiles[0].at == 100
                 let line = provider_status(s, worker.node, 0, samples, 101)
                 assert line.contains("Workspace credits exhausted") && line.contains("60%")
                 note_use(mut db, "/board", worker, Reply { status: "Done", output: "" })?
@@ -425,4 +453,16 @@ test "a run adds up its turns, and a follow-up counts only its own" {
         let groups = group_use(s, 2, 0)
         assert groups.len() == 1 && groups[0].runs == 2 && groups[0].used.input == 180 && group_use(s, 0, 9999999999).is_empty()
     }
+}
+
+test "profile order does not reassign balances and reconnect cannot refresh old quota" {
+    let rows: Vec<Reading> = []
+    for (profile, at, percent) in [(22u64, 110i64, 60u64), (11, 120, 0), (22, 90, 100), (0, 150, 20), (11, 120, 80)] {
+        remember_quota(mut rows, Reading { profile, at, windows: [Window { name: "Week", percent, resets: 5000 }] })
+    }
+    assert rows.len() == 2
+    assert rows[0].profile == 22 && rows[0].at == 110 && rows[0].windows[0].percent == 60
+    assert rows[1].profile == 11 && rows[1].windows[0].percent == 0
+    let words = quota_words(Limits { profiles: rows }, 2000)
+    assert words.contains("Profile 22") && words.contains("Profile 11") && words.contains("Stale")
 }

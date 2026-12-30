@@ -322,7 +322,12 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         supervise(cmd, dir, t.agent, limit)
     }
     unpack(mut reply, t.agent)
-    if !reply.windows.is_empty() { reply.quota_at = unix_now() }
+    if !reply.windows.is_empty() {
+        reply.quota_at = unix_now()
+        if !selected.folder.is_empty() && !selected.identity.is_empty() {
+            reply.quota_profile = std.json.decode<u64>(hash_of(selected.folder)) ?? 0
+        }
+    }
     judge(mut reply)
     account_failed(base_dir(), t.agent, selected, reply, unix_now().to_u64())
     if !selected.name.is_empty() && !reply.session.is_empty() && !bind_account(base_dir(), t.agent, reply.session, selected) {
