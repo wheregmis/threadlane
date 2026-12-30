@@ -68,12 +68,21 @@ fn chat_machine(s: State) -> str { chat_placement(s).0 }
 fn chat_placement(s: State) -> (str, str) {
     if !s.view.route_default { return (s.nodes[s.target].clone(), "run choice") }
     let p = s.projects[s.project]
+    let prior = conversation_node(p, s.view.role, AGENTS[s.view.agent])
+    if !prior.is_empty() { return (prior, "existing conversation") }
+    fresh_chat(p, role_home_of(s, p.id, s.view.role), s)
+}
+
+fn conversation_node(p: Project, role: str, agent: str) -> str {
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if !r.node.is_empty() && (!r.role.is_empty() || r.agent == AGENTS[s.view.agent]) && r.role == s.view.role && !r.publish && in_talk(p, r) { return (r.node.clone(), "existing conversation") }
+        if !r.node.is_empty() && (!role.is_empty() || r.agent == agent) && r.role == role && !r.publish && in_talk(p, r) { return r.node.clone() }
     }
-    let pin = role_home_of(s, p.id, s.view.role)
-    if !pin.is_empty() { return (pin, "role assignment") }
+    ""
+}
+
+fn fresh_chat(p: Project, pin: str, s: State) -> (str, str) {
+    if !pin.is_empty() { return (pin.clone(), "role assignment") }
     let home = home_of(s, p.id)
     if home.is_empty() { ("Local", "local fallback") } else { (home, "project default") }
 }

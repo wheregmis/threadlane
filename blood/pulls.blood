@@ -425,12 +425,22 @@ priv fn pull_busy(s: State, task: u64) -> bool {
     false
 }
 
-/// Hand the news to the agent that did the work. This is the person's request, so the project's mode decides about asking.
-fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64, report_busy: bool = false) needs { std.sys.Fs } fails { bsqlite.Error } {
-    db.transaction_immediate { mut tx => claim_pull_fix(mut tx, mut s, task, report_busy)? }?
+/// Capture the task's batch at render time. Both linked boards may sync before dispatch.
+fn pull_fix_click(s: State, task: u64) -> Msg {
+    .FixPull(task, pulls_of(s, task).filter { x => !x.news.is_empty() })
 }
 
-priv fn claim_pull_fix(mut db: bsqlite.Database, mut s: State, task: u64, report_busy: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64, report_busy: bool = false) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let shown = pulls_of(s, task)
+    fix_shown_news(mut db, mut s, task, shown, report_busy)?
+}
+
+/// Hand the news to the agent that did the work. The host's project mode decides about asking.
+fn fix_shown_news(mut db: bsqlite.Database, mut s: State, task: u64, shown: Vec<Pull>, report_busy: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx => claim_pull_fix(mut tx, mut s, task, shown, report_busy)? }?
+}
+
+priv fn claim_pull_fix(mut db: bsqlite.Database, mut s: State, task: u64, shown: Vec<Pull>, report_busy: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
     // A second click can arrive before sync. Leave the current question and news intact.
     if pull_busy(s, task) || !read_sql(mut db, "SELECT id FROM runs WHERE task = ? AND live = 1 AND status != '$NEXT' AND NOT ($WAIT_ONLY_SQL) LIMIT 1", [num(task)])?.is_empty() {
         // A stale click is harmless. An explicit CLI command needs a result.
@@ -439,9 +449,9 @@ priv fn claim_pull_fix(mut db: bsqlite.Database, mut s: State, task: u64, report
     }
     // A completed run, dismissal or poll can invalidate a click even when the task is idle.
     // Require the whole displayed batch to remain pending. Leave later additions unread.
-    let shown = pulls_of(s, task)
     let told: Vec<str> = []
     for x in shown {
+        if x.task != task { return }
         if x.news.is_empty() { continue }
         let rows = read_sql(mut db, "SELECT news FROM pulls WHERE task = ? AND url = ? AND follow = ?", [num(task), txt(x.url), num(if x.follow { 1 } else { 0 })])?
         let pending = std.json.decode<Vec<News>>(text_at(rows, 0, 0)) ?? []
@@ -456,7 +466,7 @@ priv fn claim_pull_fix(mut db: bsqlite.Database, mut s: State, task: u64, report
         let .Some(k) = spot(s.projects[i], task) else { continue }
         let last: Option<Run> = .None
         for r in s.projects[i].runs { if r.task == k && !r.publish && !r.session.is_empty() && !r.tree.is_empty() { last = .Some(r.clone()) } }
-        let mine = shown.any(|x| !x.follow && !x.url.is_empty())
+        let mine = pulls_of(s, task).any(|x| !x.follow && !x.url.is_empty())
         if last is .None && mine { s.view.notice = "T-$task has no session to continue."; return }
         if !mine && !model_ready(mut s) { return }
         let name = able(s, s.projects[i])
@@ -519,7 +529,7 @@ fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
             if pull_busy(s, p.task) {
                 para(mut v, "busy", "Run in progress", face(mut v, 13.0, ui.FACE_REGULAR, SOFT))
             } else {
-                button(mut v, "fix", "", if p.follow { "Give this to an agent" } else { "Ask the agent to fix this" }, .Primary, .FixPull(p.task))
+                button(mut v, "fix", "", if p.follow { "Give this to an agent" } else { "Ask the agent to fix this" }, .Primary, pull_fix_click(s, p.task))
             }
             button(mut v, "skip", "", "Dismiss", .Secondary, .SkipNews(p.url.clone()))
         }
