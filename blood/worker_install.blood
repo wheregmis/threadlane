@@ -38,6 +38,17 @@ priv fn worker_sha(path: str) -> str needs { std.sys.Fs } {
     std.enc.hex_str(std.crypto.sha256(raw.view_of()))
 }
 
+fn artifact_hint(folder: str, target: str) -> str needs { std.sys.Fs } {
+    if target.is_empty() { return "Unsupported worker platform." }
+    if folder.is_empty() { return "Matching executable or trusted CI artifact checked on update." }
+    if !folder.starts_with("/") { return "Choose an absolute artifact folder." }
+    let path = "$folder/threadlane-$target"
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$path.sha256", 256) ?? return "Missing $target checksum. Supply the matching .sha256 file and retry."
+    let digest = (std.bytes.to_str(bytes.view_of()) ?? "").trim()
+    if !hex_id(digest, 64) || worker_sha(path) != digest { return "Missing or invalid $target artifact. Replace the binary and checksum and retry." }
+    "Local $target checksum verified. Installation checks the build again."
+}
+
 priv fn worker_copy(path: str, checksum: str, to: str) -> bool needs { std.sys.Fs } {
     if !hex_id(checksum, 64) { return false }
     let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 200000000) ?? return false
@@ -248,5 +259,20 @@ test "newer relay and exact match stop before staging even on explicit update" {
     assert stage_worker("", seen, want, ahead, false, "").contains("Worker unchanged")
     assert stage_worker("", seen, want, want, true, "").starts_with("Already up to date")
     assert stage_worker("", seen, want, want, false, "").is_empty()
+    }
+}
+
+test "artifact preflight handles absent checksum and invalid binary offline" {
+    provide { std.sys.Host } {
+        let folder = "/tmp/threadlane-preflight-${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}"
+        assert private_folder(folder)
+        defer std.sys.Fs.remove_tree(folder) ?? {}
+        let file = "$folder/threadlane-linux-x86_64"
+        assert artifact_hint(folder, "linux-x86_64").contains("Missing")
+        assert save_projects(file, "fixture")
+        assert save_projects("$file.sha256", "bad")
+        assert artifact_hint(folder, "linux-x86_64").contains("invalid")
+        assert save_projects("$file.sha256", worker_sha(file))
+        assert artifact_hint(folder, "linux-x86_64").contains("verified")
     }
 }

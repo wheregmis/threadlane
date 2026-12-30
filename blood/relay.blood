@@ -499,7 +499,14 @@ fn update_worker_link(node: str, endpoint: str, seen: str, force: bool, supplied
 fn inspect_build(node: str, endpoint: str, verify: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let checked = run_there(endpoint, LOOK_THERE, [], 60)
     let read = if checked.status == DONE && said_there(checked.output, "end") == "yes" { run_there(endpoint, READ_WORKER, [], 20) } else { checked.clone() }
-    build_report(node, checked, read, verify)
+    let report = build_report(node, checked, read, verify)
+    if !verify && report.starts_with("Different build") {
+        let folder = stored_worker_artifacts()
+        let supplied = if folder.is_empty() { std.os.env("THREADLANE_WORKER_ARTIFACTS") ?? "" } else { folder.clone() }
+        let target = worker_target(said_there(checked.output, "system"), said_there(checked.output, "arch"))
+        return "$report\n${artifact_hint(supplied, target)}"
+    }
+    report.clone()
 }
 
 fn build_report(node: str, checked: Reply, read: Reply, verify: bool) -> str {
