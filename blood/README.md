@@ -1375,3 +1375,15 @@ The hub periodically classifies the queue without a model call. Already answered
 Scheduled checks can report an exact unchanged result without adding a new-result badge or a completion toast. The first check and recovery after a failure or blocker remain visible; text merely saying "no change" is not suppressed. A blocked or failed run and any owner question still surface. Exact repeated non-action blockers coalesce their completion notifications but remain in history. Open the routine's task or run `threadlane routine history R-1` to inspect every completed result, including silent checks and recorded usage. The routine card's notification control or `threadlane routine notify R-1 all` switches back to every scheduled result. Manual tasks and **Run now** retain their ordinary behavior.
 
 The Usage page also shows the last two completed local Monday–Sunday weeks. The weekly digest counts first completed ordinary tasks and reviews, rework, retries, failures and blocker/decision outcomes without another model call. Waits use complete transition histories only; provider-reported API-equivalent estimates are not bills; actual subscription charges and paid API bills are not recorded. Missing data is labeled. Usage is attributed to the last recorded turn, as in Usage. Deleted tasks no longer have enough detail to count as a delivery or review; their recorded usage and timings remain. `threadlane usage digest` reports the current space; add `project` to restrict it to the current folder's project. Enable the optional once-weekly notification with the Usage control or `threadlane usage digest notify on`; it observes quiet hours, does not alert for an empty completed week and opens Usage. The app computes each calendar boundary in local time, including daylight-saving changes.
+
+#### Retrying a hosted runner that did not start
+
+When a workflow reports that a job ended before any steps ran, the agent can ask
+for `retry_job` with the workflow run ID (`number`), full `at` commit SHA, and
+`args` containing the numeric job ID and run attempt as strings. The owner sees
+this exact identity. Threadlane verifies explicitly empty steps and a failed or
+cancelled completed job before asking and again before sending GitHub's single-job
+rerun request. The run must still point at its current branch head in the same repository; fork retries require owner-managed handling. A new attempt needs a new approval; uncertain delivery is reserved and must
+be reconciled on GitHub, not blindly retried. GitHub may also run dependent jobs,
+including publication, so approve only with that intent. This is not permission
+to mark checks passed or a release gate satisfied. A retry request is not a result.
