@@ -1099,6 +1099,12 @@ keeps going when the window closes, and there is one per account.
   and says why it waits. It turns **Running** when its agent starts. A machine over SSH does
   not say that it is full, only that the agent has not started. A machine that shares a
   folder always runs one.
+  After approval and the account check, workers register for a slot on the computer.
+  The earliest eligible request goes first, even across spaces and hub restarts.
+  Local waits show the occupied slots and effective limit, a hold such as a benchmark,
+  or how many eligible requests are ahead. A paused worker or one that cannot
+  use the available slot lets other work through. A worker that stops checking
+  for five seconds no longer holds up others. Running agents keep their slots.
 - **Pause** a machine in **Machines**, or with `threadlane machines pause NAME`. What
   runs there goes on, and nothing new starts until you resume it.
 - With more than one machine, **Always run here** keeps a project's work on one of them.
