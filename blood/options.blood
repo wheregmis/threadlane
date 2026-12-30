@@ -214,6 +214,9 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
             button(mut v, "home", "", if here { "Use any machine" } else { "Always run ${project_name(p)} here" }, .Secondary, .Option("machine:${p.id}", if here { "" } else { node.clone() }))
         }
     }
+    if p.id > 0 && role_eligible(s, node, p.id) && s.nodes.len() > 1 && !s.team.is_empty() {
+        para(mut v, "role-build", "A Team role pin limits placement even when another machine has Blood. For verification, check the compiler above and confirm the exact commit on the selected machine. Review can run without Blood.", meta(mut v))
+    }
 }
 
 test "choices decide where and how much runs" {

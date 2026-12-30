@@ -61,7 +61,7 @@ priv fn merge_records(mut db: bsqlite.Database) -> Vec<MergeIntent> needs { std.
     move out
 }
 
-priv fn valid_merge_oid(oid: str) -> bool {
+fn valid_merge_oid(oid: str) -> bool {
     if oid.len() != 40 && oid.len() != 64 { return false }
     for c in oid.chars() { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
     true

@@ -217,6 +217,13 @@ fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, st
             u.capabilities = detect_capabilities()
             u.measurement = measurement_words(physical_slots())
             for checkout in cfg.projects {
+                if cfg.projects.len() <= 32 && u.capabilities.detected.contains("blood:0_0_26") {
+                    let probe = std.sys.argv_command(["git", "-C", checkout.dir.clone(), "rev-parse", "--verify", "HEAD^{commit}"])
+                    probe.stdout = .Capture
+                    std.sys.timeout(mut probe, 250000000)
+                    let head = execute(probe)
+                    if head.status == DONE { u.capabilities.heads.push("${checkout.name}=${head.output.trim()}") }
+                }
                 let free = free_kb(checkout.dir)
                 if free == 0 || free < u.resources.disk { u.resources.disk = free }
             }
