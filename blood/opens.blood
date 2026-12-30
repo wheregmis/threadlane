@@ -171,7 +171,7 @@ fn list_opens(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Cl
             for l in listed { if l.repo==repo { found=.Some(l.clone()); break } }
             if found.is_none() {
                 let cache=github_list(s.home,repo,now)
-                let about=gh(s.home,["repo","view","--repo",repo.clone(),"--json","nameWithOwner,viewerPermission,viewerDefaultMergeMethod,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"])
+                let about=gh(s.home,["repo","view",repo.clone(),"--json","nameWithOwner,viewerPermission,viewerDefaultMergeMethod,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"])
                 let l=ListedRepo {repo:repo.clone(),cache:cache.clone(),ways:if about.status==DONE&&cache.list_problem.is_empty() { read_ways(about.output) } else { [] },problem:if !cache.list_problem.is_empty() { cache.list_problem.clone() } else if about.status!=DONE { gh_reason(about.output) } else { "" }}
                 listed.push(l.clone())
                 found=.Some(l)

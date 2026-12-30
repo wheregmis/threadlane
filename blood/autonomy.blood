@@ -146,7 +146,8 @@ fn change_review_blocker(s: State, r: Run, changes: str) -> str {
     let author = delegation_blocker(s,p,r)
     if !author.is_empty() { return "Author: $author" }
     let by = cast(s.team, reviewer_name(s, r), "") ?? return "No eligible reviewer identity is configured."
-    by.node = r.node.clone()
+    let pin = role_home_of(s,p.id,by.role)
+    by.node = if pin.is_empty() { r.node.clone() } else { pin }
     by.task = k
     by.delegated = "review"
     if is_paused(s, by.node) { return "The review machine is paused." }
@@ -161,7 +162,8 @@ fn change_reviewer(s: State, r: Run, changes: str) -> Option<Run> {
     let p = s.projects[i]
     let k = r.task
     let by = cast(s.team, reviewer_name(s, r), "") ?? return .None
-    by.node = r.node.clone()
+    let pin = role_home_of(s,p.id,by.role)
+    by.node = if pin.is_empty() { r.node.clone() } else { pin }
     by.task = k
     by.delegated = "review"
     by.tree = "*"
