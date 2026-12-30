@@ -327,6 +327,21 @@ fn opens_page(s: State, mut v: ui.View<Msg>) {
             button(mut v,"look","arrow.clockwise","Refresh",.Secondary,.Go(.Pulls))
         }
         }
+        if s.desktop && s.view.pr_project > 0 && effective_merge_rule(s.merge_rules,s.view.pr_project) == REVIEWED_MERGE {
+            if s.view.batchPreview.serial == 0 { button(mut v,"prepare-reviewed","","Prepare reviewed batch",.Secondary,.PrepareReviewedBatch) }
+            else { para(mut v,"preview-wait","Checking pinned review evidence…",meta(mut v)); button(mut v,"cancel-preview","","Cancel",.Secondary,.CancelReviewedBatch) }
+            let batch = s.view.reviewedBatch
+            if batch.project == s.view.pr_project {
+                para(mut v,"review-warning","Review the exact pinned candidates. GitHub atomically pins the head only, not base or review. This owner approval expires after three minutes; changed or revoked entries will be skipped.",meta(mut v))
+                for i in 0..batch.candidates.len() {
+                    let c = batch.candidates[i]
+                    para(mut v,"candidate-$i","${c.target.url} · ${c.target.title} · Head ${c.target.head} · Base ${c.target.baseOid} · Reviewer ${c.reviewer} · ${c.target.way}",body(mut v))
+                }
+                for i in 0..batch.excluded.len() { para(mut v,"excluded-$i",batch.excluded[i],meta(mut v)) }
+                button(mut v,"cancel-reviewed","","Cancel",.Secondary,.CancelReviewedBatch)
+                if !batch.candidates.is_empty() && s.now.to_u64() < batch.expires { button(mut v,"approve-reviewed","","Approve ${batch.candidates.len()} pinned merges",.Primary,.ApproveReviewedBatch) }
+            }
+        }
         merge_queue_panel(s,mut v)
         for x in s.opens {
             if s.view.pr_project>0 && s.view.pr_project!=x.project { continue }
