@@ -722,6 +722,27 @@ test "a reusable worker can attach a project and pin a team member without re-en
         let restored = State { projects: [], home: "/board" }
         let _ = sync(mut db, mut restored)?
         assert route_for(restored, 1, "Engineer") == "OfficeLinux"
+        restored.view.role = "Engineer"
+        restored.view.route_default = true
+        assert chat_machine(restored) == "OfficeLinux"
+        restored.projects[0].tasks.push(Task { text: "Earlier", kind: CHAT })
+        let last = restored.projects[0].tasks.len() - 1
+        restored.projects[0].runs.push(Run { task: last, role: "Engineer", agent: "Codex", node: "Local", status: DONE })
+        assert chat_machine(restored) == "Local"
+        assert chat_placement(restored).1 == "existing conversation"
+        set_option(mut db, "machine-name:OfficeLinux", "Linux lab")?
+        set_option(mut db, "machine:1", "OfficeLinux")?
+        set_option(mut db, role_key(1, "Engineer"), "")?
+        let restarted = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut restarted)?
+        restarted.view.role = "Engineer"
+        restarted.view.route_default = true
+        assert role_home_of(restarted, 1, "Engineer").is_empty()
+        assert chat_placement(restarted).1 == "project default"
+        assert worker_name(restarted, chat_machine(restarted)) == "Linux lab"
+        set_option(mut db, "machine-name:OfficeLinux", "")?
+        set_option(mut db, "machine:1", "")?
+        set_option(mut db, role_key(1, "Engineer"), "OfficeLinux")?
         assert role_home_of(restored, 2, "Engineer").is_empty()
         set_option(mut db, "ssh-endpoint:OfficeLinux", "me@10.0.0.7:2222")?
         let _ = load_options(mut db, mut h.s)?

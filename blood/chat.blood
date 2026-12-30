@@ -68,11 +68,20 @@ fn chat_machine(s: State) -> str { chat_placement(s).0 }
 fn chat_placement(s: State) -> (str, str) {
     if !s.view.route_default { return (s.nodes[s.target].clone(), "run choice") }
     let p = s.projects[s.project]
+    let prior = conversation_node(p, s.view.role, AGENTS[s.view.agent])
+    if !prior.is_empty() { return (prior, "existing conversation") }
+    fresh_chat(p, role_home_of(s, p.id, s.view.role), s)
+}
+
+fn conversation_node(p: Project, role: str, agent: str) -> str {
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if !r.node.is_empty() && (!r.role.is_empty() || r.agent == AGENTS[s.view.agent]) && r.role == s.view.role && !r.publish && in_talk(p, r) { return (r.node.clone(), "existing conversation") }
+        if !r.node.is_empty() && (!role.is_empty() || r.agent == agent) && r.role == role && !r.publish && in_talk(p, r) { return r.node.clone() }
     }
-    let pin = role_home_of(s, p.id, s.view.role)
+    ""
+}
+
+fn fresh_chat(p: Project, pin: str, s: State) -> (str, str) {
     if !pin.is_empty() { return (pin, "role assignment") }
     let home = home_of(s, p.id)
     if home.is_empty() { ("Local", "local fallback") } else { (home, "project default") }
@@ -195,6 +204,9 @@ priv fn message_box(s: State, mut v: ui.View<Msg>) {
     let small = narrow(mut v)
     let box = framed(mut v, 10.0)
     v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
+        let (node, reason) = chat_placement(s)
+        let hint = if reason == "existing conversation" { " · New chat uses current placement" } else { "" }
+        para(mut v, "destination", "Next message · ${worker_name(s, node)} · $reason$hint", muted(mut v))
         waiting_pictures(s, text_room(mut v, CHAT_WIDE, 20.0), mut v)
         // Keep the editable line in view even when a paste spans many screens.
         let (start, end) = chat_line(p.draft, chat_field(s, p.draft).selection.caret)
