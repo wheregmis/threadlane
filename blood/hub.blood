@@ -548,7 +548,7 @@ fn run_in(p: Project, id: u64) -> Option<u64> {
     .None
 }
 
-fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let dir = r.job.clone()
     // Look before reading the result: a worker saves its result first and only then lets go.
     let gone = r.node == "Local" && abandoned(dir)

@@ -233,7 +233,7 @@ fn plan_rows(question: str) -> (Vec<Vec<str>>, Vec<str>) {
 }
 
 /// Store a lead's answer. A plan keeps the run open until the person answers it.
-fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if !r.stop && reply.status.starts_with("Failed") {
         let a = read_plan(reply.output, s.team)
         if a.problem.is_empty() && a.plan.owner && !a.plan.interactive && just_asks(a.plan) && hold(mut db, s, r, dir, reply, a, WAITING)? { return }
@@ -241,7 +241,45 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
     if reply.status == DONE {
         let a = read_plan(reply.output, s.team)
         if a.problem.is_empty() {
-            check_label_answer(s, r, mut a, mut reply)
+            let current = s.clone()
+            if project_of(s,r.id) is .Some(index) {
+                let project = s.projects[index]
+                if r.task < project.tasks.len() && wants_labels(project.tasks[r.task].text) && !just_asks(a.plan) {
+                    for slot in 0..s.routines.len() {
+                        let routine = s.routines[slot]
+                        if routine.task != project.tasks[r.task].id { continue }
+                        if r.routine == 0 && r.prompt != project.tasks[r.task].text && !r.prompt.starts_with(SENT_BACK) { continue }
+                        if !routine.github.starts_with(LABEL_HEADER) || r.prompt.starts_with(SENT_BACK) {
+                            let inventory = survey_labels(project.directory)
+                            if !inventory.problem.is_empty() {
+                                reply.status = "Label inventory unavailable"
+                                reply.output = "Partial inventory. No labels requested. ${inventory.problem}"
+                                settle(mut db,r,dir,reply)?
+                                return
+                            }
+                            let snapshot = "$LABEL_HEADER${std.json.encode(inventory)}"
+                            if run_sql(mut db,"UPDATE routines SET github = ? WHERE id = ? AND task = ? AND github = ?",[txt(snapshot),num(routine.id),num(routine.task),txt(routine.github)])? == 0 {
+                                reply.status = "Label inventory changed"
+                                reply.output = "Partial inventory. Another run updated the evidence."
+                                settle(mut db,r,dir,reply)?
+                                return
+                            }
+                            current.routines[slot].github = snapshot
+                        }
+                        break
+                    }
+                }
+            }
+            if !just_asks(a.plan) { check_label_answer(current, r, mut a, mut reply) }
+            if !a.problem.is_empty() {
+                a.message = "Partial inventory. No changes applied. ${a.problem}"
+                if !send_back(mut db,current,r,reply,a)? {
+                    reply.status = "Incomplete label inventory"
+                    reply.output = a.message.clone()
+                    settle(mut db,r,dir,reply)?
+                } else { discard(dir) }
+                return
+            }
             if reply.status != DONE { settle(mut db, r, dir, reply)?; return }
         }
         if a.plan.interactive { a.problem = "Only delegated work on its own worktree can request an ordinary-approval handoff." }
