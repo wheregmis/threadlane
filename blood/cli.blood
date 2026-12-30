@@ -70,6 +70,7 @@ const HELP: str = "Threadlane
   threadlane judge [AGENT | off]             Let an agent guess your answers, and see how often it was right
   threadlane judge remember | revoke DECISION  Explicitly save or revoke a report-format citation
   threadlane judge suggest | shadow DECISION Enable display-only suggestion after evaluation, or return to shadow
+  threadlane judge automatic DECISION      Opt into evaluated format-only execution; existing action gates remain
   threadlane saved [add NAME TEXT | remove NAME]   Messages you use often. Type /NAME in the app to put one in
   threadlane space                           List your spaces. Each has its own projects, notes, team and machines
   threadlane space new NAME                  Make a space

@@ -1445,6 +1445,27 @@ incorrect matches in the same report family with unchanged routing and choices,
 on the owner question card. `threadlane judge shadow ID` switches it off without
 forgetting the preference. Revocation, correction, a stale citation, changed
 scope or an incorrect match immediately hides the suggestion. The person still
-chooses a reply; automatic application is intentionally unavailable because a
-response starts an agent. A prediction must never act as approval.
+chooses a reply in suggestion mode. A prediction must never act as approval;
+explicit automatic format-only execution is described below.
 The judge never reuses a one-time decision or bypasses a gated action.
+
+#### Explicit automatic report-format execution
+
+`threadlane judge automatic ID` is separate from remembering a citation or
+showing a hint. It requires the same five distinct evidence agreements and zero
+incorrect matches, an active direct-owner citation, and an independently
+permitted launch policy. It never changes the project's approval mode.
+Only an ordinary owned local task that already began and is waiting on one
+canonical format-only owner question ("Which report format?", "What report
+format should I use?", or "Choose the report format for REPORT.") qualifies.
+Exact evidence, choices, role, worker, project and policy scope must still
+match; a competing question, altered revision, stale receipt, pause, revoked
+citation or changed ceiling leaves the question with the owner. A valid
+response records an automatic decision with citation and revision and queues a
+fresh same-worktree continuation, **without preapproving it**. The exact launch
+request is independently checked against existing launch policy and the receipt
+again before it is delivered. It grants no tool, GitHub write, publication,
+credential, security, or irreversible-action permission. A changed authority
+before launch prevents automatic execution. `judge shadow ID` or `judge revoke
+ID` retires the opt-in; a contradictory owner answer also retires it. Restored
+boards do not inherit grants or unconsumed automatic execution receipts.

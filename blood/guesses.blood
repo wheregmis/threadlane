@@ -38,7 +38,7 @@ fn to_guess(s: State) -> Vec<(u64, u64)> {
     if judge_of(s).is_none() { return move out }
     for job in s.live {
         let r = s.projects[job.project].runs[job.index]
-        if (typed_preference(r) && shadow_pending(s,s.projects[job.project],r)) || (!owner_asks(r) && choices(r).len() > 1 && !s.guesses.any(|g| g.run == r.id)) { out.push((job.project, job.index)) }
+        if (typed_preference(r) && (shadow_pending(s,s.projects[job.project],r) || format_auto_pending(s,s.projects[job.project],r))) || (!owner_asks(r) && choices(r).len() > 1 && !s.guesses.any(|g| g.run == r.id)) { out.push((job.project, job.index)) }
     }
     move out
 }
@@ -92,7 +92,7 @@ fn guess(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.Fs,
     let p = s.projects[i]
     let r = p.runs[j]
     let plan = std.json.decode<Plan>(r.plan) ?? return
-    if typed_preference(r) { shadow_preference(mut db, p.id, r, plan)?; return }
+    if typed_preference(r) { shadow_preference(mut db, p.id, r, plan)?; if format_auto_pending(s,p,r) { let _=answer_format_automatically(mut db,p.tasks[r.task].id,p.id,r,plan)? }; return }
     let g = Guess { run: r.id, own: if plan.pick > 0 && plan.pick <= plan.options.len() { plan.options[plan.pick - 1].clone() } else { "" }, options: plan.options.clone() }
     let ticket = Ticket { access: access_rules(s, a), node: "Local", agent: a, prompt: guess_prompt(mut db, s, p, r, plan)?, title: "Practice guess", model: option_of(s, "model:${AGENTS[a]}"), hours: 1 }
     // Not in the place for runs, so a guess never takes the turn of real work.
