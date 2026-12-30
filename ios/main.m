@@ -1,6 +1,7 @@
 // The app around blood/phone.blood. Blood's own UIKit host draws it and passes on touches and the keyboard.
 #import <UIKit/UIKit.h>
 #import "BloodViewController.h"
+#import "ScrollVelocity.h"
 
 // Pairing.swift
 @interface PhoneRelay : NSObject
@@ -22,7 +23,9 @@
 // no Up after a scroll drag, so use app-owned end/cancel events after super.
 static const uint32_t TLTouchEnd = 0x544c0001u;
 static const uint32_t TLTouchCancel = 0x544c0002u;
-@interface ThreadlaneWindow : UIWindow
+@interface ThreadlaneWindow : UIWindow {
+    TLScrollVelocity _velocity;
+}
 @property(nonatomic, weak) BloodSurface *surface;
 @property(nonatomic, weak) UITouch *scrollTouch;
 @property(nonatomic) BOOL multipleTouches;
@@ -31,16 +34,25 @@ static const uint32_t TLTouchCancel = 0x544c0002u;
 @implementation ThreadlaneWindow
 - (void)sendEvent:(UIEvent *)event {
     BOOL ended = NO, cancelled = NO;
+    double releaseVelocity = 0.0;
     if (event.type == UIEventTypeTouches && self.surface) {
         NSSet<UITouch *> *touches = [event touchesForView:self.surface];
         for (UITouch *touch in touches) {
             if (touch.phase == UITouchPhaseBegan) {
                 if (self.scrollTouch && self.scrollTouch != touch) self.multipleTouches = YES;
-                if (!self.scrollTouch) self.scrollTouch = touch;
+                if (!self.scrollTouch) { self.scrollTouch = touch; _velocity = (TLScrollVelocity){0}; }
             }
-            if (touch == self.scrollTouch && (touch.phase == UITouchPhaseEnded || touch.phase == UITouchPhaseCancelled)) {
-                ended = YES;
-                cancelled = self.multipleTouches || touch.phase == UITouchPhaseCancelled;
+            if (touch == self.scrollTouch) {
+                // UIKit owns the gesture. Observe its actual coalesced input
+                // history without delivering a second drag or using predictions.
+                for (UITouch *sample in [event coalescedTouchesForTouch:touch])
+                    TLScrollRecord(&_velocity, sample.timestamp, [sample locationInView:self.surface].y);
+                TLScrollRecord(&_velocity, touch.timestamp, [touch locationInView:self.surface].y);
+                if (touch.phase == UITouchPhaseEnded || touch.phase == UITouchPhaseCancelled) {
+                    ended = YES;
+                    cancelled = self.multipleTouches || touch.phase == UITouchPhaseCancelled;
+                    releaseVelocity = TLScrollReleaseVelocity(&_velocity);
+                }
             }
         }
     }
@@ -48,12 +60,17 @@ static const uint32_t TLTouchCancel = 0x544c0002u;
     if (ended) {
         self.scrollTouch = nil;
         self.multipleTouches = NO;
-        [self.surface send:cancelled ? TLTouchCancel : TLTouchEnd mods:0 a:0 b:0 text:nil];
+        // Match the pinned host's fixed-point convention (16 units/point).
+        // A nonzero rate marks Apple-sampled velocity, even when it is zero.
+        int32_t velocity = (int32_t)llround(releaseVelocity * 16.0);
+        int32_t rate = (int32_t)llround(UIScrollViewDecelerationRateNormal * 1000000.0);
+        [self.surface send:cancelled ? TLTouchCancel : TLTouchEnd mods:0 a:velocity b:rate text:nil];
     }
 }
 - (void)cancelScroll {
     self.scrollTouch = nil;
     self.multipleTouches = NO;
+    _velocity = (TLScrollVelocity){0};
     [self.surface send:TLTouchCancel mods:0 a:0 b:0 text:nil];
 }
 @end

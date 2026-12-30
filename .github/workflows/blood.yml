@@ -115,6 +115,7 @@ jobs:
         working-directory: blood
       - run: scripts/check-build-stamp.sh
       - run: python3 -B scripts/test_publish_blood.py
+      - run: scripts/test-ios-scroll-velocity.sh
       - run: blood lint
         working-directory: blood
       - run: blood test
