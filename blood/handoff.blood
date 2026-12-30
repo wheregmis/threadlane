@@ -67,6 +67,19 @@ fn save_link(mut db: bsqlite.Database,p: u64,m: Management) -> str needs { std.s
     "Enabled R-${m.id} → W-${binding_target(m)}."
 }
 
+// Called in the restore transaction only. Source boards and snapshots
+// retain their links and receipts. Old boards may have neither table.
+fn retire_restored_handoffs(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !read_sql(mut db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='routine_links'",[])?.is_empty() {
+        let _ = db.exec("DELETE FROM routine_links")?
+    }
+    if !read_sql(mut db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='findings'",[])?.is_empty() {
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS retired_findings(project INTEGER, issue INTEGER, source INTEGER UNIQUE, binding TEXT, queued INTEGER, child INTEGER)")?
+        let _ = db.exec("INSERT OR IGNORE INTO retired_findings SELECT project,issue,source,binding,queued,child FROM findings WHERE queued=0")?
+        let _ = db.exec("DELETE FROM findings WHERE queued=0")?
+    }
+}
+
 fn record_finding(mut db: bsqlite.Database,r: Run,output: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let b = handoff_link(mut db,r.routine)?
     if r.id <= b.since || handoff_status(mut db,b)? != "enabled" { return }
