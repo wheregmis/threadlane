@@ -16,7 +16,7 @@ fn auto_words(feature: str) -> str {
     match feature {
         "lead" => "When you ask for work in Chat, the project's lead starts up to 12 tasks without waiting for a yes."
         "plans" => "A new goal starts the tasks it planned, up to 12. Off sends the plan to Inbox."
-        "reviews" => "A finished task that changed files gets a separate, read-only review."
+        "reviews" => "Eligible changed work queues a separate read-only review under Auto. Worker and role restrictions apply."
         "workers" => "Claude, OpenCode, Antigravity and an SSH machine pinned to this project may work alone too. Off leaves only Codex on this computer."
         "news" => "Comments and failed checks go to an agent as a read-only task. Off keeps them in Inbox."
         _ => ""
@@ -135,6 +135,22 @@ fn queue_change_review(mut db: bsqlite.Database,s: State,r: Run,by: Run) -> u64 
     id
 }
 
+fn record_change_review(mut db: bsqlite.Database, s: State, r: Run, changes: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if advisory(r.delegated) || r.publish { return }
+    let i = project_of(s, r.id) ?? return
+    let p = s.projects[i]
+    if r.task >= p.tasks.len() || p.tasks[r.task].kind != TASK { return }
+    let reason = if changes.trim().is_empty() { "Skipped because this turn reported no changes." }
+        else if !auto_enabled(s, p.id, "reviews") { "Skipped because automatic reviews are off." }
+        else if r.tree.is_empty() { "Skipped because there is no worktree." }
+        else if !can_delegate(s, p, r) { "Skipped by author approval or worker restrictions." }
+        else if change_reviewer(s, r, changes) is .Some(by) {
+            let id = queue_change_review(mut db, s, r, by)?
+            if id > 0 { "Queued task $id. Normal worker capacity limits apply." } else { "Skipped because the task was removed." }
+        } else { "Skipped because this is review work or no eligible reviewer is available." }
+    let _ = run_sql(mut db, "UPDATE runs SET output=output || ? WHERE id=?", [txt("\n\nAuto review: $reason"), num(r.id)])?
+}
+
 // Finish and create the review together. A replay of the worker result cannot
 // enqueue twice. The reviewer gets a separate copy based on the completed work.
 fn review_changes(mut db: bsqlite.Database, s: State, r: Run, reply: Reply) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -225,6 +241,18 @@ test "a goal delegates once, reviews changes once and treats the review as text"
         settle_turn(mut db, s, review, "/job", Reply { status: "Done", output: "```threadlane\n{\"tasks\":[{\"title\":\"Loop\"}]}\n```", changes: "x" })?
         let _ = sync(mut db, mut s)?
         assert s.projects[0].tasks.len() == 4 && !s.projects[0].runs[3].live
+        for remote in 0..2 {
+            let task = add_task(mut db, 1, "Direct edit", TASK, [])?
+            let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: if remote == 0 { "Local" } else { "Office" }, tree: "branch", prompt: "Edit" })?
+            let _ = sync(mut db, mut s)?
+            let author = s.projects[0].runs[s.projects[0].runs.len()-1].clone()
+            let request = Answer { message: "Edited", plan: Plan { github: [Deed { act: "pull_request", title: "Edit", text: "Draft" }] } }
+            for _attempt in 0..2 {
+                hand_over(mut db, s, author, "/job", Reply { status: DONE, output: "Edited", changes: "diff" }, Answer { message: request.message.clone(), plan: request.plan.clone() })?
+            }
+            let _ = sync(mut db, mut s)?
+            assert s.projects[0].tasks.len() == (if remote == 0 { 6 } else { 7 })
+        }
     }
 }
 
