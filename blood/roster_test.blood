@@ -112,8 +112,7 @@ test "a member who cannot take work is named with the reason" {
             ("place:worker-7:1", "", "this project is not set up on Office-Linux")
             ("guest:worker-7", "1", "assigned to a guest machine")
             (role_key(1, "Reviewer"), "worker-9", "its machine was removed")
-            // Without a machine of its own it would run beside the lead, which has only Codex.
-            (role_key(1, "Reviewer"), "", "Claude is not available on Desk")
+            (role_key(1, "Reviewer"), "worker-8", "Claude is not available on Desk")
         ] {
             s.options = []
             for o in base { if o.name != key { s.options.push(o.clone()) } }
@@ -255,5 +254,63 @@ test "a single slot counts the Lead claim until the plan waits for approval" {
         let child = s.projects[0].runs[1]
         assert child.role == "Reporter" && child.node == "worker-8" && !child.job.is_empty()
         assert taken(s, "worker-8", "") == 1
+    }
+}
+
+test "a changed plan target needs a new decision and stays bound through dispatch" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let s = State { projects: [], home: "/board", links: "/board" }
+        let run = pending_linux_plan(mut db, mut s)?
+        assert save_projects(stamp_path("/board/worker-8", "worker-8"), std.json.encode(["Claude"].to_vec()))
+        set_option(mut db, role_key(1, "Reviewer"), "worker-8")?
+        assert answer(mut db, run, PLAN_REQUEST, true)?
+        deliver(mut db, s)?
+        hub_step(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 1 && s.projects[0].runs.len() == 1
+        let again = s.projects[0].runs[0]
+        assert again.request == PLAN_REQUEST && again.question.contains("Target: Desk")
+        assert answer(mut db, run, PLAN_REQUEST, true)?
+        deliver(mut db, s)?
+        set_option(mut db, role_key(1, "Reviewer"), "worker-7")?
+        hub_step(mut db, mut s)?
+        let child = s.projects[0].runs[1]
+        assert child.node == "worker-8" && child.role == "Reviewer" && read_ticket(child.job).is_some()
+    }
+}
+
+test "an unpinned member can use a remote-only CLI in a plan" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        mixed_board(mut db)?
+        set_option(mut db, role_key(1, "Reviewer"), "")?
+        let id = add_task(mut db, 1, "Review", CHAT, [])?
+        let run = enqueue(mut db, id, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "worker-8", prompt: "Delegate" })?
+        let s = State { projects: [], home: "/board", links: "/board" }
+        hub_step(mut db, mut s)?
+        let job = s.projects[0].runs[0].job.clone()
+        let ticket = read_ticket(job) ?? fail bsqlite.Error.Io
+        assert ticket.prompt.contains("Reviewer work.; uses Claude, opus; automatic placement: Office-Linux")
+        for key in ["guest:worker-7", "place:worker-7:1"] {
+            set_option(mut db, key, if key.starts_with("guest") { "1" } else { "" })?
+            let _ = load_options(mut db, mut s)?
+            let unavailable = crew(s, s.projects[0], s.projects[0].runs[0])
+            assert unavailable.out.contains("Reviewer (no eligible machine currently offers Claude)")
+            set_option(mut db, key, if key.starts_with("guest") { "" } else { "code" })?
+        }
+        let block = "```threadlane\n{\"tasks\":[{\"title\":\"Check\",\"agent\":\"Reviewer\"}]}\n```"
+        assert save_projects("$job/result", std.json.encode(Reply { status: DONE, output: block, session: "chat" }))
+        hub_step(mut db, mut s)?
+        assert s.projects[0].runs[0].question.contains("Target: Automatic")
+        assert answer(mut db, run, PLAN_REQUEST, true)?
+        deliver(mut db, s)?
+        set_option(mut db, role_key(1, "Reviewer"), "worker-8")?
+        hub_step(mut db, mut s)?
+        let child = s.projects[0].runs[1]
+        assert child.node == "worker-7" && child.agent == "Claude" && read_ticket(child.job).is_some()
     }
 }

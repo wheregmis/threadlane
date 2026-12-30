@@ -93,12 +93,6 @@ fn leave_chat(mut s: State) {
 /// Who a lead can give work to, and which members it cannot, with the reason.
 struct Crew { names: Vec<str> = [], out: Vec<str> = [] }
 
-/// Where a member's next task goes: its own machine, the project's, or else the lead's.
-fn member_node(s: State, p: Project, r: Run, name: str) -> str {
-    let node = route_for(s, p.id, name)
-    if node.is_empty() { r.node.clone() } else { node }
-}
-
 /// Why a machine can never take this work as things are set up, or empty. A machine that is only busy or away can take it later.
 priv fn unfit(s: State, p: Project, node: str, agent: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if !s.nodes.contains(node) { return "its machine was removed" }
@@ -136,27 +130,37 @@ fn crew(s: State, p: Project, r: Run, starts: bool = false) -> Crew needs { std.
     let guest = guest_of(s, r.node) > 0
     for m in s.team {
         if m.name == r.role { continue }
-        let node = member_node(s, p, r, m.name)
+        let node = route_for(s, p.id, m.name)
         if guest {
-            if node == r.node && here.contains(m.agent) && !p.off.contains(m.name) { c.names.push("${m.name} (${headline(m.about, 200)})") }
+            if (node.is_empty() || node == r.node) && here.contains(m.agent) && !p.off.contains(m.name) { c.names.push("${m.name} (${headline(m.about, 200)})") }
             continue
         }
         let agent = agent_index(m.agent)
         if agent >= AGENTS.len() { continue }
         let off = switched_off(p, m.agent, m.name)
-        let why = if off.is_empty() { unfit(s, p, node, agent) } else { "$off is switched off in this project" }
+        let choices: Vec<str> = []
+        let why = if !off.is_empty() { "$off is switched off in this project" }
+            else if !node.is_empty() { unfit(s, p, node, agent) }
+            else {
+                for candidate in s.nodes {
+                    if !automatic_worker(s, candidate) || guest_of(s, candidate) > 0 || !has_project(s, candidate, p.id) || !offers(s, candidate, agent) { continue }
+                    choices.push("${worker_name(s, candidate)}: ${room_words(s, candidate, agent, r)}")
+                }
+                if choices.is_empty() { "no eligible machine currently offers ${m.agent}" } else { "" }
+            }
         if !why.is_empty() { c.out.push("${m.name} ($why)"); continue }
         let facts: Vec<str> = []
         if !m.about.is_empty() { facts.push(headline(m.about, 200)) }
         facts.push("uses ${m.agent}${if m.model.is_empty() { "" } else { ", ${model_words(m.model)}" }}")
-        facts.push("runs on ${worker_name(s, node)}: ${room_words(s, node, agent, r)}")
+        if node.is_empty() { facts.push("automatic placement: ${std.text.join(choices, "; ")}") }
+        else { facts.push("runs on ${worker_name(s, node)}: ${room_words(s, node, agent, r)}") }
         if m.most > 0 {
             let active = taken(s, "", m.name)
             facts.push("role limit $active/${m.most} in use")
             if active >= m.most { facts.push("${m.name} is at its limit, so new work waits") }
         }
         let by = Run { task: r.task, agent: m.agent.clone(), role: m.name.clone(), status: "", node: r.node.clone(), delegated: "work" }
-        if starts && !can_delegate(s, p, by) { facts.push("starts only after the person's yes") }
+        if starts && (!can_delegate(s, p, by) || !offers(s, r.node, agent)) { facts.push("starts only after the person's yes") }
         c.names.push("${m.name} (${std.text.join(facts, "; ")})")
     }
     move c

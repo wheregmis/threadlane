@@ -85,15 +85,20 @@ priv fn change_words(p: Project, c: Change) -> str {
     }
 }
 
-/// The question that covers a plan's tasks and its changes to the board.
-fn whole_question(p: Project, plan: Plan, r: Run, s: State) -> str {
+/// Stable machine IDs for the targets shown to the person. Empty means automatic.
+fn plan_targets(s: State, project: u64, plan: Plan) -> Vec<str> {
     let targets: Vec<str> = []
     for t in plan.tasks {
-        let project = if !t.project.is_empty() && named_project(s, t.project) is .Some(i) { s.projects[i].id } else { p.id }
-        let by = step_run(t, r, s.team)
-        let node = route_for(s, project, by.role)
-        targets.push(if node.is_empty() { "Automatic (compatible machine)" } else { worker_name(s, node) })
+        let dest = if !t.project.is_empty() && named_project(s, t.project) is .Some(i) { s.projects[i].id } else { project }
+        let role = if find_member(s.team, t.agent) is .Some(m) { m.name.clone() } else { "" }
+        targets.push(route_for(s, dest, role))
     }
+    move targets
+}
+
+/// The question that covers a plan's tasks and its changes to the board.
+fn whole_question(p: Project, plan: Plan, r: Run, s: State) -> str {
+    let targets = plan.targets.map(|node| if node.is_empty() { "Automatic (compatible machine)" } else { worker_name(s, node) })
     let question = if plan.tasks.is_empty() { "Change the board like this? What it starts launches without asking again." } else { plan_question(plan, r, s.team, targets) }
     if plan.board.is_empty() { return move question }
     let rows: Vec<str> = [question]
@@ -135,7 +140,7 @@ fn change_board(mut db: bsqlite.Database, s: State, i: u64, lead: Run, c: Change
             let r = Run { task: 0, agent: lead.agent.clone(), model: lead.model.clone(), status: "", node: lead.node.clone() }
             if !c.agent.is_empty() {
                 r = cast(s.team, c.agent, "") ?? return "$name was not started. The requested agent is no longer available."
-                r.node = if r.role.is_empty() { lead.node.clone() } else { member_node(s, p, lead, r.role) }
+                r.node = if r.role.is_empty() { lead.node.clone() } else { route_for(s, p.id, r.role) }
                 if guest_of(s, r.node) > 0 { return "$name was not started. Only you can send work to a guest machine." }
             }
             else if last_work(p, k) is .Some(j) { r = Run { task: 0, agent: p.runs[j].agent.clone(), role: p.runs[j].role.clone(), model: p.runs[j].model.clone(), status: "", node: p.runs[j].node.clone() } }

@@ -63,7 +63,7 @@ fn run_place(s: State, project: u64, r: Run) -> str {
     }
     let node = r.node.clone()
     let source = if !r.job.is_empty() { "dispatched" } else if !r.session.is_empty() { "existing session" } else { option_of(s, "placement:${r.id}:$node") }
-    if node.is_empty() {
+    if node.is_empty() && !approved_target(s, r) {
         if r.delegated.is_empty() && !r.publish { node = role_home_of(s, project, r.role) }
         source = "role assignment"
         if node.is_empty() { node = home_of(s, project); source = "project default" }

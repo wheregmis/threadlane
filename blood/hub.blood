@@ -187,6 +187,17 @@ fn offers(s: State, node: str, agent: u64) -> bool needs { std.sys.Fs, std.sys.E
 
 struct Choice { node: str = "", reason: str = "" }
 
+/// A later explicit assignment supersedes the target of the approved plan.
+fn approved_target(s: State, r: Run) -> bool {
+    let saved = option_of(s, "plan-target:${r.id}")
+    !saved.is_empty() && saved == std.json.encode(r.node)
+}
+
+/// A legacy single-folder SSH worker needs an explicit choice.
+fn automatic_worker(s: State, node: str) -> bool {
+    !s.ssh.contains(node) || has_places(s, node)
+}
+
 /// Pick the machine for a queued run, or say what it waits for.
 fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let r = s.projects[i].runs[j]
@@ -210,7 +221,11 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
     let agent = agent_index(r.agent)
     if agent >= AGENTS.len() { return Choice { reason: "Unknown agent ${r.agent}" } }
     if !r.publish && find_member(s.team, r.role) is .Some(m) && m.most > 0 && taken(s, "", r.role) >= m.most { return Choice { reason: "${m.name} already has ${m.most} run${if m.most == 1 { "" } else { "s" }}" } }
-    let only = if r.node.is_empty() { if r.delegated.is_empty() && !r.publish { route_for(s, s.projects[i].id, r.role) } else { home_of(s, s.projects[i].id) } } else { r.node.clone() }
+    let planned = approved_target(s, r)
+    if planned && !r.node.is_empty() && guest_of(s, r.node) > 0 && (!r.role.is_empty() || home_of(s, s.projects[i].id) != r.node) { return Choice { reason: "That team member is pinned to a guest. Choose a machine explicitly." } }
+    let only = if planned || !r.node.is_empty() { r.node.clone() }
+        else if r.delegated.is_empty() && !r.publish { route_for(s, s.projects[i].id, r.role) }
+        else { home_of(s, s.projects[i].id) }
     if r.node.is_empty() && !role_home_of(s, s.projects[i].id, r.role).is_empty() && guest_of(s, only) > 0 { return Choice { reason: "That team member is pinned to a guest. Choose a machine explicitly." } }
     let full = false
     let pressure = ""
@@ -253,7 +268,7 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
         if !dependency_node.is_empty() && node != dependency_node { continue }
         if !s.nodes.contains(node) || (!only.is_empty() && only != node) { continue }
         // A legacy SSH single-folder worker is usable when explicitly chosen, but is not a safe project match by default.
-        if only.is_empty() && s.ssh.contains(node) && !has_places(s, node) { continue }
+        if only.is_empty() && !automatic_worker(s, node) { continue }
         if s.ssh.contains(node) && worker_update_busy(route(s, node)) { updating = node.clone(); continue }
         if !offers(s, node, agent) { continue }
         if !has_project(s, node, s.projects[i].id) { missing = node.clone(); continue }
