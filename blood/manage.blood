@@ -286,6 +286,8 @@ fn lead_context(s: State, i: u64, k: u64) -> str {
     let rows: Vec<str> = []
     let board = board_lines(p, k, true)
     if !board.is_empty() { rows.push("Tasks on the board, newest first:\n$board") }
+    let recovery = recovery_context(s,p)
+    if !recovery.is_empty() { rows.push(recovery) }
     if p.paused { rows.push("The person paused this project, so nothing starts until they resume it.") }
     let others: Vec<str> = []
     for n in 0..s.projects.len() { if n != i && s.projects[n].gone_as == 0 && others.len() < 30 { others.push(project_name(s.projects[n])) } }

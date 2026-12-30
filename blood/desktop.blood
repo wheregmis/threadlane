@@ -273,6 +273,11 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
         }
         .Period(n) => { s.view.period = n; show_usage(mut s); s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)?; s.view.digest = weekly_digest(mut db, digest_bounds(s.view.use_now))? }
         .Option(name, value) => {
+            if name == "record-recovery" {
+                let intent = std.json.decode<RecoveryIntent>(value) ?? { s.view.notice = "Invalid recovery link."; return }
+                s.view.notice = record_recovery(mut db,mut s,intent)?
+                return
+            }
             if name == "credit-review" {
                 db.transaction_immediate { mut tx =>
                     let credit_source = text_at(tx.query("SELECT value FROM options WHERE name = 'codex-credits'")?, 0, 0)
