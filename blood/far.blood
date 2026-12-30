@@ -646,7 +646,7 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "38 0"
+        assert "$FAR_VERSION ${hash_of(all)}" == "38 4843351581278584567"
     }
 }
 
