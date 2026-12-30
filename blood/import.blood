@@ -111,7 +111,17 @@ fn reconnect_status(mapped: bool, installed: Option<Vec<str>>, agent: str) -> st
     if !mapped { return "Blocked: verify worker access and map this project" }
     let .Some(clis) = installed else { return "Blocked: offline or stale. Reconnect and retry" }
     if !clis.contains(agent) { return "Blocked: install $agent and retry" }
-    "CLI reported. Verify protocol and checkout in Machines before routing"
+    "CLI reported on current protocol. If revision unchecked, refresh the checkout report before routing"
+}
+
+test "reconnection reads only the current protocol heartbeat after retry" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/peer") ?? { assert false; return }
+        std.sys.write_text("/peer/worker0-desk", "[\"Codex\"]") ?? { assert false; return }
+        assert roster("/peer", "desk") is .None
+        std.sys.write_text(stamp_path("/peer", "desk"), "[\"Codex\"]") ?? { assert false; return }
+        assert available("/peer", "desk", 0)
+    }
 }
 
 test "reconnect requires mapping and a fresh CLI report on retry" {

@@ -418,9 +418,14 @@ priv fn import_command(mut db: bsqlite.Database, mut s: State, move args: Vec<st
             }
             say("In Machines, pair afresh or verify an enrolled Blood worker by ID. Names can repeat. Map the project and rerun this listing to retry.")
             for node in s.ssh {
-                let installed = roster(route(s, node), node)
+                let folder = route(s, node)
+                let installed = roster(folder, node)
+                let caps = capabilities_at(folder, node)
                 say("  ${worker_name(s, node)} ($node) · ${cached_build(route(s, node))}")
                 for project in s.projects {
+                    let label = place_on(s, node, project.id)
+                    let checkout = checkout_status(caps, label)
+                    say("    ${project.directory} · $label · $checkout")
                     for member in s.team {
                         let status = reconnect_status(role_eligible(s, node, project.id), installed, member.agent)
                         say("    ${project.directory} · ${member.name} · $status")
