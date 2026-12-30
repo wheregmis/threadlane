@@ -74,10 +74,10 @@ test "credit holds require later same-source default Codex success and preserve 
         let s = State { home: "/board" }
         let denied = Reply { status: "Failed (exit 1)", error: "Workspace has run out of credits", output: "", default_at: 100 }
         let done = Reply { status: DONE, output: "ok", session: "session", used: Used { output: 2 }, default_at: 102 }
-        note_credits(mut db, r, denied)?
+        note_use(mut db, s.home, r, denied)?
         let _ = load_options(mut db, mut s)?
         assert credit_notice(s).contains(CREDITS_OUT)
-        assert use_report(s, 0).contains(CREDITS_OUT)
+        assert use_report(s, 0).contains(credit_notice(s))
         set_option(mut db, "codex-check:office", "ready")?
         note_credits(mut db, r, Reply { status: DONE, output: "", default_at: 103 })?
         for at in [0i64, 99, 100] {
@@ -97,7 +97,7 @@ test "credit holds require later same-source default Codex success and preserve 
         let _ = load_options(mut db, mut s)?
         assert option_of(s, "codex-credits") == "office"
         r.node = "office"
-        note_credits(mut db, r, done)?
+        note_use(mut db, s.home, r, done)?
         let _ = load_options(mut db, mut s)?
         assert credit_notice(s).is_empty() && !use_report(s, 0).contains(CREDITS_OUT)
         denied.default_at = 0
@@ -105,6 +105,7 @@ test "credit holds require later same-source default Codex success and preserve 
         note_credits(mut db, r, done)?
         let _ = load_options(mut db, mut s)?
         assert credit_notice(s).contains("scope unknown")
+        assert use_report(s, 0).contains(credit_notice(s))
         assert !workspace_empty(Reply { status: DONE, error: denied.error.clone(), output: "" })
         assert !workspace_empty(Reply { status: "Failed", output: denied.error.clone(), error: "usage limit" })
     }
