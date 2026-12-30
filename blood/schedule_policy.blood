@@ -1,0 +1,96 @@
+namespace threadlane
+
+@derive(std.Json)
+pub struct CapacityPolicy {
+    pub default_local_slots: u64 = 2
+    pub default_remote_slots: u64 = 1
+    pub max_worker_slots: u64 = 16
+    pub pressure_age_secs: i64 = 30
+    pub cpu_throttle_pct: u64 = 75
+    pub cpu_severe_pct: u64 = 90
+    pub mem_stop_kb: u64 = 750000
+    pub mem_per_slot_kb: u64 = 1500000
+    pub disk_stop_kb: u64 = 2000000
+    pub disk_warn_kb: u64 = 10000000
+    pub hysteresis_samples: u64 = 1
+    pub stale_fallback_slots: u64 = 1
+}
+
+@derive(std.Json)
+pub struct TimingPolicy {
+    pub heartbeat_interval_ms: u64 = 5000
+    pub heartbeat_ttl_ms: i64 = 20000
+    pub clock_skew_ms: i64 = 5000
+    pub wake_settle_secs: u64 = 600
+    pub tick_gap_secs: u64 = 120
+    pub slot_poll_ms: u64 = 500
+    pub slot_waiter_ttl_ms: u64 = 5000
+    pub rpc_timeout_ms: u64 = 60000
+    pub far_wait_secs: u64 = 15
+    pub max_run_hours: u64 = 24
+}
+
+@derive(Copy, std.Json)
+pub struct BuildLimitPolicy {
+    pub light_cap: u64 = 2
+    pub heavy_cap: u64 = 32
+    pub cpu_throttle_pct: u64 = 75
+    pub mem_per_job_kb: u64 = 1500000
+    pub override_jobs: u64 = 0
+}
+
+@derive(std.Json)
+pub struct PlacementPolicy {
+    @std.Json(omit_empty) pub order: Vec<str> = []
+    pub require_provider_check: bool = false
+    pub check_ttl_secs: i64 = 300
+    pub allow_named_accounts: bool = true
+    @std.Json(omit_empty) pub agents: Vec<str> = []
+}
+
+pub fn capacity_policy_of(s: State) -> CapacityPolicy {
+    let raw = option_of(s, "capacity-policy")
+    if raw.is_empty() { CapacityPolicy {} } else { std.json.decode<CapacityPolicy>(raw) ?? CapacityPolicy {} }
+}
+
+pub fn timing_policy_of(s: State) -> TimingPolicy {
+    let raw = option_of(s, "timing-policy")
+    if raw.is_empty() { TimingPolicy {} } else { std.json.decode<TimingPolicy>(raw) ?? TimingPolicy {} }
+}
+
+pub fn build_limit_policy_of(s: State, node: str = "") -> BuildLimitPolicy {
+    let raw = if !node.is_empty() && !option_of(s, "build-policy:$node").is_empty() {
+        option_of(s, "build-policy:$node")
+    } else {
+        option_of(s, "build-policy")
+    }
+    if raw.is_empty() { BuildLimitPolicy {} } else { std.json.decode<BuildLimitPolicy>(raw) ?? BuildLimitPolicy {} }
+}
+
+pub fn placement_policy_of(s: State, project: u64 = 0) -> PlacementPolicy {
+    let raw = if project > 0 && !option_of(s, "placement-policy:$project").is_empty() {
+        option_of(s, "placement-policy:$project")
+    } else {
+        option_of(s, "placement-policy")
+    }
+    if raw.is_empty() { PlacementPolicy {} } else { std.json.decode<PlacementPolicy>(raw) ?? PlacementPolicy {} }
+}
+
+test "schedule policy loaders parse defaults and custom overrides" {
+    let s = State {
+        options: [
+            Choose { name: "capacity-policy", value: "{\"max_worker_slots\":32,\"cpu_throttle_pct\":85}" }
+            Choose { name: "timing-policy", value: "{\"max_run_hours\":48}" }
+            Choose { name: "build-policy:Local", value: "{\"light_cap\":8,\"override_jobs\":6}" }
+            Choose { name: "placement-policy:4", value: "{\"order\":[\"office\",\"Local\"],\"agents\":[\"Codex\",\"Claude\"]}" }
+        ]
+    }
+    let cap = capacity_policy_of(s)
+    assert cap.max_worker_slots == 32 && cap.cpu_throttle_pct == 85 && cap.default_local_slots == 2
+    let tim = timing_policy_of(s)
+    assert tim.max_run_hours == 48 && tim.heartbeat_interval_ms == 5000
+    let bld = build_limit_policy_of(s, "Local")
+    assert bld.light_cap == 8 && bld.override_jobs == 6
+    let plc = placement_policy_of(s, 4)
+    assert plc.order == ["office", "Local"] && plc.agents == ["Codex", "Claude"]
+}

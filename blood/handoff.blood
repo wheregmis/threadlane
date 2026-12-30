@@ -96,11 +96,26 @@ fn retire_restored_handoffs(mut db: bsqlite.Database) needs { std.sys.Fs } fails
     }
 }
 
+priv fn extract_finding(output: str) -> Option<Finding> {
+    let f = std.json.decode<Finding>(output) ?? Finding { issue: 0, evidence: "" }
+    if f.issue > 0 && !f.evidence.trim().is_empty() { return .Some(f) }
+    for fence in ["```threadlane", "```json"] {
+        let bf = try {
+            let start = output.find(fence)?
+            let after = output[start + fence.len()..output.len()]
+            let end = after.find("```")?
+            let block = after[0..end].trim()
+            std.json.decode<Finding>(block) ?? Finding { issue: 0, evidence: "" }
+        } catch { std.NotFound { .. } => Finding { issue: 0, evidence: "" } }
+        if bf.issue > 0 && !bf.evidence.trim().is_empty() { return .Some(bf) }
+    }
+    .None
+}
+
 fn record_finding(mut db: bsqlite.Database,r: Run,output: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let b = handoff_link(mut db,r.routine)?
     if r.id <= b.since || handoff_status(mut db,b)? != "enabled" { return }
-    let f = std.json.decode<Finding>(output) ?? return
-    if f.issue == 0 || f.evidence.trim().is_empty() || output != std.json.encode(f) { return }
+    let f = extract_finding(output) ?? return
     let _ = run_sql(mut db,"INSERT OR IGNORE INTO findings(project,issue,source,binding) SELECT ?,?,id,? FROM runs WHERE id=? AND routine=? AND task=(SELECT task FROM routines WHERE id=?) AND live=0 AND stop=0 AND routine_result='meaningful' AND routine_quiet=0",[num(b.project),num(f.issue),txt(std.json.encode(b)),num(r.id),num(b.routine),num(b.routine)])?
 }
 
@@ -207,10 +222,15 @@ priv fn drain_checked(mut db: bsqlite.Database,s: State,source: u64,dir: str,rep
                 for task in p.tasks {
                     if task.gone == 0 && task.kind == TASK && mentions_issue(task.text,issue) { return }
                 }
-                let copies = read_sql(mut tx,"SELECT child FROM findings WHERE project=? AND child>0",[num(b.project)])?
-                for k in 0..copies.len() {
-                    let child = get_workflow(mut tx,num_at(copies,k,0))? ?? continue
-                    if workflow_next(p,child) < child.tasks.len() { return }
+                let h_pol = handoff_policy_for(fresh, b.project)
+                if h_pol.max_active_children > 0 {
+                    let active_children = 0u64
+                    let copies = read_sql(mut tx,"SELECT child FROM findings WHERE project=? AND child>0",[num(b.project)])?
+                    for k in 0..copies.len() {
+                        let child = get_workflow(mut tx,num_at(copies,k,0))? ?? continue
+                        if workflow_next(p,child) < child.tasks.len() { active_children += 1 }
+                    }
+                    if active_children >= h_pol.max_active_children { return }
                 }
                 if !appoint(mut fresh,w.template.stages[0].agent,"") || !model_ready(mut fresh) { return }
                 if find_member(fresh.team,fresh.view.role) is .Some(member) && member.most > 0 && taken(fresh,"",fresh.view.role) >= member.most { return }

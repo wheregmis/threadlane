@@ -43,10 +43,15 @@ priv fn within(hosts: [str], host: str) -> bool {
 }
 
 /// 1 to let it through, 2 to refuse it, and 0 to ask.
-fn known_host(agent: u64, commands: bool, host: str, port: u64) -> u8 {
+fn known_host(agent: u64, commands: bool, host: str, port: u64, policy: NetworkPolicy = NetworkPolicy {}) -> u8 {
+    if policy.mode is .Offline { return 2 }
+    if policy.mode is .Direct { return 1 }
+    if host_listed(policy.deny_hosts, host) { return 2 }
     // Such a service also has names like browser-intake-us5-datadoghq.com.
     for h in REPORT_HOSTS { if host == h || host.ends_with(".$h") || host.ends_with("-$h") { return 2 } }
-    if port != 443 && port != 80 { return 0 }
+    let port_ok = port == 443 || port == 80 || policy.allow_ports.contains(port)
+    if !port_ok { return 0 }
+    if host_listed(policy.allow_hosts, host) { return 1 }
     if within(AI_HOSTS, host) || (agent == OPENCODE && listed(MODEL_HOSTS, host)) || (commands && listed(PACKAGE_HOSTS, host)) { return 1 }
     0
 }
@@ -68,10 +73,14 @@ fn net_question(who: str, host: str, port: u64) -> str {
 }
 
 /// Whether the person lets this run reach a host. The first connection asks, and others to the same host wait for that answer.
-priv fn may_reach(door: std.sync.Mutex<Door>, dir: str, agent: u64, commands: bool, host: str, port: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let known = known_host(agent, commands, host, port)
+priv fn may_reach_with(door: std.sync.Mutex<Door>, dir: str, agent: u64, commands: bool, host: str, port: u64, policy: NetworkPolicy) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let known = known_host(agent, commands, host, port, policy)
     if known != 0 { return known == 1 }
     agree(door, dir, "$host:$port", net_question(AGENTS[agent], host, port))
+}
+
+priv fn may_reach(door: std.sync.Mutex<Door>, dir: str, agent: u64, commands: bool, host: str, port: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    may_reach_with(door, dir, agent, commands, host, port, NetworkPolicy {})
 }
 
 /// The person's answer for this run.
@@ -338,7 +347,7 @@ priv fn delegated_host(agent: u64, host: str, port: u64) -> bool {
     agent == OPENCODE && (host == "opencode.ai" || host == "models.dev" || listed(MODEL_HOSTS, host))
 }
 
-priv fn serve_one(fd: std.os.Fd, door: std.sync.Mutex<Door>, dir: str, agent: u64, commands: bool, delegated: bool, claude_config: str = "") needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+priv fn serve_one_with(fd: std.os.Fd, door: std.sync.Mutex<Door>, dir: str, agent: u64, commands: bool, delegated: bool, claude_config: str, policy: NetworkPolicy) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let got = std.bytes.Bytes.new()
     let end = read_head(fd, mut got)
     if end == 0 { return }
@@ -350,16 +359,16 @@ priv fn serve_one(fd: std.os.Fd, door: std.sync.Mutex<Door>, dir: str, agent: u6
         return
     }
     let .Some(way) = proxied(head) else { refuse(fd, "403 Forbidden", "Threadlane passes on only plain requests to named hosts."); return }
-    if delegated && (!way.first.is_empty() || !delegated_host(agent, way.host, way.port)) { refuse(fd, "403 Forbidden", "Only model connections are available during delegated work."); return }
-    if !may_reach(door, dir, agent, commands, way.host, way.port) { refuse(fd, "403 Forbidden", "Threadlane does not let this run connect to ${way.host}. Work without it, or tell the person why you need it."); return }
+    if delegated && (!way.first.is_empty() || !delegated_host(agent, way.host, way.port)) && !host_listed(policy.allow_hosts, way.host) { refuse(fd, "403 Forbidden", "Only model connections are available during delegated work."); return }
+    if !may_reach_with(door, dir, agent, commands, way.host, way.port, policy) { refuse(fd, "403 Forbidden", "Threadlane does not let this run connect to ${way.host}. Work without it, or tell the person why you need it."); return }
     let found = std.sys.Dns.resolve(way.host) ?? []
     let own = std.sys.Net.local_addrs() ?? []
     for text in found {
         let ip = std.sys.IpAddr.parse(text) ?? continue
-        if delegated && is_near(ip) { continue }
+        if delegated && is_near(ip) && !policy.allow_near { continue }
         // Whoever owns a name decides where it leads. The person allowed a site, not a program on this computer.
-        if !is_address(way.host) && way.host != "localhost" && (leads_home(ip, own) || is_own(ip)) { continue }
-        if !is_address(way.host) && way.host != "localhost" && is_near(ip) && !agree(door, dir, "${way.host} $text", near_question(way.host, text)) { continue }
+        if !policy.allow_localhost && !is_address(way.host) && way.host != "localhost" && (leads_home(ip, own) || is_own(ip)) { continue }
+        if !policy.allow_near && !is_address(way.host) && way.host != "localhost" && is_near(ip) && !agree(door, dir, "${way.host} $text", near_question(way.host, text)) { continue }
         let up = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, way.port.to_u16()), .Some(std.os.Timespec { sec: 10, nsec: 0 })) ?? continue
         defer std.sys.Net.close_quiet(move up)
         if way.first.is_empty() { std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 Connection established\r\n\r\n").view_of()) ?? { return } }
@@ -379,6 +388,10 @@ priv fn serve_one(fd: std.os.Fd, door: std.sync.Mutex<Door>, dir: str, agent: u6
     refuse(fd, "502 Bad Gateway", "Threadlane cannot reach ${way.host}.")
 }
 
+priv fn serve_one(fd: std.os.Fd, door: std.sync.Mutex<Door>, dir: str, agent: u64, commands: bool, delegated: bool, claude_config: str = "") needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    serve_one_with(fd, door, dir, agent, commands, delegated, claude_config, NetworkPolicy {})
+}
+
 /// Listen on the first free port of the range.
 priv fn open_proxy() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
     for n in PROXY_PORT..PROXY_PORT + PROXY_PORTS - 1 { return std.sys.Net.listen(std.sys.SocketAddr.localhost(n.to_u16()), std.sys.ListenOptions {}) ?? continue }
@@ -386,21 +399,27 @@ priv fn open_proxy() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError 
 }
 
 /// Run an agent with this proxy as its only way to the internet.
-fn supervise_online(cmd: std.sys.Command, dir: str, agent: u64, place: str, root: str, commands: bool, limit: u64, also: Vec<str> = [], delegated: str = "", account: str = "") -> Reply needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+fn supervise_online(cmd: std.sys.Command, dir: str, agent: u64, place: str, root: str, commands: bool, limit: u64, also: Vec<str> = [], delegated: str = "", account: str = "", policy: SandboxPolicy = SandboxPolicy {}) -> Reply needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    let signed = if account.is_empty() { signed_file() } else { "$account/.credentials.json" }
+    let claude_config = if account.is_empty() { std.os.env("CLAUDE_CONFIG_DIR") ?? "" } else { account.clone() }
+    if !(policy.network.mode is .Proxy) {
+        if agent == CLAUDE && !(policy.network.mode is .Offline) { renew_login(signed, account) }
+        let ready = guarded(cmd, agent, dir, place, root, 0, "", also, commands, delegated, account, policy)
+        std.sys.in_dir(mut ready, place)
+        return supervise(ready, dir, agent, limit)
+    }
     let over = std.sync.Atomic.new(false)
     let door = std.sync.Mutex.new(Door {})
     defer { let _ = std.sync.Mutex.into_inner(move door) }
     // On Linux the agent has a network of its own, and confine.c brings its connections to this socket.
     let nook = std.test.TempDir.with_prefix("threadlane-door-") ?? return Reply { status: NO_START, output: "Cannot make a temporary folder." }
     defer nook.close_quiet()
-    let socket = if std.sys.Fs.exists(SANDBOX) ?? false { "" } else { "${nook.path()}/net" }
+    let socket = if (policy.mode is .Off) || (std.sys.Fs.exists(SANDBOX) ?? false) { "" } else { "${nook.path()}/net" }
     let listener = try { if socket.is_empty() { open_proxy()? } else { std.sys.Unix.listen_with_mode(socket, 128, 0o600)? } } catch { std.sys.IoError { .. } => return Reply { status: NO_START, output: "Cannot open the connection that this agent's network goes through." } }
     defer std.sys.Net.close_quiet(move listener)
     let port = if socket.is_empty() { (std.sys.Net.local_port(listener) ?? 0).to_u64() } else { DOOR_PORT }
-    let signed = if account.is_empty() { signed_file() } else { "$account/.credentials.json" }
-    let claude_config = if account.is_empty() { std.os.env("CLAUDE_CONFIG_DIR") ?? "" } else { account.clone() }
     if agent == CLAUDE { renew_login(signed, account) }
-    let ready = guarded(cmd, agent, dir, place, root, port, socket, also, commands, delegated, account)
+    let ready = guarded(cmd, agent, dir, place, root, port, socket, also, commands, delegated, account, policy)
     std.sys.in_dir(mut ready, place)
     scope {
         let doors: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
@@ -408,7 +427,7 @@ fn supervise_online(cmd: std.sys.Command, dir: str, agent: u64, place: str, root
             doors.push(fork {
                 while !over.load(.Acquire) {
                     let fd = std.sys.Net.accept(listener) ?? { std.sys.Clock.sleep(std.time.millis(50)); continue }
-                    serve_one(fd, door, dir, agent, commands, !delegated.is_empty(), claude_config)
+                    serve_one_with(fd, door, dir, agent, commands, !delegated.is_empty(), claude_config, policy.network)
                     std.sys.Net.close_quiet(move fd)
                 }
             })

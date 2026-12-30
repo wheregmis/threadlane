@@ -285,6 +285,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         "feed" => feed_command(mut db, mut s, move args)?
         "check" => check_command(mut db, mut s, move args)?
         "machines" => machines_command(mut db, mut s, move args, cwd)?
+        "policy" | "sandbox" | "agents" | "workspace" | "schedule" => config_command(mut db, mut s, verb, move args, cwd)?
         "review" => if args.len() > 1 && !thread_url(args[1]).is_empty() { follow_command(mut db, mut s, verb, move args, cwd)? } else { task_command(mut db, mut s, verb, move args)? }
         _ => task_command(mut db, mut s, verb, move args)?
     }

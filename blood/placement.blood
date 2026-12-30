@@ -40,7 +40,31 @@ fn placement_hold(s: State, p: Project, r: Run) -> str {
     ""
 }
 
+fn generic_preferred_choice(s: State, p: Project, r: Run, pol: PlacementPolicy) -> Choice needs { std.sys.Fs, std.sys.Clock } {
+    if !pol.agents.is_empty() && !pol.agents.contains(r.agent) {
+        return Choice { reason: "Placement policy skips ${r.agent}." }
+    }
+    let now = unix_now()
+    for node in pol.order {
+        if !role_eligible(s, node, p.id) || is_paused(s, node) || limited(s, r.agent, node) { continue }
+        if pol.require_provider_check {
+            let .Some(check) = provider_check(s, node, now) else { continue }
+            if now - check.at > pol.check_ttl_secs || check.local_only { continue }
+        }
+        let cap = effective_slots(s, node)
+        let used = taken(s, node, "")
+        if cap.slots > 0 && used < cap.slots {
+            return Choice { node: node.clone(), detail: "Placement policy → ${worker_name(s, node)} (${cap.slots - used}/${cap.slots} slots free)" }
+        }
+    }
+    Choice { reason: "No machine in placement policy has free slots." }
+}
+
 fn preferred_choice(s: State, p: Project, r: Run, primary: str) -> Choice needs { std.sys.Fs, std.sys.Clock } {
+    let pol = placement_policy_of(s, p.id)
+    if !pol.order.is_empty() {
+        return generic_preferred_choice(s, p, r, pol)
+    }
     let label = "Prefer ${worker_name(s, primary)} · ${r.agent} · shared workspace"
     if r.agent != "Codex" || !role_eligible(s, primary, p.id) || primary == "Local" || !has_capabilities(s, primary, ["linux"]) {
         return Choice { reason: "$label · Linux worker unverified or ineligible" }

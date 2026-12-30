@@ -297,7 +297,7 @@ test "routine poll uses the selected board resource pressure" {
 /// A project as a routine finds it. The mark is empty if a part could not be read, and `calm` says that its last run ended well.
 struct Look { mark: str = "", github: str = "", calm: bool = false }
 
-priv fn survey(s: State, r: Routine) -> Look needs { std.sys.Process } {
+priv fn survey(s: State, r: Routine) -> Look needs { std.sys.Fs, std.sys.Process } {
     for p in s.projects {
         let .Some(own) = spot(p, r.task) else { continue }
         let look = Look {}
@@ -315,25 +315,31 @@ priv fn survey(s: State, r: Routine) -> Look needs { std.sys.Process } {
         }
         let known = true
         let dir = p.directory
-        for args in [["rev-parse", "HEAD"].to_vec(), ["status", "--porcelain"].to_vec(), ["diff", "HEAD"].to_vec(), ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/remotes", "refs/tags"].to_vec(), ["remote", "-v"].to_vec()] {
-            let got = git(dir, args)
-            if got.status != DONE { known = false; break }
-            parts.push(got.output.clone())
-        }
-        if known && parts[parts.len() - 1].contains("github") {
-            for (what, fields) in [("pr", "number,title,author,isDraft,headRefOid,updatedAt,statusCheckRollup,reviewDecision,mergeable"), ("issue", "number,title,author,updatedAt,labels")] {
-                let got = gh(dir, [what.clone(), "list", "--state", "open", "--limit", "$LIST", "--json", fields.clone()])
-                if got.status != DONE {
-                    known = false
-                    look.github = "${look.github}The open ${if what == "pr" { "pull requests" } else { "issues" }} could not be read: ${short_label(got.output.trim(), 300)}\n"
-                    continue
-                }
-                let rows = open_rows(got.output)
-                // A longer list is cut, so a change behind the cut would go unseen.
-                if rows.len() >= LIST { known = false }
-                look.github = "${look.github}${list_words(what == "pr", rows)}"
+        let vcs = detect_vcs(dir)
+        if vcs is .Git { has_head: true, .. } {
+            for args in [["rev-parse", "HEAD"].to_vec(), ["status", "--porcelain"].to_vec(), ["diff", "HEAD"].to_vec(), ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/remotes", "refs/tags"].to_vec(), ["remote", "-v"].to_vec()] {
+                let got = git(dir, args)
+                if got.status != DONE { known = false; break }
                 parts.push(got.output.clone())
             }
+            if known && (detect_forge(dir) is .GitHub { .. }) {
+                for (what, fields) in [("pr", "number,title,author,isDraft,headRefOid,updatedAt,statusCheckRollup,reviewDecision,mergeable"), ("issue", "number,title,author,updatedAt,labels")] {
+                    let got = gh(dir, [what.clone(), "list", "--state", "open", "--limit", "$LIST", "--json", fields.clone()])
+                    if got.status != DONE {
+                        known = false
+                        look.github = "${look.github}The open ${if what == "pr" { "pull requests" } else { "issues" }} could not be read: ${short_label(got.output.trim(), 300)}\n"
+                        continue
+                    }
+                    let rows = open_rows(got.output)
+                    // A longer list is cut, so a change behind the cut would go unseen.
+                    if rows.len() >= LIST { known = false }
+                    look.github = "${look.github}${list_words(what == "pr", rows)}"
+                    parts.push(got.output.clone())
+                }
+            }
+        } else {
+            let fp = dir_fingerprint(dir)
+            if fp.is_empty() { known = false } else { parts.push(fp) }
         }
         if known {
             let all = std.bytes.of_str(std.json.encode(parts))
