@@ -220,7 +220,7 @@ fn going(s: State) -> Vec<u64> {
     for turn in 0..3u64 {
         for n in 0..s.live.len() {
             let r = s.projects[s.live[n].project].runs[s.live[n].index]
-            if r.status == NEXT { continue }
+            if r.status == NEXT || dormant(s.projects[s.live[n].project], r) { continue }
             let place = if !s.live[n].request.is_empty() { 0u64 } else if before_start(r.status) { 2 } else { 1 }
             if place == turn { out.push(n) }
         }

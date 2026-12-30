@@ -13,6 +13,11 @@ fn away(p: Project, k: u64) -> u64 {
     if unsaid(p, k) { DELETED } else { 0 }
 }
 
+// Keep legacy queued turns for explicit restore. Claimed jobs still need supervision.
+fn dormant(p: Project, r: Run) -> bool {
+    r.job.is_empty() && (r.status == QUEUED || r.status == NEXT) && (p.gone_as > 0 || away(p, r.task) > 0)
+}
+
 /// Whether a chat has nothing in it, because its only message was taken back.
 priv fn unsaid(p: Project, k: u64) -> bool {
     if p.tasks[k].kind != CHAT { return false }
@@ -75,7 +80,7 @@ fn put_away(mut db: bsqlite.Database, s: State, i: u64, k: u64, gone: u64) -> st
         }
     }
     let done = db.transaction_immediate { mut tx =>
-        if run_sql(mut tx, "UPDATE tasks SET gone = ? WHERE id = ? AND NOT EXISTS(SELECT 1 FROM runs WHERE task = tasks.id AND live = 1)", [num(gone), num(id)])? == 0 { return false }
+        if run_sql(mut tx, "UPDATE tasks SET gone = ? WHERE id = ? AND NOT EXISTS(SELECT 1 FROM runs WHERE task = tasks.id AND live = 1 AND NOT (?1 = 0 AND tasks.gone = $ARCHIVED AND job = '' AND status IN ('$QUEUED', '$NEXT')))", [num(gone), num(id)])? == 0 { return false }
         for (other, left) in released { set_after(mut tx, other, left)? }
         if gone > 0 { let _ = run_sql(mut tx, "UPDATE pulls SET news = '[]' WHERE task = ?", [num(id)])? }
         if gone == DELETED {
