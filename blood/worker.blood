@@ -39,6 +39,7 @@ namespace threadlane
     @std.Json(omit_empty) shelf: Vec<Paper> = []
     // Original owner-created run timestamp; zero for automation or retries.
     owner_at: u64 = 0
+    @std.Json(omit_empty) access: Vec<ClaudeAccess> = []
     verified_until: i64 = 0
     @std.Json(omit_empty) revision: str = ""
 }
@@ -142,6 +143,13 @@ fn unpack(mut reply: Reply, a: u64) {
             let error = row.field("error") ?? continue
             reply.error = value(error, "message")
         }
+        if a == CLAUDE && kind == "assistant" && !value(row, "error").is_empty() {
+            let message = row.field("message") ?? continue
+            let parts = message.field("content") ?? continue
+            while (parts.next_elem() ?? .None) is .Some(part) {
+                if value(part, "type") == "text" && claude_refusal(value(part, "text")) { reply.error = value(part, "text") }
+            }
+        }
         if a == CLAUDE && kind == "rate_limit_event" {
             let info = row.field("rate_limit_info") ?? continue
             reply.limit = value(info, "status") == "rejected"
@@ -174,6 +182,9 @@ fn unpack(mut reply: Reply, a: u64) {
     }
     // A CLI also reports errors it recovered from. Only the last one of a failed run matters.
     if reply.status == DONE { reply.error = "" }
+    if a == CLAUDE && reply.status.starts_with("Failed") && reply.error.is_empty() && claude_refusal(reply.output) {
+        reply.error = reply.output.clone()
+    }
     if !reply.error.is_empty() {
         if !body.is_empty() { body.push("\n\n") }
         body.push(reply.error)
@@ -250,10 +261,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if t.verified_until != 0 && !default_available(base_dir(), t.verified_until) {
         return if save_projects("$dir/result", std.json.encode(Reply { status: ACCOUNT_BLOCKED, output: "Provider confirmation expired or named accounts configured. No launch." })) { 0u8 } else { 2u8 }
     }
-    let account = if t.verified_until != 0 { AccountPick {} } else { account_choice(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64()) }
+    let account = if t.verified_until != 0 { AccountPick {} } else { account_choice(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64(), t.access) }
     if !account.reason.is_empty() {
-        let status = if account.wait > 0 { ACCOUNT_WAIT } else { ACCOUNT_BLOCKED }
-        return if save_projects("$dir/result", std.json.encode(Reply { status, output: account.reason.clone(), wait: account.wait })) { 0u8 } else { 2u8 }
+        return if save_projects("$dir/result", std.json.encode(account_stop(account))) { 0u8 } else { 2u8 }
     }
     let slot: Option<std.sys.Fs.Lock> = take_slot(dir, node, t.build_slots, t.owner_at)
     defer { if move slot is .Some(held) { held.release() } }
@@ -262,10 +272,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if t.verified_until != 0 && !default_available(base_dir(), t.verified_until) {
         return if save_projects("$dir/result", std.json.encode(Reply { status: ACCOUNT_BLOCKED, output: "Provider confirmation changed while waiting for capacity." })) { 0u8 } else { 2u8 }
     }
-    let selected = if t.verified_until != 0 { AccountPick {} } else { verified_account(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64()) }
+    let selected = if t.verified_until != 0 { AccountPick {} } else { verified_account(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64(), t.access) }
     if !selected.reason.is_empty() {
-        let status = if selected.wait > 0 { ACCOUNT_WAIT } else { ACCOUNT_BLOCKED }
-        return if save_projects("$dir/result", std.json.encode(Reply { status, output: selected.reason.clone(), wait: selected.wait })) { 0u8 } else { 2u8 }
+        return if save_projects("$dir/result", std.json.encode(account_stop(selected))) { 0u8 } else { 2u8 }
     }
     // Explicit per-child environment: never mutate the shared worker's process environment.
     let note = ""
@@ -336,6 +345,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         supervise(cmd, dir, t.agent, limit)
     }
     unpack(mut reply, t.agent)
+    record_refusal(base_dir(), t, selected, mut reply)
     judge(mut reply)
     account_failed(base_dir(), t.agent, selected, reply, unix_now().to_u64())
     if !selected.name.is_empty() && !reply.session.is_empty() && !bind_account(base_dir(), t.agent, reply.session, selected) {
@@ -569,7 +579,9 @@ fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply ne
     kept.push_bytes(out.view_of())
     let text = std.text.from_utf8_lossy(kept.view_of())
     if status == DONE && !text.is_empty() { return Reply { status, output: text.clone(), todo } }
-    Reply { status, todo, output: "$text\n${std.text.from_utf8_lossy(err.view_of())}" }
+    let diagnostic = std.text.from_utf8_lossy(err.view_of())
+    let error = if agent == CLAUDE && status.starts_with("Failed") && claude_refusal(diagnostic) { diagnostic.clone() } else { "" }
+    Reply { status, todo, error, output: "$text\n$diagnostic" }
 }
 
 test "ending an agent also ends a command in its own process group" {

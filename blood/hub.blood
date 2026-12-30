@@ -100,6 +100,7 @@ const TIMED_OUT: str = "Timed out"
     default_at: i64 = 0
     @std.Json(omit_empty) windows: Vec<Window> = []
     @std.Json(omit_empty) todo: Vec<Todo> = []
+    @std.Json(omit_empty) refusal: Vec<ClaudeAccess> = []
 }
 
 fn tree_name(task: u64, job: str) -> str {
@@ -417,7 +418,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 also = []
                 if !r.publish { prompt = "$prompt\n\n---\nThis project covers other repositories too, but this machine has only this one. If the work needs another, say so instead of guessing." }
             }
-            let ticket = Ticket { review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: headline(p.tasks[r.task].text, 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), verified_until: pick.verified_until, revision: pick.revision.clone(), existing: !pick.revision.is_empty() || (!r.publish && r.prompt.starts_with(HANDOFF_SCOPE)), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf, owner_at: if born > 0 { born.to_u64() } else { 0 } }
+            let ticket = Ticket { access: access_rules(s, agent_index(r.agent)), review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: headline(p.tasks[r.task].text, 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), verified_until: pick.verified_until, revision: pick.revision.clone(), existing: !pick.revision.is_empty() || (!r.publish && r.prompt.starts_with(HANDOFF_SCOPE)), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf, owner_at: if born > 0 { born.to_u64() } else { 0 } }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
                 else if r.node == "Local" && !launch(dir, p.directory) { if std.sys.Fs.exists(p.directory) ?? false { "Threadlane could not start its own program for this. Quit Threadlane, open it again, and send this again." } else { "The project's folder is not there: ${p.directory}. Put it back, or add the project from its new place." } }
                 else { "" }
@@ -440,7 +441,7 @@ fn lead_failure(reply: Reply) -> str {
         if reply.wait > 0 { return "temporary service error" }
         return "unknown"
     }
-    for kind in [NO_START, TIMED_OUT, "Worker failed", "Worker stopped", "Disconnected", "Session changed", "Too much output", "Plan unreadable", ACCOUNT_BLOCKED, "Account binding failed", DEED_FAILED] {
+    for kind in [CLAUDE_REFUSED, NO_START, TIMED_OUT, "Worker failed", "Worker stopped", "Disconnected", "Session changed", "Too much output", "Plan unreadable", ACCOUNT_BLOCKED, "Account binding failed", DEED_FAILED] {
         if reply.status == kind { return kind.clone() }
     }
     ""
@@ -491,6 +492,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         let reply = std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." }
         if r.node != "Local" { temper(mut reply) }
         note_use(mut db, s.home, r, reply)?
+        note_access(mut db, r, reply)?
         save_todo(mut db, r, reply.todo)?
         if !r.publish && r.agent == "Codex" && workspace_empty(reply) {
             let i = project_of(s, r.id) ?? fail bsqlite.Error.Io

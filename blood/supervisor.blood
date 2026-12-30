@@ -58,6 +58,7 @@ fn recovery_cause(s: State, p: Project, r: Run) -> str needs { std.sys.Fs, std.s
                 if root.auto && (root.prompt.starts_with(NEWS) || root.prompt.starts_with(REPORT)) && root.prompt.contains("\n## T-${p.tasks[r.task].id} ") { return "" }
             }
         }
+        if r.status == CLAUDE_REFUSED { return "Claude subscription access refused on ${r.node}" }
         let message = r.output.lower()
         if message.contains("not logged in") || message.contains("authentication") || message.contains("login required") || message.contains("sign in") { return "Provider login needed: ${r.agent} on ${r.node}" }
         if message.contains("quota") || message.contains("usage limit") || message.contains("rate limit") || message.contains("insufficient credit") { return "Provider quota: ${r.agent} on ${r.node}" }

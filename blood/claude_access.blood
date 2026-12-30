@@ -1,0 +1,236 @@
+namespace threadlane
+
+const CLAUDE_REFUSED: str = "Claude subscription access refused"
+const ACCESS_KEY: str = "claude-access:"
+
+// Zero is the unmanaged CLI. Its identity is unknown, so treat defaults as
+// potentially shared across machines. Never send the login, folder or session.
+@derive(std.Json, Copy) struct ClaudeAccess {
+    scope: u64
+    generation: u64 = 0
+    held: bool = false
+}
+
+fn claude_refusal(message: str) -> bool {
+    let text = message.trim().lower()
+    let sign = "claude code cannot use your claude subscription"
+    text.starts_with(sign) || text.starts_with("error: $sign") || text.starts_with("api error: $sign")
+}
+
+fn access_rules(s: State, agent: u64) -> Vec<ClaudeAccess> {
+    let rules: Vec<ClaudeAccess> = []
+    if agent == CLAUDE {
+        for o in s.options {
+            if o.name.starts_with(ACCESS_KEY) { rules.push(std.json.decode<ClaudeAccess>(o.value) ?? continue) }
+        }
+    }
+    move rules
+}
+
+fn access_rule(rules: Vec<ClaudeAccess>, identity: str) -> ClaudeAccess {
+    let key = if identity.is_empty() { 0u64 } else { identity_hash("claude-access/$identity") }
+    for rule in rules { if rule.scope == key { return rule } }
+    ClaudeAccess { scope: key }
+}
+
+priv fn access_marker(home: str, rule: ClaudeAccess) -> str {
+    "$home/claude-refused-${rule.scope}-${rule.generation}"
+}
+
+priv fn access_notice(name: str, rule: ClaudeAccess) -> str {
+    let profile = if name.is_empty() { "default profile (identity unknown, possibly shared)" } else { "profile $name" }
+    "$CLAUDE_REFUSED for $profile. Verify access privately, then use threadlane clis access Claude on the hub. Review partial work before resuming on the original profile or authorizing fresh work. Hold ${rule.scope}-${rule.generation}."
+}
+
+// A refusal is terminal even if a rate-limit event arrived before the error.
+// Publish the marker before releasing the slot, including for pre-issued tickets.
+fn record_refusal(home: str, t: Ticket, pick: AccountPick, mut reply: Reply) needs { std.sys.Fs } {
+    if t.agent != CLAUDE || !reply.status.starts_with("Failed") || !claude_refusal(reply.error) { return }
+    let rule = access_rule(t.access, pick.identity)
+    rule.held = true
+    reply.status = CLAUDE_REFUSED
+    reply.error = CLAUDE_REFUSED
+    reply.output = access_notice(pick.name, rule)
+    reply.limit = false
+    reply.wait = 0
+    if !save_projects(access_marker(home, rule), "held") { reply.output.push(" Could not save the worker hold.") }
+    reply.refusal = [rule]
+}
+
+fn claude_pick(home: str, all: Vec<AccountProfile>, session: str, binding: Option<AccountBinding>, now: u64, rules: Vec<ClaudeAccess>) -> AccountPick needs { std.sys.Fs } {
+    let pool = all.clone()
+    // Only fresh work can select another verified profile. Never remove the
+    // last named account and thereby fall through to unmanaged credentials.
+    for _ in 0..PROFILE_MAX + 1 {
+        let pick = select_account(pool, CLAUDE, session, binding, now)
+        if !pick.reason.is_empty() { return move pick }
+        let rule = access_rule(rules, pick.identity)
+        if !rule.held && !(std.sys.Fs.exists(access_marker(home, rule)) ?? true) { return move pick }
+        // Re-report the marker if the original result never reached the hub.
+        rule.held = true
+        let blocked = AccountPick { reason: access_notice(pick.name, rule), refusal: [rule] }
+        if !session.is_empty() || pick.name.is_empty() { return move blocked }
+        for i in 0..pool.len() {
+            if pool[i].agent == CLAUDE && pool[i].identity == pick.identity { pool[i].enabled = false }
+        }
+        if !pool.any(|p| p.agent == CLAUDE && p.signed && p.enabled && p.cool <= now) { return move blocked }
+    }
+    AccountPick { reason: ACCOUNT_BLOCKED }
+}
+
+// One row per identity. A delayed result from before an explicit recovery
+// cannot overwrite it, and another slot's success is never an all-clear.
+fn note_access(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if r.agent != "Claude" || r.publish || reply.refusal.len() != 1 || reply.error != CLAUDE_REFUSED { return }
+    let rule = reply.refusal[0]
+    if !rule.held { return }
+    let key = "$ACCESS_KEY${rule.scope}"
+    db.transaction_immediate { mut tx =>
+        let raw = text_at(read_sql(mut tx, "SELECT value FROM options WHERE name = ?", [txt(key)])?, 0, 0)
+        let old = std.json.decode<ClaudeAccess>(raw) ?? ClaudeAccess { scope: rule.scope }
+        if old.generation == rule.generation { set_option(mut tx, key, std.json.encode(rule))? }
+    }?
+}
+
+fn restore_access(mut db: bsqlite.Database, rule: ClaudeAccess) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !rule.held { return false }
+    let next = ClaudeAccess { scope: rule.scope, generation: rule.generation + 1 }
+    run_sql(mut db, "UPDATE options SET value = ? WHERE name = ? AND value = ?", [txt(std.json.encode(next)), txt("$ACCESS_KEY${rule.scope}"), txt(std.json.encode(rule))])? == 1
+}
+
+test "Claude subscription refusal is terminal only on failed provider diagnostics" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let t = Ticket { node: "linux", agent: CLAUDE, prompt: "" }
+        let sign = "Claude Code cannot use your Claude subscription"
+        for message in ["$sign because your plan has ended.", "$sign because your payment is past due."] {
+            let r = Reply { status: "Failed (exit 1)", output: "{\"type\":\"result\",\"session_id\":\"original\",\"is_error\":true,\"result\":\"$message\"}", limit: true, wait: 60 }
+            unpack(mut r, CLAUDE)
+            record_refusal("/", t, AccountPick {}, mut r)
+            judge(mut r)
+            assert lead_failure(r) == CLAUDE_REFUSED && !r.limit && r.wait == 0
+            assert r.session == "original" && !r.output.contains("payment") && r.output.contains("identity unknown")
+            let plain = Reply { status: "Failed (exit 1)", output: "Error: $message" }
+            unpack(mut plain, CLAUDE)
+            record_refusal("/", t, AccountPick {}, mut plain)
+            assert plain.status == CLAUDE_REFUSED
+        }
+        let tagged = Reply { status: "Failed", output: "{\"type\":\"assistant\",\"error\":\"billing_error\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$sign\"}]}}" }
+        unpack(mut tagged, CLAUDE)
+        record_refusal("/", t, AccountPick {}, mut tagged)
+        assert tagged.status == CLAUDE_REFUSED
+        for status in [DONE, DECLINED, "Disconnected", NO_START, "Failed (exit 1)"] {
+            let r = Reply { status: status.clone(), output: "{\"type\":\"result\",\"is_error\":false,\"result\":\"$sign\"}" }
+            unpack(mut r, CLAUDE)
+            record_refusal("/", t, AccountPick {}, mut r)
+            assert r.status == status && r.refusal.is_empty()
+        }
+        for message in ["usage limit", "Not logged in", "SSH: connection refused", "Example: $sign"] {
+            let r = Reply { status: "Failed", output: "", error: message.clone() }
+            record_refusal("/", t, AccountPick {}, mut r)
+            judge(mut r)
+            assert r.refusal.is_empty() && r.limit == (message == "usage limit")
+        }
+        t.agent = CODEX
+        let other = Reply { status: "Failed", output: "", error: sign.clone() }
+        record_refusal("/", t, AccountPick {}, mut other)
+        assert other.refusal.is_empty()
+    }
+}
+
+test "Claude subscription holds survive concurrent slots and protect shared profiles without moving sessions" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/linux") ?? fail bsqlite.Error.Io
+        let db = open_store("/hub")?
+        defer bsqlite.Database.close(move db)
+        let s = State { projects: [], home: "/hub" }
+        let t = Ticket { node: "linux", agent: CLAUDE, prompt: "" }
+        let run = Run { task: 0, agent: "Claude", status: "", node: "linux" }
+        let pick = AccountPick { name: "office", identity: "same-login", folder: "/linux/office" }
+        let r = Reply { status: "Failed", output: "", error: "Claude Code cannot use your Claude subscription" }
+        record_refusal("/linux", t, pick, mut r)
+        assert r.output.contains("office") && !std.json.encode(r).contains("same-login")
+        let a = AccountProfile { agent: CLAUDE, name: "work", folder: "/mac/work", signed: true, identity: "same-login" }
+        let b = AccountProfile { agent: CLAUDE, name: "other", folder: "/mac/other", signed: true, identity: "another-login" }
+        let binding = AccountBinding { agent: CLAUDE, name: "work", folder: "/mac/work", identity: "same-login", session: "native" }
+        // The waiting slot's ticket predates hub collection.
+        let waiting = claude_pick("/linux", [a.clone()], "", .None, 0, [])
+        assert !waiting.reason.is_empty()
+        note_access(mut db, run, account_stop(waiting))?
+        note_access(mut db, run, Reply { status: DONE, output: "old success" })?
+        let _ = load_options(mut db, mut s)?
+        let rules = access_rules(s, CLAUDE)
+        assert rules.len() == 1 && access_rules(s, CODEX).is_empty()
+        assert claude_pick("/mac", [a.clone(), b.clone()], "", .None, 0, rules).name == "other"
+        let blocked = claude_pick("/mac", [a.clone(), b.clone()], "native", .Some(binding.clone()), 0, rules)
+        assert blocked.name.is_empty() && blocked.reason.contains("work") && blocked.wait == 0
+        let unknown = Reply { status: "Failed", output: "", error: "Claude Code cannot use your Claude subscription" }
+        record_refusal("/linux", t, AccountPick {}, mut unknown)
+        note_access(mut db, run, unknown)?
+        assert restore_access(mut db, rules[0])?
+        assert !restore_access(mut db, rules[0])?
+        note_access(mut db, run, r)?
+        let _ = load_options(mut db, mut s)?
+        let after = access_rules(s, CLAUDE)
+        assert !claude_pick("/mac", [], "", .None, 0, after).reason.is_empty()
+        assert claude_pick("/linux", [a.clone()], "", .None, 0, after).name == "work"
+        assert claude_pick("/mac", [a.clone(), b.clone()], "native", .Some(binding.clone()), 0, after).name == "work"
+    }
+}
+
+test "Claude subscription refusal settles a remote review once without replay or handoff" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = "/board/jobs/job-1"
+        std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/code") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let s = State { projects: [], home: "/board" }
+        add_project(mut db, "/code")?
+        let _ = add_task(mut db, 1, "Review", TASK, [])?
+        let _ = enqueue(mut db, 1, Run { task: 0, agent: "Claude", status: "", node: "linux", prompt: "Review", tree: "T-1-review", delegated: "review" })?
+        let _ = run_sql(mut db, "UPDATE runs SET job = ? WHERE id = 1", [txt(dir)])?
+        let _ = sync(mut db, mut s)?
+        let t = Ticket { node: "linux", agent: CLAUDE, prompt: "" }
+        let r = Reply { status: "Failed (exit 1)", output: "", session: "native", changes: "partial diff", error: "Claude Code cannot use your Claude subscription", limit: true, wait: 60 }
+        record_refusal("/board", t, AccountPick {}, mut r)
+        assert save_projects("$dir/ticket", std.json.encode(t)) && save_projects("$dir/result", std.json.encode(r))
+        watch(mut db, s, s.projects[0].runs[0], false)?
+        let _ = sync(mut db, mut s)?
+        let done = s.projects[0].runs[0]
+        assert !done.live && done.status == CLAUDE_REFUSED && done.node == "linux" && done.tries == 0
+        assert done.session == "native" && done.tree == "T-1-review" && done.changes == "partial diff"
+        assert s.projects[0].runs.len() == 1 && !limited(s, "Claude", "linux")
+        assert access_rule(access_rules(s, CLAUDE), "").held
+    }
+}
+
+test "post-slot Claude refusal and verified Codex tickets keep independent holds" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/worker") ?? fail bsqlite.Error.Io
+        let db = open_store("/hub")?
+        defer bsqlite.Database.close(move db)
+        let s = State { home: "/hub" }
+        let t = Ticket { node: "Local", agent: CLAUDE, prompt: "", review: true }
+        let first = account_choice("/worker", "/user", CLAUDE, "", 1, t.access)
+        assert first.reason.is_empty()
+        // A different slot reports a refusal before this ticket gets capacity.
+        let failed = Reply { status: "Failed", output: "", error: "Claude Code cannot use your Claude subscription" }
+        record_refusal("/worker", t, first, mut failed)
+        let blocked = account_stop(verified_account("/worker", "/user", CLAUDE, "", 2, t.access))
+        let wire = std.json.decode<Reply>(std.json.encode(blocked)) ?? fail bsqlite.Error.Io
+        assert wire.status == CLAUDE_REFUSED && wire.refusal.len() == 1
+        let run = Run { task: 0, agent: "Claude", status: RUNNING, node: "Local" }
+        note_access(mut db, run, wire)?
+        note_credits(mut db, run, wire)?
+        let _ = load_options(mut db, mut s)?
+        assert credit_notice(s).is_empty() && access_rules(s, CODEX).is_empty()
+        t.access = access_rules(s, CLAUDE)
+        assert save_projects("/worker/ticket", std.json.encode(t))
+        let remote = read_ticket("/worker") ?? fail bsqlite.Error.Io
+        assert remote.access.len() == 1 && remote.access[0].held
+        assert !verified_account("/mac", "/user", CLAUDE, "", 3, remote.access).refusal.is_empty()
+        t.verified_until = 100
+        assert save_projects("/worker/ticket", std.json.encode(t))
+        assert read_ticket("/worker").is_none()
+    }
+}

@@ -618,6 +618,23 @@ priv fn clis_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>
     }
     let a = if n > 2 { agent_index(args[2]) } else { AGENTS.len() }
     if a >= AGENTS.len() { return problem(usage) }
+    if args[1] == "access" && a == CLAUDE {
+        let found = false
+        for rule in access_rules(s, a) {
+            if !rule.held { continue }
+            found = true
+            let label = if rule.scope == 0 { "default (unknown identity)" } else { "named identity" }
+            let token = "${rule.scope}-${rule.generation}"
+            if n == 3 { say("Claude $label · access refused. After independently verifying restoration, use threadlane clis access Claude restored $token") }
+            if n == 5 && args[3] == "restored" && args[4] == token && restore_access(mut db, rule)? {
+                say("Hold cleared. Review partial work before explicitly resuming.")
+                return 0u8
+            }
+        }
+        if n != 3 { return problem("No matching hold. Check threadlane clis access Claude.") }
+        if !found { say("No Claude access holds.") }
+        return 0u8
+    }
     if n == 3 && args[1] == "update" {
         if in_use(s, a) { return problem("Wait until ${AGENTS[a]}'s runs on this computer end, then update it.") }
         say(update_cli(s.home, a))

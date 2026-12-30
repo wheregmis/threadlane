@@ -116,6 +116,7 @@ const HELP: str = "Threadlane
   threadlane clis model AGENT MODEL | none   Use a model for every new run that names none
   threadlane clis path AGENT DIR | none      Look for a CLI in this folder first
   threadlane clis folder AGENT DIR | none    Give Codex or Claude its own settings and sign-in here
+  threadlane clis access Claude [restored HOLD]   List holds or confirm verified recovery
   threadlane clis accounts AGENT [add NAME PRIORITY | check NAME | enable NAME | disable NAME | priority NAME N]
                                              Local named account profiles for Codex and Claude
   threadlane hours N                         Choose how long an agent may take, 1 to 24
