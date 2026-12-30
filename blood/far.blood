@@ -542,8 +542,10 @@ test "a linked Fix click claims only the news displayed before delivery" {
         client.pulls = []
         let click = std.json.encode(wish_of(client, msg))
         let last = ""
-        let old = Call { version: 32, wish: click.clone() }
-        assert answer_call(mut there, mut host, mut last, std.json.encode(old)).0 == 8u8
+        for version in 32u64..FAR_VERSION {
+            let old = Call { version, wish: click.clone() }
+            assert answer_call(mut there, mut host, mut last, std.json.encode(old)).0 == 8u8
+        }
         // The host refreshes before handling the serialized click.
         for key in ["b", "a"] {
             let replacement = if key == "b" { "Original" } else { "Replacement" }
@@ -644,6 +646,7 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
+        say("$FAR_VERSION ${hash_of(all)}")
         assert "$FAR_VERSION ${hash_of(all)}" == "37 0"
     }
 }
