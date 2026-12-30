@@ -149,7 +149,7 @@ fn rabbit_check(dir: str, repo: str, number: u64, expected: str, program: str) -
         if !quota_notice(c.body) { continue }
         c.kind = "quota"
         c.delay = delay_seconds(c.body)
-        if rabbit_hold(c, unix_now()) { return Seen { problem: rabbit_note(c) } }
+        if rabbit_hold(c, unix_now()) { return Seen { deferred: rabbit_note(c) } }
     }
     let current = rabbit_head(dir, repo, number, expected, program)
     if !current.problem.is_empty() { return current }

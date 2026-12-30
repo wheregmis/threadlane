@@ -282,6 +282,26 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             v.row("modes", ui.Box { gap: 8.0 }) { mut v => for m in 0..MODES.len() { mode_card(p, m, mut v) } }
             if now < p.mode { banner(mut v, "limit", "info.circle", AMBER, "This space allows at most ${MODE_LABELS[p.ceiling]}, so that is what counts here.", "Change maximum", .SettingsTab(1, true)) }
             para(mut v,"queue-guide",QUEUE_GUIDE,body(mut v))
+        }
+        group(mut v, "github", "GitHub", "Each repository requires its own owner grant.") { mut v =>
+            let shown = false
+            for target in s.github_targets {
+                if target.0 != p.id { continue }
+                shown = true
+                let repo = target.1.clone()
+                v.text("repo$repo", repo, strong(mut v))
+                v.describe_heading()
+                for n in 0..3 {
+                    let scope = GITHUB_SCOPES[n]
+                    let on = github_setting(s, p.id, repo, scope) == "Allow"
+                    let answer = if on { "Allow" } else { "Ask" }
+                    switch_row(mut v, "github$repo$n", "${GITHUB_NAMES[n]} · $answer", "", on, .GithubGrant(p.id, repo.clone(), scope.clone(), !on))
+                }
+            }
+            if !shown { para(mut v, "missing", "Ask for all actions. Open settings with a GitHub origin to configure permissions.", muted(mut v)) }
+            for n in 3..GITHUB_NAMES.len() { para(mut v, "ask$n", "${GITHUB_NAMES[n]} · Ask", muted(mut v)) }
+        }
+        v.col("limits", ui.Box { gap: 10.0 }) { mut v =>
             let box = framed(mut v, 4.0)
             v.col("effects", ui.Box { style: box }) { mut v =>
                 let paused = p.paused || p.gone_as > 0
@@ -328,21 +348,6 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             for a in AGENTS { switch_row(mut v, a, a, "", !p.off.contains(a), .Switch(a.clone()), a) }
             if !s.team.is_empty() { rule(mut v, "line") }
             for m in s.team { switch_row(mut v, "team-${m.name}", m.name, if p.off.contains(m.agent) && !p.off.contains(m.name) { "Waits, because ${m.agent} is off" } else { "Runs on ${m.agent}" }, !p.off.contains(m.name), .Switch(m.name.clone()), m.name) }
-        }
-        group(mut v, "github", "GitHub", "Each repository requires its own owner grant.") { mut v =>
-            let shown = false
-            for target in s.github_targets {
-                if target.0 != p.id { continue }
-                shown = true
-                let repo = target.1.clone()
-                for n in 0..3 {
-                    let scope = GITHUB_SCOPES[n]
-                    let on = github_setting(s, p.id, repo, scope) == "Allow"
-                    switch_row(mut v, "github$repo$n", GITHUB_NAMES[n], "$repo · ${if on { "Allow" } else { "Ask" }}", on, .GithubGrant(p.id, repo.clone(), scope.clone(), !on))
-                }
-            }
-            if !shown { para(mut v, "missing", "Ask for all actions. Open settings with a GitHub origin to configure permissions.", muted(mut v)) }
-            for n in 3..GITHUB_NAMES.len() { para(mut v, "ask$n", "${GITHUB_NAMES[n]} · Ask", muted(mut v)) }
         }
         if s.view.decided.is_empty() { return }
         group(mut v, "history", "Past decisions", "") { mut v => for n in 0..s.view.decided.len() {

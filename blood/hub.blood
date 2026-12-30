@@ -384,6 +384,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
     let r = p.runs[j].clone()
     let born = if owner_started(r) { num_at(read_sql(mut db, "SELECT COALESCE(MIN(at), 0) FROM steps WHERE run = ?", [num(r.id)])?, 0, 0).to_i64() } else { 0 }
     let pick = choose(s, i, j, born)
+    if pick.node != "Local" && !bound_repo(r).is_empty() { return }
     let pool = if pick.node == "Local" { "${s.home}/jobs" } else { route(s, pick.node) }
     if pick.reason.is_empty() {
         if pick.node == "Local" { std.sys.Fs.make_dir_all(pool) ?? {} }
@@ -767,6 +768,8 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     report_goals(mut db, s)?
     let _ = sync(mut db, mut s)?
     follow_up(mut db, s)?
+    retry_waiting_fixes(mut db,mut s)?
+    let _ = sync(mut db,mut s)?
     forward_news(mut db, s)?
     let _ = sync(mut db, mut s)?
     if take_turns(mut db, s)? { let _ = sync(mut db, mut s)? }
