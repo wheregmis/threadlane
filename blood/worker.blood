@@ -49,6 +49,22 @@ namespace threadlane
     @std.Json(omit_empty) workspace_mode: str = ""
 }
 
+// Remote mappings outside Git are explicitly offered as read-only by enrollment.
+// A project-wide workspace preference must not silently broaden that mapping.
+priv fn remote_non_git(t: Ticket, vcs: VcsKind) -> bool {
+    t.node != "Local" && vcs is .None
+}
+
+priv fn worker_workspace(t: Ticket, vcs: VcsKind) -> WorkspaceMode {
+    if remote_non_git(t, vcs) || (t.tree.is_empty() && t.workspace_mode.is_empty()) { return .ReadOnly }
+    resolve_workspace_mode(t.workspace_mode, TASK, t.delegated, t.base, vcs)
+}
+
+priv fn readonly_ticket(mut t: Ticket) {
+    t.tree = ""
+    t.workspace_mode = "readonly"
+}
+
 /// A ticket with a worktree or in-place/copy workspace may edit it and `also`. Every other run only reads.
 fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> = []) -> std.sys.Command {
     if t.agent_spec is .Some(spec) && !spec.builtin {
@@ -326,8 +342,16 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let root = ""
     let place = cwd.clone()
     let vcs = detect_vcs(cwd)
-    let ws_mode = if t.tree.is_empty() && t.workspace_mode.is_empty() { WorkspaceMode.ReadOnly } else { resolve_workspace_mode(t.workspace_mode, TASK, t.delegated, t.base, vcs) }
-    if !(ws_mode is .ReadOnly) {
+    let ws_mode = worker_workspace(t, vcs)
+    if ws_mode is .ReadOnly {
+        if remote_non_git(t, vcs) {
+            if !t.delegated.is_empty() || t.existing || t.base.starts_with("pull/") {
+                return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Delegation, handoff or pull-request review requires a Git worktree." })) { 0u8 } else { 2u8 }
+            }
+            note = "Not a Git checkout, so the agent ran read-only.\n"
+        }
+        readonly_ticket(mut t)
+    } else {
         if ws_mode is .InPlace {
             if t.existing && t.workspace_mode != "inplace" {
                 return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Handoff requires the original Git worktree." })) { 0u8 } else { 2u8 }
@@ -908,6 +932,19 @@ fn finish_unclaimed(dir: str, reply: Reply) -> bool needs { std.sys.Fs } {
 fn claim(dir: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.create_dir("$dir/claimed") ?? return false
     true
+}
+
+test "remote non-Git mappings remain read-only despite project workspace preferences" {
+    for mode in ["", "inplace", "copy", "worktree", "readonly"] {
+        let t = Ticket { node: "worker-1", agent: CODEX, prompt: "inspect", tree: "T-1-fixture", workspace_mode: mode }
+        assert worker_workspace(t, .None) is .ReadOnly
+        readonly_ticket(mut t)
+        let cmd = turn(t, "", "/plain")
+        assert cmd.args.contains("read-only") && !cmd.args.contains("workspace-write")
+    }
+    let t = Ticket { node: "Local", agent: CODEX, prompt: "inspect", tree: "T-1-fixture", workspace_mode: "inplace" }
+    assert worker_workspace(t, .None) is .InPlace
+    assert worker_workspace(Ticket { node: "worker-1", agent: CODEX, prompt: "inspect", tree: "T-1-fixture" }, .Git { root: "/repo", prefix: "", has_head: true }) is .Worktree
 }
 
 test "only a ticket with a worktree can edit, and never pushes by itself" {
