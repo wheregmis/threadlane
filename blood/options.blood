@@ -28,8 +28,9 @@ fn load_options(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.
 
 /// How many agents run at once on a machine.
 fn slots_of(s: State, node: str) -> u64 {
+    let pol = capacity_policy_of(s)
     let n = std.json.decode<u64>(option_of(s, "slots:$node")) ?? 0
-    if n > MAX_WORKER_SLOTS { MAX_WORKER_SLOTS } else if n > 0 { n } else if node == "Local" { LOCAL_SLOTS } else { 1 }
+    if n > pol.max_worker_slots { pol.max_worker_slots } else if n > 0 { n } else if node == "Local" { pol.default_local_slots } else { pol.default_remote_slots }
 }
 
 /// A worker that polls a shared folder takes one job after the other.
@@ -38,8 +39,9 @@ fn can_share(s: State, node: str) -> bool { node == "Local" || s.ssh.contains(no
 fn is_paused(s: State, node: str) -> bool { option_of(s, "paused:$node") == "1" }
 
 fn hours_of(s: State) -> u64 {
+    let max_h = timing_policy_of(s).max_run_hours
     let n = std.json.decode<u64>(option_of(s, "hours")) ?? 2
-    if n >= 1 && n <= 24 { n } else { 2 }
+    if n >= 1 && n <= max_h { n } else { 2 }
 }
 
 fn stays_awake(s: State) -> bool { option_of(s, "awake") != "off" }

@@ -536,11 +536,15 @@ priv fn pull_actions(s: State, task: u64) -> str {
 }
 
 priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
     let n = args.len()
     let usage = usage_of(verb)
     if n != 1 { return problem(usage) }
-    if verb == "status" { say(if hub_running(s.home) { "The hub is running." } else { "The hub is not running." }) }
+    if verb == "status" {
+        say(if hub_running(s.home) { "The hub is running." } else { "The hub is not running." })
+        update_queue_reports(mut s)
+        for node in s.nodes { say("${worker_name(s, node)}  ${queue_detail(s, node)}") }
+    }
     let count = 0u64
     for job in s.live {
         let p = s.projects[job.project]
@@ -913,7 +917,7 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
         return 0u8
     }
     update_machines(mut s)
-    for i in 0..s.nodes.len() { if i < s.updates.len() && !s.updates[i].is_empty() { say(s.updates[i]) }; say("${worker_name(s, s.nodes[i])}  ${s.machines[i]}  ${slots_of(s, s.nodes[i])} at once${if is_paused(s, s.nodes[i]) { ", paused" } else { "" }}${if guest_of(s, s.nodes[i]) > 0 { ", guest" } else { "" }}") }
+    for i in 0..s.nodes.len() { if i < s.updates.len() && !s.updates[i].is_empty() { say(s.updates[i]) }; say("${worker_name(s, s.nodes[i])}  ${s.machines[i]}  ${queue_detail(s, s.nodes[i])}${if is_paused(s, s.nodes[i]) { ", paused" } else { "" }}${if guest_of(s, s.nodes[i]) > 0 { ", guest" } else { "" }}") }
     0u8
 }
 

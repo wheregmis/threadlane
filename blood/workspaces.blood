@@ -1,0 +1,195 @@
+namespace threadlane
+
+@derive(std.Json, Copy)
+pub enum WorkspaceMode {
+    Worktree
+    InPlace
+    Copy
+    ReadOnly
+}
+
+@derive(std.Json)
+pub enum VcsKind {
+    None
+    Git { root: str, prefix: str, has_head: bool }
+}
+
+@derive(std.Json)
+pub enum ForgeKind {
+    None
+    GitHub { host: str, repo: str }
+    GitLab { host: str, path: str }
+    Bitbucket { host: str, repo: str }
+    Generic { url: str }
+}
+
+pub fn parse_workspace_mode(raw: str) -> Option<WorkspaceMode> {
+    let key = raw.trim().lower()
+    if key == "worktree" { return .Some(.Worktree) }
+    if key == "inplace" || key == "in-place" || key == "in_place" { return .Some(.InPlace) }
+    if key == "copy" { return .Some(.Copy) }
+    if key == "readonly" || key == "read-only" || key == "read_only" { return .Some(.ReadOnly) }
+    .None
+}
+
+pub fn workspace_mode_name(mode: WorkspaceMode) -> str {
+    match mode {
+        .Worktree => "worktree"
+        .InPlace => "inplace"
+        .Copy => "copy"
+        .ReadOnly => "readonly"
+    }
+}
+
+pub fn workspace_mode_of(s: State, project: u64) -> str {
+    if project > 0 {
+        let p_mode = option_of(s, "workspace-mode:$project")
+        if !p_mode.is_empty() { return p_mode }
+    }
+    option_of(s, "workspace-mode")
+}
+
+pub fn detect_vcs(dir: str) -> VcsKind needs { std.sys.Process } {
+    let top = git(dir, ["rev-parse", "--show-toplevel"])
+    if top.status != DONE || top.output.is_empty() { return .None }
+    let prefix = git(dir, ["rev-parse", "--show-prefix"]).output
+    let has_head = git(top.output, ["rev-parse", "--verify", "--quiet", "HEAD"]).status == DONE
+    .Git { root: top.output, prefix, has_head }
+}
+
+priv fn strip_dot_git(s: str) -> str {
+    if s.ends_with(".git") { s[0..s.len() - 4].clone() } else { s.clone() }
+}
+
+priv fn split_host_path(raw: str) -> Option<(str, str)> {
+    let url = raw.trim()
+    if url.is_empty() { return .None }
+    for scheme in ["https://", "http://", "ssh://"] {
+        if url.starts_with(scheme) {
+            let rest = url[scheme.len()..url.len()]
+            let slash = rest.find("/") ?? return .None
+            let host_part = rest[0..slash]
+            let host = try {
+                let i = host_part.rfind("@")?
+                host_part[i + 1..host_part.len()].lower()
+            } catch { std.NotFound { .. } => host_part.lower() }
+            host = try {
+                let c = host.find(":")?
+                host[0..c].lower()
+            } catch { std.NotFound { .. } => host }
+            let path = strip_dot_git(rest[slash + 1..rest.len()].clone())
+            if !host.is_empty() && !path.is_empty() { return .Some((host, path)) }
+            return .None
+        }
+    }
+    // SCP-like SSH remote: git@host:owner/repo.git
+    let at = url.find("@") ?? return .None
+    let colon = url.find(":") ?? return .None
+    if colon <= at { return .None }
+    let host = url[at + 1..colon].lower()
+    let path = strip_dot_git(url[colon + 1..url.len()].clone())
+    if !host.is_empty() && !path.is_empty() { .Some((host, path)) } else { .None }
+}
+
+pub fn parse_forge_url(raw: str) -> ForgeKind {
+    let url = raw.trim()
+    if url.is_empty() { return .None }
+    if split_host_path(url) is .Some((host, path)) {
+        if host == "github.com" {
+            if outside_repo(path) { return .GitHub { host, repo: path.lower() } }
+            return .Generic { url }
+        }
+        if host == "gitlab.com" || host.starts_with("gitlab.") {
+            let parts = path.split("/")
+            if parts.len() >= 2 && !parts[0].is_empty() && !parts[parts.len() - 1].is_empty() {
+                return .GitLab { host, path: path.lower() }
+            }
+            return .Generic { url }
+        }
+        if host == "bitbucket.org" {
+            if outside_repo(path) { return .Bitbucket { host, repo: path.lower() } }
+            return .Generic { url }
+        }
+        return .Generic { url }
+    }
+    .Generic { url }
+}
+
+pub fn detect_forge(dir: str) -> ForgeKind needs { std.sys.Process } {
+    let got = git(dir, ["remote", "get-url", "origin"])
+    if got.status != DONE { return .None }
+    parse_forge_url(got.output)
+}
+
+pub fn resolve_workspace_mode(configured: str, kind: u64, delegated: str, base: str, vcs: VcsKind) -> WorkspaceMode {
+    if kind == GOAL || advisory(delegated) { return .ReadOnly }
+    if base.starts_with("pull/") { return .Worktree }
+    if parse_workspace_mode(configured) is .Some(explicit) {
+        if explicit is .Worktree {
+            return match vcs {
+                .Git { has_head: true, .. } => .Worktree
+                _ => .InPlace
+            }
+        }
+        return explicit
+    }
+    match vcs {
+        .Git { has_head: true, .. } => .Worktree
+        _ => .InPlace
+    }
+}
+
+pub fn copy_path(home: str, tree: str) -> str { "$home/.threadlane-copies/$tree" }
+
+pub fn prepare_copy(home: str, cwd: str, tree: str) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    let dst = copy_path(home, tree)
+    if std.sys.Fs.exists(dst) ?? false { return Reply { status: DONE, output: dst } }
+    std.sys.Fs.make_dir_all("$home/.threadlane-copies") ?? return Reply { status: NO_START, output: "Cannot create copy folder." }
+    let cmd = std.sys.argv_command(["cp", "-R", cwd.clone(), dst.clone()])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let res = execute(cmd)
+    if res.status != DONE { return Reply { status: NO_START, output: "Cannot copy $cwd: ${res.output}" } }
+    Reply { status: DONE, output: dst }
+}
+
+pub fn dir_fingerprint(dir: str) -> str needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? return ""
+    let rows: Vec<str> = []
+    let limit = 0u64
+    for e in entries {
+        if e.name == ".git" || e.name == "target" || e.name == "node_modules" { continue }
+        let full = "$dir/${e.name}"
+        let row = try {
+            let st = std.sys.Fs.stat(full)?
+            "${e.name}:${st.len}"
+        } catch { std.sys.IoError { .. } => e.name.clone() }
+        rows.push(row)
+        limit += 1
+        if limit >= 256 { break }
+    }
+    rows.sort()
+    let bytes = std.bytes.of_str(std.text.join(rows, "\n"))
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+
+test "forge url parser handles GitHub, GitLab nested groups, Bitbucket and generic remotes" {
+    assert parse_forge_url("https://github.com/wheregmis/threadlane.git") is .GitHub { repo: "wheregmis/threadlane", .. }
+    assert parse_forge_url("git@github.com:Wheregmis/Threadlane.git") is .GitHub { repo: "wheregmis/threadlane", .. }
+    assert parse_forge_url("https://gitlab.com/org/sub/repo.git") is .GitLab { path: "org/sub/repo", .. }
+    assert parse_forge_url("git@bitbucket.org:team/app.git") is .Bitbucket { repo: "team/app", .. }
+    assert parse_forge_url("/srv/git/bare.git") is .Generic { .. }
+    assert parse_forge_url("") is .None
+}
+
+test "workspace mode resolution defaults non-git and unborn repos to InPlace" {
+    let git_ok = VcsKind.Git { root: "/r", prefix: "", has_head: true }
+    let git_empty = VcsKind.Git { root: "/r", prefix: "", has_head: false }
+    assert resolve_workspace_mode("", TASK, "", "", git_ok) is .Worktree
+    assert resolve_workspace_mode("", TASK, "", "", .None) is .InPlace
+    assert resolve_workspace_mode("", TASK, "", "", git_empty) is .InPlace
+    assert resolve_workspace_mode("inplace", TASK, "", "", git_ok) is .InPlace
+    assert resolve_workspace_mode("copy", TASK, "", "", .None) is .Copy
+    assert resolve_workspace_mode("", GOAL, "", "", git_ok) is .ReadOnly
+    assert resolve_workspace_mode("", TASK, "review", "", git_ok) is .ReadOnly
+}

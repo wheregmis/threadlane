@@ -40,9 +40,9 @@ test "fresh and resumed leads are offered roles on another machine" {
                 let job = text_at(read_sql(mut db, "SELECT job FROM runs WHERE id = ?", [num(run)])?, 0, 0)
                 let ticket = read_ticket(job) ?? fail bsqlite.Error.Io
                 assert ticket.session == session
-                assert ticket.prompt.contains("Reviewer (Reviewer work.; uses Claude, opus; runs on Office-Linux: 0 of 1")
+                assert ticket.prompt.contains("Reviewer (Reviewer work.; uses Claude, opus; runs on Office-Linux: configured slots 1, dynamic limit 1, running leases unknown · Space tickets: 0 running, 0 reserved")
                 assert ticket.prompt.contains("Reporter (uses Claude; runs on Office-Linux") == resumed
-                assert ticket.prompt.contains("Reporter (uses Codex; runs on Desk: busy, 1 of 1 slot in use") == !resumed
+                assert ticket.prompt.contains("Reporter (uses Codex; runs on Desk: configured slots 1, dynamic limit 1, running leases unknown · Space tickets: 0 running, 1 reserved") == !resumed
                 assert ticket.prompt.contains("replaces any earlier one") && !ticket.prompt.contains("worker-7")
                 assert save_projects("$job/result", std.json.encode(Reply { status: DONE, output: "ok", session: "same-session" }))
                 hub_step(mut db, mut s)?
@@ -68,12 +68,13 @@ test "the roster follows one Linux slot through busy, offline and reconnect" {
         assert first.node == "worker-7" && !first.job.is_empty() && s.projects[0].runs[1].job.is_empty()
         let lead = Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local" }
         let busy = std.text.join(crew(s, s.projects[0], lead).names, "\n")
-        assert busy.contains("Office-Linux: busy, 1 of 1 slot in use, so new work waits; role limit 1/1 in use") && busy.contains("Office-Linux: busy, 1 of 1 slot in use, so new work waits; role limit 0/1 in use")
+        let machine = "Office-Linux: configured slots 1, dynamic limit 1, running leases unknown · Space tickets: 0 running, 1 reserved, 0 waiting · dispatch limit reached, work can queue but execution waits"
+        assert busy.contains("$machine; role limit 1/1 in use") && busy.contains("$machine; role limit 0/1 in use")
         assert save_projects(capacity_path("/board/worker-7", "worker-7"), std.json.encode(Capacity { slots: 2, sampled: unix_now() }))
         set_option(mut db, "slots:worker-7", "2")?
         let _ = sync(mut db, mut s)?
         let more = std.text.join(crew(s, s.projects[0], lead).names, "\n")
-        assert more.contains("1 of 2") && more.contains("Reviewer is at its limit") && !more.contains("Reporter is at its limit")
+        assert more.contains("dynamic limit 2") && more.contains("Reviewer is at its limit") && !more.contains("Reporter is at its limit")
         set_option(mut db, "slots:worker-7", "1")?
         pause_machine(mut db, "worker-7", true)?
         let _ = sync(mut db, mut s)?
@@ -243,8 +244,8 @@ test "a single slot counts the Lead claim until the plan waits for approval" {
         hub_step(mut db, mut s)?
         let lead = s.projects[0].runs[0].clone()
         let ticket = read_ticket(lead.job) ?? fail bsqlite.Error.Io
-        assert ticket.prompt.contains("Desk: busy, 1 of 1 slot in use")
-        assert goal_context(s, 0, lead).contains("Desk: busy, 1 of 1 slot in use")
+        assert ticket.prompt.contains("Desk: configured slots 1, dynamic limit 1, running leases unknown · Space tickets: 0 running, 1 reserved")
+        assert goal_context(s, 0, lead).contains("Desk: configured slots 1, dynamic limit 1, running leases unknown · Space tickets: 0 running, 1 reserved")
         let block = "```threadlane\n{\"tasks\":[{\"title\":\"Report\",\"agent\":\"Reporter\"}]}\n```"
         assert save_projects("${lead.job}/result", std.json.encode(Reply { status: DONE, output: block, session: "goal" }))
         hub_step(mut db, mut s)?

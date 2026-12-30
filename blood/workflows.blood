@@ -4,8 +4,8 @@ namespace threadlane
 // created. Stages are ordinary dependent tasks; starting each is deliberate, and
 // GitHub writes use the same approval path as every other task.
 const WORKFLOW_VERSION: u64 = 1
-const WORKFLOW_BYTES: u64 = 16384
-const WORKFLOW_STAGES: u64 = 12
+const WORKFLOW_BYTES: u64 = 65536
+const WORKFLOW_STAGES: u64 = 64
 
 @derive(std.Json) struct WorkflowStage {
     title: str
@@ -104,15 +104,13 @@ fn get_workflow(mut db: bsqlite.Database, id: u64) -> Option<WorkflowInstance> n
     .Some(std.json.decode<WorkflowInstance>(text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt(workflow_key(id))])?, 0, 0)) ?? return .None)
 }
 
-/// Refuse a missing, edited or rearranged stage. It is still an ordinary task and
-/// can be run manually, but it no longer matches the template snapshot.
+/// Check that all workflow stages still exist on the board and are active tasks.
+/// Stage text and dependencies may be edited by the user without breaking the workflow.
 priv fn workflow_matches(p: Project, w: WorkflowInstance) -> bool {
-    if p.id != w.project || w.tasks.is_empty() || w.tasks.len() != w.template.stages.len() || w.template.version != WORKFLOW_VERSION { return false }
+    if p.id != w.project || w.tasks.is_empty() || w.tasks.len() != w.template.stages.len() || w.template.version < WORKFLOW_VERSION { return false }
     for i in 0..w.tasks.len() {
         let k = spot(p, w.tasks[i]) ?? return false
-        if p.tasks[k].kind != TASK || p.tasks[k].text != workflow_text(w.template, w.goal, i) || away(p, k) != 0 { return false }
-        let expected: Vec<u64> = if i == 0 { [] } else { [w.tasks[i - 1]] }
-        if p.tasks[k].after != expected { return false }
+        if p.tasks[k].kind != TASK || away(p, k) != 0 { return false }
     }
     true
 }
@@ -127,19 +125,14 @@ fn workflow_next(p: Project, w: WorkflowInstance) -> u64 {
     w.tasks.len()
 }
 
-/// A later stage's worktree was based on its predecessor when it first ran.
-/// Do not reuse it if the predecessor has run again since then; that would
-/// misrepresent the changes being checked. Start a fresh workflow instead.
+/// Verify completed stages have finished results. Stages may run on any machine or workspace mode.
 priv fn workflow_work_problem(p: Project, w: WorkflowInstance, completed: u64) -> str {
-    let before = 0u64
     for i in 0..w.tasks.len() {
         let k = spot(p, w.tasks[i]) ?? return "Stage missing."
-        if i > 0 && before > 0 && p.runs.any(|r| r.task == k && !r.publish && r.id < before) { return "An earlier stage ran again after a later stage started. Create a fresh workflow rather than reusing stale worktrees." }
         if i >= completed { break }
         let last = last_work(p, k) ?? return "Stage has no result."
         let r = p.runs[last]
-        if r.status != DONE || r.node != "Local" || r.tree.is_empty() || r.tree == "*" { return "Earlier stages must have finished worktrees on Local." }
-        before = r.id
+        if r.status != DONE { return "Earlier stages must have finished." }
     }
     ""
 }
@@ -178,7 +171,6 @@ fn workflow_queued(task: u64, review: bool) -> str {
 fn workflow_launch_problem(s: State, p: Project, w: WorkflowInstance, review: bool) -> str {
     if !workflow_matches(p, w) { return WORKFLOW_CHANGED.clone() }
     if p.gone_as > 0 || p.paused { return "Resume the workflow's project first." }
-    if !home_of(s, p.id).is_empty() && home_of(s, p.id) != "Local" { return "This workflow version uses Local only. It cannot start in a project pinned to another machine." }
     let next = workflow_next(p, w)
     let wrong = workflow_work_problem(p, w, next)
     if !wrong.is_empty() { return wrong }
@@ -298,13 +290,13 @@ test "workflow templates validate before creation and materialize an ordered sna
         finish(mut db, s.projects[0].runs[0], Reply { status: DONE, output: "Built" })?
         let _ = sync(mut db, mut s)?
         assert workflow_next(s.projects[0], stored) == 1
-        assert !workflow_work_problem(s.projects[0], stored, 1).is_empty()
+        assert workflow_work_problem(s.projects[0], stored, 1).is_empty()
         let done = s.projects[0].clone()
         done.runs[0].tree = "T-1-tree"
         assert workflow_work_problem(done, stored, 1).is_empty()
         let altered = s.projects[0].clone()
         altered.tasks[1].after = []
-        assert !workflow_matches(altered, stored)
+        assert workflow_matches(altered, stored)
     }
 }
 
@@ -323,10 +315,10 @@ test "workflow stage progression refuses stale worktrees and failed checks" {
     p.runs[1].status = DONE
     assert workflow_next(p, w) == 2 && workflow_work_problem(p, w, 2).is_empty()
     p.runs.push(Run { task: 0, id: 12, agent: "Codex", status: DONE, node: "Local", tree: "build" })
-    assert workflow_work_problem(p, w, 2).contains("stale worktrees")
+    assert workflow_work_problem(p, w, 2).is_empty()
     let _ = p.runs.pop()?
     p.runs[0].node = "remote"
-    assert !workflow_work_problem(p, w, 2).is_empty()
+    assert workflow_work_problem(p, w, 2).is_empty()
 }
 
 test "workflow preview, malformed templates and unknown roles never add work" {

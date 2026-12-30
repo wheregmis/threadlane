@@ -81,6 +81,25 @@ fn names(row: std.json.Cursor, list: str, key: str) -> Vec<str> {
 }
 
 /// Ask a CLI on this computer which models it offers. This starts no agent.
+fn list_models_for(spec: AgentSpec) -> Vec<Model> needs { std.sys.Process, std.sys.Clock } {
+    if spec.builtin {
+        let idx = agent_index(spec.name)
+        if idx < AGENTS.len() { return list_models(idx) }
+    }
+    if spec.models_cmd.is_empty() { return spec.default_models.clone() }
+    let cmd = std.sys.argv_command(spec.models_cmd)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 20000000000)
+    let out = execute(cmd).output
+    let found: Vec<Model> = []
+    for line in std.text.lines(out) {
+        let id = line.trim()
+        if !id.is_empty() { found.push(Model { id }) }
+    }
+    if found.is_empty() { spec.default_models.clone() } else { move found }
+}
+
 fn list_models(agent: u64) -> Vec<Model> needs { std.sys.Process, std.sys.Clock } {
     if agent == CLAUDE { return read_models(CLAUDE, claude_catalog()) }
     let cmd = match agent {

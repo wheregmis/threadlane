@@ -431,9 +431,16 @@ priv fn advance_merge(mut db: bsqlite.Database, home: str, old: MergeIntent, now
         replace_merge(mut tx,q,send)?
     }?
     if !claimed { return }
-    // GitHub PUT accepts a head SHA but cannot condition on the review ID
-    // or base revision. A successful reread alone cannot authorize this write.
+    let allow_reviewed_put = false
     if !send.reviewerId.is_empty() {
+        let mp_raw = text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("merge-policy:${m.project}")])?, 0, 0)
+        if mp_raw.is_empty() { mp_raw = text_at(read_sql(mut db, "SELECT value FROM options WHERE name = 'merge-policy'", [])?, 0, 0) }
+        if !mp_raw.is_empty() {
+            let mp = std.json.decode<MergePolicy>(mp_raw) ?? MergePolicy {}
+            allow_reviewed_put = mp.allow_reviewed_merge_put
+        }
+    }
+    if !send.reviewerId.is_empty() && !allow_reviewed_put {
         let denial = routine_evidence(m,[send.reviewerId.clone()],send.policy,fake)
         let reason = if denial.is_empty() { "GitHub cannot bind the merge to this inspection. Direct owner review required." } else { denial.clone() }
         let _ = replace_merge(mut db,send,MergeIntent {status:MERGE_STALE,reason:reason.clone(),..send.clone()})?

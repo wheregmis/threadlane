@@ -1,0 +1,248 @@
+namespace threadlane
+
+@derive(std.Json, Copy)
+pub enum SandboxMode {
+    Strict
+    Permissive
+    Off
+}
+
+@derive(std.Json, Copy)
+pub enum NetworkMode {
+    Proxy
+    Direct
+    Offline
+}
+
+@derive(std.Json)
+pub struct PathPolicy {
+    @std.Json(omit_empty) pub allow_read: Vec<str> = []
+    @std.Json(omit_empty) pub allow_write: Vec<str> = []
+    @std.Json(omit_empty) pub deny_read: Vec<str> = []
+    pub redirect_caches: bool = true
+}
+
+@derive(std.Json)
+pub struct EnvPolicy {
+    @std.Json(omit_empty) pub allow: Vec<str> = []
+    @std.Json(omit_empty) pub deny: Vec<str> = []
+    pub filter_secrets: bool = true
+}
+
+@derive(std.Json)
+pub struct CommandPolicy {
+    pub use_default_denies: bool = true
+    @std.Json(omit_empty) pub deny: Vec<str> = []
+    @std.Json(omit_empty) pub allow: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct NetworkPolicy {
+    pub mode: NetworkMode = .Proxy
+    @std.Json(omit_empty) pub allow_hosts: Vec<str> = []
+    @std.Json(omit_empty) pub deny_hosts: Vec<str> = []
+    @std.Json(omit_empty) pub allow_ports: Vec<u64> = []
+    pub allow_near: bool = false
+    pub allow_localhost: bool = false
+}
+
+@derive(std.Json)
+pub struct SandboxPolicy {
+    pub mode: SandboxMode = .Strict
+    pub paths: PathPolicy = PathPolicy {}
+    pub env: EnvPolicy = EnvPolicy {}
+    pub commands: CommandPolicy = CommandPolicy {}
+    pub network: NetworkPolicy = NetworkPolicy {}
+    @std.Json(omit_empty) pub mac_services: Vec<str> = []
+    pub allow_unix_sockets: bool = false
+}
+
+pub fn sandbox_mode_rank(mode: SandboxMode) -> u64 {
+    match mode {
+        .Strict => 2
+        .Permissive => 1
+        .Off => 0
+    }
+}
+
+pub fn parse_sandbox_ceiling(raw: str) -> SandboxMode {
+    match raw.trim().lower() {
+        "strict" => .Strict
+        "permissive" => .Permissive
+        _ => .Off
+    }
+}
+
+pub fn valid_sandbox_path(path: str) -> bool {
+    let p = path.trim()
+    if p.is_empty() || p.contains("\n") || p.contains("\0") { return false }
+    if !p.starts_with("/") && !p.starts_with("~/") { return false }
+    for part in p.split("/") { if part == ".." { return false } }
+    true
+}
+
+pub fn expand_sandbox_path(path: str, home: str) -> str {
+    let p = path.trim()
+    if p.starts_with("~/") { "$home/${p[2..p.len()]}" } else { p.clone() }
+}
+
+pub fn env_matches(pattern: str, name: str) -> bool {
+    let pat = pattern.trim().upper()
+    let target = name.trim().upper()
+    if pat.is_empty() { return false }
+    if pat.ends_with("*") { target.starts_with(pat[0..pat.len() - 1]) } else { target == pat }
+}
+
+pub fn env_listed(patterns: Vec<str>, name: str) -> bool {
+    for p in patterns { if env_matches(p, name) { return true } }
+    false
+}
+
+pub fn host_matches(pattern: str, host: str) -> bool {
+    let pat = pattern.trim().lower()
+    let target = host.trim().lower()
+    if pat.is_empty() { return false }
+    if pat.starts_with("*.") {
+        let bare = pat[2..pat.len()]
+        target == bare || target.ends_with(".$bare")
+    } else {
+        target == pat || target.ends_with(".$pat")
+    }
+}
+
+pub fn host_listed(patterns: Vec<str>, host: str) -> bool {
+    for p in patterns { if host_matches(p, host) { return true } }
+    false
+}
+
+priv fn append_unique(mut dst: Vec<str>, src: Vec<str>) {
+    for item in src {
+        if !item.is_empty() && !dst.contains(item) { dst.push(item.clone()) }
+    }
+}
+
+pub fn merge_sandbox_policy(base: SandboxPolicy, over: SandboxPolicy) -> SandboxPolicy {
+    let allow_read = base.paths.allow_read.clone()
+    append_unique(mut allow_read, over.paths.allow_read)
+    let allow_write = base.paths.allow_write.clone()
+    append_unique(mut allow_write, over.paths.allow_write)
+    let deny_read = base.paths.deny_read.clone()
+    append_unique(mut deny_read, over.paths.deny_read)
+
+    let env_allow = base.env.allow.clone()
+    append_unique(mut env_allow, over.env.allow)
+    let env_deny = base.env.deny.clone()
+    append_unique(mut env_deny, over.env.deny)
+
+    let cmd_deny = base.commands.deny.clone()
+    append_unique(mut cmd_deny, over.commands.deny)
+    let cmd_allow = base.commands.allow.clone()
+    append_unique(mut cmd_allow, over.commands.allow)
+
+    let net_allow_hosts = base.network.allow_hosts.clone()
+    append_unique(mut net_allow_hosts, over.network.allow_hosts)
+    let net_deny_hosts = base.network.deny_hosts.clone()
+    append_unique(mut net_deny_hosts, over.network.deny_hosts)
+    let net_allow_ports = base.network.allow_ports.clone()
+    for p in over.network.allow_ports { if !net_allow_ports.contains(p) { net_allow_ports.push(p) } }
+
+    let services = base.mac_services.clone()
+    append_unique(mut services, over.mac_services)
+
+    SandboxPolicy {
+        mode: over.mode
+        paths: PathPolicy {
+            allow_read
+            allow_write
+            deny_read
+            redirect_caches: base.paths.redirect_caches && over.paths.redirect_caches
+        }
+        env: EnvPolicy {
+            allow: env_allow
+            deny: env_deny
+            filter_secrets: base.env.filter_secrets && over.env.filter_secrets
+        }
+        commands: CommandPolicy {
+            use_default_denies: base.commands.use_default_denies && over.commands.use_default_denies
+            deny: cmd_deny
+            allow: cmd_allow
+        }
+        network: NetworkPolicy {
+            mode: over.network.mode
+            allow_hosts: net_allow_hosts
+            deny_hosts: net_deny_hosts
+            allow_ports: net_allow_ports
+            allow_near: base.network.allow_near || over.network.allow_near
+            allow_localhost: base.network.allow_localhost || over.network.allow_localhost
+        }
+        mac_services: services
+        allow_unix_sockets: base.allow_unix_sockets || over.allow_unix_sockets
+    }
+}
+
+pub fn apply_sandbox_ceiling(mut policy: SandboxPolicy, ceiling: SandboxMode, delegated: bool) {
+    if sandbox_mode_rank(policy.mode) < sandbox_mode_rank(ceiling) {
+        policy.mode = ceiling
+    }
+    if delegated && (ceiling is .Strict) {
+        policy.mode = .Strict
+        policy.network.mode = .Proxy
+        policy.network.allow_near = false
+        policy.network.allow_localhost = false
+    }
+}
+
+pub fn sandbox_for(s: State, project: u64, delegated: bool) -> SandboxPolicy {
+    let base_raw = option_of(s, "sandbox")
+    let proj_raw = if project > 0 { option_of(s, "sandbox:$project") } else { "" }
+    let base = if base_raw.is_empty() { SandboxPolicy {} } else { std.json.decode<SandboxPolicy>(base_raw) ?? SandboxPolicy {} }
+    let policy = if proj_raw.is_empty() { move base } else {
+        let over = std.json.decode<SandboxPolicy>(proj_raw) ?? SandboxPolicy {}
+        merge_sandbox_policy(base, over)
+    }
+    let ceiling_raw = option_of(s, "sandbox-ceiling")
+    let ceiling = if ceiling_raw.is_empty() { SandboxMode.Off } else { parse_sandbox_ceiling(ceiling_raw) }
+    apply_sandbox_ceiling(mut policy, ceiling, delegated)
+    move policy
+}
+
+test "sandbox policy defaults, merging, ceiling and matchers work" {
+    let def = SandboxPolicy {}
+    assert def.mode is .Strict && def.network.mode is .Proxy && def.paths.redirect_caches && def.env.filter_secrets && def.commands.use_default_denies
+
+    assert env_matches("AWS_*", "AWS_ACCESS_KEY_ID")
+    assert env_matches("DATABASE_URL", "database_url")
+    assert !env_matches("AWS_*", "MY_AWS_KEY")
+
+    assert host_matches("*.internal.dev", "api.internal.dev")
+    assert host_matches("internal.dev", "internal.dev")
+    assert !host_matches("internal.dev", "evilinternal.dev")
+
+    let s = State {
+        options: [
+            Choose { name: "sandbox", value: "{\"mode\":\"Permissive\",\"env\":{\"allow\":[\"DATABASE_URL\"]},\"network\":{\"allow_hosts\":[\"registry.internal.dev\"]}}" }
+            Choose { name: "sandbox:7", value: "{\"mode\":\"Off\",\"paths\":{\"allow_read\":[\"/opt/sdk\"],\"redirect_caches\":false}}" }
+            Choose { name: "sandbox-ceiling", value: "permissive" }
+        ]
+    }
+    let merged = sandbox_for(s, 7, false)
+    assert merged.mode is .Permissive
+    assert !merged.paths.redirect_caches
+    assert merged.env.allow.contains("DATABASE_URL")
+    assert merged.paths.allow_read.contains("/opt/sdk")
+    assert merged.network.allow_hosts.contains("registry.internal.dev")
+}
+
+test "sandbox command, env and network policy overrides work" {
+    let cmd_pol = CommandPolicy { use_default_denies: true, allow: ["pkill"], deny: ["rm -rf /"] }
+    let rules = effective_denied(cmd_pol)
+    assert !rules.contains("pkill") && rules.contains("git push") && rules.contains("rm -rf /")
+
+    let net_direct = NetworkPolicy { mode: .Direct }
+    assert known_host(1, false, "anything.example", 9000, net_direct) == 1
+    let net_off = NetworkPolicy { mode: .Offline }
+    assert known_host(1, true, "api.anthropic.com", 443, net_off) == 2
+    let net_custom = NetworkPolicy { mode: .Proxy, allow_hosts: ["*.corp.local"], deny_hosts: ["bad.corp.local"], allow_ports: [8443] }
+    assert known_host(1, false, "git.corp.local", 8443, net_custom) == 1
+    assert known_host(1, false, "bad.corp.local", 443, net_custom) == 2
+}

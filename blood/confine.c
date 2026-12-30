@@ -75,11 +75,20 @@ static void woken(int sig) { (void)sig; }
 // Before main, so that the tests' own program does the same as the real one.
 __attribute__((constructor)) static void door(int argc, char **argv) {
     if (argc < 5 || strcmp(argv[1], "--threadlane-door") || getpid() != 1) return;
+    int allow_unix = 0;
+    int arg_off = 0;
+    if (argc >= 6 && strcmp(argv[2], "--allow-unix") == 0) {
+        allow_unix = 1;
+        arg_off = 1;
+    }
+    const char *port_arg = argv[2 + arg_off];
+    const char *sock_arg = argv[3 + arg_off];
+    char **cmd_argv = argv + 4 + arg_off;
     // Otherwise the agent could take over this process, which has no filter.
     if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) _exit(126);
     int open = -1;
-    if (argv[3][0]) {
-        struct sockaddr_in at = { .sin_family = AF_INET, .sin_port = htons((unsigned short)atoi(argv[2])), .sin_addr = { htonl(INADDR_LOOPBACK) } };
+    if (sock_arg[0]) {
+        struct sockaddr_in at = { .sin_family = AF_INET, .sin_port = htons((unsigned short)atoi(port_arg)), .sin_addr = { htonl(INADDR_LOOPBACK) } };
         open = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (open < 0 || bind(open, (struct sockaddr *)&at, sizeof at) || listen(open, 128)) { perror("threadlane door"); _exit(126); }
     }
@@ -93,9 +102,9 @@ __attribute__((constructor)) static void door(int argc, char **argv) {
     pid_t agent = fork();
     if (agent == 0) {
         sigprocmask(SIG_SETMASK, &before, NULL);
-        if (refuse_sockets()) { perror("threadlane door"); _exit(126); }
-        execvp(argv[4], argv + 4);
-        perror(argv[4]);
+        if (!allow_unix && refuse_sockets()) { perror("threadlane door"); _exit(126); }
+        execvp(cmd_argv[0], cmd_argv);
+        perror(cmd_argv[0]);
         _exit(127);
     }
     if (agent < 0) _exit(126);
@@ -108,7 +117,7 @@ __attribute__((constructor)) static void door(int argc, char **argv) {
         if (ppoll(&wait, 1, NULL, &before) <= 0) continue;
         int in = accept4(open, NULL, NULL, SOCK_CLOEXEC);
         if (in < 0) continue;
-        if (fork() == 0) { close(open); pass_on(in, argv[3]); }
+        if (fork() == 0) { close(open); pass_on(in, sock_arg); }
         close(in);
     }
 }

@@ -4,9 +4,12 @@ namespace threadlane
 // Only the desktop supplies a ticket. Neither peer supplies paths to the other.
 // Raise this whenever a worker of an earlier build would do something else with the same ticket.
 // v38 combines prior draft identity, verified fallback and quota/refusal holds.
-const RELAY_VERSION: u64 = 38
+const MIN_RELAY_VERSION: u64 = 38
+const RELAY_VERSION: u64 = 39
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
+
+fn compatible_relay(v: u64) -> bool { v >= MIN_RELAY_VERSION && v <= RELAY_VERSION }
 
 @derive(std.Json) struct Exchange {
     version: u64 = RELAY_VERSION
@@ -59,7 +62,7 @@ fn safe_component(name: str, prefix: str) -> bool {
 }
 
 fn valid_exchange(q: Exchange, node: str) -> bool {
-    if q.version != RELAY_VERSION || q.node != node { return false }
+    if !compatible_relay(q.version) || q.node != node { return false }
     if q.id.is_empty() { return q.ticket.is_empty() && !q.ack && q.request.is_empty() && q.answer.is_empty() && !q.stop && q.cleanup.len() <= 8192 }
     if !q.cleanup.is_empty() { return false }
     if !safe_component(q.id, ".job-") { return false }
@@ -250,7 +253,7 @@ fn rpc(mut child: std.sys.IoChild, msg: Exchange) -> Option<Update> needs { std.
     }
     let text = buf.to_str() ?? return .None
     let update = std.json.decode<Update>(text) ?? return .None
-    if update.version != RELAY_VERSION || update.node != msg.node || update.id != msg.id { return .None }
+    if !compatible_relay(update.version) || update.node != msg.node || update.id != msg.id { return .None }
     if !update.request.is_empty() && !safe_component(update.request, ".ask-") { return .None }
     .Some(move update)
 }
@@ -599,8 +602,12 @@ fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock 
     s.machines.clear()
     s.updates.clear()
     s.capacities.clear()
+    s.queue_reports.clear()
     for name in s.nodes {
-        s.capacities.push("${pressure_label(effective_slots(s, name), slots_of(s, name))}\n${capability_words(s, name)}${if benchmark_state(s, name).is_empty() { "" } else { "\n${benchmark_state(s, name)}" }}")
+        let cap = effective_slots(s, name)
+        let report = queue_report(s, name, cap)
+        s.queue_reports.push(report.clone())
+        s.capacities.push("${pressure_label(cap, slots_of(s, name))}\n$report\n${capability_words(s, name)}${if benchmark_state(s, name).is_empty() { "" } else { "\n${benchmark_state(s, name)}" }}")
         s.updates.push(if s.ssh.contains(name) { {
             let folder = route(s, name)
             let status = if roster(folder, name) is .None { "Offline or stale. Check SSH and retry." } else { cached_build(folder) }
@@ -683,7 +690,8 @@ test "a change to what workers receive comes with a new version" {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "38\nTicket node agent prompt session title asked review delegated tree existing publish drafts deeds model bases base also place titles hours build_slots unattended heavy budget_off shelf owner_at access verified_until revision\nDeed act repo number replace title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used quota_at quota_profile revision default_at windows todo refusal\nExchange version node id ticket request answer ack stop cleanup\nUpdate version node id installed resources capabilities measurement request question result progress todo cleanup"
+        assert std.text.join(rows, "\n") == "39\nTicket node agent prompt session title asked review delegated tree existing publish drafts deeds model bases base also place titles hours build_slots unattended heavy budget_off shelf owner_at access verified_until revision sandbox agent_id agent_spec workspace_mode\nDeed act repo number replace title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used quota_at quota_profile revision default_at windows todo refusal\nExchange version node id ticket request answer ack stop cleanup\nUpdate version node id installed resources capabilities measurement request question result progress todo cleanup"
+        assert compatible_relay(38) && compatible_relay(39) && !compatible_relay(37)
     }
 }
 

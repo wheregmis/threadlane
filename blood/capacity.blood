@@ -2,7 +2,7 @@ namespace threadlane
 
 // Resource admission is advisory about new work only. Unknown or stale readings allow at
 // most one agent; failed probes never turn a pressure stop into an unlimited machine.
-const MAX_WORKER_SLOTS: u64 = 8
+const MAX_WORKER_SLOTS: u64 = 16
 const PRESSURE_AGE: i64 = 30
 @derive(Copy, std.Json) struct Resources { cpu: u64 = 101, cores: u64 = 0, memory: u64 = 0, disk: u64 = 0 }
 @derive(std.Json) struct Capacity { stats: Resources = Resources {}, slots: u64 = 1, reason: str = "Resource readings unavailable", rising: u64 = 0, sampled: i64 = 0 }
@@ -30,26 +30,30 @@ priv fn decode_resources(r: Reply, path: str) -> Resources needs { std.sys.Proce
     Resources { cpu: std.json.decode<u64>(fields[0]) ?? 101, cores: std.json.decode<u64>(fields[1]) ?? 0, memory: std.json.decode<u64>(fields[2]) ?? 0, disk: free_kb(path) }
 }
 
-fn capacity_for(stats: Resources, before: Capacity, now: i64) -> Capacity {
+fn capacity_for_with(stats: Resources, before: Capacity, now: i64, pol: CapacityPolicy) -> Capacity {
     let c = Capacity { stats: stats, sampled: now }
-    if stats.disk > 0 && stats.disk < DISK_STOP { c.slots = 0; c.reason = "Low disk space" }
-    else if stats.memory > 0 && stats.memory < 750000 { c.slots = 0; c.reason = "Low available memory" }
-    else if stats.cpu > 100 || stats.cores == 0 || stats.memory == 0 || stats.disk == 0 { c.slots = if before.slots == 0 { 0 } else { 1 } }
+    if stats.disk > 0 && stats.disk < pol.disk_stop_kb { c.slots = 0; c.reason = "Low disk space" }
+    else if stats.memory > 0 && stats.memory < pol.mem_stop_kb { c.slots = 0; c.reason = "Low available memory" }
+    else if stats.cpu > 100 || stats.cores == 0 || stats.memory == 0 || stats.disk == 0 { c.slots = if before.slots == 0 { 0 } else { pol.stale_fallback_slots } }
     else {
         c.slots = stats.cores / 2
         if c.slots < 1 { c.slots = 1 }
-        if c.slots > MAX_WORKER_SLOTS { c.slots = MAX_WORKER_SLOTS }
-        let memory = stats.memory / 1500000
+        if c.slots > pol.max_worker_slots { c.slots = pol.max_worker_slots }
+        let memory = stats.memory / pol.mem_per_slot_kb
         if memory < c.slots { c.slots = if memory == 0 { 1 } else { memory } }
         c.reason = "Resources available"
-        if stats.cpu >= 90 || stats.memory < 1500000 { c.slots = 1; c.reason = "CPU or memory pressure" }
-        else if stats.cpu >= 75 && c.slots > 1 { c.slots = 1; c.reason = "High CPU utilization" }
-        else if stats.disk < DISK_WARN && c.slots > 1 { c.slots = 1; c.reason = "Disk pressure" }
+        if stats.cpu >= pol.cpu_severe_pct || stats.memory < pol.mem_per_slot_kb { c.slots = 1; c.reason = "CPU or memory pressure" }
+        else if stats.cpu >= pol.cpu_throttle_pct && c.slots > 1 { c.slots = 1; c.reason = "High CPU utilization" }
+        else if stats.disk < pol.disk_warn_kb && c.slots > 1 { c.slots = 1; c.reason = "Disk pressure" }
     }
-    if before.sampled > 0 && c.slots > before.slots && now >= before.sampled && now - before.sampled <= PRESSURE_AGE && before.rising < 1 {
+    if before.sampled > 0 && c.slots > before.slots && now >= before.sampled && now - before.sampled <= pol.pressure_age_secs && before.rising < pol.hysteresis_samples {
         c.slots = before.slots; c.rising = before.rising + 1; c.reason = "Waiting for pressure to recover"
     }
     move c
+}
+
+fn capacity_for(stats: Resources, before: Capacity, now: i64) -> Capacity {
+    capacity_for_with(stats, before, now, CapacityPolicy { max_worker_slots: MAX_WORKER_SLOTS, disk_stop_kb: DISK_STOP, disk_warn_kb: DISK_WARN })
 }
 
 fn capacity_path(pool: str, node: str) -> str { "$pool/resources-$node.json" }
@@ -82,13 +86,13 @@ fn pressure_label(c: Capacity, max: u64) -> str {
 test "adaptive capacity reduces immediately, recovers hysteretically and never exceeds maximum" {
     let idle = Resources { cpu: 5, cores: 32, memory: 24000000, disk: 80000000 }
     let hi = capacity_for(idle, Capacity {}, 100)
-    assert hi.slots == 8
+    assert hi.slots == 16
     let busy = idle; busy.cpu = 95
     let down = capacity_for(busy, hi, 110)
     assert down.slots == 1
     let waiting = capacity_for(idle, down, 120)
     assert waiting.slots == 1 && waiting.rising == 1
-    assert capacity_for(idle, waiting, 130).slots == 8
+    assert capacity_for(idle, waiting, 130).slots == 16
     let low = idle; low.memory = 500000
     assert capacity_for(low, hi, 110).slots == 0
     low = idle; low.disk = 1000000

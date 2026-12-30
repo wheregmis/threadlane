@@ -97,31 +97,54 @@ fn drop_variable(name: str, agent: u64, delegated: bool) -> bool {
     return secret_name(n, agent) || n.ends_with("_KEY") || n.contains("TOKEN") || n.contains("SECRET") || n.contains("PASSWORD")
 }
 
-priv fn filtered_env(agent: u64, delegated: bool, named: bool = false) -> Vec<str> needs { std.sys.Env } {
+fn drop_variable_with(name: str, agent: u64, delegated: bool, policy: EnvPolicy) -> bool {
+    if env_listed(policy.deny, name) { return true }
+    if env_listed(policy.allow, name) { return false }
+    if !policy.filter_secrets {
+        if !delegated { return false }
+        let n = name.upper()
+        return n == "SSH_AUTH_SOCK" || n == "SSH_AGENT_PID" || n == "GIT_ASKPASS" || n == "SSH_ASKPASS"
+    }
+    drop_variable(name, agent, delegated)
+}
+
+priv fn filtered_env_with(agent: u64, delegated: bool, named: bool, policy: EnvPolicy) -> Vec<str> needs { std.sys.Env } {
     let args: Vec<str> = ["/usr/bin/env"]
     for raw in std.os.environ_bytes() {
         let pair = std.text.from_utf8_lossy(raw.view_of())
         let name = pair[0..pair.find("=") ?? pair.len()].clone()
-        if (named && (one_of(ACCOUNT_SECRET, name) || name.starts_with("AZURE_OPENAI_") || name.starts_with("AWS_"))) || drop_variable(name, agent, delegated) { args.push("-u"); args.push(name) }
+        let named_drop = named && !env_listed(policy.allow, name) && (one_of(ACCOUNT_SECRET, name) || name.starts_with("AZURE_OPENAI_") || name.starts_with("AWS_"))
+        if named_drop || drop_variable_with(name, agent, delegated, policy) { args.push("-u"); args.push(name) }
     }
     move args
 }
 
+priv fn filtered_env(agent: u64, delegated: bool, named: bool = false) -> Vec<str> needs { std.sys.Env } {
+    filtered_env_with(agent, delegated, named, EnvPolicy {})
+}
+
 /// Arguments for `env`: which variables go, and what tools need to use the proxy and the cache.
-priv fn agent_env(agent: u64, port: u64, cache: str, delegated: bool, account: str = "") -> Vec<str> needs { std.sys.Env } {
-    let args = filtered_env(agent, delegated, !account.is_empty())
+priv fn agent_env_with(agent: u64, port: u64, cache: str, delegated: bool, account: str, policy: SandboxPolicy) -> Vec<str> needs { std.sys.Env } {
+    let args = filtered_env_with(agent, delegated, !account.is_empty(), policy.env)
     if !account.is_empty() { args.push("${FOLDER_VARS[agent]}=$account") }
-    if port > 0 {
+    if port > 0 && (policy.network.mode is .Proxy) {
         for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"] { args.push("$name=http://127.0.0.1:$port") }
         for name in ["NO_PROXY", "no_proxy"] { args.push("$name=localhost,127.0.0.1,::1") }
         args.push("NODE_USE_ENV_PROXY=1")
     }
-    for c in CACHES { args.push("${c.0}=$cache/${c.1}") }
-    // The person's own file can hold a token, so it is closed.
-    args.push("npm_config_userconfig=$cache/npmrc")
-    // Without the second one Claude Code offers other tools than TodoWrite for its checklist, which send only parts of it.
-    if agent == CLAUDE { args.push("XDG_CACHE_HOME=$cache/other"); args.push("CLAUDE_CODE_ENABLE_TASKS=0") }
+    if policy.paths.redirect_caches {
+        for c in CACHES { args.push("${c.0}=$cache/${c.1}") }
+        // The person's own file can hold a token, so it is closed.
+        args.push("npm_config_userconfig=$cache/npmrc")
+        // Without the second one Claude Code offers other tools than TodoWrite for its checklist, which send only parts of it.
+        if agent == CLAUDE { args.push("XDG_CACHE_HOME=$cache/other") }
+    }
+    if agent == CLAUDE { args.push("CLAUDE_CODE_ENABLE_TASKS=0") }
     move args
+}
+
+priv fn agent_env(agent: u64, port: u64, cache: str, delegated: bool, account: str = "") -> Vec<str> needs { std.sys.Env } {
+    agent_env_with(agent, port, cache, delegated, account, SandboxPolicy {})
 }
 
 test "an agent gets the tools on PATH, and no secrets" {
@@ -187,9 +210,16 @@ fn cache_for(cwd: str) -> str needs { std.sys.Env, std.sys.Process } {
 }
 
 /// `also` has copies of other repositories. If the run may only read (`edit` is false), `root` and `also` are the person's own folders.
-fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port: u64 = 0, door: str = "", also: Vec<str> = [], edit: bool = true, delegated: str = "", account: str = "") -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let mac = std.sys.Fs.exists(SANDBOX) ?? false
+fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port: u64 = 0, door: str = "", also: Vec<str> = [], edit: bool = true, delegated: str = "", account: str = "", policy: SandboxPolicy = SandboxPolicy {}) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let home = std.os.env("HOME") ?? "/"
+    let cache = cache_for(cwd)
+    if policy.mode is .Off {
+        let args = agent_env_with(agent, port, cache, !delegated.is_empty(), account, policy)
+        args.push(cmd.program.clone())
+        for a in cmd.args { args.push(a.clone()) }
+        return std.sys.argv_command(args)
+    }
+    let mac = std.sys.Fs.exists(SANDBOX) ?? false
     let job = real_path(dir)
     let place = real_path(root)
     // A project that holds the home folder would open everything in it.
@@ -211,17 +241,27 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
     // A project in a part of a repository may read the rest of it.
     let top = git(cwd, ["rev-parse", "--show-toplevel"])
     let whole = if wide || top.status != DONE || "${real_path(home)}/".starts_with("${top.output}/") { place.clone() } else { top.output.clone() }
-    let cache = cache_for(cwd)
     std.sys.Fs.make_dir_all(cache) ?? {}
     let open: Vec<str> = tool_folders(std.os.env("PATH") ?? "", home)
     for path in TOOL_PLACES { open.push("$home/$path") }
     let shut: Vec<str> = []
     for path in SECRET_PLACES { shut.push("$home/$path") }
+    for path in policy.paths.deny_read {
+        if valid_sandbox_path(path) { shut.push(expand_sandbox_path(path, home)) }
+    }
     if agent == CLAUDE {
         let own = claude_home.clone()
         for path in [own.clone(), "$home/.claude.json", "$home/.local/share/claude", "$home/.local/state/claude"] { open.push(path.clone()) }
         for path in CLAUDE_PRIVATE { shut.push("$own/$path") }
     } else { for path in ["$config/opencode", "$state/opencode", "${std.os.env("XDG_CACHE_HOME") ?? "$home/.cache"}/opencode"] { open.push(path.clone()) } }
+    let extra_read: Vec<str> = []
+    for path in policy.paths.allow_read {
+        if valid_sandbox_path(path) { extra_read.push(expand_sandbox_path(path, home)) }
+    }
+    let extra_write: Vec<str> = []
+    for path in policy.paths.allow_write {
+        if valid_sandbox_path(path) { extra_write.push(expand_sandbox_path(path, home)) }
+    }
     let hooked: Vec<str> = []
     for path in also { hooked.push("$path/.git"); hooked.push(git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).output.clone()) }
     if !mac {
@@ -233,17 +273,22 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
         if !wide { if edit { write.push(spot.clone()) } else { read.push(spot.clone()) } }
         for store in stores { write.push(store.clone()) }
         for path in also { if edit { write.push(path.clone()) } else { read.push(path.clone()) } }
+        for path in extra_read { read.push(path.clone()) }
+        for path in extra_write { if edit { write.push(path.clone()) } else { read.push(path.clone()) } }
         for path in hooked { read.push(path.clone()) }
         let closed: Vec<str> = ["$spot/.git", "${stores[0]}/memory"]
         if !"$place/".starts_with("${real_path(hooks)}/") { closed.push(hooks) }
         for path in hooked { closed.push(path.clone()) }
         // The password of OpenCode's background service, which could run something outside.
         for path in ["$state/opencode", "$config/opencode/service.json"] { shut.push(path.clone()) }
-        return confined(cmd, job, agent_env(agent, port, cache, !delegated.is_empty(), account), [open, shut, read, write, closed], port, door)
+        return confined_with(cmd, job, agent_env_with(agent, port, cache, !delegated.is_empty(), account, policy), [open, shut, read, write, closed], port, door, policy)
     }
     let safe = std.sys.argv_command([SANDBOX.clone()])
     let services = ""
     for name in MAC_SERVICES { services = "$services (global-name \"$name\")" }
+    for name in policy.mac_services {
+        if !name.trim().is_empty() && !name.contains("\"") { services = "$services (global-name \"${name.trim()}\")" }
+    }
     let lists = ["", ""]
     for (n, paths) in [(0u64, open), (1u64, shut)] {
         for i in 0..paths.len() {
@@ -275,9 +320,30 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
             if n == 1 || !edit { more[2] = "${more[2]}$rule" }
         }
     }
-    for a in ["-p", PROFILE.replace("ALSO1", more[0]).replace("ALSO2", more[1]).replace("ALSO3", more[2]).replace("OPEN)", "${lists[0]})").replace("SHUT)", "${lists[1]})").replace("SERVICES)", "$services)").replace("PORTS\n", "${port_rules(port)}\n")] { std.sys.arg(mut safe, a) }
+    for i in 0..extra_read.len() {
+        std.sys.arg(mut safe, "-D")
+        std.sys.arg(mut safe, "ER-$i=${real_path(extra_read[i])}")
+        more[0] = "${more[0]} (subpath (param \"ER-$i\"))"
+    }
+    for i in 0..extra_write.len() {
+        std.sys.arg(mut safe, "-D")
+        std.sys.arg(mut safe, "EW-$i=${real_path(extra_write[i])}")
+        let rule = " (subpath (param \"EW-$i\"))"
+        more[0] = "${more[0]}$rule"
+        if edit { more[1] = "${more[1]}$rule" }
+    }
+    let profile_text = PROFILE.replace("ALSO1", more[0]).replace("ALSO2", more[1]).replace("ALSO3", more[2]).replace("OPEN)", "${lists[0]})").replace("SHUT)", "${lists[1]})").replace("SERVICES)", "$services)")
+    if policy.network.mode is .Direct {
+        profile_text = profile_text.replace("(deny network-outbound)\n", "").replace("PORTS\n", "")
+    } else {
+        profile_text = profile_text.replace("PORTS\n", "${port_rules(port)}\n")
+    }
+    if policy.allow_unix_sockets {
+        profile_text = "$profile_text\n(allow network-outbound (remote unix-socket))"
+    }
+    for a in ["-p", profile_text] { std.sys.arg(mut safe, a) }
     let tools = if agent == CLAUDE { item_tools(job, std.sys.Process.self_path() ?? "") } else { "" }
-    for a in agent_env(agent, port, cache, !delegated.is_empty(), account) { std.sys.arg(mut safe, a) }
+    for a in agent_env_with(agent, port, cache, !delegated.is_empty(), account, policy) { std.sys.arg(mut safe, a) }
     if !tools.is_empty() { std.sys.arg(mut safe, "PATH=$tools:${std.os.env("PATH") ?? "/usr/bin:/bin"}") }
     for a in ["THREADLANE_PROXY=$port"] { std.sys.arg(mut safe, a) }
     std.sys.arg(mut safe, cmd.program)
@@ -307,14 +373,16 @@ const DOOR_PORT: u64 = 3128
 
 /// The same limits on Linux. The home folder and Threadlane's own are empty, except for what is named here. A later line wins.
 /// `paths` are those to read, to hide inside them, to read anyway, to write, and to only read inside those.
-priv fn confined(cmd: std.sys.Command, job: str, env: Vec<str>, paths: [Vec<str>; 5], port: u64, door: str) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn confined_with(cmd: std.sys.Command, job: str, env: Vec<str>, paths: [Vec<str>; 5], port: u64, door: str, policy: SandboxPolicy) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let desk = "$job/asks"
     std.sys.Fs.make_dir_all(desk) ?? {}
     // Made here, because the agent could otherwise add this folder to its store.
     std.sys.Fs.make_dir_all(paths[4][1]) ?? {}
     let home = real_path(std.os.env("HOME") ?? "/")
     let args = env.clone()
-    for a in [BWRAP.clone(), "--unshare-pid", "--as-pid-1", "--unshare-ipc", "--unshare-net", "--new-session", "--die-with-parent",
+    for a in [BWRAP.clone(), "--unshare-pid", "--as-pid-1", "--unshare-ipc"] { args.push(a.clone()) }
+    if !(policy.network.mode is .Direct) { args.push("--unshare-net") }
+    for a in ["--new-session", "--die-with-parent",
         "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp", "--setenv", AGENT_MARK.clone(), "1"] { args.push(a.clone()) }
     let empty: Vec<str> = []
     if home != "/" { empty.push(home.clone()) }
@@ -331,9 +399,19 @@ priv fn confined(cmd: std.sys.Command, job: str, env: Vec<str>, paths: [Vec<str>
     if !door.is_empty() { for a in ["--ro-bind", door.clone(), "/tmp/.threadlane-door"] { args.push(a.clone()) } }
     // What an agent leaves in an empty folder would be lost, so it hears that it cannot write there.
     for path in empty { for a in ["--remount-ro", path.clone()] { args.push(a.clone()) } }
-    for a in ["--", own_path(), "--threadlane-door", "$port", if door.is_empty() { "" } else { "/tmp/.threadlane-door" }, cmd.program.clone()] { args.push(a.clone()) }
+    args.push("--")
+    args.push(own_path())
+    args.push("--threadlane-door")
+    if policy.allow_unix_sockets { args.push("--allow-unix") }
+    args.push("$port")
+    args.push(if door.is_empty() { "" } else { "/tmp/.threadlane-door" })
+    args.push(cmd.program.clone())
     for a in cmd.args { args.push(a.clone()) }
     std.sys.argv_command(args)
+}
+
+priv fn confined(cmd: std.sys.Command, job: str, env: Vec<str>, paths: [Vec<str>; 5], port: u64, door: str) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    confined_with(cmd, job, env, paths, port, door, SandboxPolicy {})
 }
 
 /// Show the questions that a confined agent left, and clear away those it no longer waits for.

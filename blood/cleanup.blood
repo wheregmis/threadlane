@@ -108,14 +108,10 @@ priv fn no_pending_job(root: str, tree: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn github_id(origin: str) -> str {
-    for prefix in ["https://github.com/", "git@github.com:", "ssh://git@github.com/"] {
-        if !origin.starts_with(prefix) { continue }
-        let tail = origin[prefix.len()..origin.len()].clone()
-        if tail.ends_with(".git") { tail = tail[0..tail.len() - 4].clone() }
-        let names = tail.split("/")
-        if names.len() == 2 && safe_component(names[0], "") && safe_component(names[1], "") { return tail.clone() }
+    match parse_forge_url(origin) {
+        .GitHub { repo, .. } => repo
+        _ => ""
     }
-    ""
 }
 
 priv fn cleanup_gh(path: str, args: Vec<str>) -> Reply needs { std.sys.Process } {
@@ -134,6 +130,15 @@ priv fn check_open_pr(path: str, origin: str, tree: str) -> bool needs { std.sys
     if origin.starts_with("/") && cleanup_dir(origin) {
         let bare = clean_git(origin, ["rev-parse", "--is-bare-repository"])
         return bare.status == DONE && bare.output == "true"
+    }
+    let forge = parse_forge_url(origin)
+    if !(forge is .GitHub { .. }) {
+        // Non-GitHub remotes (GitLab, Bitbucket, generic) have no gh PR list; allow cleanup if merged into remote HEAD.
+        let head = remote_head(path)
+        if head.is_empty() { return false }
+        let tip = clean_git(path, ["rev-parse", "--verify", "--quiet", branch(tree)])
+        if tip.status != DONE || tip.output.is_empty() { return false }
+        return clean_git(path, ["merge-base", "--is-ancestor", tip.output, head]).status == DONE
     }
     let repo = github_id(origin)
     if repo.is_empty() { return false }

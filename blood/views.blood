@@ -30,7 +30,10 @@ fn column(status: str) -> u64 {
 /// Whether this task already has a run in progress.
 fn active(s: State, k: u64) -> bool {
     for job in s.live {
-        if job.project == s.project && s.projects[job.project].runs[job.index].task == k { return true }
+        if job.project != s.project { continue }
+        let p = s.projects[job.project]
+        let r = p.runs[job.index]
+        if r.task == k && !dormant(p, r) { return true }
     }
     false
 }

@@ -139,7 +139,15 @@ priv fn retirement_problem(mut db: bsqlite.Database, w: WorkflowInstance, edit: 
     for id in ids {
         let rows = read_sql(mut db, "SELECT COUNT(*) FROM tasks WHERE id=? AND project=?", [num(id),num(w.project)])?
         if num_at(rows,0,0) != 1 { return "A workflow task is missing." }
-        if num_at(if edit { read_sql(mut db,"SELECT COUNT(*) FROM runs WHERE task=?",[num(id)])? } else { read_sql(mut db,"SELECT COUNT(*) FROM runs WHERE task=? AND live=1 AND id<>?",[num(id),num(run)])? },0,0)>0 { return if edit { "This workflow has already run. Create a new workflow instead." } else { "Stop the workflow's running stages before removing it." } }
+        if edit {
+            let unstarted = 0u64
+            for id2 in ids {
+                if num_at(read_sql(mut db,"SELECT COUNT(*) FROM runs WHERE task=?",[num(id2)])?,0,0) == 0 { unstarted += 1 }
+            }
+            if unstarted == 0 { return "Every stage of this workflow has already run. Create a new workflow instead." }
+            break
+        }
+        if num_at(read_sql(mut db,"SELECT COUNT(*) FROM runs WHERE task=? AND live=1 AND id<>?",[num(id),num(run)])?,0,0)>0 { return "Stop the workflow's running stages before removing it." }
     }
     let rows = db.query("SELECT id, after FROM tasks WHERE gone<>$DELETED")?
     for i in 0..rows.len() {
@@ -292,7 +300,9 @@ fn accept_management(mut db: bsqlite.Database,s: State,decision: u64,run: u64,sa
         let _ = run_sql(mut tx,"UPDATE decisions SET delivered=1 WHERE id=?", [num(decision)])?
         let project = management_project(mut tx,run)?
         let result = "Not saved: approval declined."
-        if num_at(rows,0,3)==0 && text_at(rows,0,2)=="allow" && said=="allow" && text_at(rows,0,5)==APPROVED {
+        let prof = policy_for(s, project)
+        let allow_auto = prof.management is .Some(.Allow)
+        if (num_at(rows,0,3)==0 || allow_auto) && text_at(rows,0,2)=="allow" && said=="allow" && text_at(rows,0,5)==APPROVED {
             let team = load_team(mut tx)?
             let wrong = management_check(mut tx,team,project,run,m)?
             if !wrong.is_empty() { result = "Not saved: $wrong" }

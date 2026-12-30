@@ -24,7 +24,7 @@ test "placement follows a one-slot SSH queue through rename and claim" {
         let r = s.projects[0].runs[1].clone()
         assert !first.is_empty() && r.node.is_empty() && r.job.is_empty() && r.waiting.starts_with("$node is busy")
         let line = describe(s.projects[0], 1, s)
-        assert line.contains("Target: Office-Linux (role assignment)") && line.contains("1/1 configured slots in use") && line.contains("Busy") && !line.contains(node)
+        assert line.contains("Target: Office-Linux (role assignment)") && line.contains("configured slots 1 · Space tickets: 0 running, 1 reserved, 0 waiting") && line.contains("Busy") && !line.contains(node)
         assert rename_worker(mut db, s, node, "Studio")?.is_empty()
         let _ = sync(mut db, mut s)?
         let history = retrace(mut db, s, s.projects[0], 1)?

@@ -43,11 +43,18 @@ namespace threadlane
     @std.Json(omit_empty) access: Vec<ClaudeAccess> = []
     verified_until: i64 = 0
     @std.Json(omit_empty) revision: str = ""
+    sandbox: SandboxPolicy = SandboxPolicy {}
+    @std.Json(omit_empty) agent_id: str = ""
+    agent_spec: Option<AgentSpec> = .None
+    @std.Json(omit_empty) workspace_mode: str = ""
 }
 
-/// A ticket with a worktree may edit it and `also`, its copies of other repositories. Every other run only reads.
+/// A ticket with a worktree or in-place/copy workspace may edit it and `also`. Every other run only reads.
 fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> = []) -> std.sys.Command {
-    let edit = !t.tree.is_empty() && !advisory(t.delegated)
+    if t.agent_spec is .Some(spec) && !spec.builtin {
+        return build_custom_command(spec, t, cwd, also)
+    }
+    let edit = (!t.tree.is_empty() || t.workspace_mode == "inplace" || t.workspace_mode == "copy") && !advisory(t.delegated)
     let sandbox = if edit { "workspace-write" } else { "read-only" }
     let resume = !t.session.is_empty()
     let seen = open.clone()
@@ -62,13 +69,20 @@ fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> 
         _ => std.sys.argv_command(["agy", "--disable-slash-commands", "--output-format", "stream-json"])
     }
     if !t.delegated.is_empty() && t.agent == CODEX {
-        for a in ["--ignore-user-config", "--ignore-rules", "-c", "sandbox_workspace_write.network_access=false", "-c", "approval_policy=\"never\""] { std.sys.arg(mut cmd, a) }
+        if !(t.sandbox.mode is .Off) {
+            for a in ["--ignore-user-config", "--ignore-rules", "-c", "sandbox_workspace_write.network_access=false", "-c", "approval_policy=\"never\""] { std.sys.arg(mut cmd, a) }
+        } else {
+            for a in ["--ignore-user-config", "-c", "approval_policy=\"never\""] { std.sys.arg(mut cmd, a) }
+        }
     }
     if edit && t.agent == CLAUDE {
-        for a in ["--permission-mode", "acceptEdits", "--disallowedTools", denied("Bash(", ":*)")] { std.sys.arg(mut cmd, a) }
+        let disallowed = denied_with(t.sandbox.commands, "Bash(", ":*)")
+        std.sys.arg(mut cmd, "--permission-mode")
+        std.sys.arg(mut cmd, "acceptEdits")
+        if !disallowed.is_empty() { std.sys.arg(mut cmd, "--disallowedTools"); std.sys.arg(mut cmd, disallowed) }
     }
     if edit && t.agent == ANTIGRAVITY {
-        let deny = denied("\"command(", ")\"")
+        let deny = denied_with(t.sandbox.commands, "\"command(", ")\"")
         for a in ["--sandbox", "--settings", "{\"toolPermission\":\"proceed-in-sandbox\",\"permissions\":{\"deny\":[$deny]}}"] { std.sys.arg(mut cmd, a) }
     }
     // Codex offers its checklist only when asked to, since 0.152.
@@ -197,7 +211,8 @@ fn unpack(mut reply: Reply, a: u64) {
 fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text("$dir/ticket") ?? return .None
     let t = std.json.decode<Ticket>(raw) ?? return .None
-    if t.agent >= AGENTS.len() || t.owner_at > 253402300799 || t.session.starts_with("-") || !valid_model(t.model) || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
+    let custom_ok = if t.agent_spec is .Some(spec) { !spec.builtin && valid_agent_spec(spec) } else { false }
+    if (!custom_ok && t.agent >= AGENTS.len()) || t.owner_at > 253402300799 || t.session.starts_with("-") || !valid_model(t.model) || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
     if !t.delegated.is_empty() && (!advisory(t.delegated) && t.delegated != "work" || !t.review || (advisory(t.delegated) && t.agent == ANTIGRAVITY) || t.node.is_empty() || t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.session.is_empty()) { return .None }
     if t.existing && (t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.delegated.is_empty() || !t.review) { return .None }
     if !t.revision.is_empty() && (!t.existing || !valid_merge_oid(t.revision) || t.verified_until <= 0 || !t.session.is_empty() || !t.also.is_empty() || t.node != "Local") { return .None }
@@ -310,56 +325,91 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let note = ""
     let root = ""
     let place = cwd.clone()
-    if !t.tree.is_empty() || t.base.starts_with("pull/") {
-        let prefix = git(cwd, ["rev-parse", "--show-prefix"])
-        let made = worker_checkout(home, cwd, t, prefix)
-        if made.status != DONE {
-            return if save_projects("$dir/result", std.json.encode(made)) { 0u8 } else { 2u8 }
-        }
-        if !made.output.is_empty() {
-            if !t.revision.is_empty() && clean_revision(home, cwd, t.tree) != t.revision {
-                return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Reviewed worktree missing, changed or dirty. No continuation." })) { 0u8 } else { 2u8 }
+    let vcs = detect_vcs(cwd)
+    let ws_mode = if t.tree.is_empty() && t.workspace_mode.is_empty() { WorkspaceMode.ReadOnly } else { resolve_workspace_mode(t.workspace_mode, TASK, t.delegated, t.base, vcs) }
+    if !(ws_mode is .ReadOnly) {
+        if ws_mode is .InPlace {
+            if t.existing && t.workspace_mode != "inplace" {
+                return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Handoff requires the original Git worktree." })) { 0u8 } else { 2u8 }
             }
-            root = made.output.clone()
-            place = std.path.normalize("$root/${prefix.output}")
-            for b in t.also {
-                let more = if t.existing { existing_copy(annex(home, b), b.dir, t.tree) } else { prepare(annex(home, b), b.dir, t.tree, t.bases, b.base) }
-                if more.status == DONE { continue }
-                more.output = "${b.name}: ${more.output}"
-                return if save_projects("$dir/result", std.json.encode(more)) { 0u8 } else { 2u8 }
+            root = cwd.clone()
+            place = cwd.clone()
+            t.workspace_mode = "inplace"
+        } else if ws_mode is .Copy {
+            let copied = prepare_copy(home, cwd, t.tree)
+            if copied.status != DONE {
+                return if save_projects("$dir/result", std.json.encode(copied)) { 0u8 } else { 2u8 }
             }
+            root = copied.output.clone()
+            place = root.clone()
+            t.workspace_mode = "copy"
         } else {
-            if !t.delegated.is_empty() || t.existing {
-                return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Delegation or its handoff requires the original Git worktree." })) { 0u8 } else { 2u8 }
+            let prefix = git(cwd, ["rev-parse", "--show-prefix"])
+            let made = worker_checkout(home, cwd, t, prefix)
+            if made.status != DONE {
+                return if save_projects("$dir/result", std.json.encode(made)) { 0u8 } else { 2u8 }
             }
-            t.tree = ""
-            note = "Not a Git checkout, so the agent ran read-only.\n"
+            if !made.output.is_empty() {
+                if !t.revision.is_empty() && clean_revision(home, cwd, t.tree) != t.revision {
+                    return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Reviewed worktree missing, changed or dirty. No continuation." })) { 0u8 } else { 2u8 }
+                }
+                root = made.output.clone()
+                place = std.path.normalize("$root/${prefix.output}")
+                for b in t.also {
+                    let more = if t.existing { existing_copy(annex(home, b), b.dir, t.tree) } else { prepare(annex(home, b), b.dir, t.tree, t.bases, b.base) }
+                    if more.status == DONE { continue }
+                    more.output = "${b.name}: ${more.output}"
+                    return if save_projects("$dir/result", std.json.encode(more)) { 0u8 } else { 2u8 }
+                }
+            } else {
+                if !t.delegated.is_empty() || t.existing {
+                    return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Delegation or its handoff requires the original Git worktree." })) { 0u8 } else { 2u8 }
+                }
+                t.tree = ""
+                note = "Not a Git checkout, so the agent ran read-only.\n"
+            }
         }
     }
-    let parts = if root.is_empty() { only(cwd, cwd) } else { parts_of(home, t, cwd, root) }
-    // A run without a copy reads the folders themselves.
-    if root.is_empty() { for b in t.also { parts.push(Part { name: b.name.clone(), cwd: b.dir.clone(), path: b.dir.clone() }) } }
-    t.prompt = "${t.prompt}${beside_words(parts, !root.is_empty())}"
+    let parts = if root.is_empty() || (ws_mode is .InPlace) || (ws_mode is .Copy) { only(cwd, place) } else { parts_of(home, t, cwd, root) }
+    // A run without a worktree copy reads/uses the linked folders directly.
+    if root.is_empty() || (ws_mode is .InPlace) || (ws_mode is .Copy) { for b in t.also { parts.push(Part { name: b.name.clone(), cwd: b.dir.clone(), path: b.dir.clone() }) } }
+    t.prompt = "${t.prompt}${beside_words(parts, (ws_mode is .Worktree) && !root.is_empty())}"
     let also: Vec<str> = []
     for p in parts { if !p.name.is_empty() { also.push(p.path.clone()) } }
     if !lay_out(dir, mut t) { return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Cannot write the notes and skills for this run." })) { 0u8 } else { 2u8 } }
     let open: Vec<str> = [memory_dir()]
     if !t.shelf.is_empty() { open.push("${real_path(dir)}/shelf") }
+    for path in t.sandbox.paths.allow_read {
+        if valid_sandbox_path(path) { open.push(expand_sandbox_path(path, home)) }
+    }
+    let write_also = also.clone()
+    for path in t.sandbox.paths.allow_write {
+        if valid_sandbox_path(path) { write_also.push(expand_sandbox_path(path, home)) }
+    }
     let edit = !root.is_empty() && !advisory(t.delegated)
     let settings = if t.agent == CLAUDE && t.review {
         let exe = own_path()
-        hook_settings(exe, dir, edit, open, also)
+        hook_settings(exe, dir, edit, open, write_also)
     } else { "" }
-    let cmd = turn(t, settings, place, open, also)
+    let cmd = turn(t, settings, place, open, write_also)
     if !t.budget_off {
         let budget = build_budget(read_resources(place), BuildPolicy { seats: t.build_slots, unattended: t.unattended, heavy: t.heavy })
         cmd = budget_command(cmd, budget)
     }
-    if t.agent == CLAUDE || t.agent == OPENCODE {
+    let effective_sandbox = t.sandbox.clone()
+    let is_custom = if t.agent_spec is .Some(spec) { !spec.builtin } else { false }
+    let agent_label = if t.agent < AGENTS.len() { AGENTS[t.agent].clone() } else if t.agent_spec is .Some(spec) { spec.name.clone() } else { t.agent_id.clone() }
+    if t.agent < AGENTS.len() && (t.agent == CLAUDE || t.agent == OPENCODE) {
         let problem = guard_problem()
-        if !problem.is_empty() { return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: move problem })) { 0u8 } else { 2u8 } }
+        if !problem.is_empty() {
+            if effective_sandbox.mode is .Strict {
+                return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: move problem })) { 0u8 } else { 2u8 }
+            }
+            effective_sandbox.mode = .Off
+            note = "${note}OS sandbox unavailable; running in permissive/unconfined mode.\n"
+        }
     }
-    let quota_before = if selected.name.is_empty() { default_quota_account(t.agent) } else { selected.clone() }
+    let quota_before = if is_custom { AccountPick {} } else if selected.name.is_empty() { default_quota_account(t.agent) } else { selected.clone() }
     if std.sys.Fs.exists("$dir/stop") ?? false { return if save_projects("$dir/result", std.json.encode(Reply { status: STOPPED, output: "Stopped before agent launch." })) { 0u8 } else { 2u8 } }
     if t.verified_until != 0 && (quota_before.identity.is_empty() || !default_available(base_dir(), t.verified_until)) {
         return if save_projects("$dir/result", std.json.encode(Reply { status: ACCOUNT_BLOCKED, output: "Default subscription identity or confirmation could not be verified. No launch." })) { 0u8 } else { 2u8 }
@@ -367,21 +417,38 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let kept_to = if root.is_empty() { place.clone() } else { root.clone() }
     let limit = (if t.hours >= 1 && t.hours <= 24 { t.hours } else { 2 }) * 3600000000000
     let started_at = unix_now()
-    let bare = t.agent != CLAUDE && t.agent != OPENCODE
-    let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, edit, limit, also, t.delegated, selected.folder) } else {
-        if !t.delegated.is_empty() || !selected.name.is_empty() {
-            let args = filtered_env(t.agent, !t.delegated.is_empty(), !selected.name.is_empty())
-            if !selected.name.is_empty() { args.push("${FOLDER_VARS[t.agent]}=${selected.folder}") }
-            args.push(cmd.program.clone())
-            for a in cmd.args { args.push(a.clone()) }
-            cmd = std.sys.argv_command(args)
+    let bare = is_custom || (t.agent != CLAUDE && t.agent != OPENCODE) || ((effective_sandbox.mode is .Off) && !(effective_sandbox.network.mode is .Proxy))
+    let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, edit, limit, also, t.delegated, selected.folder, effective_sandbox) } else {
+        if is_custom && t.agent_spec is .Some(spec) {
+            let env_pol = effective_sandbox.env.clone()
+            for p in spec.pass_env { if !env_pol.allow.contains(p) { env_pol.allow.push(p.clone()) } }
+            let args = filtered_env_with(t.agent, !t.delegated.is_empty(), !selected.name.is_empty(), env_pol)
+            let custom_dir = if spec.workdir.is_empty() { place.clone() } else { spec.workdir.replace("{{cwd}}", place) }
+            let ok_env = true
+            spec.env.for_each(|k, v| { args.push("$k=${v.replace("{{cwd}}", custom_dir)}") })
+            if ok_env {
+                args.push(cmd.program.clone())
+                for a in cmd.args { args.push(a.clone()) }
+                cmd = std.sys.argv_command(args)
+            }
+            std.sys.in_dir(mut cmd, custom_dir)
+            supervise(cmd, dir, t.agent, limit)
+        } else {
+            if !t.delegated.is_empty() || !selected.name.is_empty() || !effective_sandbox.env.allow.is_empty() || !effective_sandbox.env.deny.is_empty() || !effective_sandbox.env.filter_secrets {
+                let args = filtered_env_with(t.agent, !t.delegated.is_empty(), !selected.name.is_empty(), effective_sandbox.env)
+                if !selected.name.is_empty() { args.push("${FOLDER_VARS[t.agent]}=${selected.folder}") }
+                args.push(cmd.program.clone())
+                for a in cmd.args { args.push(a.clone()) }
+                cmd = std.sys.argv_command(args)
+            }
+            std.sys.in_dir(mut cmd, place)
+            supervise(cmd, dir, t.agent, limit)
         }
-        std.sys.in_dir(mut cmd, place)
-        supervise(cmd, dir, t.agent, limit)
     }
-    unpack(mut reply, t.agent)
-    record_refusal(base_dir(), t, selected, mut reply)
-    if !reply.windows.is_empty() || (t.agent == CODEX && selected.name.is_empty() && (workspace_empty(reply) || successful_turn(reply))) {
+    if t.agent_spec is .Some(spec) && !spec.builtin { unpack_custom(mut reply, spec) }
+    else { unpack(mut reply, t.agent) }
+    if !is_custom { record_refusal(base_dir(), t, selected, mut reply) }
+    if !is_custom && (!reply.windows.is_empty() || (t.agent == CODEX && selected.name.is_empty() && (workspace_empty(reply) || successful_turn(reply)))) {
         if !reply.windows.is_empty() { reply.quota_at = unix_now() }
         let quota_after = if selected.name.is_empty() { default_quota_account(t.agent) } else { selected.clone() }
         if !quota_before.folder.is_empty() && !quota_before.identity.is_empty() && quota_before.folder == quota_after.folder && quota_before.identity == quota_after.identity && init_accounts(base_dir()) {
@@ -389,7 +456,8 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         }
     }
     judge(mut reply)
-    account_failed(base_dir(), t.agent, selected, reply, unix_now().to_u64())
+    if !is_custom { account_failed(base_dir(), t.agent, selected, reply, unix_now().to_u64()) }
+    let _ = agent_label
     if !selected.name.is_empty() && !reply.session.is_empty() && !bind_account(base_dir(), t.agent, reply.session, selected) {
         reply.status = "Account binding failed"
         reply.output = "Could not safely save the account association. Do not resume this run until the original profile is restored.\n${reply.output}"
@@ -416,7 +484,14 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         if !selected.name.is_empty() { reply.session = "" }
         reply.output = "The CLI created a different session.\n${reply.output}"
     }
-    if !root.is_empty() && !advisory(t.delegated) { checkpoint(mut reply, parts, checkpoint_subject(t.tree, reply.output)) }
+    if !root.is_empty() && !advisory(t.delegated) {
+        if ws_mode is .Worktree {
+            checkpoint(mut reply, parts, checkpoint_subject(t.tree, reply.output))
+        } else if (ws_mode is .InPlace) && (vcs is .Git { has_head: true, .. }) {
+            let diff = git(place, ["diff", "HEAD"])
+            if diff.status == DONE && !diff.output.is_empty() { reply.changes = short_label(diff.output, CHANGES_LIMIT) }
+        }
+    }
     if workspace_empty(reply) && t.agent == CODEX && !root.is_empty() && t.also.is_empty() && selected.name.is_empty() && t.delegated.is_empty() && reply.status.starts_with("Failed") {
         reply.revision = clean_revision(home, cwd, t.tree)
     }
@@ -615,7 +690,7 @@ priv fn poll_slot(turns: str, entry: str, request: SlotRequest) -> Option<std.sy
     let why = if !measurement.is_empty() { measurement.clone() }
         else if cap.slots == 0 { "Resource hold · ${cap.reason}" }
         else if max == 0 { "No slots enabled · paused or limited by resources" }
-        else if occupied >= limit { "Eligible · $occupied slots occupied, limit $limit · ${if cap.slots <= max { cap.reason } else { "worker limit" }}" }
+        else if occupied >= limit { "Eligible · waiting for running leases to fall below $limit ($occupied across Spaces)" }
         else if ahead > 0 { "Eligible · $ahead earlier ${if ahead == 1 { "request has" } else { "requests have" }} priority for the next slot" }
         else { "" }
     if !why.is_empty() {
@@ -942,7 +1017,7 @@ test "1198 sustained late polls cannot take the fourth slot before an eligible w
         defer c.release()
         let .Some(d) = (std.sys.Fs.try_lock_path("$root/slot-3") ?? .None) else { assert false; return }
         if move fixture_poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
-        assert (std.sys.Fs.read_text("$old/holding") ?? "").contains("4 slots occupied")
+        assert (std.sys.Fs.read_text("$old/holding") ?? "").contains("4 across Spaces")
         d.release()
         for i in 0..16u64 {
             let newer = std.test.TempDir.new_in(queue, "turn-") ?? fail bsqlite.Error.Io
