@@ -266,8 +266,16 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     } else { .None }
     defer { if move tree_lock is .Some(held) { held.release() } }
     // The copy of a finished task may have been cleaned up. Its branch has the work.
-    if t.publish && !t.tree.is_empty() && git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE { let _ = prepare(home, cwd, t.tree, [], "") }
-    for b in t.also { if t.publish && !t.tree.is_empty() && git(b.dir, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE { let _ = prepare(annex(home, b), b.dir, t.tree, [], "") } }
+    if t.publish && !t.tree.is_empty() && git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE {
+        let prepared = prepare(home, cwd, t.tree, [], "", "", "$dir/stop")
+        if prepared.status != DONE { return if save_projects("$dir/result", std.json.encode(prepared)) { 0u8 } else { 2u8 } }
+    }
+    for b in t.also {
+        if t.publish && !t.tree.is_empty() && git(b.dir, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE {
+            let prepared = prepare(annex(home, b), b.dir, t.tree, [], "", "", "$dir/stop")
+            if prepared.status != DONE { return if save_projects("$dir/result", std.json.encode(prepared)) { 0u8 } else { 2u8 } }
+        }
+    }
     let kept = tree_path(home, t.tree)
     let at = if !t.tree.is_empty() && (std.sys.Fs.exists("$kept/.git") ?? false) { kept } else { cwd.clone() }
     let copies = parts_of(home, t, cwd, at)
@@ -369,7 +377,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             t.workspace_mode = "copy"
         } else {
             let prefix = git(cwd, ["rev-parse", "--show-prefix"])
-            let made = worker_checkout(home, cwd, t, prefix)
+            let made = worker_checkout(home, cwd, t, prefix, "$dir/stop")
             if made.status != DONE {
                 return if save_projects("$dir/result", std.json.encode(made)) { 0u8 } else { 2u8 }
             }
@@ -380,7 +388,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
                 root = made.output.clone()
                 place = std.path.normalize("$root/${prefix.output}")
                 for b in t.also {
-                    let more = if t.existing { existing_copy(annex(home, b), b.dir, t.tree) } else { prepare(annex(home, b), b.dir, t.tree, t.bases, b.base) }
+                    let more = if t.existing { existing_copy(annex(home, b), b.dir, t.tree) } else { prepare(annex(home, b), b.dir, t.tree, t.bases, b.base, "", "$dir/stop") }
                     if more.status == DONE { continue }
                     more.output = "${b.name}: ${more.output}"
                     return if save_projects("$dir/result", std.json.encode(more)) { 0u8 } else { 2u8 }
