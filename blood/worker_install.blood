@@ -125,7 +125,7 @@ priv fn candidate_install(endpoint: str, path: str, want: WorkerBuild, config: s
     let sha = worker_sha(path)
     if sha.is_empty() { return "The worker artifact is empty, unreadable or over 200 MB." }
     let done = run_there(endpoint, PUT_WORKER, [sha, want.version.clone(), std.json.encode(want), config.clone()], 300, path)
-    if done.status != DONE || said_there(done.output, "installed") != "yes" { return "Worker not updated: ${last_words(done.output)}" }
+    if done.status != DONE || said_there(done.output, "installed") != "yes" { return "Worker installation unconfirmed. Check active jobs, configuration and artifact integrity, then retry." }
     ""
 }
 

@@ -410,7 +410,7 @@ fn connect(node: str, owner: u64, endpoint: str = "", cloud: bool = false) -> u8
             std.sys.Clock.sleep(std.time.millis(250))
             continue
         }
-        if !cloud { let _ = save_projects("$pool/build-status", inspect_build(node, target, false)) }
+        if !cloud { let _ = save_projects("$pool/build-status-$RELAY_VERSION-$WORKER_BUILD", inspect_build(node, target, false)) }
         let cmd = if cloud { cloud_command("hub", node) } else { ssh_command(target, config, ["--relay-stdio", node.clone()]) }
         let opts = std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Capture, stderr: if owner == 0 { .Inherit } else { .Null },
@@ -511,8 +511,9 @@ fn build_report(node: str, checked: Reply, read: Reply, verify: bool) -> str {
     let local = WorkerBuild { version: VERSION, relay: RELAY_VERSION, build: WORKER_BUILD }
     let exact = read.status == DONE && matches_worker(local, remote) && said_there(checked.output, "version") == VERSION
     if verify && !exact { return "Verification failed. Worker build unchanged or unconfirmed. Check the artifact and retry." }
+    if platform.is_empty() { return "Unsupported platform. No matching artifact." }
     let protocol = if remote.relay == 0 { "unknown" } else if remote.relay == RELAY_VERSION { "compatible" } else { "incompatible" }
-    let state = if exact { "Same build" } else if remote.build.is_empty() { "Build unknown" } else { "Different build" }
+    let state = if WORKER_BUILD.is_empty() { "Unstamped hub. Rebuild with make build before updating" } else if exact { "Same build" } else if remote.build.is_empty() { "Build unknown" } else { "Different build" }
     "$state · $platform · worker ${remote.version} ${remote.build} · protocol ${remote.relay} ($protocol)"
 }
 
@@ -530,14 +531,16 @@ fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     let words = if checked.status != DONE || said_there(checked.output, "end") != "yes" { "Offline or timed out. Check SSH and retry." }
         else if had.node != node { "The configured endpoint has another worker identity. Nothing changed." }
         else {
+            let platform = worker_target(said_there(checked.output, "system"), said_there(checked.output, "arch"))
+            let _ = save_projects("$pool/update", "Checking trusted artifact for $platform · $VERSION $WORKER_BUILD and verifying worker…")
             let wrong = update_worker_link(node, endpoint, checked.output, true, stored_worker_artifacts())
             if !wrong.is_empty() { wrong.clone() } else {
                 let result = inspect_build(node, endpoint, true)
-                let _ = save_projects("$pool/build-status", result)
+                let _ = save_projects("$pool/build-status-$RELAY_VERSION-$WORKER_BUILD", result)
                 if result.starts_with("Same build") { "Verified $VERSION $WORKER_BUILD after reconnect." } else { result.clone() }
             }
         }
-    if !words.starts_with("Verified ") { let _ = save_projects("$pool/build-status", "Unconfirmed. Retry the check.") }
+    if !words.starts_with("Verified ") { let _ = save_projects("$pool/build-status-$RELAY_VERSION-$WORKER_BUILD", "Unconfirmed. Retry the check.") }
     let _ = save_projects("$pool/update", words)
     move words
 }
@@ -550,9 +553,9 @@ fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock 
         s.capacities.push("${pressure_label(effective_slots(s, name), slots_of(s, name))}\n${capability_words(s, name)}${if benchmark_state(s, name).is_empty() { "" } else { "\n${benchmark_state(s, name)}" }}")
         s.updates.push(if s.ssh.contains(name) { {
             let folder = route(s, name)
-            let status = std.sys.Fs.read_text("$folder/build-status") ?? "Checking installed build…"
+            let status = if roster(folder, name) is .None { "Offline or stale. Check SSH and retry." } else { std.sys.Fs.read_text("$folder/build-status-$RELAY_VERSION-$WORKER_BUILD") ?? "Checking installed build…" }
             let attempt = std.sys.Fs.read_text("$folder/update") ?? ""
-            "Target $VERSION $WORKER_BUILD · protocol $RELAY_VERSION\nLast SSH check: $status\n$attempt"
+            "Local target $VERSION $WORKER_BUILD · protocol $RELAY_VERSION\nLast SSH check: $status\nLast update attempt: $attempt"
         } } else { "" })
         let installed = if name == "Local" { installed_agents() }
             else { roster(route(s, name), name) ?? {
