@@ -173,16 +173,16 @@ fn busy(s: State, node: str) -> bool {
 
 fn stage_paused(output: str) -> bool {
     let result = output.trim().lower()
-    let first = result.split("\n")[0].replace("*","").trim()
-        first.starts_with("selection deferred.") || first.starts_with("deferred — ") ||
-        first.contains("stopped after deduplication") ||
-        result.ends_with("workflow: stop") || result.ends_with("workflow: defer")
+    for line in result.split("\n") {
+        if line.trim() == "workflow: stop" || line.trim() == "workflow: defer" { return true }
+    }
+    false
 }
 
 fn finished(p: Project, k: u64) -> bool {
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.task == k && !r.publish { return r.status == DONE && !stage_paused(r.output) }
+        if r.task == k && !r.publish { return r.status == DONE && (p.tasks[k].workflow_stage.is_none() || !stage_paused(r.output)) }
     }
     false
 }
@@ -1219,11 +1219,13 @@ test "1198 Local admission reasons survive hub reload and clear on progress" {
 test "workflow disposition survives serialization" {
     let run = Run { task:0, agent:"Codex", status:DONE, output:"No eligible finding.\nWorkflow: stop" }
     let saved = std.json.decode<Run>(std.json.encode(run)) ?? { assert false; return }
-    assert !finished(Project { runs:[saved] },0)
-    assert stage_paused("## Stage 1 — Stopped after deduplication\nNo eligible issue.")
-    assert stage_paused("**Selection deferred.** No assignment.")
-    assert stage_paused("**Deferred — active maintenance work.**")
-    assert stage_paused("## Stage 1 — Stopped after deduplication\n\n**No new, unowned actionable bug was found.**\n**Recommendation:** Stop W-134 here to avoid duplicating active work.")
+    assert !finished(Project { tasks:[Task { workflow_stage:.Some(true) }], runs:[saved] },0)
+    assert finished(Project { tasks:[Task {}], runs:[Run { task:0,agent:"Codex",status:DONE,output:"Suggested next workflow: stop" }] },0)
+    assert !stage_paused("Suggested next workflow: stop")
+    assert !stage_paused("## Stage 1 — Stopped after deduplication\nNo eligible issue.")
+    assert !stage_paused("**Selection deferred.** No assignment.")
+    assert !stage_paused("**Deferred — active maintenance work.**")
+    assert !stage_paused("## Stage 1 — Stopped after deduplication\n\n**No new, unowned actionable bug was found.**\n**Recommendation:** Stop W-134 here to avoid duplicating active work.")
     assert stage_paused("Workflow: defer")
     assert !stage_paused("Selected one issue")
 }

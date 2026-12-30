@@ -574,6 +574,29 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
         if s.view.page == .History && s.project < s.projects.len() { s.view.decided = run_decisions(mut db, s.projects[s.project].id)? }
     }
     if load_options(mut db, mut s)? { changed = true }
+    for setting in s.options {
+        if !setting.name.starts_with("workflow:") { continue }
+        let w = std.json.decode<WorkflowInstance>(setting.value) ?? continue
+        if w.tasks.is_empty() || setting.name != "workflow:${w.tasks[0]}" { continue }
+        for i in 0..s.projects.len() {
+            if s.projects[i].id != w.project { continue }
+            for id in w.tasks {
+                if spot(s.projects[i],id) is .Some(k) { s.projects[i].tasks[k].workflow_stage = .Some(true) }
+                if spot(s.projects[i],id) is .Some(stage) {
+                    for index in 0..s.projects[i].runs.len() {
+                        let pending = s.projects[i].runs[index]
+                        if pending.task != stage || pending.request != ASK_REQUEST || owner_asks(pending) || pending.plan.is_empty() { continue }
+                        let fact = std.json.decode<Plan>(pending.plan) ?? continue
+                        if !fact.owner && !fact.interactive && just_asks(fact) {
+                            for j in 0..s.live.len() {
+                                if s.live[j].project == i && s.live[j].index == index { s.live[j].request = ""; s.live[j].question = "" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     if load_rules(mut db, mut s)? { changed = true }
     if load_notes(mut db, mut s)? { changed = true }
     if load_skills(mut db, mut s)? { changed = true }
