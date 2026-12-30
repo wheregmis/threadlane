@@ -96,12 +96,12 @@ fn retire_restored_handoffs(mut db: bsqlite.Database) needs { std.sys.Fs } fails
     }
 }
 
-fn record_finding(mut db: bsqlite.Database,r: Run,output: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn record_finding(mut db: bsqlite.Database,r: Run,output: str, inventory: bool = false) needs { std.sys.Fs } fails { bsqlite.Error } {
     let b = handoff_link(mut db,r.routine)?
     if r.id <= b.since || handoff_status(mut db,b)? != "enabled" { return }
     let f = std.json.decode<Finding>(output) ?? return
     if f.issue == 0 || f.evidence.trim().is_empty() || output != std.json.encode(f) { return }
-    let _ = run_sql(mut db,"INSERT OR IGNORE INTO findings(project,issue,source,binding) SELECT ?,?,id,? FROM runs WHERE id=? AND routine=? AND task=(SELECT task FROM routines WHERE id=?) AND live=0 AND stop=0 AND routine_result='meaningful' AND routine_quiet=0",[num(b.project),num(f.issue),txt(std.json.encode(b)),num(r.id),num(b.routine),num(b.routine)])?
+    let _ = run_sql(mut db,"INSERT OR IGNORE INTO findings(project,issue,source,binding) SELECT ?,?,id,? FROM runs WHERE id=? AND routine=? AND task=(SELECT task FROM routines WHERE id=?) AND live=0 AND stop=0 AND routine_result=? AND routine_quiet=0",[num(b.project),num(f.issue),txt(std.json.encode(b)),num(r.id),num(b.routine),num(b.routine),txt(if inventory { "partial" } else { "meaningful" })])?
 }
 
 @derive(std.Json) struct HandoffIssue { number: u64 = 0, state: str = "", url: str = "", assignees: Vec<str> = [] }
@@ -139,7 +139,10 @@ fn drain_findings_with(mut db: bsqlite.Database,s: State,program: str) needs { s
         if b.repo.is_empty() || handoff_status(mut db,b)? != "enabled" || std.json.encode(handoff_link(mut db,b.routine)?) != text_at(pending,i,1) { continue }
         let issue = num_at(pending,i,2)
         let dir = text_at(pending,i,3)
-        let finding = std.json.decode<Finding>(text_at(pending,i,4)) ?? continue
+        let finding = if inventory_record(text_at(pending,i,4)) is .Some(record) {
+            Finding { issue: record.report.issue, evidence: record.report.evidence.clone() }
+        } else { std.json.decode<Finding>(text_at(pending,i,4)) ?? continue }
+        if finding.issue != issue { continue }
         if !includes_issue_url(finding.evidence,b.repo,issue) || github_repo(dir) != b.repo { continue }
         let _ = run_sql(mut db,"INSERT OR REPLACE INTO finding_checks VALUES(?,?)",[num(source),num(now.to_u64())])?
         let cmd = gh_command(dir,["issue","view","$issue","--repo",b.repo.clone(),"--json","number,state,url,assignees"],.None,program)
@@ -215,10 +218,17 @@ priv fn drain_checked(mut db: bsqlite.Database,s: State,source: u64,dir: str,rep
                 if !appoint(mut fresh,w.template.stages[0].agent,"") || !model_ready(mut fresh) { return }
                 if find_member(fresh.team,fresh.view.role) is .Some(member) && member.most > 0 && taken(fresh,"",fresh.view.role) >= member.most { return }
                 if !switched_off(p,AGENTS[fresh.view.agent],fresh.view.role).is_empty() { return }
-                let copy = insert_workflow(mut tx,b.project,w.template,"${w.goal}\nIssue #$issue from R-${b.routine} run $source\n${text_at(rows,0,2)}")?
+                let evidence = if inventory_record(text_at(rows,0,2)) is .Some(record) {
+                    std.json.encode(Finding { issue, evidence:record.report.evidence.clone() })
+                } else { text_at(rows,0,2) }
+                let copy = insert_workflow(mut tx,b.project,w.template,"${w.goal}\nIssue #$issue from R-${b.routine} run $source\n$evidence")?
                 let run = Run { task:0,agent:AGENTS[fresh.view.agent],role:fresh.view.role.clone(),model:picked(fresh),status:QUEUED,node:"Local",tree:"*",prompt:workflow_text(copy.template,copy.goal,0),approved:mode_for(fresh.team,p,fresh.view.role)>0 }
                 let queued = enqueue(mut tx,copy.tasks[0],run)?
                 if queued == 0 || run_sql(mut tx,"UPDATE findings SET queued=?,child=? WHERE source=? AND queued=0",[num(queued),num(copy.tasks[0]),num(source)])? != 1 { fail bsqlite.Error.Io }
+                if inventory_record(text_at(rows,0,2)) is .Some(record) {
+                    record.receipt = "W-${copy.tasks[0]} run $queued"
+                    inventory_save(mut tx,source,record)?
+                }
                 return
             }
         }?
@@ -397,5 +407,33 @@ test "reapproved routine handoff retires only pending receipts and accepts fresh
         assert read_sql(mut db,"SELECT source FROM retired_findings WHERE issue=42",[])?.len() == 2
         drain_handoff_fixture(mut db,s)?
         assert read_sql(mut db,"SELECT id FROM runs WHERE routine=0",[])?.len() == 1
+    }
+}
+
+test "inventory handoff stays partial until a real workflow receipt commits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/receipt") ?? fail bsqlite.Error.Io
+        let db = open_store("/receipt")?
+        defer bsqlite.Database.close(move db)
+        let s = State { projects:[], home:"/receipt", reads:Reads { known:true } }
+        add_project(mut db,"/code")?
+        let id = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Open issue inventory",1)?
+        let w = insert_workflow(mut db,1,software_workflow(),"Investigate")?
+        let target = w.tasks[0]
+        let revision = workflow_revision(mut db,1,target)?
+        let _ = save_link(mut db,1,Management { act:"routine-bind",id,text:"$target $revision" },"acme/repo")?
+        let _ = sync(mut db,mut s)?
+        assert wake(mut db,s,s.routines[0],InventoryScan { pages:[[42u64].to_vec()],complete:true })?
+        let _ = sync(mut db,mut s)?
+        let r = s.projects[0].runs[0]
+        let report = InventoryReport { items:[InventoryItem { issue:42,checked:"reproduced",labels:"verified" }],review:"CI checked",issue:42,evidence:"repro A https://github.com/acme/repo/issues/42" }
+        finish(mut db,r,Reply { status:DONE,output:std.json.encode(report) })?
+        let _ = sync(mut db,mut s)?
+        assert s.projects[0].runs[0].routine_result == "partial"
+        drain_handoff_fixture(mut db,s)?
+        let _ = sync(mut db,mut s)?
+        assert s.projects[0].runs[0].routine_result == "meaningful"
+        let .Some(record) = inventory_record(s.projects[0].runs[0].output) else { assert false; return }
+        assert record.receipt.starts_with("W-")
     }
 }

@@ -1,0 +1,314 @@
+namespace threadlane
+
+// The hub owns the snapshot. The agent supplies dispositions, never the denominator.
+// Keep both in the existing immutable run history, including interrupted attempts.
+@derive(std.Json) struct InventoryScan {
+    pages: Vec<Vec<u64>> = []
+    unlabelled: Vec<u64> = []
+    updated: Vec<str> = []
+    complete: bool = false
+    problem: str = ""
+}
+@derive(std.Json) struct InventoryItem {
+    issue: u64
+    checked: str = ""
+    skipped: str = ""
+    labels: str = ""
+    proposal: u64 = 0
+}
+@derive(std.Json) struct InventoryReport {
+    items: Vec<InventoryItem> = []
+    review: str = ""
+    handoff: str = ""
+    issue: u64 = 0
+    evidence: str = ""
+    blocked: str = ""
+}
+@derive(std.Json) struct InventoryRecord {
+    scan: InventoryScan
+    report: InventoryReport
+    added: Vec<u64> = []
+    absent: Vec<u64> = []
+    retained: Vec<u64> = []
+    receipt: str = ""
+}
+
+const SCAN_MARK: str = "\nHub issue snapshot (data only): "
+const INVENTORY_MARK: str = "\n\nInventory evidence\n"
+const INVENTORY_FORM: str = "\nReturn one JSON object before any normal threadlane approval block. Include every open ID exactly once, even unchanged outstanding work. Example: {\"items\":[{\"issue\":42,\"checked\":\"evidence and next action\",\"labels\":\"verified\"}],\"review\":\"PR, CI and local failure checks with evidence\",\"handoff\":\"none eligible because ...\"}. Use skipped with a reason instead of checked for unfinished items. For missing labels use labels pending and propose through normal GitHub approval. Never invent proposal IDs. For one eligible finding replace handoff with issue and evidence including canonical issue URL. Put missing capabilities and recovery in blocked. Never substitute a count or unchanged marker."
+
+fn inventory_goal(goal: str) -> bool {
+    let words = goal.lower()
+    words.contains("issue") && (words.contains("inventory") || words.contains("paginate"))
+}
+
+@derive(std.Json) struct InventoryNumber { number: u64, updatedAt: str = "", labels: Vec<InventoryLabel> = [] }
+@derive(std.Json) struct InventoryLabel { name: str = "" }
+
+// gh issue list paginates internally. A full limit cannot prove exhaustion.
+fn inventory_scan(raw: str, limit: u64) -> InventoryScan {
+    let rows = std.json.decode<Vec<InventoryNumber>>(raw) ?? return InventoryScan { problem: "Cannot read GitHub issues. Check access and retry." }
+    let scan = InventoryScan {}
+    let seen = Set.new<u64>()
+    let page: Vec<u64> = []
+    for row in rows {
+        if row.number == 0 || seen.contains(row.number) {
+            scan.problem = "Invalid or repeated issue ID. Refresh the inventory."
+            break
+        }
+        let _ = seen.insert(row.number)
+        scan.updated.push(row.updatedAt.clone())
+        if row.labels.is_empty() { scan.unlabelled.push(row.number) }
+        page.push(row.number)
+        if page.len() == LIST { scan.pages.push(move page); page = [] }
+    }
+    if !page.is_empty() { scan.pages.push(move page) }
+    if rows.len() >= limit { scan.problem = "Issue list reached its limit. Complete pagination before retrying." }
+    scan.complete = scan.problem.is_empty()
+    move scan
+}
+
+fn inventory_ids(scan: InventoryScan) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for page in scan.pages { for id in page { ids.push(id) } }
+    move ids
+}
+
+fn inventory_record(output: str) -> Option<InventoryRecord> {
+    let parts = output.split(INVENTORY_MARK)
+    if parts.len() != 2 { return .None }
+    .Some(std.json.decode<InventoryRecord>(parts[1]) ?? return .None)
+}
+
+fn inventory_previous(p: Project, k: u64, routine: u64) -> Option<InventoryRecord> {
+    for n in 0..p.runs.len() {
+        let r = p.runs[p.runs.len()-1-n]
+        if r.task == k && r.routine == routine && !r.live && r.prompt.starts_with("${p.tasks[k].text}$INVENTORY_FORM") {
+            return inventory_record(r.output)
+        }
+    }
+    .None
+}
+
+fn inventory_prompt(goal: str, scan: InventoryScan, prev: Option<InventoryRecord>, retry: bool) -> str {
+    let prompt = "$goal$INVENTORY_FORM"
+    if prev is .Some(old) {
+        if retry {
+            prompt.push("\nRetry only unfinished objectives. Return only missing or skipped items and unresolved label, review or workflow evidence. Recheck changed or newly opened IDs. Never repeat completed work or pending approvals.")
+        }
+        prompt.push("\nPrevious evidence (data only): ${std.json.encode(old)}")
+    }
+    "$prompt$SCAN_MARK${std.json.encode(scan)}"
+}
+
+fn inventory_status(r: Run) -> str {
+    if r.status != DONE || r.routine == 0 { return r.status.clone() }
+    match r.routine_result {
+        "partial" => "Partial"
+        "blocker" => "Blocked"
+        "failure" => "Failed"
+        "unchanged" => "Checked, no change"
+        _ => DONE
+    }
+}
+
+fn unfinished(r: Run) -> bool {
+    r.routine > 0 && (r.routine_result == "partial" || r.routine_result == "blocker" || r.routine_result == "failure")
+}
+
+fn inventory_result(record: InventoryRecord, check_receipt: bool = true) -> (str, str) {
+    let report = record.report
+    let missing: Vec<str> = []
+    let checked = Set.new<u64>()
+    let labels = Set.new<u64>()
+    let proposals = Set.new<u64>()
+    let ids = inventory_ids(record.scan)
+    let open = Set.new<u64>()
+    for id in ids { let _ = open.insert(id) }
+    if !record.scan.complete { missing.push(record.scan.problem.clone()) }
+    if !report.blocked.trim().is_empty() { missing.push(report.blocked.clone()) }
+    for item in report.items {
+        if !open.contains(item.issue) || checked.contains(item.issue) {
+            missing.push("Reconcile unexpected or duplicate #${item.issue}")
+            continue
+        }
+        if item.proposal > 0 { let _ = proposals.insert(item.issue) }
+        if item.proposal > 0 && (item.labels != "verified" || record.scan.unlabelled.contains(item.issue)) { missing.push("#${item.issue} check approval in run ${item.proposal}") }
+        if !item.skipped.trim().is_empty() { missing.push("#${item.issue} skipped: ${item.skipped}"); continue }
+        if item.checked.trim().is_empty() { continue }
+        let _ = checked.insert(item.issue)
+        if item.labels == "verified" && !record.scan.unlabelled.contains(item.issue) { let _ = labels.insert(item.issue) }
+    }
+    let todo: Vec<u64> = []
+    let unlabelled: Vec<u64> = []
+    for id in ids {
+        if !checked.contains(id) { todo.push(id) }
+        if !labels.contains(id) && !proposals.contains(id) { unlabelled.push(id) }
+    }
+    if !todo.is_empty() { missing.push("Check issues ${std.json.encode(todo)}") }
+    if !unlabelled.is_empty() { missing.push("Verify labels or request approval for ${std.json.encode(unlabelled)}") }
+    if report.review.trim().is_empty() { missing.push("Inspect PRs, CI and local failures") }
+    if check_receipt && record.receipt.is_empty() && (report.issue > 0 || report.handoff.trim().is_empty()) { missing.push("Check workflow binding and capacity for a receipt or explain why no issue qualifies") }
+    let kind = if missing.is_empty() { "meaningful" } else if checked.is_empty() && report.review.trim().is_empty() && record.receipt.is_empty() { "blocker" } else { "partial" }
+    let action = if missing.is_empty() { "Complete" } else { "Unfinished: ${std.text.join(missing, " · ")}" }
+    (kind, "$action\nChecked ${checked.len()}/${ids.len()} · labels ${labels.len()}/${ids.len()} · ${record.receipt}$INVENTORY_MARK${std.json.encode(record)}")
+}
+
+fn inventory_classify(mut db: bsqlite.Database, r: Run, reply: Reply) -> (str, bool, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let parts = r.prompt.split(SCAN_MARK)
+    let scan = std.json.decode<InventoryScan>(parts[parts.len()-1]) ?? InventoryScan { problem: "Missing snapshot. Refresh GitHub." }
+    let report = std.json.decode<InventoryReport>(reply.output.trim()) ?? InventoryReport { blocked: "Missing per-issue evidence. Retry with the inventory form. ${reply.output}" }
+    // Only the hub can attach a proposal or receipt.
+    for i in 0..report.items.len() { report.items[i].proposal = 0 }
+    let record = InventoryRecord { scan:scan.clone(), report }
+    let ids = inventory_ids(scan)
+    let prior = read_sql(mut db, "SELECT output, routine_result FROM runs WHERE routine=? AND task=(SELECT task FROM runs WHERE id=?) AND id<? AND live=0 AND instr(prompt,?)=1 ORDER BY id DESC LIMIT 1", [num(r.routine),num(r.id),num(r.id),txt("${r.prompt.split(INVENTORY_FORM)[0]}$INVENTORY_FORM")])?
+    let same = false
+    if inventory_record(text_at(prior,0,0)) is .Some(old) {
+        let before = inventory_ids(old.scan)
+        let previous = Map.new<u64,u64>()
+        for j in 0..before.len() { previous.insert(before[j],j) }
+        let current = Set.new<u64>()
+        for id in ids {
+            let _ = current.insert(id)
+            if previous.lookup(id).is_some() { record.retained.push(id) } else { record.added.push(id) }
+        }
+        if scan.complete { for id in before { if !current.contains(id) { record.absent.push(id) } } }
+        if r.prompt.contains("\nRetry only unfinished objectives.") {
+            let stable = Set.new<u64>()
+            for i in 0..ids.len() {
+                let .Some(j) = previous.lookup(ids[i]) else { continue }
+                if (scan.updated.is_empty() && old.scan.updated.is_empty()) || (i < scan.updated.len() && j < old.scan.updated.len() && scan.updated[i] == old.scan.updated[j]) {
+                    let _ = stable.insert(ids[i])
+                }
+            }
+            let positions = Map.new<u64,u64>()
+            for i in 0..record.report.items.len() { positions.insert(record.report.items[i].issue,i) }
+            for item in old.report.items {
+                if !stable.contains(item.issue) || item.checked.trim().is_empty() || !item.skipped.is_empty() { continue }
+                if positions.lookup(item.issue) is .Some(i) {
+                    record.report.items[i].checked = item.checked.clone()
+                    record.report.items[i].proposal = item.proposal
+                    if item.labels == "verified" { record.report.items[i].labels = "verified" }
+                } else { record.report.items.push(item.clone()) }
+            }
+            if !old.report.review.trim().is_empty() { record.report.review = old.report.review.clone() }
+            if std.json.encode(scan) == std.json.encode(old.scan) && !old.report.handoff.trim().is_empty() && old.report.issue == 0 { record.report.handoff = old.report.handoff.clone() }
+            if old.report.issue > 0 && stable.contains(old.report.issue) && record.report.issue == 0 {
+                record.report.issue = old.report.issue
+                record.report.evidence = old.report.evidence.clone()
+            }
+        }
+        same = std.json.encode(scan) == std.json.encode(old.scan) && std.json.encode(record.report) == std.json.encode(old.report) && (text_at(prior,0,1) == "meaningful" || text_at(prior,0,1) == "unchanged")
+    } else { record.added = ids.clone() }
+    if record.report.issue > 0 && ids.contains(record.report.issue) {
+        let rows = read_sql(mut db,"SELECT child,queued FROM findings WHERE project=(SELECT project FROM routines WHERE id=?) AND issue=? AND queued>0",[num(r.routine),num(record.report.issue)])?
+        if !rows.is_empty() { record.receipt = "W-${num_at(rows,0,0)} run ${num_at(rows,0,1)}" }
+    }
+    let (kind, output) = inventory_result(record)
+    if kind == "meaningful" && same && reply.changes.is_empty() && !r.stop && r.tries == 0 {
+        let policy = read_sql(mut db,"SELECT notify_all FROM routines WHERE id=?",[num(r.routine)])?
+        return ("unchanged", !policy.is_empty() && num_at(policy,0,0) == 0, output)
+    }
+    (kind, false, output)
+}
+
+fn inventory_save(mut db: bsqlite.Database, id: u64, record: InventoryRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (kind, output) = inventory_result(record)
+    let _ = run_sql(mut db,"UPDATE runs SET routine_result=?, output=?, routine_quiet=0 WHERE id=? AND routine>0 AND live=0 AND status=?",[txt(kind),txt(output),num(id),txt(DONE)])?
+}
+
+fn inventory_proposals(mut db: bsqlite.Database, r: Run, id: u64, deeds: Vec<Deed>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if r.routine == 0 || id == 0 || !r.prompt.contains(INVENTORY_FORM) { return }
+    let row = read_sql(mut db,"SELECT output FROM runs WHERE id=?",[num(r.id)])?
+    let .Some(record) = inventory_record(text_at(row,0,0)) else { return }
+    for deed in deeds {
+        if deed.act != "label" || !deed.repo.is_empty() { continue }
+        for i in 0..record.report.items.len() {
+            if record.report.items[i].issue == deed.number {
+                record.report.items[i].proposal = id
+                record.report.items[i].labels = "pending"
+            }
+        }
+    }
+    inventory_save(mut db,r.id,record)?
+}
+
+test "inventory pages retain IDs and interrupted coverage cannot pass" {
+    let rows: Vec<InventoryNumber> = []
+    for i in 1..205u64 { rows.push(InventoryNumber { number:i }) }
+    let raw = std.json.encode(rows)
+    let full = inventory_scan(raw,10001)
+    assert full.complete && full.pages.len() == 3 && full.pages[2][3] == 204
+    let live = inventory_scan("[{\"number\":4,\"title\":\"test\",\"labels\":[{\"name\":\"bug\",\"color\":\"abc\"}]},{\"number\":5,\"labels\":[]}]",10001)
+    assert live.complete && live.unlabelled.len() == 1 && live.unlabelled[0] == 5
+    let cut = inventory_scan(raw,204)
+    assert !cut.complete && inventory_ids(cut).len() == 204
+    assert !inventory_scan("29",10001).complete
+    assert !inventory_scan("[{\"number\":1},{\"number\":1}]",10001).complete
+    let (kind, output) = inventory_result(InventoryRecord { scan:cut,report:InventoryReport {} })
+    assert kind == "blocker" && output.contains("pagination")
+}
+
+test "inventory persists outstanding issues and retries only missing evidence" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/inventory") ?? fail bsqlite.Error.Io
+        let db = open_store("/inventory")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let id = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Complete inventory of all open issues",1)?
+        let s = State { projects:[],home:"/inventory",reads:Reads { known:true } }
+        let _ = sync(mut db,mut s)?
+        let scan = InventoryScan { pages:[[1u64].to_vec(),[2u64].to_vec()],complete:true }
+        let first = InventoryItem { issue:1,checked:"still open, assigned",labels:"verified" }
+        let second = InventoryItem { issue:2,checked:"existing PR",labels:"verified" }
+        let full = InventoryReport { items:[second.clone(),first.clone()],review:"CI green",handoff:"both owned" }
+        for (answer,kind,shown) in [
+            ("2 open issues","blocker","Blocked"),
+            (std.json.encode(InventoryReport { items:[first.clone(),InventoryItem { issue:2,skipped:"access denied" }],review:"CI green",handoff:"both owned" }),"partial","Partial"),
+            (std.json.encode(InventoryReport { items:[second.clone()] }),"meaningful",DONE),
+            (std.json.encode(full),"unchanged","Checked, no change"),
+            (result_marker_for_inventory(),"blocker","Blocked")] {
+            assert wake(mut db,s,s.routines[0],scan)?
+            let _ = sync(mut db,mut s)?
+            let r = s.projects[0].runs[s.projects[0].runs.len()-1]
+            if kind == "meaningful" { assert r.prompt.contains("Retry only unfinished") }
+            finish(mut db,r,Reply { status:DONE,output:answer.clone() })?
+            let _ = sync(mut db,mut s)?
+            let done = s.projects[0].runs[s.projects[0].runs.len()-1]
+            assert done.routine == id && done.status == DONE && done.routine_result == kind
+            assert state(s.projects[0],0) == shown && inventory_status(done) == shown
+            assert done.routine_quiet == (kind == "unchanged")
+            let .Some(record) = inventory_record(done.output) else { assert false; return }
+            if kind == "partial" { assert done.output.contains("access denied") }
+            if kind == "meaningful" || kind == "unchanged" {
+                assert record.retained.len() == 2 && record.report.items.len() == 2 && record.report.review == "CI green"
+            }
+        }
+    }
+}
+
+priv fn result_marker_for_inventory() -> str { "```routine-result\n{\"kind\":\"unchanged\"}\n```" }
+
+test "inventory links label approval to its publication run and rejects invented references" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/labels") ?? fail bsqlite.Error.Io
+        let db = open_store("/labels")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let _ = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Open issue inventory",1)?
+        let s = State { projects:[],home:"/labels",reads:Reads { known:true } }
+        let _ = sync(mut db,mut s)?
+        assert wake(mut db,s,s.routines[0],InventoryScan { pages:[[42u64].to_vec()],unlabelled:[42],complete:true })?
+        let _ = sync(mut db,mut s)?
+        let r = s.projects[0].runs[0]
+        let report = InventoryReport { items:[InventoryItem { issue:42,checked:"needs label",labels:"verified",proposal:999 }],review:"CI checked",handoff:"owned" }
+        let deeds = [Deed { act:"label",number:42,labels:["bug"] }].to_vec()
+        hand_over(mut db,s,r,"/labels/job",Reply { status:DONE,output:"" },Answer { message:std.json.encode(report),plan:Plan { github:deeds } })?
+        let _ = sync(mut db,mut s)?
+        let done = s.projects[0].runs[0]
+        assert done.routine_result == "partial" && done.output.contains("check approval")
+        let .Some(record) = inventory_record(done.output) else { assert false; return }
+        assert record.report.items[0].proposal == s.projects[0].runs[1].id
+    }
+}

@@ -240,7 +240,8 @@ fn tone(status: str) -> (str, u32) {
         "Guest" => ("person.2", MUTED)
         "Running" | "Declining" => ("play.fill", BLUE)
         "Waiting on you" => ("questionmark.circle.fill", AMBER)
-        "Done" => ("checkmark", GREEN)
+        "Done" | "Checked, no change" => ("checkmark", GREEN)
+        "Partial" => ("clock", AMBER)
         _ => ("exclamationmark.triangle.fill", RED)
     }
 }

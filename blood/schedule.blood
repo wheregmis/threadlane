@@ -262,18 +262,19 @@ priv fn routine_card(s: State, r: Routine, mut v: ui.View<Msg>) {
     let .Some(k) = spot(p, r.task) else { return }
     let small = narrow(mut v)
     let who = if r.role.is_empty() { r.agent.clone() } else { r.role.clone() }
+    let retry = last_work(p,k) is .Some(at) && unfinished(p.runs[at]) && inventory_goal(p.tasks[k].text)
     let busy = last_run(p, k) is .Some(j) && p.runs[j].live
     let name = headline(p.tasks[k].text, 60)
     // The buttons have the same place in both, so that the keyboard finds its way back to them.
     if small {
         v.col("routine${r.id}", ui.Box { style: framed(mut v, 12.0), gap: 8.0 }) { mut v =>
             routine_about(s, r, k, who, mut v)
-            routine_buttons(r, k, name, busy, mut v)
+            routine_buttons(r, k, name, busy, retry, mut v)
         }
     } else {
         v.row("routine${r.id}", ui.Box { style: framed(mut v, 12.0), align: .Center, gap: 12.0 }) { mut v =>
             routine_about(s, r, k, who, mut v)
-            routine_buttons(r, k, name, busy, mut v)
+            routine_buttons(r, k, name, busy, retry, mut v)
         }
     }
 }
@@ -309,9 +310,9 @@ priv fn routine_about(s: State, r: Routine, k: u64, who: str, mut v: ui.View<Msg
     }
 }
 
-priv fn routine_buttons(r: Routine, k: u64, name: str, busy: bool, mut v: ui.View<Msg>) {
+priv fn routine_buttons(r: Routine, k: u64, name: str, busy: bool, retry: bool, mut v: ui.View<Msg>) {
     v.row("buttons", ui.Box { w: .Hug, align: .Center, gap: 2.0, pad: ui.Insets { left: if narrow(mut v) { 44.0 } else { 0.0 } } }) { mut v =>
-        if !busy && !r.now { button(mut v, "wake", "", "Run now", .Secondary, .Wake(r.id)) }
+        if !busy && !r.now { button(mut v, "wake", "", if retry { "Retry unfinished" } else { "Run now" }, .Secondary, .Wake(r.id)) }
         row_button(mut v, "open", "Open", "Open, $name", .Task(k))
         row_button(mut v, "pause", if r.paused { "Resume" } else { "Pause" }, "${if r.paused { "Resume" } else { "Pause" }}, $name", .Pause(r.id))
         row_button(mut v, "edit", "Edit", "Edit, $name", .EditRoutine(r.id))
@@ -322,12 +323,14 @@ priv fn routine_buttons(r: Routine, k: u64, name: str, busy: bool, mut v: ui.Vie
 priv fn routine_news(s: State, p: Project, k: u64, r: Routine, mut v: ui.View<Msg>) {
     let (symbol, color, text) = if r.now { ("clock", MUTED, "Starts in a moment") }
         else if last_run(p, k) is .Some(j) {
-            let run = p.runs[j]
-            let (symbol, color) = tone(run.status)
+            let at = j
+            if p.runs[j].publish && !p.runs[j].live && last_work(p,k) is .Some(i) && unfinished(p.runs[i]) { at = i }
+            let run = p.runs[at]
+            let (symbol, color) = tone(inventory_status(run))
             if run.live {
                 (symbol, color, if run.status == RUNNING { "Running now" } else if run.status == WAITING { "Waits for your answer in Inbox" } else if run.waiting.is_empty() { run.status.clone() } else { worker_wait_words(s, run.waiting) })
             } else {
-                let said = if run.output.is_empty() { run.status.clone() } else { plain_line(run.output) }
+                let said = if unfinished(run) { "${inventory_status(run)} · ${plain_line(run.output)}" } else if run.output.is_empty() { run.status.clone() } else { plain_line(run.output) }
                 let when = ago(s.now, run.at)
                 (symbol, color, if when.is_empty() { said } else { "$when: $said" })
             }
