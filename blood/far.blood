@@ -418,7 +418,7 @@ fn for_board(msg: Msg) -> bool {
     match msg {
         .WorkflowCreate | .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) => true
         .PrepareReviewedBatch | .ApproveReviewedBatch | .CancelReviewedBatch => false
-        .WorkflowNew(_) | .WorkflowField(_, _, _) | .WorkflowStep(_, _) | .WorkflowCancel | .PrStatus(_) => false
+        .WorkflowNew(_) | .WorkflowField(_, _, _) | .WorkflowStep(_, _) | .WorkflowCancel | .PrStatus(_) | .HomeNews(_) => false
         .SettingsTab(_, fresh) => fresh
         .Go(page) => page == .Machines || page == .Settings || page == .Usage || page == .Pulls || page == .Approvals || page == .History
         .AddMachine(_) | .DetachProject(_, _) | .Join(_) | .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Switch(_) | .Unlink(_) | .UpdateMachine(_) | .RunTeam | .Auto
