@@ -66,7 +66,11 @@ function machineConfig(node) { return readConfig(`hub-${name(node)}.json`) }
 function workerConfig(node) { return readConfig(`peer-${name(node)}.json`) }
 function localProgram() { const p = process.env.THREADLANE_WORKER_PROGRAM || join(home, '.local/bin/threadlane-blood'); if (!isAbsolute(p)) throw Error('Threadlane program must have an absolute path'); return p }
 function startWorker(node) {
-  const child = spawn(localProgram(), ['--relay-stdio', node], { stdio: ['pipe','pipe','inherit'], env: { ...process.env, THREADLANE_RELAY_HOME: home } })
+  // Blood falls back to HOME for station files. Only an explicit relay home
+  // should isolate admission and benchmark locks from local workers.
+  const env = { ...process.env }
+  if (!env.THREADLANE_RELAY_HOME) delete env.THREADLANE_RELAY_HOME
+  const child = spawn(localProgram(), ['--relay-stdio', node], { stdio: ['pipe','pipe','inherit'], env })
   child.on('error', () => child.stdout.destroy())
   return { source: child.stdout, sink: child.stdin, onExit: fn => child.once('exit', fn), close: () => child.kill() }
 }
