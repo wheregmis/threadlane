@@ -983,6 +983,8 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     if verb == "show" {
         say(describe(p, k, s))
         say(p.tasks[k].text)
+        let recovery = recovery_summary(s,p,k)
+        if !recovery.is_empty() { say(recovery) }
         if pending_followup(s, task) is .Some(q) {
             say("Queued follow-up ${q.id}: ${q.message}\n${follow_when(p, q)} Withdraw with threadlane withdraw T-$task ${q.id}")
         }
