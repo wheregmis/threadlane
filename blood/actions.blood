@@ -65,7 +65,14 @@ const PULL_FORM: str = " Your changes are committed for you when you end your re
 fn deeds_problem(deeds: Vec<Deed>) -> str {
     if deeds.len() > DEED_LIMIT { return "It asks for more than $DEED_LIMIT changes on GitHub." }
     let opens = false
+    let requests: Vec<str> = []
     for d in deeds {
+        if d.act == "gh" && rabbit_command(std.text.join(d.args, " ").replace("=", " ")) { return "Use a numbered comment for CodeRabbit review so the head and cooldown can be checked." }
+        if rabbit_request(d) {
+            let key = "${d.repo}#${d.number}"
+            if requests.contains(key) { return "Duplicate CodeRabbit request for $key." }
+            requests.push(key)
+        }
         let numbered = one_of(NUMBERED, d.act)
         if !numbered && !one_of(["pull_request", "issue", "report", "tag", "gh"], d.act) { return "It asks for an unknown change on GitHub, ${short_label(d.act, 40)}." }
         if !d.repo.is_empty() && !valid_label(d.repo) { return "It names a repository that cannot be used." }
@@ -288,6 +295,21 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
     db.transaction_immediate { mut tx =>
         let task = num_at(read_sql(mut tx, "SELECT task FROM runs WHERE id = ? AND live = 1 AND stop = 0", [num(r.id)])?, 0, 0)
         if task != 0 {
+            if a.plan.github.any(|d| rabbit_request(d)) {
+                let pending = read_sql(mut tx, "SELECT r.plan FROM runs r JOIN tasks t ON t.id=r.task WHERE r.live=1 AND r.publish=1 AND t.project=(SELECT project FROM tasks WHERE id=?)", [num(task)])?
+                for i in 0..pending.len() {
+                    let plan = std.json.decode<Plan>(text_at(pending, i, 0)) ?? continue
+                    for prior in plan.github {
+                        if rabbit_request(prior) && a.plan.github.any(|d| rabbit_request(d) && d.number == prior.number && d.repo == prior.repo) {
+                            if reply.status == DONE { record_change_review(mut tx, s, r, reply.changes)? }
+                            reply.status = DEED_FAILED
+                            reply.output = "CodeRabbit review already pending for #${prior.number}. Nothing was done. $INDEPENDENT_REVIEW"
+                            finish(mut tx, r, reply)?
+                            return
+                        }
+                    }
+                }
+            }
             finish(mut tx, r, reply)?
             let id = enqueue(mut tx, task, Run { task: 0, agent: r.agent.clone(), status: "", node: r.node.clone(), prompt: words, tree: r.tree.clone(), publish: true, approved: free })?
             let _ = run_sql(mut tx, "UPDATE runs SET plan = ? WHERE id = ?", [txt(std.json.encode(a.plan)), num(id)])?
@@ -503,7 +525,7 @@ priv fn wrong_title(title: str, titles: Vec<str>) -> str { "The title \"$title\"
 /// Everything a yes will do, read from GitHub just before asking.
 struct Request { update: DraftUpdate = DraftUpdate {}, seen: Vec<Seen> = [], question: str = "", problem: str = "", draft: DraftPlan = DraftPlan {} }
 
-fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let bad = deeds_problem(t.deeds)
     if !bad.is_empty() { return Request { problem: move bad } }
     let q = Request {}
@@ -537,6 +559,13 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Proces
         let at = 0u64
         for n in 0..known.len() { if d.act != "pull_request" && known[n].0 == d.repo { at = n } }
         let s = see(known[at].1, known[at].2, d, t.titles)
+        if rabbit_request(d) && s.problem.is_empty() {
+            if !s.pull { return Request { problem: "CodeRabbit review needs a pull request." } }
+            let check = rabbit_check(known[at].1, known[at].2, d.number, "", "gh")
+            if !check.problem.is_empty() { return Request { problem: check.problem.clone() } }
+            s.sha = check.sha.clone()
+            s.about.push(" at ${s.sha}. $INDEPENDENT_REVIEW")
+        }
         s.dir = known[at].1.clone()
         s.repo = known[at].2.clone()
         if d.act == "image" && s.problem.is_empty() { if t.tree.is_empty() { s.problem = "Only a task with its own branch can show an image." } else { see_image(copies[0].path, d, mut s) } }
@@ -553,11 +582,11 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Proces
 
 /// Independent reads can finish after a request error. Any batch with writes
 /// keeps its original stop on the first nonzero exit.
-fn perform(home: str, t: Ticket, q: Request, copies: Vec<Part>) -> Reply needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+fn perform(home: str, t: Ticket, q: Request, copies: Vec<Part>) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs } {
     perform_with_gh(home, t, q, copies, "gh")
 }
 
-priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, program: str) -> Reply needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, program: str) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let rows: Vec<str> = []
     let opened = 0u64
     let independent = reads_github(t.deeds)
@@ -628,13 +657,22 @@ priv fn run_gh_action(cmd: std.sys.Command, checks: bool) -> Reply needs { std.s
     Reply { status: DEED_FAILED, output: if err.is_empty() { move body } else { move err } }
 }
 
-priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, opened: u64, program: str) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, opened: u64, program: str) -> Reply needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let d = t.deeds[i]
     let dir = q.seen[i].dir.clone()
+    if rabbit_request(d) {
+        if q.seen[i].sha.is_empty() { return Reply { status: DEED_FAILED, output: RABBIT_UNVERIFIED.clone() } }
+        let check = rabbit_check(dir, q.seen[i].repo, d.number, q.seen[i].sha, program)
+        if !check.problem.is_empty() { return Reply { status: DEED_FAILED, output: check.problem.clone() } }
+    }
     let at = "repos/${q.seen[i].repo}"
     match d.act {
         "pull_request" => if !t.drafts.is_empty() { send_update(home, t, copies, q.update) } else { publish(home, t, d.title, d.text, copies, d.base, q.draft) }
-        "comment" => gh(dir, ["api", "$at/issues/${d.number}/comments", "-f", "body=${d.text}", "--jq", ".html_url"])
+        "comment" => {
+            let posted = execute(gh_command(dir, ["api", "$at/issues/${d.number}/comments", "-f", "body=${d.text}", "--jq", ".html_url"], .None, program))
+            posted.output = posted.output.trim()
+            move posted
+        }
         "image" => post_image(copies[0].path, q.seen[i].repo, d, q.seen[i].sha, if d.number == 0 { opened } else { d.number })
         "issue" | "report" => gh(dir, ["api", "$at/issues", "-f", "title=${d.title}", "-f", "body=${d.text}", "--jq", ".html_url"])
         "ready" => gh(dir, ["pr", "ready", "${d.number}", "--repo", q.seen[i].repo.clone()])
@@ -859,6 +897,49 @@ test "approved typed GitHub results resume delegated work once in the same restr
                 assert next.prompt.contains("Finish the feature") && next.prompt.contains("Comment posted: #7") && next.prompt.contains("No further GitHub action has been approved")
             } else { assert s.projects[0].runs.len() == before && next.publish && !next.live }
         }
+    }
+}
+
+test "CodeRabbit pending requests are shared across tasks within one project" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let s = State { projects: [], home: "/board" }
+        for agent in ["Codex", "Claude"] {
+            let task = add_task(mut db, 1, agent, TASK, [])?
+            let r = Run { task: 0, agent: agent.clone(), status: "", node: "Local", prompt: "Review" }
+            r.id = enqueue(mut db, task, r)?
+            let a = Answer { message: "", plan: Plan { github: [Deed { act: "comment", number: 7, text: "@coderabbitai review\n$agent" }] } }
+            hand_over(mut db, s, r, "/job-$agent", Reply { status: DONE, output: "" }, move a)?
+        }
+        assert db.query("SELECT id FROM runs WHERE live=1 AND publish=1")?.len() == 1
+        assert db.query("SELECT id FROM runs WHERE live=0 AND output LIKE '%already pending%'")?.len() == 1
+    }
+}
+
+test "CodeRabbit rechecks across paired PRs after approval and pins the head" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-rabbit-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path().clone()
+        let fake = "$dir/gh"
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assert save_projects(fake, "#!/bin/sh\nset -eu\ncase \"$$*\" in\n*issues/comments*) if test -f posted; then echo '{\"id\":\"first\",\"updatedAt\":\"2026-12-30T04:01:12Z\",\"body\":\"Review rate limited\"}'; fi;;\n*/reviews*) exit 0;;\n*pulls/*) echo $sha;;\n*issues/*/comments*) echo posted >> posted;;\n*) exit 1;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", fake.clone()])).status == DONE
+        let target = Seen { dir: dir.clone(), repo: "acme/repo", sha }
+        let q = Request { seen: [target.clone(), target.clone()] }
+        let first = Deed { act: "comment", number: 1205, text: "@coderabbitai review" }
+        let second = Deed { act: "comment", number: 1212, text: "Related. @coderabbitai review\nPlease review" }
+        assert !deeds_problem([first.clone(), first.clone()]).is_empty()
+        assert !deeds_problem([Deed { act: "gh", args: ["pr","comment","7","--body=@coderabbitai review"] }]).is_empty()
+        let t = Ticket { node: "test", agent: 0, prompt: "", deeds: [first, second] }
+        assert deeds_problem(t.deeds).is_empty()
+        assert rabbit_check(dir, target.repo, 1205, "old", fake).problem.contains("Head changed")
+        let result = perform_with_gh(dir, t, q, [], fake)
+        assert result.status == DEED_FAILED && result.output.contains("reset unknown")
+        assert (std.sys.Fs.read_text("$dir/posted") ?? "") == "posted\n"
     }
 }
 

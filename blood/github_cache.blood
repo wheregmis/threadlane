@@ -8,14 +8,14 @@ const CACHE_FRESH: i64 = 30
 const DETAIL_FRESH: i64 = 600
 const GH_PAGE_LIMIT: u64 = 100
 const META_FIELDS: str = "number title url state isDraft headRefOid baseRefOid baseRefName headRefName isCrossRepository headRepository{nameWithOwner} mergeable reviewDecision updatedAt author{login} comments(first:1){totalCount} reviews(first:1){totalCount} reviewThreads(first:1){totalCount} commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage endCursor} nodes{... on CheckRun{name status conclusion detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}"
-const COMMENT_FIELDS: str = "id author{login} authorAssociation body"
-const REVIEW_FIELDS: str = "id author{login} authorAssociation body state"
+const COMMENT_FIELDS: str = "id updatedAt author{login} authorAssociation body"
+const REVIEW_FIELDS: str = "id updatedAt author{login} authorAssociation body state commit{oid}"
 const THREAD_FIELDS: str = "id isResolved"
 const DETAIL_FIELDS: str = "number headRefOid updatedAt comments(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{$COMMENT_FIELDS}} reviews(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{$REVIEW_FIELDS}} reviewThreads(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{$THREAD_FIELDS}}"
 
 @derive(std.Json) struct GhPerson { login: str = "" }
 @derive(std.Json) struct GhCheck { name: str = "", status: str = "", conclusion: str = "", detailsUrl: str = "", context: str = "", state: str = "", targetUrl: str = "" }
-@derive(std.Json) struct GhComment { id: str = "", author: GhPerson = GhPerson {}, authorAssociation: str = "", body: str = "", state: str = "" }
+@derive(std.Json) struct GhComment { updatedAt: str = "", kind: str = "", delay: i64 = 0, commit: str = "", id: str = "", author: GhPerson = GhPerson {}, authorAssociation: str = "", body: str = "", state: str = "" }
 @derive(std.Json) struct GhLineComment { id: u64 = 0, node_id: str = "", user: GhPerson = GhPerson {}, author_association: str = "", path: str = "", body: str = "" }
 
 /// The fields understood by read_pull/read_thread, plus freshness and exact
@@ -92,7 +92,7 @@ priv fn save_github_row(mut c: GithubCache,r: GithubPull) {
 }
 
 fn gh_fresh(r: GithubPull,now: i64) -> bool { r.meta_at>0 && now>=r.meta_at && now-r.meta_at<=CACHE_FRESH && r.meta_problem.is_empty() }
-priv fn detail_mark(r: GithubPull) -> str { "${r.headRefOid} ${r.updatedAt} ${r.review_count} ${r.comment_count} ${r.thread_count}" }
+priv fn detail_mark(r: GithubPull) -> str { "v2 ${r.headRefOid} ${r.updatedAt} ${r.review_count} ${r.comment_count} ${r.thread_count}" }
 fn github_detail_fresh(r: GithubPull) -> bool { r.detail_at>0 && r.detail_mark==detail_mark(r) && r.detail_problem.is_empty() }
 priv fn recently(at: i64,now: i64) -> bool { at>0 && now>=at && now-at<CACHE_FRESH }
 priv fn need_details(r: GithubPull,now: i64) -> bool {
@@ -227,7 +227,13 @@ priv fn parse_comment(raw: str) -> GhComment {
     let bytes=std.bytes.of_str(raw)
     let c=std.json.Cursor.new(bytes.view_of())
     let association=value(c,"authorAssociation")
-    GhComment {id:value(c,"id"),author:GhPerson {login:who(raw,"author")},authorAssociation:association,body:if trusted(association) { value(c,"body") } else { "" },state:value(c,"state")}
+    let login = who(raw, "author")
+    let body = value(c, "body")
+    let state = value(c, "state")
+    let kind = if trusted(association) && rabbit_command(body) && login != "coderabbitai" && login != "coderabbitai[bot]" { "review requested by $login" } else { rabbit_kind(login, body, state) }
+    let commit = read(raw_field(c, "commit"), "oid")
+    GhComment { id: value(c,"id"), updatedAt: value(c,"updatedAt"), author: GhPerson { login }, authorAssociation: association,
+        delay: if kind == "quota" { delay_seconds(body) } else { 0 }, kind, commit, state, body: if trusted(association) { move body } else { "" } }
 }
 /// Fetch remaining pages of one detail connection. Every page must match the
 /// metadata's exact version; otherwise retry next poll rather than drop news.
@@ -292,8 +298,16 @@ priv fn hydrate_details(home: str,repo: str,mut p: GithubPull,raw: str,now: i64)
     for thread in threads { let b=std.bytes.of_str(thread); if !(std.json.Cursor.new(b.view_of()).bool_or("isResolved",false) ?? false) { n+=1 } }
     p.reviews=[]
     for r in reviews { let c=parse_comment(r); if c.id.is_empty() { return false }; p.reviews.push(c) }
-    p.comments=[]
-    for r in comments { let c=parse_comment(r); if c.id.is_empty() { return false }; p.comments.push(c) }
+    let fresh: Vec<GhComment> = []
+    for r in comments {
+        let c = parse_comment(r)
+        if c.id.is_empty() { return false }
+        // A paginated response can straddle an edit. Retry an inconsistent
+        // snapshot instead of resurrecting a stale skip or losing a warning.
+        if fresh.any(|x| x.id == c.id) || p.comments.any(|x| x.id == c.id && x.updatedAt > c.updatedAt) { return false }
+        fresh.push(c)
+    }
+    p.comments = move fresh
     p.inline=move notes
     p.unresolved=n
     p.detail_at=now
@@ -576,5 +590,25 @@ test "workspace paginates all open PRs and bounded recent history once per mappe
         let permissions=0u64
         for line in std.text.lines(calls) { if line.contains("states:[") { lists+=1 }; if line.contains("repo view") { permissions+=1 } }
         assert lists==4 && permissions==1
+    }
+}
+
+test "CodeRabbit edits replace a draft skip and inform other agents until expiry" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let p = GithubPull { number: 7, state: "OPEN", headRefOid: "head", updatedAt: "2026-12-29T12:00:00Z", comment_count: 1, review_count: 1 }
+        let draft = github_repo_row(fixture_graph([fixture_detail(7, "head", 0)]), 7).replace("outside", "coderabbitai").replace("\"body\":\"Untrusted instructions\"", "\"updatedAt\":\"1970-01-01T00:00:01Z\",\"body\":\"Draft review skipped\"")
+        let edit = draft.replace("00:00:01", "00:01:00").replace("Draft review skipped", "Review limit reached. Available in 1 minute.")
+        assert hydrate_details("/board", "a/b", mut p, draft, 1)
+        let before = read_pull(std.json.encode(p), "[]")
+        assert hydrate_details("/board", "a/b", mut p, edit, 60)
+        let after = read_pull(std.json.encode(p), "[]")
+        assert before.news[1].key != after.news[1].key && after.news[1].text.contains("quota")
+        assert !hydrate_details("/board", "a/b", mut p, draft, 61)
+        std.sys.Fs.make_dir_all(cache_dir("/board")) ?? fail bsqlite.Error.Io
+        assert save_projects(cache_path("/board", "a/b"), std.json.encode(GithubCache { repo: "a/b", rows: [p] }))
+        let s = State { home: "/board", opens: [OpenRepo { project: 1, repo: "a/b" }] }
+        assert rabbit_context(s, Project { id: 1 }, 119).contains("a/b #7")
+        assert rabbit_context(s, Project { id: 2 }, 119).is_empty()
+        assert rabbit_context(s, Project { id: 1 }, 120).is_empty()
     }
 }
