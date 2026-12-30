@@ -334,6 +334,12 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         supervise(cmd, dir, t.agent, limit)
     }
     unpack(mut reply, t.agent)
+    if !reply.windows.is_empty() {
+        reply.quota_at = unix_now()
+        if !selected.folder.is_empty() && !selected.identity.is_empty() {
+            reply.quota_profile = quota_alias(base_dir(), selected.folder, selected.identity)
+        }
+    }
     judge(mut reply)
     account_failed(base_dir(), t.agent, selected, reply, unix_now().to_u64())
     if !selected.name.is_empty() && !reply.session.is_empty() && !bind_account(base_dir(), t.agent, reply.session, selected) {
@@ -735,5 +741,56 @@ test "mounted worker heartbeat remains fresh through long awake work and observe
         assert !ticket_awake(w, ticket)
         assert renewed == w.last
         assert (std.sys.Fs.read_text(stamp) ?? "") == agents
+    }
+}
+
+fn alias_record(path: str, fresh: u64) -> u64 needs { std.sys.Fs } {
+    let old = std.json.decode<u64>(std.sys.Fs.read_text(path) ?? "") ?? 0
+    if old > 0 { return old }
+    if fresh == 0 || !save_projects(path, "$fresh") { return 0 }
+    fresh
+}
+
+fn quota_alias(home: str, folder: str, identity: str) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    if folder.is_empty() || identity.is_empty() { return 0 }
+    let root = account_root(home)
+    let .Some(lock) = std.sys.Fs.try_lock_path("$root/quota.lock") ?? return 0 else { return 0 }
+    defer lock.release()
+    let path = "$root/quota-${identity_hash(folder)}-${identity_hash(identity)}.json"
+    let old = alias_record(path, 0)
+    if old > 0 { return old }
+    let cmd = std.sys.argv_command(["/usr/bin/uuidgen"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 1000000000)
+    let result = execute(cmd)
+    if result.status != DONE || result.output.trim().len() != 36 { return 0 }
+    alias_record(path, identity_hash(result.output))
+}
+
+test "opaque quota alias survives restart and corrupt records never use a guessed identity" {
+    provide { std.sys.MemFs } {
+        assert alias_record("/alias", 0) == 0
+        assert alias_record("/alias", 71) == 71
+        assert alias_record("/alias", 99) == 71
+        assert save_projects("/alias", "broken")
+        assert alias_record("/alias", 0) == 0
+        assert alias_record("/alias", 93) == 93
+    }
+}
+
+test "quota alias releases on reuse and failure and respects contention" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let root = account_root("/fixture")
+        std.sys.Fs.make_dir_all(root) ?? fail bsqlite.Error.Io
+        let folder = "private-a"
+        let identity = "fixture"
+        assert alias_record("$root/quota-${identity_hash(folder)}-${identity_hash(identity)}.json", 71) == 71
+        for i in 0..2u64 { assert quota_alias("/fixture", folder, identity) == 71 }
+        let .Some(held) = std.sys.Fs.try_lock_path("$root/quota.lock")? else { fail bsqlite.Error.Io }
+        assert quota_alias("/fixture", folder, identity) == 0
+        held.release()
+        assert quota_alias("/fixture", "private-b", identity) == 0
+        assert quota_alias("/fixture", folder, identity) == 71
     }
 }

@@ -209,7 +209,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
             start(mut db, mut s, new_task_target(s))?
         }
         .Go(page) => {
-            if page == .Machines { sweep_later("look") }
+            if page == .Machines { show_usage(mut s); sweep_later("look") }
             if page == .Pulls { let _ = own_process("--opens", "") }
             if page == .Approvals { s.view.decided = decisions(mut db, s.projects[i].id)? }
             if page == .Usage {
@@ -986,7 +986,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             // A window can stay open for weeks, and a CLI's new models should not wait for the next start: every six hours.
             if msg is .Tick && far is .None && unix_now() - listed_at > 6 * 3600 { listed_at = unix_now(); let _ = detached(std.sys.argv_command([exe.clone(), "--models"])) }
-            if msg is .Tick && state.view.page == .Usage && ticks % 4 == 0 { show_usage(mut state) }
+            if msg is .Tick && (state.view.page == .Usage || state.view.page == .Machines) && ticks % 4 == 0 { show_usage(mut state) }
             // The process of a window that was just closed may have held the place of this one's.
             if msg is .Tick && ticks % (if state.asked is .Some(_) { 2 } else { 20 }) == 0 { start_mirrors(root_dir()) }
             if msg is .Tick && ticks % 6 == 1 {
