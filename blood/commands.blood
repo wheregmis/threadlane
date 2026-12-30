@@ -708,6 +708,13 @@ priv fn flags_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str
 priv fn judge_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
     let n = args.len()
+    if n == 3 && one_of(["remember", "revoke"], args[1]) {
+        let id = std.text.parse_u64(args[2]) ?? 0
+        let reason = if args[1] == "remember" { remember_preference(mut db, id)? } else { revoke_preference(mut db, id)? }
+        if !reason.is_empty() { return problem(reason) }
+        say(if args[1] == "remember" { "Explicit report format preference saved for shadow evaluation only." } else { "Preference revoked." })
+        return 0u8
+    }
     if n > 2 { return problem(usage_of("judge")) }
     if n == 2 {
         let a = agent_index(args[1])
@@ -718,6 +725,8 @@ priv fn judge_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str
     say(if judge_of(s) is .Some(a) { "${AGENTS[a]} guesses your answers. It never answers for you." } else { "No agent guesses your answers." })
     say(score_words(s))
     for g in judged(s) { say("  ${guess_line(g)}") }
+    for line in preference_scores(s) { say(line) }
+    for line in preference_citations(s) { say(line) }
     0u8
 }
 

@@ -1375,3 +1375,26 @@ The hub periodically classifies the queue without a model call. Already answered
 Scheduled checks can report an exact unchanged result without adding a new-result badge or a completion toast. The first check and recovery after a failure or blocker remain visible; text merely saying "no change" is not suppressed. A blocked or failed run and any owner question still surface. Exact repeated non-action blockers coalesce their completion notifications but remain in history. Open the routine's task or run `threadlane routine history R-1` to inspect every completed result, including silent checks and recorded usage. The routine card's notification control or `threadlane routine notify R-1 all` switches back to every scheduled result. Manual tasks and **Run now** retain their ordinary behavior.
 
 The Usage page also shows the last two completed local Monday–Sunday weeks. The weekly digest counts first completed ordinary tasks and reviews, rework, retries, failures and blocker/decision outcomes without another model call. Waits use complete transition histories only; provider-reported API-equivalent estimates are not bills; actual subscription charges and paid API bills are not recorded. Missing data is labeled. Usage is attributed to the last recorded turn, as in Usage. Deleted tasks no longer have enough detail to count as a delivery or review; their recorded usage and timings remain. `threadlane usage digest` reports the current space; add `project` to restrict it to the current folder's project. Enable the optional once-weekly notification with the Usage control or `threadlane usage digest notify on`; it observes quiet hours, does not alert for an empty completed week and opens Usage. The app computes each calendar boundary in local time, including daylight-saving changes.
+
+### Explicit report format preferences (practice judge)
+
+This pilot is shadow-only. The agent may ask one owner question with
+`preference: "report-format"`, a stable `report` identifier, the full source
+`evidence` SHA (40 or 64 lowercase hex digits), and at least two distinct
+formats from CSV, JSON, Markdown, PDF, Plain text. Changed evidence, choices,
+project, worker, agent, role, model or routing policy mean no citation match.
+Only ordinary local work qualifies; permissions and other actions never do.
+The owner sees the question once and answers it normally. `threadlane judge`
+lists eligible decision IDs; `threadlane judge remember ID` explicitly saves
+that answer for evaluation and `threadlane judge revoke ID` retires it. A
+conflicting subsequent answer retires the old citation even if it is not
+saved; old superseded decisions cannot be remembered again. A restored board
+has no active preferences or shadow records. Hidden predictions are evaluated
+only after the person answers; the same scope and citation count once.
+
+The threshold for any later suggestion/application experiment is at least five
+independent exact-scope agreements and zero incorrect matches on distinct
+cases for that same report family, plus a separate explicit opt-in. Automatic
+application is intentionally not implemented: a response currently starts an
+agent under existing permissions, and a prediction must not act as approval.
+The judge never reuses a one-time decision or bypasses a gated action.

@@ -38,7 +38,7 @@ fn to_guess(s: State) -> Vec<(u64, u64)> {
     if judge_of(s).is_none() { return move out }
     for job in s.live {
         let r = s.projects[job.project].runs[job.index]
-        if !owner_asks(r) && choices(r).len() > 1 && !s.guesses.any(|g| g.run == r.id) { out.push((job.project, job.index)) }
+        if (typed_preference(r) && option_of(s, "judge-shadow:${r.id}").is_empty()) || (!owner_asks(r) && choices(r).len() > 1 && !s.guesses.any(|g| g.run == r.id)) { out.push((job.project, job.index)) }
     }
     move out
 }
@@ -92,6 +92,7 @@ fn guess(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.Fs,
     let p = s.projects[i]
     let r = p.runs[j]
     let plan = std.json.decode<Plan>(r.plan) ?? return
+    if typed_preference(r) { shadow_preference(mut db, p.id, r, plan)?; return }
     let g = Guess { run: r.id, own: if plan.pick > 0 && plan.pick <= plan.options.len() { plan.options[plan.pick - 1].clone() } else { "" }, options: plan.options.clone() }
     let ticket = Ticket { access: access_rules(s, a), node: "Local", agent: a, prompt: guess_prompt(mut db, s, p, r, plan)?, title: "Practice guess", model: option_of(s, "model:${AGENTS[a]}"), hours: 1 }
     // Not in the place for runs, so a guess never takes the turn of real work.
@@ -149,7 +150,7 @@ fn guess_line(g: Guess) -> str { "${g.question.split("\n")[0]} You: ${headline(g
 
 fn judge_card(s: State, mut v: ui.View<Msg>) {
     group(mut v, JUDGE, "Practice judge", "") { mut v =>
-        option(mut v, "who", "Guess my answers", "When an agent asks you something with choices, a second agent guesses what you will say. It never answers for you. Each guess uses that agent's plan.") { mut _v => }
+        option(mut v, "who", "Guess my answers", "When an agent asks you something with choices, a second agent guesses what you will say. It never answers for you. Each guess uses that agent's plan. Use threadlane judge to list and explicitly remember or revoke report-format citations.") { mut _v => }
         // Under the words, because five choices leave them no room in a small window.
         v.row("agents", ui.Box { gap: 2.0, align: .Center, pad: ui.Insets { left: 2.0, bottom: 8.0 } }) { mut v =>
             pill(mut v, "Off", judge_of(s).is_none(), .Option(JUDGE, ""))
@@ -161,6 +162,7 @@ fn judge_card(s: State, mut v: ui.View<Msg>) {
             let title = strong(mut v)
             let quiet = muted(mut v)
             para(mut v, "words", score_words(s), title)
+            for line in preference_scores(s) { para(mut v, "pref-${hash_of(line)}", line, quiet) }
             let all = judged(s)
             for n in 0..all.len() { if n < 5 { para(mut v, "guess${all[n].run}", guess_line(all[n]), quiet) } }
         }

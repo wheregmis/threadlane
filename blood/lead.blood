@@ -31,6 +31,9 @@ const PLAN_LIMIT: u64 = 12
     // Explicit request to hand off this delegated worktree to ordinary approvals.
     interactive: bool = false
     @std.Json(omit_empty) options: Vec<str> = []
+    @std.Json(omit_empty) preference: str = ""
+    @std.Json(omit_empty) report: str = ""
+    @std.Json(omit_empty) evidence: str = ""
     // The number of the choice the agent would take, from 1, and its reason. 0 when it has none.
     pick: u64 = 0
     @std.Json(omit_empty) why: str = ""
@@ -137,6 +140,7 @@ fn read_plan(text: str, team: Vec<Member>) -> Answer {
     if !plan.github.is_empty() {
         problem = if plan.tasks.is_empty() && plan.ask.trim().is_empty() { deeds_problem(plan.github) } else { "It mixes GitHub requests with a question or tasks." }
     }
+    if problem.is_empty() { problem = preference_problem(plan) }
     if problem.is_empty() { problem = board_problem(plan, team) }
     if problem.is_empty() { problem = management_problem(plan, team) }
     if problem.is_empty() && (plan.owner || plan.interactive) && (!just_asks(plan) || !plan.owner) { problem = "An owner decision must be one question without other actions." }

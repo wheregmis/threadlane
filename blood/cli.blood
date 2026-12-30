@@ -67,6 +67,7 @@ const HELP: str = "Threadlane
   threadlane notes nightly AGENT | off       Let an agent tidy the notes every night and suggest rules
   threadlane flags [done N | noise N]        List what agents flagged for you. Noise means it was not important
   threadlane judge [AGENT | off]             Let an agent guess your answers, and see how often it was right
+  threadlane judge remember | revoke DECISION  Explicitly save or revoke a report-format citation (shadow only)
   threadlane saved [add NAME TEXT | remove NAME]   Messages you use often. Type /NAME in the app to put one in
   threadlane space                           List your spaces. Each has its own projects, notes, team and machines
   threadlane space new NAME                  Make a space
