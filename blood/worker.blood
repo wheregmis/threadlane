@@ -742,7 +742,8 @@ fn alias_record(path: str, fresh: u64) -> u64 needs { std.sys.Fs } {
 fn quota_alias(home: str, folder: str, identity: str) -> u64 needs { std.sys.Fs, std.sys.Process } {
     if folder.is_empty() || identity.is_empty() { return 0 }
     let root = account_root(home)
-    let lock = std.sys.Fs.try_lock_path("$root/quota.lock") ?? return 0
+    let .Some(lock) = std.sys.Fs.try_lock_path("$root/quota.lock") ?? return 0 else { return 0 }
+    defer lock.release()
     let path = "$root/quota-${identity_hash(folder)}-${identity_hash(identity)}.json"
     let old = alias_record(path, 0)
     if old > 0 { return old }
@@ -763,5 +764,21 @@ test "opaque quota alias survives restart and corrupt records never use a guesse
         assert save_projects("/alias", "broken")
         assert alias_record("/alias", 0) == 0
         assert alias_record("/alias", 93) == 93
+    }
+}
+
+test "quota alias releases on reuse and failure and respects contention" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let root = account_root("/fixture")
+        std.sys.Fs.make_dir_all(root) ?? fail bsqlite.Error.Io
+        let folder = "private-a"
+        let identity = "fixture"
+        assert alias_record("$root/quota-${identity_hash(folder)}-${identity_hash(identity)}.json", 71) == 71
+        for i in 0..2u64 { assert quota_alias("/fixture", folder, identity) == 71 }
+        let .Some(held) = std.sys.Fs.try_lock_path("$root/quota.lock")? else { fail bsqlite.Error.Io }
+        assert quota_alias("/fixture", folder, identity) == 0
+        held.release()
+        assert quota_alias("/fixture", "private-b", identity) == 0
+        assert quota_alias("/fixture", folder, identity) == 71
     }
 }
