@@ -1,12 +1,17 @@
 namespace threadlane
 
 fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run, source: str = "") -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx => queue_in_tx(mut tx, mut s, i, k, r, source)? }?
+}
+
+/// The caller holds the write transaction, including any checks on the action being claimed.
+fn queue_in_tx(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run, source: str = "") -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     if away(s.projects[i], k) > 0 {
         s.view.notice = "Restore ${tag(s.projects[i], k)} first. It is ${if away(s.projects[i], k) == LATER { "set aside for later" } else { "archived" }}."
         return false
     }
     clear_wait(mut db, s.projects[i].tasks[k].id)?
-    if (db.transaction_immediate { mut tx => enqueue(mut tx, s.projects[i].tasks[k].id, r, .Now, source)? }?) == 0 {
+    if enqueue(mut db, s.projects[i].tasks[k].id, r, .Now, source)? == 0 {
         s.view.notice = "This task already has a run in progress."
         return false
     }
@@ -341,7 +346,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             let to = Run { task: 0, agent: AGENTS[s.view.agent], status: "", role: s.view.role.clone(), model: picked(s) }
             if !assign(mut db, s.team, s.projects[i], s.projects[i].runs[j], to)? { s.view.notice = "It has already started. Stop it, then run it with another agent." }
         }
-        .FixPull(task) => fix_pull(mut db, mut s, task)?
+        .FixPull(task, shown) => fix_shown_news(mut db, mut s, task, shown, false)?
         .SkipNews(url) => { for p in s.pulls { if pull_key(p) == url { settle_news(mut db, p)? } } }
         .AddNote => {
             let project = if s.view.note_all { 0 } else { s.projects[i].id }

@@ -428,10 +428,51 @@ fn news_text(p: Pull) -> str {
     std.text.join(rows, "\n\n")
 }
 
-/// Hand the news to the agent that did the work. This is the person's request, so the project's mode decides about asking.
-fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn pull_busy(s: State, task: u64) -> bool {
+    for project in s.projects {
+        if spot(project, task) is .Some(k) {
+            return project.runs.any(|r| r.task == k && r.live && r.status != NEXT && !waits_only(r))
+        }
+    }
+    false
+}
+
+/// Capture the task's batch at render time. Both linked boards may sync before dispatch.
+fn pull_fix_click(s: State, task: u64) -> Msg {
+    .FixPull(task, pulls_of(s, task).filter { x => !x.news.is_empty() })
+}
+
+fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64, report_busy: bool = false) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let shown = pulls_of(s, task)
+    fix_shown_news(mut db, mut s, task, shown, report_busy)?
+}
+
+/// Hand the news to the agent that did the work. The host's project mode decides about asking.
+fn fix_shown_news(mut db: bsqlite.Database, mut s: State, task: u64, shown: Vec<Pull>, report_busy: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx => claim_pull_fix(mut tx, mut s, task, shown, report_busy)? }?
+}
+
+priv fn claim_pull_fix(mut db: bsqlite.Database, mut s: State, task: u64, shown: Vec<Pull>, report_busy: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // A second click can arrive before sync. Leave the current question and news intact.
+    if pull_busy(s, task) || !read_sql(mut db, "SELECT id FROM runs WHERE task = ? AND live = 1 AND status != '$NEXT' AND NOT ($WAIT_ONLY_SQL) LIMIT 1", [num(task)])?.is_empty() {
+        // A stale click is harmless. An explicit CLI command needs a result.
+        if report_busy { s.view.notice = "T-$task already has a run in progress." }
+        return
+    }
+    // A completed run, dismissal or poll can invalidate a click even when the task is idle.
+    // Require the whole displayed batch to remain pending. Leave later additions unread.
     let told: Vec<str> = []
-    for x in pulls_of(s, task) { if !x.news.is_empty() { told.push("${if x.follow { "There is news about ${x.url}." } else { "Your pull request ${x.url} needs work." }}\n\n${news_text(x)}") } }
+    for x in shown {
+        if x.task != task { return }
+        if x.news.is_empty() { continue }
+        let rows = read_sql(mut db, "SELECT news FROM pulls WHERE task = ? AND url = ? AND follow = ?", [num(task), txt(x.url), num(if x.follow { 1 } else { 0 })])?
+        let pending = std.json.decode<Vec<News>>(text_at(rows, 0, 0)) ?? []
+        if !x.news.all(|n| pending.any(|item| item.key == n.key && item.text == n.text)) {
+            if report_busy { s.view.notice = "GitHub news changed for T-$task. Check Inbox again." }
+            return
+        }
+        told.push("${if x.follow { "There is news about ${x.url}." } else { "Your pull request ${x.url} needs work." }}\n\n${news_text(x)}")
+    }
     if told.is_empty() { return }
     for i in 0..s.projects.len() {
         let .Some(k) = spot(s.projects[i], task) else { continue }
@@ -446,7 +487,9 @@ fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64) needs { std.sys.F
         let r = last ?? fresh
         let prompt = "${if mine { "Fix what is below" } else { "Do what is below, if it needs anything" }} in this folder${if told.len() > 1 { " and the other repositories" } else { "" }}. Do not push, I will do that after I check it. Quoted lines are what people wrote on GitHub.\n\n${std.text.join(told, "\n\n")}"
         let run = Run { task: k, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: QUEUED, node: r.node.clone(), session: r.session.clone(), prompt, tree: r.tree.clone(), approved: mode_for(s.team, s.projects[i], r.role) > 0 }
-        if queue(mut db, mut s, i, k, run)? { for x in pulls_of(s, task) { news_taken(mut db, x)? } }
+        if queue_in_tx(mut db, mut s, i, k, run)? {
+            for x in shown { if !x.news.is_empty() { news_taken(mut db, x)? } }
+        }
         return
     }
 }
@@ -495,7 +538,11 @@ fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
             for n in 0..lines.len() { para(mut v, "line$n", if lines[n].is_empty() { " " } else { lines[n].clone() }, mono) }
         }
         v.row("act", ui.Box { gap: 8.0 }) { mut v =>
-            button(mut v, "fix", "", if p.follow { "Give this to an agent" } else { "Ask the agent to fix this" }, .Primary, .FixPull(p.task))
+            if pull_busy(s, p.task) {
+                para(mut v, "busy", "Run in progress", face(mut v, 13.0, ui.FACE_REGULAR, SOFT))
+            } else {
+                button(mut v, "fix", "", if p.follow { "Give this to an agent" } else { "Ask the agent to fix this" }, .Primary, pull_fix_click(s, p.task))
+            }
             button(mut v, "skip", "", "Dismiss", .Secondary, .SkipNews(p.url.clone()))
         }
     }
@@ -525,6 +572,113 @@ test "GitHub's answers become one line, and only news from people with access" {
     for bad in ["https://example.test/pull/1", "https://github.com/a/b/pull/x", "https://github.com/a/b?c/pull/7", "https://evil.test/a/b/pull/7"] { assert pull_path(bad).is_empty() }
 }
 
+test "Inbox shows one notice and replaces fix with progress only while running" {
+    let w = ui.Scene.open<Msg>(2048, 1240.0, 760.0)
+    let sh = ui.Window.headless(.Dark)
+    let s = State {}
+    s.projects[0].tasks.push(Task { id: 23, text: "Add export" })
+    s.projects[0].runs.push(Run { task: 0, agent: "Codex", status: RUNNING, live: true })
+    let url = "https://github.com/a/b/pull/1115"
+    s.pulls.push(Pull { task: 23, url: url.clone(), news: [News { text: "Check failed" }] })
+    navigate(mut s, .Inbox)
+    s.view.notice = "This task already has a run in progress."
+    let page = ui.key("window").child("middle").child("project")
+    let rows = page.child("requests")
+    let actions = rows.child("pull23-$url").child("act")
+    for busy in [true, false] {
+        s.projects[0].runs[0].live = busy
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.rect_of(page.child("notice")).is_some() && w.rect_of(rows.child("problem")).is_none()
+        assert w.control(actions.child("skip").child("action")).is_some()
+        assert w.control(actions.child("fix").child("action")).is_none() == busy
+        assert w.rect_of(actions.child("busy")).is_some() == busy
+        let line = pull_actions(s, 23)
+        assert line.contains("dismiss T-23") && line.contains("Run in progress") == busy
+        assert line.contains("threadlane fix T-23") == !busy
+    }
+}
+
+test "an explicit pull fix replaces a scheduled wake but not a claimed run or retry" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        set_mode(mut db, 1, 0)?
+        let task = add_task(mut db, 1, "Watch CI", TASK, [])?
+        let due = unix_now().to_u64() + 3600
+        let wake = Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s-1", tree: "T-1-a", prompt: "Look again", auto: true, due }
+        let id = enqueue(mut db, task, wake)?
+        let url = "https://github.com/a/b/pull/7"
+        let _ = run_sql(mut db, "INSERT INTO pulls(task, url) VALUES(?, ?)", [num(task), txt(url)])?
+        store_pull(mut db, Pull { task, url, state: "OPEN", news: [News { key: "a", text: "Check failed" }] })?
+        let s = State { projects: [], home: "/board" }
+        let other = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        assert s.pulls[0].news.len() == 1 && waits_only(s.projects[0].runs[0])
+        assert !pull_busy(s, task)
+        assert pull_actions(s, task).contains("threadlane fix")
+        // The hub claimed the wake after Inbox drew. A retry also owns its slot.
+        for change in ["job = '/job'", "job = '', tries = 1"] {
+            let _ = run_sql(mut db, "UPDATE runs SET $change WHERE id = ?", [num(id)])?
+            fix_pull(mut db, mut s, task, true)?
+            assert s.view.notice == "T-$task already has a run in progress."
+            s.view.notice = ""
+            let _ = sync(mut db, mut other)?
+            assert pull_busy(other, task) && other.pulls[0].news.len() == 1
+        }
+        // Two clients saw the same unclaimed wait. Only the first fix can take it.
+        let _ = run_sql(mut db, "UPDATE runs SET tries = 0 WHERE id = ?", [num(id)])?
+        let _ = sync(mut db, mut other)?
+        assert !pull_busy(other, task)
+        fix_pull(mut db, mut s, task)?
+        fix_pull(mut db, mut other, task)?
+        assert s.view.notice.is_empty() && other.view.notice.is_empty()
+        let _ = sync(mut db, mut s)?
+        let runs = s.projects[0].runs
+        assert runs.len() == 2 && !runs[0].live && runs[0].status == DONE
+        assert runs[1].live && !runs[1].auto && !runs[1].approved && runs[1].due == 0
+        assert runs[1].prompt.contains("Check failed") && runs[1].session == "s-1"
+        assert s.pulls[0].news.is_empty() && pull_busy(s, task)
+        // The second client still has the original news after the first fix finishes.
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE' WHERE task = ?", [num(task)])?
+        fix_pull(mut db, mut other, task)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 2 && !pull_busy(s, task)
+    }
+}
+
+test "a stale pull fix cannot replace a wake after news changes or is dismissed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Watch CI", TASK, [])?
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", session: "s-1", tree: "T-1-a", auto: true, due: unix_now().to_u64() + 3600 })?
+        let url = "https://github.com/a/b/pull/7"
+        let _ = run_sql(mut db, "INSERT INTO pulls(task, url) VALUES(?, ?)", [num(task), txt(url)])?
+        let p = Pull { task, url, state: "OPEN", news: [News { key: "a", text: "First" }] }
+        let s = State { projects: [], home: "/board" }
+        store_pull(mut db, p)?
+        let _ = sync(mut db, mut s)?
+        p.news = [News { key: "b", text: "Replacement" }]
+        store_pull(mut db, p)?
+        fix_pull(mut db, mut s, task)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 1 && waits_only(s.projects[0].runs[0])
+        assert s.pulls[0].news.len() == 1 && s.pulls[0].news[0].key == "b"
+        settle_news(mut db, p)?
+        fix_pull(mut db, mut s, task)?
+        assert s.view.notice.is_empty()
+        fix_pull(mut db, mut s, task, true)?
+        assert !s.view.notice.is_empty()
+        let _ = sync(mut db, mut s)?
+        assert s.pulls[0].news.is_empty() && s.projects[0].runs.len() == 1 && waits_only(s.projects[0].runs[0])
+    }
+}
+
 test "news waits until it is fixed or dismissed, and goes to the same session" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
@@ -548,16 +702,30 @@ test "news waits until it is fixed or dismissed, and goes to the same session" {
         // Something newer arrived after the window drew the first item. It must not be lost.
         read.news.push(News { key: "b", text: "Two" })
         store_pull(mut db, read)?
+        assert !pull_busy(s, task)
         fix_pull(mut db, mut s, task)?
+        fix_pull(mut db, mut s, task)?
+        assert s.view.notice.is_empty()
+        fix_pull(mut db, mut s, task, true)?
+        assert s.view.notice == "T-$task already has a run in progress."
+        s.view.notice = ""
         let _ = sync(mut db, mut s)?
         let r = s.projects[0].runs[2]
+        let run_id = r.id
         assert r.session == "s-1" && r.tree == "T-1-a" && !r.approved && !r.publish && r.prompt.contains("One") && !r.prompt.contains("Two")
         assert s.pulls[0].news.len() == 1 && s.pulls[0].news[0].key == "b"
         // It cannot be handed over while the task runs, so it stays.
         fix_pull(mut db, mut s, task)?
         let _ = sync(mut db, mut s)?
         assert s.pulls[0].news.len() == 1
-        settle_news(mut db, s.pulls[0])?
+        assert pull_busy(s, task) && s.projects[0].runs.len() == 3 && s.view.notice.is_empty()
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done' WHERE id = ?", [num(run_id)])?
+        let _ = sync(mut db, mut s)?
+        assert !pull_busy(s, task)
+        fix_pull(mut db, mut s, task)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 4 && s.projects[0].runs[3].prompt.contains("Two")
+        assert s.pulls[0].news.is_empty()
         store_pull(mut db, read)?
         // Someone else opened one for the same branch. One from a fork is not the task's.
         let rows: Vec<str> = []
