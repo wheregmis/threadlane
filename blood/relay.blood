@@ -308,8 +308,9 @@ fn worker_update_busy(pool: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64, cloud: bool = false) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64, cloud: bool = false, probe_target: str = "") needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let last = 0u64
+    let last_probe = std.sys.Clock.now()
     let sent: Vec<str> = []
     while alive(owner) && !worker_update_busy(pool) {
         let now = std.sys.Clock.now()
@@ -321,6 +322,11 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64, cloud
             save_capabilities(pool, node, u.capabilities)
             let _ = save_projects(measurement_path(pool, node), u.measurement)
             last = now
+            // Keep slow SSH checks out of the forwarding process.
+            if !cloud && !probe_target.is_empty() && now - last_probe >= 240000000000 {
+                last_probe = now
+                if stored_worker_endpoint(node) == probe_target { let _ = own_process("--inspect-worker", node) }
+            }
             if owner != 0 && !link_cleanup(mut child, pool, node) { return }
         }
         let entries = std.sys.Fs.list(pool) ?? return
@@ -423,7 +429,7 @@ fn connect(node: str, owner: u64, endpoint: str = "", cloud: bool = false) -> u8
                 return 2u8
             }
         }
-        sync_link(mut child, pool, node, owner, cloud)
+        sync_link(mut child, pool, node, owner, cloud, target)
         let why = match child.wait_within(2000000000) ?? .None { .Some(.Code { code: n }) => if cloud { if n == 0 { "" } else { "Relay pairing unavailable. Check the relay client and worker." } } else { trouble_words(n.to_i64()) }, _ => "" }
         child.abort()
         if (std.sys.Fs.read_text("$pool/trouble") ?? "") != why { let _ = save_projects("$pool/trouble", why) }
@@ -494,6 +500,19 @@ fn update_worker_link(node: str, endpoint: str, seen: str, force: bool, supplied
     } else { false }
     if !ready { return "The worker connection did not become idle. Nothing was installed." }
     ensure_worker(endpoint, seen, force, supplied)
+}
+
+fn refresh_worker_build(node: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !ssh_label(node) || cloud_registered(node) { return }
+    let pool = "${links_dir()}/$node"
+    let endpoint = stored_worker_endpoint(node)
+    if !pool.starts_with("/") || !endpoint_valid(endpoint) || worker_update_busy(pool) { return }
+    let started = std.sys.Clock.wall().ns
+    let report = inspect_build(node, endpoint, false)
+    if worker_update_busy(pool) || stored_worker_endpoint(node) != endpoint { return }
+    let path = "$pool/build-status-$RELAY_VERSION-$WORKER_BUILD"
+    if std.sys.Fs.stat(path) is .Some(meta) { if meta.modified.ns >= started { return } }
+    let _ = save_projects(path, report)
 }
 
 fn inspect_build(node: str, endpoint: str, verify: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
