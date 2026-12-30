@@ -293,8 +293,16 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
             if project_of(s, r.id) is .Some(i) && r.task < s.projects[i].tasks.len() && is_dream(s, s.projects[i].tasks[r.task].id) {
                 only_notes(mut a)
                 let evidence: Vec<Run> = []
+                let batch = read_sql(mut db, "SELECT id FROM runs WHERE tidied = ?", [num(r.id)])?
                 for source in s.projects[i].runs {
-                    if num_at(read_sql(mut db, "SELECT COUNT(*) FROM runs WHERE id = ? AND tidied = ?", [num(source.id), num(r.id)])?, 0, 0) > 0 { evidence.push(source.clone()) }
+                    for j in 0..batch.len() {
+                        if source.id == num_at(batch, j, 0) && source.task < s.projects[i].tasks.len() {
+                            let item = source.clone()
+                            item.task = s.projects[i].tasks[source.task].id
+                            evidence.push(move item)
+                            break
+                        }
+                    }
                 }
                 let offers: Vec<str> = []
                 for suggestion in a.plan.suggest {
