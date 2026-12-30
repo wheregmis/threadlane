@@ -1389,3 +1389,24 @@ The hub periodically classifies the queue without a model call. Already answered
 Scheduled checks can report an exact unchanged result without adding a new-result badge or a completion toast. The first check and recovery after a failure or blocker remain visible; text merely saying "no change" is not suppressed. A blocked or failed run and any owner question still surface. Exact repeated non-action blockers coalesce their completion notifications but remain in history. Open the routine's task or run `threadlane routine history R-1` to inspect every completed result, including silent checks and recorded usage. The routine card's notification control or `threadlane routine notify R-1 all` switches back to every scheduled result. Manual tasks and **Run now** retain their ordinary behavior.
 
 The Usage page also shows the last two completed local Monday–Sunday weeks. The weekly digest counts first completed ordinary tasks and reviews, rework, retries, failures and blocker/decision outcomes without another model call. Waits use complete transition histories only; provider-reported API-equivalent estimates are not bills; actual subscription charges and paid API bills are not recorded. Missing data is labeled. Usage is attributed to the last recorded turn, as in Usage. Deleted tasks no longer have enough detail to count as a delivery or review; their recorded usage and timings remain. `threadlane usage digest` reports the current space; add `project` to restrict it to the current folder's project. Enable the optional once-weekly notification with the Usage control or `threadlane usage digest notify on`; it observes quiet hours, does not alert for an empty completed week and opens Usage. The app computes each calendar boundary in local time, including daylight-saving changes.
+
+### Paired reviewer evidence
+
+When an independent reviewer reports environment-dependent failures, use two
+clean worktrees with the exact base and candidate commits, the same pinned
+compiler and the same existing reviewer permissions. For example:
+
+```
+python3 scripts/reviewer-evidence.py --base /work/base --head /work/head \
+  --blood /tools/blood --out /work/reviewer-evidence
+```
+
+Add `-k 'exact test name'` to reproduce a specific failure on both commits.
+The evidence records revisions, compiler version, exact command, capability
+probes and separate unmodified stdout/stderr and exit codes. Preserve those
+files securely, not in the release artifacts. Compare named diagnostics, not
+just counts. Identical failures may indicate an environment constraint, but
+are not passes; a candidate-only failure needs investigation. A timeout or
+interrupted run is incomplete. Do not grant a reviewer wider permissions or
+waive required native checks to get a green result. Compare with exact-head
+executed CI steps and obtain all missing release validation before publishing.
