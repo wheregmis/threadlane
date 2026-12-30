@@ -516,6 +516,10 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             if diff.status == DONE && !diff.output.is_empty() { reply.changes = short_label(diff.output, CHANGES_LIMIT) }
         }
     }
+    // Review evidence names only a verified, clean single-worktree commit.
+    if reply.status == DONE && !reply.changes.trim().is_empty() && !t.tree.is_empty() && t.also.is_empty() && !advisory(t.delegated) && ws_mode is .Worktree {
+        reply.revision = clean_revision(home,cwd,t.tree)
+    }
     if workspace_empty(reply) && t.agent == CODEX && !root.is_empty() && t.also.is_empty() && selected.name.is_empty() && t.delegated.is_empty() && reply.status.starts_with("Failed") {
         reply.revision = clean_revision(home, cwd, t.tree)
     }

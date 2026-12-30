@@ -32,27 +32,39 @@ fn auto_enabled(s: State, id: u64, feature: str) -> bool {
 }
 
 // Check delegation eligibility using composable PolicyProfile and AgentSpec capabilities.
-fn can_delegate(s: State, p: Project, r: Run) -> bool {
+fn can_delegate(s: State, p: Project, r: Run) -> bool { delegation_blocker(s,p,r).is_empty() }
+
+// Keep the same admission policy and expose the exact first refusal.
+fn delegation_blocker(s: State, p: Project, r: Run) -> str {
     let reg = load_registry(s)
     let spec_opt = resolve_agent(reg, r.agent)
-    if r.stop || r.publish || spec_opt.is_none() || r.node.is_empty() || p.paused || p.gone_as != 0 || away(p, r.task) != 0 { return false }
+    if r.stop { return "The run was stopped." }
+    if r.publish { return "Publication runs cannot delegate." }
+    if spec_opt.is_none() { return "The agent identity is missing." }
+    if r.node.is_empty() { return "No worker is assigned." }
+    if p.paused { return "The project is paused." }
+    if p.gone_as != 0 { return "The project was removed." }
+    if away(p,r.task)!=0 { return "The task was archived or set aside." }
     let prof = policy_for(s, p.id, r.role)
     let allow_remote = prof.allow_remote_delegation ?? false
     let home = home_of(s, p.id)
     let role_node = role_home_of(s, p.id, r.role)
-    if !role_node.is_empty() && role_node != r.node { return false }
-    if (r.node != "Local" || r.agent != "Codex") && !auto_enabled(s, p.id, "workers") { return false }
-    if !allow_remote && r.node != "Local" && (!s.ssh.contains(r.node) || home != r.node) { return false }
-    if (!allow_remote && !home.is_empty() && home != r.node) || (!allow_remote && guest_of(s, r.node) != 0) || is_paused(s, r.node) { return false }
-    if r.delegated == "work" && !auto_enabled(s, p.id, if from_chat(p, r.task) { "lead" } else { "plans" }) { return false }
-    if r.delegated == "review" && !auto_enabled(s, p.id, "reviews") { return false }
-    if r.delegated == "news" && !auto_enabled(s, p.id, "news") { return false }
+    if !role_node.is_empty() && role_node != r.node { return "The member is pinned to a different worker." }
+    if (r.node != "Local" || r.agent != "Codex") && !auto_enabled(s, p.id, "workers") { return "Automatic delegation to other agents or workers is off." }
+    if !allow_remote && r.node != "Local" && (!s.ssh.contains(r.node) || home != r.node) { return "The remote worker is not a pinned SSH worker for this project." }
+    if !allow_remote && !home.is_empty() && home != r.node { return "The project is pinned to a different worker." }
+    if !allow_remote && guest_of(s, r.node) != 0 { return "Guest workers cannot use this automatic delegation policy." }
+    if is_paused(s,r.node) { return "The worker is paused." }
+    if r.delegated == "work" && !auto_enabled(s, p.id, if from_chat(p, r.task) { "lead" } else { "plans" }) { return "Automatic launch from this plan is off." }
+    if r.delegated == "review" && !auto_enabled(s, p.id, "reviews") { return "Automatic reviews are off." }
+    if r.delegated == "news" && !auto_enabled(s, p.id, "news") { return "Automatic news reviews are off." }
     if advisory(r.delegated) {
-        if spec_opt is .Some(sp) && !sp.caps.supports_advisory { return false }
+        if spec_opt is .Some(sp) && !sp.caps.supports_advisory { return "The agent cannot run read-only advisory work." }
     }
-    // In Chat the backup may have the conversation for now.
-    if find_member(s.team, r.role) is .Some(m) && m.agent != r.agent && (m.backup != r.agent || p.tasks[r.task].kind != CHAT) { return false }
-    mode_for_with(s, p, r.role) == 3 && switched_off(p, r.agent, r.role).is_empty()
+    if find_member(s.team, r.role) is .Some(m) && m.agent != r.agent && (m.backup != r.agent || r.task >= p.tasks.len() || p.tasks[r.task].kind != CHAT) { return "The member is assigned to another agent." }
+    if mode_for_with(s,p,r.role)!=3 { return "The effective approval mode is not Auto." }
+    if !switched_off(p,r.agent,r.role).is_empty() { return "This agent or member is disabled for the project." }
+    ""
 }
 
 /// Whether a task is a chat, or came from one.
@@ -131,13 +143,15 @@ fn change_review_blocker(s: State, r: Run, changes: str) -> str {
     if changes.trim().is_empty() { return "This turn reported no changes." }
     if !auto_enabled(s, p.id, "reviews") { return "Automatic reviews are off." }
     if r.tree.is_empty() { return "There is no worktree." }
-    if !can_delegate(s, p, r) { return "The author run does not meet automatic delegation policy." }
+    let author = delegation_blocker(s,p,r)
+    if !author.is_empty() { return "Author: $author" }
     let by = cast(s.team, reviewer_name(s, r), "") ?? return "No eligible reviewer identity is configured."
     by.node = r.node.clone()
     by.task = k
     by.delegated = "review"
     if is_paused(s, by.node) { return "The review machine is paused." }
-    if !can_delegate(s, p, by) { return "The selected reviewer is blocked by review delegation or placement policy." }
+    let reviewer = delegation_blocker(s,p,by)
+    if !reviewer.is_empty() { return "Reviewer: $reviewer" }
     ""
 }
 
@@ -169,18 +183,46 @@ fn queue_change_review(mut db: bsqlite.Database,s: State,r: Run,by: Run) -> u64 
     id
 }
 
-fn record_change_review(mut db: bsqlite.Database, s: State, r: Run, changes: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+// Latest changed work's evidence is separately stored, not parsed from the
+// agent's prose. The historical reason remains in its own run transcript.
+@derive(std.Json) struct AutoReviewOutcome { run: u64 = 0, rev: u64 = 0, head: str = "", reason: str = "", queued: u64 = 0 }
+
+fn save_review_outcome(mut db: bsqlite.Database,p: Project,r: Run,revision: str,reason: str,queued: u64,changed: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sha = if valid_merge_oid(revision) { revision.clone() } else { "" }
+    if changed && r.task < p.tasks.len() {
+        let task=p.tasks[r.task].id
+        let key="auto-review-outcome:$task"
+        let old=std.json.decode<AutoReviewOutcome>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)) ?? AutoReviewOutcome {}
+        if old.run <= r.id { set_option(mut db,key,std.json.encode(AutoReviewOutcome {run:r.id,rev:r.rev,head:sha.clone(),reason:reason.clone(),queued}))? }
+    }
+    let bound=if sha.is_empty() { "" } else { " · Author commit $sha" }
+    let _ = run_sql(mut db,"UPDATE runs SET output=output || ? WHERE id=?",[txt("\n\nAuto review: $reason$bound"),num(r.id)])?
+}
+
+fn review_outcome_words(s: State,task: u64,head: str) -> str {
+    let o=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? return ""
+    if o.run==0 || o.reason.is_empty() { return "" }
+    let origin=if o.head.is_empty() { "Author commit unverified" } else if o.head==head { "This PR head ${short_label(head,12)}" } else { "Prior author commit ${short_label(o.head,12)}; not this PR head" }
+    let current = ""
+    if o.queued > 0 {
+        for p in s.projects { if spot(p,o.queued) is .Some(k) { current = " · Review task now: ${state(p,k)}"; break } }
+    }
+    "$origin · Run ${o.run} / revision ${o.rev}: ${o.reason}$current"
+}
+
+fn record_change_review(mut db: bsqlite.Database, s: State, r: Run, changes: str,revision: str = "") needs { std.sys.Fs } fails { bsqlite.Error } {
     if advisory(r.delegated) || r.publish { return }
     let i = project_of(s, r.id) ?? return
     let p = s.projects[i]
     if r.task >= p.tasks.len() || p.tasks[r.task].kind != TASK { return }
     let blocker = change_review_blocker(s, r, changes)
+    let id=0u64
     let reason = if !blocker.is_empty() { "Skipped: $blocker After publication, use Review on the current pull request to request a fresh pinned review. A skipped review is not approval." }
         else if change_reviewer(s, r, changes) is .Some(by) {
-            let id = queue_change_review(mut db, s, r, by)?
+            id=queue_change_review(mut db,s,r,by)?
             if id > 0 { "Queued task $id. Normal worker capacity limits apply." } else { "Skipped because the task was removed." }
         } else { "Skipped: reviewer eligibility changed." }
-    let _ = run_sql(mut db, "UPDATE runs SET output=output || ? WHERE id=?", [txt("\n\nAuto review: $reason"), num(r.id)])?
+    save_review_outcome(mut db,p,r,revision,reason,id,!changes.trim().is_empty())?
 }
 
 // Finish and create the review together. A replay of the worker result cannot
@@ -190,7 +232,9 @@ fn review_changes(mut db: bsqlite.Database, s: State, r: Run, reply: Reply) -> b
     db.transaction_immediate { mut tx =>
         if read_sql(mut tx, "SELECT id FROM runs WHERE id = ? AND live = 1 AND stop = 0", [num(r.id)])?.is_empty() { return false }
         finish(mut tx, r, reply)?
-        let _ = queue_change_review(mut tx,s,r,by)?
+        let id = queue_change_review(mut tx,s,r,by)?
+        let i = project_of(s,r.id) ?? return true
+        save_review_outcome(mut tx,s.projects[i],r,reply.revision,if id>0 { "Queued task $id. Normal worker capacity limits apply." } else { "Skipped because the task was removed." },id,true)?
         true
     }?
 }
@@ -450,5 +494,28 @@ test "new projects inherit the space default once and retain their own automatic
         let _ = sync(mut db, mut s)?
         assert !can_delegate(s, s.projects[0], r)
         assert approval_setting("unknown") == 0
+    }
+}
+
+test "changed work retains an exact skipped review outcome without publication" {
+    provide { std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let task=add_task(mut db,1,"Change report",TASK,[])?
+        let run=enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"Local",tree:"report",prompt:"Fix report"})?
+        let _=run_sql(mut db,"UPDATE projects SET mode=2",[])?
+        let s=State {projects:[],home:"/board"}
+        let _=sync(mut db,mut s)?
+        let r=s.projects[0].runs[0].clone()
+        let head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assert r.id==run && change_review_blocker(s,r,"file") == "Author: The effective approval mode is not Auto."
+        settle_turn(mut db,s,r,"/job",Reply {status:DONE,output:"Changed.",changes:"file",revision:head.clone()})?
+        let _=sync(mut db,mut s)?
+        assert review_outcome_words(s,task,head).contains("This PR head")
+        assert review_outcome_words(s,task,head).contains("The effective approval mode is not Auto")
+        assert review_outcome_words(s,task,"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").contains("not this PR head")
+        assert s.projects[0].tasks.len()==1 && !s.projects[0].runs[0].live
     }
 }

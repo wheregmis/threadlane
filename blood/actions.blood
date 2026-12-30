@@ -304,7 +304,7 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
                     let plan = std.json.decode<Plan>(text_at(pending, i, 0)) ?? continue
                     for prior in plan.github {
                         if rabbit_request(prior) && a.plan.github.any(|d| rabbit_request(d) && d.number == prior.number && d.repo == prior.repo) {
-                            if reply.status == DONE { record_change_review(mut tx, s, r, reply.changes)? }
+                            if reply.status == DONE { record_change_review(mut tx, s, r, reply.changes,reply.revision)? }
                             reply.status = DEED_FAILED
                             reply.output = "CodeRabbit review already pending for #${prior.number}. Nothing was done. $INDEPENDENT_REVIEW"
                             finish(mut tx, r, reply)?
@@ -325,7 +325,7 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
             // The publication turn has no diff. Use the author while its
             // completion and the publication are still in one transaction.
             if reply.status == DONE {
-                record_change_review(mut tx, s, r, reply.changes)?
+                record_change_review(mut tx, s, r, reply.changes,reply.revision)?
             }
         }
     }?
@@ -892,13 +892,18 @@ test "a GitHub request ends the agent's run and waits, in every mode" {
             hub_step(mut db, mut s)?
             let .Some(t) = read_ticket(s.live[0].dir) else { assert false; return }
             assert t.prompt.contains("\"github\"") && t.prompt.contains("\"pull_request\"") == (kind == TASK)
-            let asked = Reply { status: "Done", output: "Done.\n```threadlane\n{\"github\":[{\"act\":\"comment\",\"number\":7,\"text\":\"Hi\"}]}\n```", session: "s-1", changes: "a.txt" }
+            let asked = Reply { status: "Done", output: "Done.\n```threadlane\n{\"github\":[{\"act\":\"comment\",\"number\":7,\"text\":\"Hi\"}]}\n```", session: "s-1", changes: "a.txt", revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
             assert save_projects("${s.live[0].dir}/result", std.json.encode(asked))
             hub_step(mut db, mut s)?
             hub_step(mut db, mut s)?
             let runs = s.projects[0].runs.clone()
             let work = runs[runs.len() - 2].clone()
-            assert work.status == "Done" && work.output == (if kind == TASK { "Done.\n\nAuto review: Skipped: The author run does not meet automatic delegation policy. After publication, use Review on the current pull request to request a fresh pinned review. A skipped review is not approval." } else { "Done." }) && work.session == "s-1" && runs[runs.len() - 1].publish
+            assert work.status == "Done" && work.output == (if kind == TASK { "Done.\n\nAuto review: Skipped: Author: Automatic delegation to other agents or workers is off. After publication, use Review on the current pull request to request a fresh pinned review. A skipped review is not approval. · Author commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } else { "Done." }) && work.session == "s-1" && runs[runs.len() - 1].publish
+            if kind == TASK {
+                assert review_outcome_words(s,task,asked.revision).contains("This PR head aaaaaaaaaaaa")
+                assert review_outcome_words(s,task,"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").contains("not this PR head")
+                assert review_outcome_words(s,task,asked.revision).contains("Automatic delegation to other agents or workers is off")
+            }
             let .Some(next) = read_ticket(s.live[0].dir) else { assert false; return }
             assert next.publish && next.deeds.len() == 1 && next.deeds[0].text == "Hi" && next.tree == t.tree
             // Its question waits, although this project approves everything else.
