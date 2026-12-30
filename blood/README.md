@@ -1422,3 +1422,26 @@ rerun request. The run must still point at its current branch head in the same r
 be reconciled on GitHub, not blindly retried. GitHub may also run dependent jobs,
 including publication, so approve only with that intent. This is not permission
 to mark checks passed or a release gate satisfied. A retry request is not a result.
+
+### Explicit report format preferences (practice judge)
+
+This pilot is shadow-only. The agent may ask one owner question with
+`preference: "report-format"`, a stable `report` identifier, the full source
+`evidence` SHA (40 or 64 lowercase hex digits), and at least two distinct
+formats from CSV, JSON, Markdown, PDF, Plain text. Changed evidence, choices,
+project, worker, agent, role, model or routing policy mean no citation match.
+Only ordinary local work qualifies; permissions and other actions never do.
+The owner sees the question once and answers it normally. `threadlane judge`
+lists eligible decision IDs; `threadlane judge remember ID` explicitly saves
+that answer for evaluation and `threadlane judge revoke ID` retires it. A
+conflicting subsequent answer retires the old citation even if it is not
+saved; old superseded decisions cannot be remembered again. A restored board
+has no active preferences or shadow records. Hidden predictions are evaluated
+only after the person answers; the same scope and citation count once.
+
+The threshold for any later suggestion/application experiment is at least five
+independent exact-scope agreements and zero incorrect matches on distinct
+cases for that same report family, plus a separate explicit opt-in. Automatic
+application is intentionally not implemented: a response currently starts an
+agent under existing permissions, and a prediction must not act as approval.
+The judge never reuses a one-time decision or bypasses a gated action.

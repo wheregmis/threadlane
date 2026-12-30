@@ -7,7 +7,7 @@ const ASK_FORM: str = "Do all reasonable preparation that does not depend on the
 ```threadlane
 {\"ask\":\"One short question\",\"owner\":true,\"options\":[\"First choice\",\"Second choice\"],\"pick\":1,\"why\":\"One short reason\"}
 ```
-`pick` is the number of the choice you would take, starting at 1, and `why` is your reason. Leave both out if you have no preference. Use owner:false for factual clarification that the lead can answer from the project. For GitHub or app actions that have a structured approval form, use that form instead. A reply cannot transfer a session, change workers or restore access. Never offer those as choices. If verification fails, state which checks ran and what remains blocked. Ask once for concrete missing input in free text or use a supported action. Do not repeat a failed choice or a declined handoff unless the blocker changes. Delegated work on an owned worktree may ask for a handoff to normal project approvals with owner:true, interactive:true and a single question explaining the exact blocker. Only the person can authorize that handoff; ordinary project rules still apply, and reviews and guests cannot request it."
+`pick` is the number of the choice you would take, starting at 1, and `why` is your reason. Leave both out if you have no preference. For a report-format-only preference, use owner:true, preference:\"report-format\", report: a stable report identifier, evidence: the full 40- or 64-digit lowercase hex identity of the unchanged source evidence, and choices from CSV, JSON, Markdown, PDF, Plain text. No other action or permission may be part of it. The owner can explicitly remember the answer later; never assume that. Use owner:false for factual clarification that the lead can answer from the project. For GitHub or app actions that have a structured approval form, use that form instead. A reply cannot transfer a session, change workers or restore access. Never offer those as choices. If verification fails, state which checks ran and what remains blocked. Ask once for concrete missing input in free text or use a supported action. Do not repeat a failed choice or a declined handoff unless the blocker changes. Delegated work on an owned worktree may ask for a handoff to normal project approvals with owner:true, interactive:true and a single question explaining the exact blocker. Only the person can authorize that handoff; ordinary project rules still apply, and reviews and guests cannot request it."
 
 const TODO_FORM: str = "For work of three or more steps, keep a checklist, which the person sees while you work. Use your checklist tool if you have one. Otherwise write the whole list in a message when you start and again after each step, with `- [ ]` or `- [x]` before each step."
 
@@ -80,6 +80,7 @@ fn can_handoff(mut db: bsqlite.Database, task: u64, r: Run) -> bool needs { std.
 
 fn ask_text(plan: Plan) -> str {
     let rows: Vec<str> = [plan.ask.trim()]
+    if plan.preference == "report-format" { rows.push("Report format only · ${plan.report} · evidence ${plan.evidence}") }
     for n in 0..plan.options.len() { rows.push("- ${plan.options[n]}${if plan.pick != n + 1 { "" } else if plan.why.trim().is_empty() { " (recommended)" } else { " (recommended: ${headline(plan.why, 200)})" }}") }
     std.text.join(rows, "\n")
 }
@@ -241,6 +242,7 @@ fn reply_to(mut db: bsqlite.Database, task: u64, r: Run, text: str, images: Vec<
             return false
         }
         let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, delivered, at, source, scope) SELECT id, request, question, ?, 1, ?, ?, ? FROM runs WHERE id = ? AND task = ? AND request = '$ASK_REQUEST' AND live = 1 AND stop = 0", [txt(text.trim()), num(unix_now().to_u64()), txt(source), txt(if handoff { "This worktree handoff only" } else { "This question only" }), num(r.id), num(task)])?
+        if direct && plan.preference == "report-format" { record_preference_answer(mut tx, task, r, plan, text.trim())? }
         if run_sql(mut tx, "UPDATE runs SET status = '$DONE', plan = '', request = '', question = '', live = 0 WHERE id = ? AND task = ? AND request = '$ASK_REQUEST' AND live = 1 AND stop = 0", [num(r.id), num(task)])? == 0 { return false }
         // An unapproved delegated run must never inherit a previous session or the permissions of an ordinary run.
         let fresh = !r.delegated.is_empty() || r.session.is_empty()
