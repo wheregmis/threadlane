@@ -63,12 +63,12 @@ priv fn read_workflow(path: str, cwd: str) -> Result<WorkflowTemplate, str> need
     .Ok(move template)
 }
 
-priv fn workflow_text(t: WorkflowTemplate, goal: str, i: u64) -> str {
+fn workflow_text(t: WorkflowTemplate, goal: str, i: u64) -> str {
     let stage = t.stages[i]
     "${t.name}: ${stage.title} (${i + 1}/${t.stages.len()})\n\nWorkflow template version ${t.version}. Goal:\n${goal.trim()}\n\nStage instructions:\n${stage.instruction.trim()}\n\nReport the actual result for the person to inspect before the next stage. Do not push, merge or publish as part of this stage."
 }
 
-priv fn workflow_preview(t: WorkflowTemplate, goal: str) -> str {
+fn workflow_preview(t: WorkflowTemplate, goal: str) -> str {
     let rows: Vec<str> = ["${t.name} (template v${t.version})", "Goal: ${goal.trim()}"]
     for i in 0..t.stages.len() {
         let stage = t.stages[i]
@@ -100,7 +100,7 @@ fn insert_workflow(mut db: bsqlite.Database, project: u64, t: WorkflowTemplate, 
 
 priv fn workflow_id(name: str) -> u64 { let raw = name.upper(); std.json.decode<u64>(if raw.starts_with("W-") { raw[2..raw.len()].clone() } else { raw.clone() }) ?? 0 }
 
-priv fn get_workflow(mut db: bsqlite.Database, id: u64) -> Option<WorkflowInstance> needs { std.sys.Fs } fails { bsqlite.Error } {
+fn get_workflow(mut db: bsqlite.Database, id: u64) -> Option<WorkflowInstance> needs { std.sys.Fs } fails { bsqlite.Error } {
     .Some(std.json.decode<WorkflowInstance>(text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt(workflow_key(id))])?, 0, 0)) ?? return .None)
 }
 
@@ -119,7 +119,7 @@ priv fn workflow_matches(p: Project, w: WorkflowInstance) -> bool {
 
 /// The first stage without a finished run. Explicit commands never advance past
 /// a failed stage or launch a second run while that stage is in progress.
-priv fn workflow_next(p: Project, w: WorkflowInstance) -> u64 {
+fn workflow_next(p: Project, w: WorkflowInstance) -> u64 {
     for i in 0..w.tasks.len() {
         let k = spot(p, w.tasks[i]) ?? return i
         if !finished(p, k) { return i }
