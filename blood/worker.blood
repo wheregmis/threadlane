@@ -266,7 +266,10 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     }
     let slot: Option<std.sys.Fs.Lock> = take_slot(dir, node, t.build_slots, t.owner_at)
     defer { if move slot is .Some(held) { held.release() } }
-    if slot is .None { return if save_projects("$dir/result", std.json.encode(Reply { status: STOPPED, output: "Stopped while waiting for worker capacity." })) { 0u8 } else { 2u8 } }
+    if slot is .None {
+        let stopped = std.sys.Fs.exists("$dir/stop") ?? false
+        return if save_projects("$dir/result", std.json.encode(Reply { status: if stopped { STOPPED } else { NO_START }, output: if stopped { "Stopped while waiting for worker capacity." } else { "Could not establish worker slot admission. Check worker access and retry." } })) { 0u8 } else { 2u8 }
+    }
     // Selection is worker-local. Re-check after waiting for a slot; another run may have reported a limit or the owner disabled a profile.
     let selected = verified_account(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64())
     if !selected.reason.is_empty() {
@@ -503,13 +506,13 @@ fn take_slot(dir: str, node: str = "Local", seats: u64 = 1, owner_at: u64 = 0) -
         } else {
             // Retry a busy gate within the poll so simultaneous workers do not
             // repeatedly miss registration on the same half-second boundary.
-            let gate = std.sys.Fs.lock_path_within("$turns/admission", std.time.seconds(1)) ?? {
+            let .Some(gate) = (std.sys.Fs.try_lock_path("$turns/admission") ?? return .None) else {
                 holding(dir, "Waiting to check slot availability")
                 std.sys.Clock.sleep(std.time.millis(500))
                 continue
             }
             defer gate.release()
-            let slot = poll_slot(turns, entry.path(), request)
+            let slot = poll_slot(turns, entry.path(), request) ?? return .None
             if move slot is .Some(held) { return .Some(move held) }
         }
         std.sys.Clock.sleep(std.time.millis(500))
@@ -529,14 +532,14 @@ priv fn holding(dir: str, why: str) needs { std.sys.Fs } {
 priv struct SlotRequest { dir: str, pool: str, node: str = "Local", seats: u64 = 1 }
 
 /// One poll under the physical admission lock. Rank by registration, never directory order.
-priv fn poll_slot(turns: str, entry: str, request: SlotRequest) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
-    if std.sys.Fs.exists("${request.dir}/stop") ?? true { return .None }
+priv fn poll_slot(turns: str, entry: str, request: SlotRequest) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("${request.dir}/stop")? { return .None }
     let max = if request.node == "Local" { told_slots(request.pool) } else { if request.seats > MAX_WORKER_SLOTS { MAX_WORKER_SLOTS } else { if request.seats == 0 { 1 } else { request.seats } } }
     let cap = if request.node == "Local" { fresh_capacity(request.pool, "Local", unix_now()) } else { Capacity { slots: max } }
     let limit = if cap.slots < max { cap.slots } else { max }
     let occupied = 0u64
     for i in 0..MAX_WORKER_SLOTS {
-        let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
+        let free = std.sys.Fs.try_lock_path("$turns/slot-$i")?
         if move free is .Some(held) { held.release() } else { occupied += 1 }
     }
     let now = std.sys.Clock.now()
@@ -544,12 +547,12 @@ priv fn poll_slot(turns: str, entry: str, request: SlotRequest) -> Option<std.sy
     let last = 0u64
     let ahead = 0u64
     let queue = "$turns/waiters"
-    for item in std.sys.Fs.list(queue) ?? return .None {
+    for item in std.sys.Fs.list(queue)? {
         if !item.name.starts_with(".turn-") { continue }
         let path = "$queue/${item.name}"
         if path == entry { continue }
         let other = std.json.decode<SlotTurn>(std.sys.Fs.read_text("$path/turn") ?? "") ?? continue
-        let probe = std.sys.Fs.try_lock_path("$path/live") ?? continue
+        let probe = std.sys.Fs.try_lock_path("$path/live")?
         if move probe is .Some(dead) {
             dead.release()
             std.sys.Fs.remove_tree(path) ?? {}
@@ -570,11 +573,11 @@ priv fn poll_slot(turns: str, entry: str, request: SlotRequest) -> Option<std.sy
         else if ahead > 0 { "Eligible · $ahead earlier ${if ahead == 1 { "request has" } else { "requests have" }} priority for the next slot" }
         else { "" }
     if !why.is_empty() {
-        if save_projects("$entry/turn", std.json.encode(mine)) { holding(request.dir, why) }
-        else { holding(request.dir, "Could not record slot request") }
+        std.sys.Fs.write_atomic("$entry/turn", std.bytes.of_str(std.json.encode(mine)).view_of())?
+        holding(request.dir, why)
         return .None
     }
-    let admitted = try_admit_slot(turns, request.pool, request.node, request.seats) ?? return .None
+    let admitted = try_admit_slot(turns, request.pool, request.node, request.seats)?
     if move admitted is .Some(held) {
         std.sys.Fs.remove("$entry/turn") ?? {}
         std.sys.Fs.remove("${request.dir}/holding") ?? {}
@@ -847,6 +850,29 @@ test "mounted worker heartbeat remains fresh through long awake work and observe
     }
 }
 
+priv fn fixture_poll_slot(turns: str, entry: str, request: SlotRequest) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
+    poll_slot(turns, entry, request) ?? { assert false; .None }
+}
+
+test "slot probe filesystem failure is not capacity contention" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.test.TempDir.new_in("/tmp", "slot-io-") ?? { assert false; return }
+        defer temp.close_quiet()
+        let root = temp.path()
+        let entry = "$root/request"
+        std.sys.Fs.make_dir_all(entry) ?? { assert false; return }
+        // No queue directory: its listing is an admission IO error.
+        let failed = false
+        let slot = poll_slot(root, entry, SlotRequest { dir: entry.clone(), pool: root.clone() }) ?? { failed = true; .None }
+        if move slot is .Some(held) { held.release(); assert false }
+        assert failed
+        // An explicit Stop still wins before probing.
+        assert save_projects("$entry/stop", "")
+        let stopped = fixture_poll_slot(root, entry, SlotRequest { dir: entry.clone(), pool: root.clone() })
+        if move stopped is .Some(held) { held.release(); assert false }
+    }
+}
+
 test "1198 sustained late polls cannot take the fourth slot before an eligible waiter" {
     provide { std.sys.SystemFs, std.sys.Clock.Live } {
         let temp = std.test.TempDir.new_in("/tmp", "fair-") ?? { assert false; return }
@@ -867,16 +893,16 @@ test "1198 sustained late polls cannot take the fourth slot before an eligible w
         let .Some(c) = (std.sys.Fs.try_lock_path("$root/slot-2") ?? .None) else { assert false; return }
         defer c.release()
         let .Some(d) = (std.sys.Fs.try_lock_path("$root/slot-3") ?? .None) else { assert false; return }
-        if move poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
+        if move fixture_poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
         assert (std.sys.Fs.read_text("$old/holding") ?? "").contains("4 slots occupied")
         d.release()
         for i in 0..16u64 {
             let newer = std.test.TempDir.new_in(queue, "turn-") ?? fail bsqlite.Error.Io
             defer newer.close_quiet()
-            if move poll_slot(root, newer.path(), SlotRequest { dir: newer.path().clone(), pool: root.clone() }) is .Some(won) { won.release(); assert false }
+            if move fixture_poll_slot(root, newer.path(), SlotRequest { dir: newer.path().clone(), pool: root.clone() }) is .Some(won) { won.release(); assert false }
             assert (std.sys.Fs.read_text("${newer.path()}/holding") ?? "").contains("1 earlier")
         }
-        let .Some(slot) = poll_slot(root, old, first) else { assert false; return }
+        let .Some(slot) = fixture_poll_slot(root, old, first) else { assert false; return }
         slot.release()
         assert !(std.sys.Fs.exists("$old/holding") ?? true)
     }
@@ -897,30 +923,30 @@ test "1198 a paused space, pressure, measurement, stop and abandoned turns" {
             let .Some(lease) = (std.sys.Fs.try_lock_path("$old/live") ?? .None) else { assert false; return }
             defer lease.release()
             assert save_projects("$old/slots", "0")
-            if move poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
+            if move fixture_poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
             assert (std.sys.Fs.read_text("$old/holding") ?? "").contains("paused")
-            let .Some(slot) = poll_slot(root, next, second) else { assert false; return }
+            let .Some(slot) = fixture_poll_slot(root, next, second) else { assert false; return }
             slot.release()
             assert save_projects("$old/slots", "1")
             save_capacity(old, "Local", Resources { disk: 1 }, unix_now())
-            if move poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
+            if move fixture_poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
             assert (std.sys.Fs.read_text("$old/holding") ?? "").contains("Low disk")
             std.sys.Fs.remove(capacity_path(old, "Local")) ?? fail bsqlite.Error.Io
             let .Some(meter) = (std.sys.Fs.try_lock_path("$root/measurement.lock") ?? .None) else { assert false; return }
-            if move poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
+            if move fixture_poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
             assert (std.sys.Fs.read_text("$old/holding") ?? "").contains("Benchmark")
             meter.release()
             // A live but stalled worker cannot keep a slot reserved indefinitely.
             let stale = SlotTurn { number: 1, ceiling: 1, beat: 0 }
             assert save_projects("$old/turn", std.json.encode(stale))
-            let .Some(open) = poll_slot(root, next, second) else { assert false; return }
+            let .Some(open) = fixture_poll_slot(root, next, second) else { assert false; return }
             open.release()
         }
-        let .Some(free) = poll_slot(root, next, second) else { assert false; return }
+        let .Some(free) = fixture_poll_slot(root, next, second) else { assert false; return }
         free.release()
         assert !(std.sys.Fs.exists(old) ?? true)
         assert save_projects("$next/stop", "")
-        if move poll_slot(root, next, second) is .Some(won) { won.release(); assert false }
+        if move fixture_poll_slot(root, next, second) is .Some(won) { won.release(); assert false }
     }
 }
 

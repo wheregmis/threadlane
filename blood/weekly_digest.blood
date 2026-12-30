@@ -109,6 +109,7 @@ fn weekly_digest(mut db: bsqlite.Database, bounds: DigestBounds, project: u64 = 
     let queue = 0u64
     let decision = 0u64
     let valid = false
+    let began = false
     for i in 0..steps.len() {
         let id = num_at(steps, i, 0)
         let at = num_at(steps, i, 1)
@@ -117,9 +118,13 @@ fn weekly_digest(mut db: bsqlite.Database, bounds: DigestBounds, project: u64 = 
         if id != run {
             run = id; since = at; status = next.clone(); queue = 0; decision = 0
             valid = at > 0 && live && (next == QUEUED || next == NEXT)
+            began = false
         } else {
             if at < since || since == 0 { valid = false }
-            if valid { if before_start(status) || status == NEXT { queue += at - since }; if status == WAITING || status == DONE { decision += at - since } }
+            if valid { if (!began && before_start(status)) || status == NEXT || status == QUEUED { queue += at - since }; if status == WAITING || status == DONE { decision += at - since } }
+            // A retry queued from a running attempt starts a new launch interval. Tool approval does not.
+            if next == QUEUED || next == NEXT { began = false }
+            if next == RUNNING { began = true }
             since = at; status = next.clone()
         }
         if !live && valid {
@@ -268,5 +273,22 @@ test "weekly metrics reconcile usage, unique deliveries, retries, decisions, del
         assert notice.id == "digest-${b.end}" && open_alert(s, notice.id) is .Go(.Usage) && digest_notice(mut s, d).is_none()
         let empty = WeeklyDigest { bounds: DigestBounds { before: b.start, start: b.end, end: b.end + 604800 } }
         assert digest_notice(mut s, empty).is_none() && s.digest_week == empty.bounds.end
+    }
+}
+
+test "weekly launch queue excludes approvals after an agent has begun" {
+    provide { std.sys.MemFs, Berlin2026 } {
+        std.sys.Fs.make_dir_all("/digest-approval") ?? fail bsqlite.Error.Io
+        let db = open_store("/digest-approval")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/test")?
+        let b = digest_bounds(1774857600)
+        let task = add_task(mut db, 1, "Run with approval", TASK, [])?
+        let r = fixture_digest_run(mut db, task, b.start + 100, Run { task: 0, agent: "Codex", status: DONE }, Used {}, false)?
+        for (at, what, live) in [(b.start, QUEUED, 1u64), (b.start + 10, APPROVED, 1u64), (b.start + 20, RUNNING, 1u64), (b.start + 30, WAITING, 1u64), (b.start + 40, APPROVED, 1u64), (b.start + 60, RUNNING, 1u64), (b.start + 100, DONE, 0u64)] {
+            let _ = run_sql(mut db, "INSERT INTO steps(run, at, what, live) VALUES(?, ?, ?, ?)", [num(r), num(at), txt(what), num(live)])?
+        }
+        let d = weekly_digest(mut db, b)?
+        assert d.current.measured == 1 && d.current.queue == 20 && d.current.decision == 10
     }
 }

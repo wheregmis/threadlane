@@ -56,6 +56,8 @@ const TIMED_OUT: str = "Timed out"
     @std.Json(omit_empty) model: str = ""
     // Set after a failure that passes: when to start again, and how often that happened.
     due: u64 = 0
+    // Historical execution evidence from persisted status transitions.
+    began: bool = false
     tries: u64 = 0
     // The team member it runs as, or empty for a plain CLI.
     @std.Json(omit_empty) role: str = ""

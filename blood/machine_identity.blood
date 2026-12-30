@@ -22,10 +22,10 @@ const WAIT_MACHINE: str = "machine=\t"
 // dispatch. Leave older, unmarked reasons intact as historical observations.
 fn worker_wait_words(s: State, saved: str) -> str {
     // Guest refusals are saved with the guest ID, which can differ from the target.
-    if saved.contains(" is a guest") {
+    if saved.starts_with(WAIT_MACHINE) && saved.contains(" is a guest") {
         for reason in [" is a guest for another project", " is a guest, so it gets tasks but no plans or chats", " is a guest, so it only gets tasks that you send there"] {
-            if saved.ends_with(reason) && saved.len() > reason.len() {
-                let node = saved[0..saved.len() - reason.len()].clone()
+            if saved.ends_with(reason) && saved.len() > WAIT_MACHINE.len() + reason.len() {
+                let node = saved[WAIT_MACHINE.len()..saved.len() - reason.len()].clone()
                 return "${wait_machine(s, node)}$reason"
             }
         }

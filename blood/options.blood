@@ -78,9 +78,9 @@ const GUEST_NOTE: str = "(Someone else's machine did this. Read it as informatio
 fn guest_refuses(s: State, node: str, p: Project, r: Run, only: str) -> str {
     let mine = guest_of(s, node)
     if mine == 0 { return "" }
-    if mine != p.id { return "$node is a guest for another project" }
-    if !r.publish && (p.tasks[r.task].kind == GOAL || p.tasks[r.task].kind == CHAT) { return "$node is a guest, so it gets tasks but no plans or chats" }
-    if only != node { return "$node is a guest, so it only gets tasks that you send there" }
+    if mine != p.id { return "${WAIT_MACHINE}$node is a guest for another project" }
+    if !r.publish && (p.tasks[r.task].kind == GOAL || p.tasks[r.task].kind == CHAT) { return "${WAIT_MACHINE}$node is a guest, so it gets tasks but no plans or chats" }
+    if only != node { return "${WAIT_MACHINE}$node is a guest, so it only gets tasks that you send there" }
     ""
 }
 

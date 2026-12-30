@@ -72,7 +72,7 @@ priv fn task_worker(mut info: TaskDisplay, s: State, project: u64, r: Run, label
         if r.live && r.status == APPROVED {
             info.machine = "Target: $name"
             if !r.waiting.is_empty() { info.who = "${info.who} · ${worker_wait_words(s, r.waiting)}" }
-        } else if r.status == DONE && !(r.auto && r.due > 0) && !r.output.is_empty() {
+        } else if r.status == DONE && (r.began || (!(r.auto && r.due > 0) && !r.output.is_empty())) {
             info.machine = "Ran on $name"
         } else if r.status != NEXT { info.machine = "Machine: $name" }
     }
@@ -1078,16 +1078,20 @@ test "task machines do not credit a cancelled scheduled wake" {
     assert task_displays(p, 0, State {})[0].machine == "Machine: Local"
     p.runs[0].output = "Timer cancelled"
     assert task_displays(p, 0, State {})[0].machine == "Machine: Local"
+    p.runs[0].began = true
+    p.runs[0].output = "Scheduled work completed"
+    assert task_displays(p, 0, State {})[0].machine == "Ran on Local"
 }
 
 test "task machines resolve guest refusal names even after removal" {
     let s = State { nodes: ["worker-123"], options: [Choose { name: "machine-name:worker-123", value: "Studio" }] }
     let p = Project { tasks: [Task {}], runs: [Run { task: 0, agent: "Codex", node: "worker-123", live: true, status: QUEUED }] }
     for reason in [" is a guest for another project", " is a guest, so it gets tasks but no plans or chats", " is a guest, so it only gets tasks that you send there"] {
-        p.runs[0].waiting = "worker-123$reason"
+        p.runs[0].waiting = "${WAIT_MACHINE}worker-123$reason"
         let info = task_displays(p, 0, s)[0]
         assert info.machine == "Target: Studio" && info.who.contains("Studio$reason") && !info.who.contains("worker-123")
         assert !task_displays(p, 0, State {})[0].who.contains("worker-123")
+        assert worker_wait_words(s, "worker-123$reason") == "worker-123$reason"
     }
 }
 

@@ -471,7 +471,7 @@ priv fn sync_board(mut tx: bsqlite.Database,mut s: State) -> bool needs { std.sy
             break
         }
     }
-    let runs = read_sql(mut tx, "SELECT id, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev, stop, plan, approved, model, due, tries, role, auto, used, at, images, CASE live WHEN 1 THEN (SELECT COALESCE(MAX(at), 0) FROM steps WHERE run = runs.id) ELSE 0 END, todo, delegated, told, routine, routine_result, routine_quiet FROM runs WHERE rev > ? ORDER BY id", [num(s.seen_run)])?
+    let runs = read_sql(mut tx, "SELECT id, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev, stop, plan, approved, model, due, tries, role, auto, used, at, images, CASE live WHEN 1 THEN (SELECT COALESCE(MAX(at), 0) FROM steps WHERE run = runs.id) ELSE 0 END, todo, delegated, told, routine, routine_result, routine_quiet, EXISTS(SELECT 1 FROM steps WHERE run = runs.id AND what = '$RUNNING') FROM runs WHERE rev > ? ORDER BY id", [num(s.seen_run)])?
     // A fresh board or a burst of changes can contain thousands of rows. Index the old state once
     // for a batch instead of scanning every project, task, and run for every row. Small deltas
     // keep the direct lookup so an idle/interactive sync does not rebuild the history index.
@@ -497,7 +497,7 @@ priv fn sync_board(mut tx: bsqlite.Database,mut s: State) -> bool needs { std.sy
             publish: num_at(runs, i, 10) == 1, output: text_at(runs, i, 11), request: text_at(runs, i, 12), question: text_at(runs, i, 13),
             waiting: text_at(runs, i, 14), live: num_at(runs, i, 15) == 1,
             delegated: text_at(runs, i, 30), told: num_at(runs, i, 31) == 1, slow: num_at(runs, i, 31) == 2, stop: num_at(runs, i, 17) == 1, plan: text_at(runs, i, 18), approved: num_at(runs, i, 19) == 1, model: text_at(runs, i, 20), due: num_at(runs, i, 21), tries: num_at(runs, i, 22), role: text_at(runs, i, 23), auto: num_at(runs, i, 24) == 1,
-            used: (std.json.decode<Spent>(text_at(runs, i, 25)) ?? Spent {}).sum, at: num_at(runs, i, 26), names: std.json.decode<Vec<str>>(text_at(runs, i, 27)) ?? [], since: num_at(runs, i, 28), todo: todo_of(text_at(runs, i, 29)), routine: num_at(runs, i, 32), routine_result: text_at(runs, i, 33), routine_quiet: num_at(runs, i, 34) == 1 }
+            used: (std.json.decode<Spent>(text_at(runs, i, 25)) ?? Spent {}).sum, at: num_at(runs, i, 26), names: std.json.decode<Vec<str>>(text_at(runs, i, 27)) ?? [], since: num_at(runs, i, 28), todo: todo_of(text_at(runs, i, 29)), routine: num_at(runs, i, 32), routine_result: text_at(runs, i, 33), routine_quiet: num_at(runs, i, 34) == 1, began: num_at(runs, i, 35) == 1 }
         // A queued turn can already follow the reply being edited.
         let revision = num_at(runs, i, 16)
         if s.projects[n].tasks[k].kind == CHAT && revision > s.projects[n].chat_rev {

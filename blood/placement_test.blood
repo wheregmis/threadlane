@@ -318,3 +318,30 @@ test "placement survives an intervening enqueue and sessionless retry until the 
         assert option_of(s, "placement:$id:Local").is_empty()
     }
 }
+
+test "lead reassignment clears implicit old worker but keeps explicit run choice" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Report", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "mac" }, .Now, "lead assignment")?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let p = s.projects[0]
+        let r = p.runs[0]
+        let next = Run { task: 0, agent: "Claude", status: "", role: "Unpinned" }
+        assert assign(mut db, s.team, p, r, next, "lead assignment")?
+        let cleared = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut cleared)?
+        assert cleared.projects[0].runs[0].node.is_empty()
+        assert option_of(cleared, "placement:$id:mac").is_empty()
+        assert assign(mut db, s.team, p, r, Run { task: 0, agent: "Codex", status: "", node: "owner" })?
+        assert assign(mut db, s.team, p, r, next, "lead assignment")?
+        let retained = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut retained)?
+        assert retained.projects[0].runs[0].node == "owner"
+        assert option_of(retained, "placement:$id:owner") == "run choice"
+    }
+}
