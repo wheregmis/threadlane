@@ -74,7 +74,7 @@ test "a saturated Local worker shows an approved wait until its agent starts, al
         std.sys.Fs.make_dir_all("$job/.ask-2") ?? fail bsqlite.Error.Io
         assert save_projects("$job/.ask-2/question", "Run ls?")
         hub_step(mut db, mut next)?
-        assert answer(mut db, 1, "$job/.ask-2", true)?
+        assert fixture_answer(mut db, 1, "$job/.ask-2", true)?
         for _ in 0..2u64 { hub_step(mut db, mut next)? }
         assert trail(mut db)? == "Queued > Approved > Running > Waiting on you > Approved > Running"
     }

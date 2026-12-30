@@ -223,6 +223,11 @@ test "a goal delegates once, reviews changes once and treats the review as text"
         std.sys.Fs.make_dir_all("/board/job/.ask-start") ?? fail bsqlite.Error.Io
         assert save_projects("/board/job/ticket", "ticket")
         assert save_projects("/board/job/.ask-start/question", "Start Codex on Local in a worktree of /code?")
+        // Assigning the job invalidates the earlier snapshot, even for an automatic start.
+        watch(mut db, s, child, false)?
+        assert read_sql(mut db, "SELECT id FROM decisions WHERE run = ?", [num(child.id)])?.is_empty()
+        let _ = sync(mut db, mut s)?
+        child = s.projects[0].runs[1].clone()
         watch(mut db, s, child, false)?
         deliver(mut db, s)?
         assert (std.sys.Fs.read_text("/board/job/.ask-start/answer") ?? "") == "allow"

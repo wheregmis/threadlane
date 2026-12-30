@@ -199,7 +199,7 @@ test "mixed Local Lead plan after approval uses one Linux slot" {
         let (steps, _) = plan_rows(s.projects[0].runs[0].question)
         assert steps.len() == 2
         for step in steps { assert step.contains("Target: Office-Linux") }
-        assert answer(mut db, run, PLAN_REQUEST, true)?
+        assert fixture_answer(mut db, run, PLAN_REQUEST, true)?
         hub_step(mut db, mut s)?
         let first = s.projects[0].runs[1].clone()
         assert first.role == "Reviewer" && first.node == "worker-7" && first.agent == "Claude" && !first.job.is_empty()
@@ -219,7 +219,7 @@ test "a removed member invalidates the entire pending plan" {
         let s = State { projects: [], home: "/board", links: "/board" }
         let run = pending_linux_plan(mut db, mut s)?
         assert drop_member(mut db, "Reporter")?
-        assert answer(mut db, run, PLAN_REQUEST, true)?
+        assert fixture_answer(mut db, run, PLAN_REQUEST, true)?
         // Delivery must reload the team even when the hub snapshot predates removal.
         deliver(mut db, s)?
         hub_step(mut db, mut s)?
@@ -249,7 +249,7 @@ test "a single slot counts the Lead claim until the plan waits for approval" {
         assert save_projects("${lead.job}/result", std.json.encode(Reply { status: DONE, output: block, session: "goal" }))
         hub_step(mut db, mut s)?
         assert s.projects[0].runs[0].question.contains("Target: Desk") && taken(s, "worker-8", "") == 0
-        assert answer(mut db, run, PLAN_REQUEST, true)?
+        assert fixture_answer(mut db, run, PLAN_REQUEST, true)?
         hub_step(mut db, mut s)?
         let child = s.projects[0].runs[1]
         assert child.role == "Reporter" && child.node == "worker-8" && !child.job.is_empty()
@@ -266,13 +266,13 @@ test "a changed plan target needs a new decision and stays bound through dispatc
         let run = pending_linux_plan(mut db, mut s)?
         assert save_projects(stamp_path("/board/worker-8", "worker-8"), std.json.encode(["Claude"].to_vec()))
         set_option(mut db, role_key(1, "Reviewer"), "worker-8")?
-        assert answer(mut db, run, PLAN_REQUEST, true)?
+        assert fixture_answer(mut db, run, PLAN_REQUEST, true)?
         deliver(mut db, s)?
         hub_step(mut db, mut s)?
         assert s.projects[0].tasks.len() == 1 && s.projects[0].runs.len() == 1
         let again = s.projects[0].runs[0]
         assert again.request == PLAN_REQUEST && again.question.contains("Target: Desk")
-        assert answer(mut db, run, PLAN_REQUEST, true)?
+        assert fixture_answer(mut db, run, PLAN_REQUEST, true)?
         deliver(mut db, s)?
         set_option(mut db, role_key(1, "Reviewer"), "worker-7")?
         hub_step(mut db, mut s)?
@@ -306,7 +306,7 @@ test "an unpinned member can use a remote-only CLI in a plan" {
         assert save_projects("$job/result", std.json.encode(Reply { status: DONE, output: block, session: "chat" }))
         hub_step(mut db, mut s)?
         assert s.projects[0].runs[0].question.contains("Target: Automatic")
-        assert answer(mut db, run, PLAN_REQUEST, true)?
+        assert fixture_answer(mut db, run, PLAN_REQUEST, true)?
         deliver(mut db, s)?
         set_option(mut db, role_key(1, "Reviewer"), "worker-8")?
         hub_step(mut db, mut s)?
