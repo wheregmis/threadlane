@@ -66,10 +66,10 @@ fn typed_preference(r: Run) -> bool {
 priv fn same_format(a: FormatScope, b: FormatScope) -> bool { std.json.encode(a) == std.json.encode(b) }
 priv fn format_key(s: FormatScope) -> str { "judge-pref:${hash_of(std.json.encode(s))}" }
 
-priv fn policy_option(name: str) -> bool { ["guest:","paused:","machine:","role-machine:","fallback:","place:","policy:"].any(|prefix| name.starts_with(prefix)) }
+priv fn policy_option(name: str) -> bool { ["guest:","paused:","machine:","role-machine:","fallback:","place:","policy:","placement-policy","limit:"].any(|prefix| name.starts_with(prefix)) }
 
-priv fn scoped_format(project: u64, mode: u64, paused: bool, r: Run, p: Plan, options: Vec<Choose>) -> Option<FormatScope> {
-    if project == 0 || paused || r.node != "Local" || !r.delegated.is_empty() || r.auto || !typed_preference(r) { return .None }
+priv fn scoped_format(project: u64, mode: u64, paused: bool, off: Vec<str>, r: Run, p: Plan, options: Vec<Choose>) -> Option<FormatScope> {
+    if project == 0 || paused || off.contains(r.agent) || (!r.role.is_empty() && off.contains(r.role)) || r.node != "Local" || !r.delegated.is_empty() || r.auto || !typed_preference(r) { return .None }
     let policy: Vec<str> = []
     for o in options {
         if !policy_option(o.name) { continue }
@@ -80,19 +80,19 @@ priv fn scoped_format(project: u64, mode: u64, paused: bool, r: Run, p: Plan, op
 }
 
 priv fn format_scope(mut db: bsqlite.Database, project: u64, r: Run, p: Plan) -> Option<FormatScope> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let info = read_sql(mut db,"SELECT mode, paused FROM projects WHERE id = ? AND gone = 0",[num(project)])?
+    let info = read_sql(mut db,"SELECT mode, paused, off FROM projects WHERE id = ? AND gone = 0",[num(project)])?
     if info.is_empty() { return .None }
-    let rows = db.query("SELECT name, value FROM options WHERE name LIKE 'guest:%' OR name LIKE 'paused:%' OR name LIKE 'machine:%' OR name LIKE 'role-machine:%' OR name LIKE 'fallback:%' OR name LIKE 'place:%' OR name LIKE 'policy:%' ORDER BY name")?
+    let rows = db.query("SELECT name, value FROM options WHERE name LIKE 'guest:%' OR name LIKE 'paused:%' OR name LIKE 'machine:%' OR name LIKE 'role-machine:%' OR name LIKE 'fallback:%' OR name LIKE 'place:%' OR name LIKE 'policy:%' OR name LIKE 'placement-policy%' OR name LIKE 'limit:%' ORDER BY name")?
     let policy: Vec<Choose> = []
     for i in 0..rows.len() { policy.push(Choose {name:text_at(rows,i,0),value:text_at(rows,i,1)}) }
-    scoped_format(project,num_at(info,0,0),num_at(info,0,1)!=0,r,p,policy)
+    scoped_format(project,num_at(info,0,0),num_at(info,0,1)!=0,std.json.decode<Vec<str>>(text_at(info,0,2)) ?? [],r,p,policy)
 }
 
 priv fn shadow_prefix(r: Run) -> str { "judge-shadow:${r.id}:" }
 priv fn shadow_key(r: Run, scope: FormatScope, citation: str) -> str { "${shadow_prefix(r)}${hash_of(std.json.encode(scope))}:$citation" }
 priv fn state_scope(s: State,p: Project,r: Run) -> Option<FormatScope> {
     let plan=std.json.decode<Plan>(r.plan) ?? return .None
-    scoped_format(p.id,p.mode,p.paused,r,plan,s.options)
+    scoped_format(p.id,p.mode,p.paused,p.off,r,plan,s.options)
 }
 fn shadow_pending(s: State,p: Project,r: Run) -> bool {
     let .Some(scope)=state_scope(s,p,r) else { return option_of(s,"${shadow_prefix(r)}ineligible").is_empty() }
@@ -376,6 +376,10 @@ test "format suggestion is explicit display only after independent evidence agre
     let revised=Run {plan:std.json.encode(Plan {evidence:"ffffffffffffffffffffffffffffffffffffffff",..plan.clone()}),..run.clone()}
     assert shadow_pending(s,p,revised) && format_suggestion(s,p,revised).is_empty()
     assert !shadow_pending(s,p,run)
+    s.options.push(Choose {name:"placement-policy:1",value:"changed"})
+    assert shadow_pending(s,p,run) && format_suggestion(s,p,run).is_empty()
+    let disabled=Project {off:["Codex"],..p.clone()}
+    assert shadow_pending(s,disabled,run) && format_suggestion(s,disabled,run).is_empty()
     s.options.push(Choose {name:"paused:Local",value:"1"})
     assert shadow_pending(s,p,run) && format_suggestion(s,p,run).is_empty()
 }
