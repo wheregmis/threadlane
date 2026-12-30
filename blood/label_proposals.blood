@@ -78,7 +78,7 @@ fn check_label_answer(s: State, r: Run, mut a: Answer, mut reply: Reply) {
         let problem = cover_labels(all, mut a)
         a.problem = problem
         if r.prompt.contains(INVENTORY_FORM) { a.message = original }
-        if proposed && a.problem.is_empty() { reply.output = a.message.clone() }
+        if (proposed || r.prompt.contains(INVENTORY_FORM)) && a.problem.is_empty() { reply.output = a.message.clone() }
         return
     }
     if !a.proposals.is_empty() { a.problem = "Label proposals require a fresh routine inventory." }
@@ -257,5 +257,32 @@ test "label proposals wait for fresh approval per batch and deduplicate pending 
             settle_publish(mut db,s,runs[runs.len()-1],"/gone", Reply { status: status.clone(), output: "Stopped" })?
             assert read_sql(mut db,"SELECT id FROM runs WHERE live = 1",[])?.is_empty()
         }
+    }
+}
+
+
+test "inventory and label proposals preserve the structured report and approval reference" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/inventory-labels") ?? fail bsqlite.Error.Io
+        let db = open_store("/inventory-labels")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let _ = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Open issue inventory and propose labels",1)?
+        let s = State { projects:[],home:"/inventory-labels",reads:Reads { known:true } }
+        let _ = sync(mut db,mut s)?
+        assert wake(mut db,s,s.routines[0],InventoryScan { pages:[[42u64].to_vec()],unlabelled:[42],complete:true })?
+        let _ = sync(mut db,mut s)?
+        let r = s.projects[0].runs[0]
+        let all = LabelInventory { repo:"a/b",names:["bug"],issues:[LabelIssue { number:42,title:"Bug",labels:[] }] }
+        s.routines[0].github = "$LABEL_HEADER${std.json.encode(all)}\nPR data"
+        let report = InventoryReport { items:[InventoryItem { issue:42,checked:"reproduced",labels:"pending" }],review:"CI checked",handoff:"owned" }
+        let label = LabelInput { labelProposals:[LabelProposal { number:42,labels:["bug"],reason:"repro" }] }
+        settle_lead(mut db,s,r,"/gone",Reply { status:DONE,output:"${std.json.encode(report)}\n```threadlane\n${std.json.encode(label)}\n```" })?
+        let _ = sync(mut db,mut s)?
+        let done = s.projects[0].runs[0]
+        let .Some(record) = inventory_record(done.output) else { assert false; return }
+        assert done.routine_result == "partial" && record.report.items[0].checked == "reproduced"
+        assert record.report.items[0].proposal == s.projects[0].runs[1].id && !s.projects[0].runs[1].approved
+        assert s.projects[0].runs[1].publish
     }
 }
