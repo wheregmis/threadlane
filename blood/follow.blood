@@ -49,9 +49,9 @@ fn read_thread(raw: str, notes: str, url: str) -> Pull {
     if !is_pull(url) { p.words = if p.state == "OPEN" { "Open" } else { "Closed" } }
     let bytes = std.bytes.of_str(raw)
     let whole = std.json.Cursor.new(bytes.view_of())
-    for r in rows_of(whole, "reviews") { if trusted(read(r, "authorAssociation")) && read(r, "state") == "APPROVED" { p.news.push(News { key: read(r, "id"), text: "${who(r, "author")} approved it." }) } }
+    for r in rows_of(whole, "reviews") { if read(r, "kind").is_empty() && trusted(read(r, "authorAssociation")) && read(r, "state") == "APPROVED" { p.news.push(News { key: read(r, "id"), text: "${who(r, "author")} approved it." }) } }
     let last = ""
-    for c in rows_of(whole, "comments") { if !trusted(read(c, "authorAssociation")) { last = read(c, "id") } }
+    for c in rows_of(whole, "comments") { if read(c, "kind").is_empty() && !trusted(read(c, "authorAssociation")) { last = read(c, "id") } }
     if !last.is_empty() { p.news.push(News { key: last, text: "Someone without write access commented. Read it on GitHub." }) }
     if p.state != "OPEN" { p.news.push(News { key: "state ${p.state}", text: if p.state == "MERGED" { "It was merged." } else { "It was closed." } }) }
     move p
