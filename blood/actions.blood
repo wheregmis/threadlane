@@ -52,7 +52,7 @@ enum GithubAction {
 fn github_action(d: Deed, repo: str) -> GithubAction {
     if d.repo != repo || !deeds_problem([d.clone()]).is_empty() { return GithubAction.Ask }
     let shape = Deed { act: d.act.clone(), repo: repo.clone() }
-    let action = if d.act == "comment" && !rabbit_request(d) {
+    let action = if d.act == "comment" && !rabbit_request(d) && !d.text.contains("@") && !d.text.trim().starts_with("/") {
         shape.number = d.number
         shape.text = d.text.clone()
         GithubAction.Comment
@@ -76,12 +76,24 @@ fn github_action(d: Deed, repo: str) -> GithubAction {
 
 test "GitHub grants reject extra fields and other repository selectors" {
     let edit = Deed { act: "edit", number: 7, title: "New title" }
-    assert github_action(edit, "") is .Title
+    assert github_scope(edit, "") == "title"
     assert github_action(edit, "other") is .Ask
     edit.text = "Body"
     assert github_action(edit, "") is .Ask
     for act in ["merge", "close", "gh", "tag", "unknown"] {
         assert github_action(Deed { act: act.clone(), number: 7 }, "") is .Ask
+    }
+}
+
+fn github_scope(d: Deed, repo: str) -> str {
+    match github_action(d, repo) {
+        .Comment => "comment"
+        .Title => "title"
+        .Labels => "labels"
+        .CreateIssue => "issue"
+        .OpenPull => "open"
+        .UpdateBranch => "update"
+        .Ask => ""
     }
 }
 
