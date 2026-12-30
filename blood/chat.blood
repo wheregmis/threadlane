@@ -82,7 +82,7 @@ fn conversation_node(p: Project, role: str, agent: str) -> str {
 }
 
 fn fresh_chat(p: Project, pin: str, s: State) -> (str, str) {
-    if !pin.is_empty() { return (pin, "role assignment") }
+    if !pin.is_empty() { return (pin.clone(), "role assignment") }
     let home = home_of(s, p.id)
     if home.is_empty() { ("Local", "local fallback") } else { (home, "project default") }
 }
@@ -101,6 +101,16 @@ fn talk_with(s: State) -> Option<u64> {
 
 priv fn in_talk(p: Project, r: Run) -> bool { r.task < p.tasks.len() && p.tasks[r.task].kind == CHAT && away(p, r.task) == 0 && !taken_back(r) }
 
+// Sync keeps job indices stable even when an older ID arrives late.
+fn chat_start(skip: u64, count: u64) -> u64 { if skip < count { skip } else { 0 } }
+
+fn chat_rows(p: Project) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    for i in 0..p.runs.len() { if in_talk(p, p.runs[i]) { rows.push(i) } }
+    rows.sort_by(|a, b| p.runs[a].id.cmp(p.runs[b].id))
+    rows
+}
+
 /// Changes whenever the conversation gets longer, so that its end can stay in view.
 fn talk_mark(s: State) -> str {
     let p = s.projects[s.project]
@@ -108,7 +118,7 @@ fn talk_mark(s: State) -> str {
     let size = 0u64
     let last = ""
     for r in p.runs { if in_talk(p, r) { count += 1; size += r.output.len() + r.waiting.len(); last = "${r.status} ${r.request}" } }
-    "${s.project} $count $size $last"
+    "${s.project} ${p.chat_rev} $count $size $last"
 }
 
 fn chat_column() -> ui.Id { ui.key("window").child("middle").child("project").child("page").child("column") }
@@ -119,19 +129,15 @@ const TALK_STEP: u64 = 30
 /// Show the newest message, once the next frame has a place for it.
 fn show_latest(mut s: State) {
     s.view.back = false
+    s.new_reply = false
     s.view.jump = true
     // It would wait for messages that are left out again, and draw without end.
     s.view.hold = .None
-    let count = talk_runs(s.projects[s.project]).len()
+    let count = chat_rows(s.projects[s.project]).len()
     // The start moves ten messages at a time, so a new one at the end rarely moves the rest.
     s.view.skip = if count > TALK_STEP { (count - TALK_STEP) / 10 * 10 } else { 0 }
 }
 
-priv fn talk_runs(p: Project) -> Vec<u64> {
-    let all: Vec<u64> = []
-    for i in 0..p.runs.len() { if in_talk(p, p.runs[i]) { all.push(i) } }
-    all
-}
 
 /// Moves the thread there. A command cannot scroll, so the window's loop calls this between frames. A scroll that is
 /// sent past its end comes to rest at the end.
@@ -140,7 +146,7 @@ fn keep_latest(mut s: State, mut scene: ui.Scene<Msg>) {
     let now = scene.now_ns
     if s.view.hold is .Some(was) {
         // Earlier messages came in above the ones on screen, and push them down by their own height.
-        let all = talk_runs(s.projects[s.project])
+        let all = chat_rows(s.projects[s.project])
         if was >= all.len() { s.view.hold = .None }
         else if scene.rect_of(thread.child("turn${all[s.view.skip]}")) is .Some(top) && scene.rect_of(thread.child("turn${all[was]}")) is .Some(old) {
             if s.view.hold_for == 8 { s.view.hold_at = top.y }
@@ -148,7 +154,20 @@ fn keep_latest(mut s: State, mut scene: ui.Scene<Msg>) {
             s.view.hold_for -= 1
             if s.view.hold_for == 0 { s.view.hold = .None }
         }
+        s.history_y = scene.scroll_of(thread)
         scene.invalidate()
+        return
+    }
+    if s.view.back {
+        let y = scene.scroll_of(thread)
+        let previous = s.history_y
+        s.history_y = y
+        // ReadBack has no measured offset until this first frame.
+        if previous < 0.0 { return }
+        let down = y > previous
+        let .Some(range) = scene.scroll_range_of(thread) else { return }
+        if !down || y < range.most { return }
+        show_latest(mut s)
     }
     if !s.view.jump { return }
     s.view.jump = false
@@ -157,12 +176,13 @@ fn keep_latest(mut s: State, mut scene: ui.Scene<Msg>) {
 }
 
 fn follow_talk(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) {
-    if !s.view.jump && s.view.hold is .None { return }
+    if !s.view.jump && !(s.view.page == .Chat && s.view.back) { return }
     let at = r.find_slot(ui.app.MAIN) ?? return
     let .Some(w) = r.take_slot(at) else { return }
+    let paused = s.view.back
     keep_latest(mut s, mut w.session.scene)
     r.restore_slot(at, move w)
-    r.invalidate(ui.app.MAIN)
+    if !paused || !s.view.back { r.invalidate(ui.app.MAIN) }
 }
 
 fn transcript(s: State, mut v: ui.View<Msg>) {
@@ -177,8 +197,8 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                     v.scroll("thread", ui.Box { h: .Fill, w: .Fill, gap: 22.0 }) { mut v =>
                         let quiet = muted(mut v)
                         for i in 0..p.messages.len() { para(mut v, "draft$i", "Never sent: ${p.messages[i]}", quiet) }
-                        let all = talk_runs(p)
-                        let first = if s.view.skip < all.len() { s.view.skip } else { 0 }
+                        let all = chat_rows(p)
+                        let first = chat_start(s.view.skip, all.len())
                         if first > 0 { rest(mut v, "Show earlier messages", first) }
                         // As high as the button, so nothing moves when the last of them come in.
                         else if all.len() > TALK_STEP { v.row("start", ui.Box { h: .Fixed(tap_high(mut v)), align: .Center, justify: .Center }) { mut v => let small = meta(mut v); v.text("words", "The conversation starts here", small) } }
@@ -188,7 +208,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                 }
                 // Only the first turn of the wheel is taken, to stop following new words. The page scrolls by itself then.
                 if !s.view.back { v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise: _ } => if dy < 0.0 { .Send(.ReadBack) } else { .Pass }, _ => .Pass } } }
-                if s.view.back { v.row("newest", ui.Box { justify: .Center }) { mut v => button(mut v, "latest", "chevron.down", "Latest message", .Secondary, .Latest) } }
+                if s.view.back { v.row("newest", ui.Box { justify: .Center }) { mut v => if s.new_reply { para(mut v, "activity", "New activity", face(mut v, 13.0, ui.FACE_REGULAR, SOFT)) }; button(mut v, "latest", "chevron.down", "Latest message", .Secondary, .Latest) } }
             }
             if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
             message_box(s, mut v)
