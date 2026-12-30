@@ -380,6 +380,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         supervise(cmd, dir, t.agent, limit)
     }
     unpack(mut reply, t.agent)
+    record_refusal(base_dir(), t, selected, mut reply)
     if !reply.windows.is_empty() || (t.agent == CODEX && selected.name.is_empty() && (workspace_empty(reply) || successful_turn(reply))) {
         if !reply.windows.is_empty() { reply.quota_at = unix_now() }
         let quota_after = if selected.name.is_empty() { default_quota_account(t.agent) } else { selected.clone() }
@@ -387,7 +388,6 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             reply.quota_profile = quota_alias(base_dir(), quota_before.folder, quota_before.identity)
         }
     }
-    record_refusal(base_dir(), t, selected, mut reply)
     judge(mut reply)
     account_failed(base_dir(), t.agent, selected, reply, unix_now().to_u64())
     if !selected.name.is_empty() && !reply.session.is_empty() && !bind_account(base_dir(), t.agent, reply.session, selected) {
