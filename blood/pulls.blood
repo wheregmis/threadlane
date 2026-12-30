@@ -334,6 +334,32 @@ priv fn pull_problem(mut db: bsqlite.Database,task: u64,url: str,problem: str) n
     let _=run_sql(mut db,"UPDATE pulls SET words=? WHERE task=? AND url=?",[txt("Cannot read GitHub: ${headline(problem,160)} (last reading retained)"),num(task),txt(url)])?
 }
 
+// The durable receipt is scoped to the repository, PR and exact comment revision.
+// Do not add these IDs to `seen`: a later edit must become actionable.
+priv fn image_receipt_key(repo: str, number: u64, id: str) -> str { "publication-image:${repo.lower()}:$number:$id" }
+
+fn remember_image_receipts(mut db: bsqlite.Database, r: Run, receipts: Vec<ImageReceipt>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let deeds = deeds_of(r)
+    let image_count = deeds.filter(|d| d.act == "image").len()
+    if !r.publish || image_count == 0 || receipts.len() > image_count { return }
+    for receipt in receipts {
+        if !outside_repo(receipt.repo) || receipt.number == 0 || receipt.id.is_empty() || receipt.id.len() > 256 || receipt.at.is_empty() || receipt.author.is_empty() || receipt.body.len() > 2048 || !receipt.body.starts_with("![") { continue }
+        if !deeds.any(|d| d.act == "image" && (d.number == receipt.number || d.number == 0)) { continue }
+        set_option(mut db, image_receipt_key(receipt.repo, receipt.number, receipt.id), std.json.encode(receipt))?
+    }
+}
+
+fn without_publication_images(mut db: bsqlite.Database, repo: str, mut p: GithubPull) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let comments: Vec<GhComment> = []
+    for c in p.comments {
+        let raw = text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt(image_receipt_key(repo, p.number, c.id))])?, 0, 0)
+        let receipt = std.json.decode<ImageReceipt>(raw) ?? ImageReceipt {}
+        if !receipt.id.is_empty() && receipt.repo == repo.lower() && receipt.number == p.number && receipt.id == c.id && receipt.at == c.updatedAt && receipt.body == c.body && receipt.author == c.author.login { continue }
+        comments.push(c.clone())
+    }
+    p.comments = move comments
+}
+
 priv fn refresh_pulls(mut db: bsqlite.Database, home: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
     find_pulls(mut db)?
     let rows=db.query("SELECT task,url,state,follow FROM pulls WHERE state NOT IN ('MERGED','CLOSED') AND task NOT IN (SELECT id FROM tasks WHERE gone > 0 OR project IN (SELECT id FROM projects WHERE gone > 0)) ORDER BY task")?
@@ -364,6 +390,7 @@ priv fn refresh_pulls(mut db: bsqlite.Database, home: str) needs { std.sys.Fs, s
                 pull_problem(mut db,task,url,if !p.meta_problem.is_empty() { p.meta_problem } else if !p.detail_problem.is_empty() { p.detail_problem } else { "Waiting for a fresh complete reading." })?
                 continue
             }
+            without_publication_images(mut db, repo, mut p)?
             raw=std.json.encode(p)
             notes=std.json.encode(p.inline)
         } else {
@@ -889,5 +916,44 @@ test "finished work without a pull request waits for the person" {
         adopt_pulls(mut db, s.projects[0], "[{\"url\":\"https://github.com/a/b/pull/8\",\"headRefName\":\"${branch("T-3-a")}\",\"isCrossRepository\":false}]")?
         let _ = sync(mut db, mut s)?
         assert waiting(s) == 0 && s.pulls.len() == 1 && s.pulls[0].task == two && has_pulls(s)
+    }
+}
+
+
+test "image receipt filtering preserves edited comments, replies, other authors, and unrelated PRs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let body = "![Screenshot](https://github.com/acme/repo/blob/abc/image.png?raw=true)"
+        let receipt = ImageReceipt { repo: "acme/repo", number: 72, id: "IC_image", at: "2026-12-30T06:00:00Z", author: "owner", body }
+        let r = Run { task: 1, agent: "Codex", status: DEED_FAILED, publish: true, plan: std.json.encode(Plan { github: [Deed { act: "image", number: 72 }, Deed { act: "image", number: 72 }] }) }
+        remember_image_receipts(mut db, r, [receipt.clone()])?
+        // One successful image before a later failed write still has provenance.
+        let image = GhComment { id: receipt.id.clone(), updatedAt: receipt.at.clone(), author: GhPerson { login: receipt.author.clone() }, authorAssociation: "OWNER", body: receipt.body.clone() }
+        let same_author = GhComment { id: "IC_reply", body: "Please fix the layout", ..image.clone() }
+        let another = GhComment { id: "IC_other", author: GhPerson { login: "reviewer" }, ..image.clone() }
+        let p = GithubPull { number: 72, state: "OPEN", comments: [image.clone(), same_author.clone(), another.clone()], reviews: [GhComment { id: "R_review", state: "CHANGES_REQUESTED", authorAssociation: "OWNER", author: GhPerson { login: "owner" } }] }
+        let filtered = p.clone()
+        without_publication_images(mut db, "acme/repo", mut filtered)?
+        assert filtered.comments.len() == 2 && filtered.comments[0].id == "IC_reply" && filtered.comments[1].id == "IC_other"
+        assert read_pull(std.json.encode(filtered), "[]").news.len() == 3
+        let edited = GithubPull { comments: [GhComment { updatedAt: "2026-12-30T06:01:00Z", body: "Now fix this screenshot", ..image.clone() }], ..p.clone() }
+        without_publication_images(mut db, "acme/repo", mut edited)?
+        assert edited.comments.len() == 1
+        let changed_author = GithubPull { comments: [GhComment { author: GhPerson { login: "other" }, ..image.clone() }], ..p.clone() }
+        without_publication_images(mut db, "acme/repo", mut changed_author)?
+        assert changed_author.comments.len() == 1
+        let different = GithubPull { number: 73, ..p.clone() }
+        without_publication_images(mut db, "acme/repo", mut different)?
+        assert different.comments.len() == 3
+        let other_repo = p.clone()
+        without_publication_images(mut db, "other/repo", mut other_repo)?
+        assert other_repo.comments.len() == 3
+        let fake_read = Run { publish: true, plan: std.json.encode(Plan { github: [Deed { act: "gh", args: ["pr", "view", "72"] }] }), ..r.clone() }
+        remember_image_receipts(mut db, fake_read, [ImageReceipt { id: "IC_reply", ..receipt.clone() }])?
+        let again = p.clone()
+        without_publication_images(mut db, "acme/repo", mut again)?
+        assert again.comments.len() == 2
     }
 }
