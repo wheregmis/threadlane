@@ -149,6 +149,11 @@ fn bring(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64
             let status = text_at(tasks, i, 3)
             let ended = status == "done" || status == "failed"
             let result = if ended { old_result(text_at(tasks, i, 4)) } else { "" }
+            if !ended && num_at(tasks, i, 6) == 0 {
+                let source = num_at(tasks, i, 0)
+                let last = old_result(text_at(tasks, i, 4))
+                said.push("Rust task $source ($status) · $title — Starting creates a fresh session. Checkout and dirty edits are unavailable here. Inspect the original task history and each repository read-only before starting. Last result: ${if last.is_empty() { "unavailable" } else { last }}")
+            }
             // Tasks can share their text. Each one here stands for one there, and never for one with another result.
             let found = read_sql(mut tx, "SELECT id FROM tasks WHERE project = ? AND title = ? AND (? = 0 OR NOT EXISTS(SELECT 1 FROM runs WHERE task = tasks.id AND live = 0 AND job = '' AND session = '' AND prompt = '' AND output <> ?)) ORDER BY id",
                 [num(to), txt(text), num(if ended { 1 } else { 0 }), txt(result)])?
@@ -188,7 +193,7 @@ fn bring(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64
     }?
     said.push("Tasks: $count added${if kept > 0 { ", $kept already here" } else { "" }}${if shelved.is_empty() { "" } else { ". ${shelved.len()} of them are in the archive" }}.")
 
-    let timers = read_sql(mut old, "SELECT t.instruction, t.recurrence, a.name FROM timers t LEFT JOIN agents a ON a.id = t.agent_id WHERE t.project_id = ? AND t.category = 'schedule' AND t.status IN ('active', 'paused') ORDER BY t.id", [num(from)])?
+    let timers = read_sql(mut old, "SELECT t.instruction, t.recurrence, a.name, t.status FROM timers t LEFT JOIN agents a ON a.id = t.agent_id WHERE t.project_id = ? AND t.category = 'schedule' AND t.status IN ('active', 'paused') ORDER BY t.id", [num(from)])?
     for i in 0..timers.len() {
         let text = text_at(timers, i, 0).trim()
         let when = text_at(timers, i, 1)
@@ -196,6 +201,8 @@ fn bring(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64
         if rule.is_empty() { said.push("Routine left out, because this app has no such schedule: $when  ${headline(text, 80)}"); continue }
         let name = text_at(timers, i, 2).trim().replace(" ", "-")
         let who = cast(team, if name.is_empty() { "Lead" } else { name }, "") ?? Run { task: 0, agent: "Claude", status: "" }
+        let state = text_at(timers, i, 3)
+        said.push("Rust $state · $when → $rule · ${who.role} (${who.agent}). Review before resume. PR watches, missed-run grace and tool permissions are not carried over.")
         if read_sql(mut db, "SELECT r.id FROM routines r JOIN tasks t ON t.id = r.task WHERE r.project = ? AND t.title = ? AND r.rule = ? AND r.agent = ? AND r.role = ?", [num(to), txt(text), txt(rule), txt(who.agent), txt(who.role)])?.len() > 0 {
             said.push("Routine already here: $rule  ${headline(text, 80)}")
             continue
@@ -270,6 +277,8 @@ test "a project comes over from the Rust app once, with nothing started" {
         add_project(mut db, "/shop")?
         let said = std.text.join(bring(mut db, mut old, 2, 1, "/board/memory")?, "\n")
         assert said.contains("Team: 2 added.") && said.contains("Skipped Odd") && said.contains("Kept your Fullstack-Developer") && said.contains("Tasks: 6 added. 2 of them are in the archive.") && said.contains("could always use: shell.")
+        assert said.contains("Rust task 8 (queued)") && said.contains("fresh session") && !said.contains("Rust task 7 (")
+        assert said.contains("Rust active") && said.contains("PR watches")
         assert !said.contains("no such schedule") && said.contains("paused: mon,fri 9:05 UTC") && said.contains("paused: monthly 1 10:00 UTC")
         let again = std.text.join(bring(mut db, mut old, 2, 1, "/board/memory")?, "\n")
         assert again.contains("Team: 0 added, 2 already here.") && again.contains("Tasks: 0 added, 6 already here") && !again.contains("Routine added") && again.contains("Notes: 0 instructions")
