@@ -107,6 +107,11 @@ priv fn taken_in(path: str, name: str) -> str needs { std.sys.Process } {
 
 /// An ordinary-approval handoff does not authorize a new worktree or a different repository.
 fn existing_copy(home: str, cwd: str, tree: str) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    if std.sys.Fs.exists("${tree_path(home, tree)}.threadlane-preparing") ?? true { return workspace_problem("This worktree has unfinished preparation metadata. Retry preparation before handing it off.") }
+    exact_copy(home, cwd, tree)
+}
+
+priv fn exact_copy(home: str, cwd: str, tree: str) -> Reply needs { std.sys.Process, std.sys.Fs } {
     let path = tree_path(home, tree)
     let wrong = Reply { status: "Workspace failed", output: "The approved worktree $tree is missing or no longer matches this project's checkout. No replacement was created." }
     if !(std.sys.Fs.exists("$path/.git") ?? false) { return wrong }
@@ -127,24 +132,24 @@ fn review_pin(base: str) -> Option<(str, str, str, str)> {
     .Some((repo, p[1].clone(), p[2].clone(), p[3].clone()))
 }
 
-fn worker_checkout(home: str, cwd: str, t: Ticket, prefix: Reply) -> Reply needs { std.sys.Process, std.sys.Fs } {
+fn worker_checkout(home: str, cwd: str, t: Ticket, prefix: Reply, stop: str = "") -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     if !t.base.starts_with("pull/") {
         if prefix.status != DONE { return Reply { status: DONE, output: "" } }
-        return if t.existing { existing_copy(home, cwd, t.tree) } else { prepare(home, cwd, t.tree, t.bases, t.base) }
+        return if t.existing { existing_copy(home, cwd, t.tree) } else { prepare(home, cwd, t.tree, t.bases, t.base, "", stop) }
     }
     if prefix.status != DONE || t.tree.is_empty() {
         return Reply { status: NO_START, output: "A pull request needs a Git worktree. Map this worker to the project checkout and retry." }
     }
     let .Some((repo, number, head, base)) = review_pin(t.base) else {
         if t.node == "Local" {
-            return if t.existing { existing_copy(home, cwd, t.tree) } else { prepare(home, cwd, t.tree, t.bases, t.base) }
+            return if t.existing { existing_copy(home, cwd, t.tree) } else { prepare(home, cwd, t.tree, t.bases, t.base, "", stop) }
         }
         return Reply { status: NO_START, output: "The repository or commits are missing. Refresh the pull request and request a new review." }
     }
     if github_repo(cwd) != repo {
         return Reply { status: NO_START, output: "Expected GitHub origin $repo. Check this worker's project mapping and origin before retrying." }
     }
-    let made = if t.existing { existing_copy(home, cwd, t.tree) } else { prepare(home, cwd, t.tree, [], "pull/$number/$head/$base", repo) }
+    let made = if t.existing { existing_copy(home, cwd, t.tree) } else { prepare(home, cwd, t.tree, [], "pull/$number/$head/$base", repo, stop) }
     if made.status != DONE {
         return Reply { status: NO_START, output: "${made.output} Check GitHub access and refresh $repo#$number before retrying." }
     }
@@ -165,11 +170,88 @@ fn worker_checkout(home: str, cwd: str, t: Ticket, prefix: Reply) -> Reply needs
     made
 }
 
+@derive(std.Json) struct PrepareReceipt {
+    head: str
+    owned: str = ""
+    baseline: str = ""
+    from: str = ""
+    publish: str = ""
+    review: str = ""
+}
+
+priv fn workspace_problem(words: str) -> Reply { Reply { status: "Workspace failed", output: words.clone() } }
+priv fn stopped_prepare() -> Reply { Reply { status: STOPPED, output: "Stopped while preparing the worktree. No agent started." } }
+priv fn prepare_stopped(path: str) -> bool needs { std.sys.Fs } { !path.is_empty() && (std.sys.Fs.exists(path) ?? false) }
+
+// All linked worktrees share Git's canonical common directory, not their .git files.
+// Use a separate advisory lock; never acquire, remove or replace Git's config.lock.
+priv fn prepare_guard(common: str, stop: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..120u64 {
+        if prepare_stopped(stop) { return .None }
+        let acquired = std.sys.Fs.try_lock_path("$common/threadlane-prepare") ?? return .None
+        if move acquired is .Some(lock) { return .Some(move lock) }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    .None
+}
+
+priv fn config_available(common: str, stop: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..20u64 {
+        if prepare_stopped(stop) { return false }
+        if !(std.sys.Fs.exists("$common/config.lock") ?? true) { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}
+
+priv fn finish_prepare(cwd: str, common: str, name: str, r: PrepareReceipt, stop: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !workspace_sha(r.head) || (!r.owned.is_empty() && !workspace_sha(r.owned)) || (!r.baseline.is_empty() && !workspace_sha(r.baseline)) || (!r.review.is_empty() && !workspace_sha(r.review)) { return false }
+    for (key, value) in [("threadlane-owned", r.owned.clone()), ("threadlane-base", r.baseline.clone()), ("threadlane-from", r.from.clone()), (PUBLISH_BASE, r.publish.clone()), (REVIEW_BASE, r.review.clone())] {
+        if value.is_empty() { continue }
+        if !config_available(common, stop) { return false }
+        let write = git(cwd, ["config", "branch.$name.$key", value.clone()])
+        if write.status == DONE { continue }
+        if !write.output.contains("could not lock config file") || !config_available(common, stop) { return false }
+        if git(cwd, ["config", "branch.$name.$key", value.clone()]).status != DONE { return false }
+    }
+    true
+}
+
+priv fn commit_prepare(cwd: str, common: str, name: str, path: str, pending: str, r: PrepareReceipt, stop: str) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if !save_projects(pending, std.json.encode(r)) { return workspace_problem("Cannot record prepared worktree metadata; its files were retained.") }
+    if !finish_prepare(cwd, common, name, r, stop) { return if prepare_stopped(stop) { stopped_prepare() } else { workspace_problem("Git configuration is busy or cannot be written. The prepared worktree is retained; retry to finish its metadata.") } }
+    std.sys.Fs.remove(pending) ?? return workspace_problem("Cannot retire worktree preparation receipt. Retry.")
+    Reply { status: DONE, output: path.clone() }
+}
+
 /// Check out the task's own branch, reusing it on later runs. The output is the worktree root.
-fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str = "") -> Reply needs { std.sys.Process, std.sys.Fs } {
+fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str = "", stop: str = "") -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let path = tree_path(home, tree)
-    if std.sys.Fs.exists("$path/.git") ?? false { return Reply { status: DONE, output: move path } }
-    std.sys.Fs.make_dir_all("$home/.threadlane-worktrees") ?? return Reply { status: "Workspace failed", output: "Cannot create $home/.threadlane-worktrees." }
+    if !valid_label(tree) { return workspace_problem("Invalid task worktree name.") }
+    let common = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    if common.status != DONE { return workspace_problem("Cannot locate the shared Git repository.") }
+    let common_dir = real_path(common.output)
+    if !common_dir.starts_with("/") { return workspace_problem("Cannot locate the shared Git repository.") }
+    let .Some(lock) = prepare_guard(common_dir, stop) else {
+        return if prepare_stopped(stop) { stopped_prepare() } else { workspace_problem("Another task is preparing this Git repository. Retry when it finishes.") }
+    }
+    defer lock.release()
+    if prepare_stopped(stop) { return stopped_prepare() }
+    let pending = "$path.threadlane-preparing"
+    if std.sys.Fs.exists(pending) ?? true {
+        let checked = exact_copy(home, cwd, tree)
+        let clean = git(path, ["status", "--porcelain"])
+        let receipt = std.json.decode<PrepareReceipt>(std.sys.Fs.read_text(pending) ?? "") ?? return workspace_problem("Incomplete worktree creation. Its branch and files were retained; inspect them before retrying.")
+        if checked.status != DONE || git(path, ["rev-parse", "HEAD"]).output != receipt.head || clean.status != DONE || !clean.output.is_empty() {
+            return workspace_problem("Incomplete worktree changed or is missing. Its files and branch were retained for inspection.")
+        }
+        if !finish_prepare(cwd, common_dir, branch(tree), receipt, stop) { return if prepare_stopped(stop) { stopped_prepare() } else { workspace_problem("Git configuration is busy; retained the prepared checkout and will retry its metadata.") } }
+        std.sys.Fs.remove(pending) ?? return workspace_problem("Could not retire the preparation receipt. Retry.")
+        return Reply { status: DONE, output: move path }
+    }
+    if std.sys.Fs.exists("$path/.git") ?? false { return existing_copy(home, cwd, tree) }
+    if !config_available(common_dir, stop) { return if prepare_stopped(stop) { stopped_prepare() } else { workspace_problem("Git configuration is locked. No worktree was created; retry when the other Git operation finishes.") } }
+    std.sys.Fs.make_dir_all("$home/.threadlane-worktrees") ?? return workspace_problem("Cannot create worktree directory.")
     let name = branch(tree)
     let known = git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/$name"])
     let _ = git(cwd, ["worktree", "prune"])
@@ -198,16 +280,21 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str
     if known.status != DONE && git(cwd, ["rev-parse", "--verify", "--quiet", "$start^{commit}"]).status != DONE {
         return Reply { status: "Workspace failed", output: "This checkout has no branch or commit $start to start from." }
     }
+    if prepare_stopped(stop) { return stopped_prepare() }
+    if !save_projects(pending, "creating") { return workspace_problem("Cannot record worktree preparation.") }
     let made = if known.status == DONE { git(cwd, ["worktree", "add", "--quiet", "--", path.clone(), name.clone()]) }
-        else { git(cwd, ["worktree", "add", "--quiet", "-b", name.clone(), "--", path.clone(), start.clone()]) }
-    if made.status != DONE { return Reply { status: "Workspace failed", output: made.output.clone() } }
-    // Ownership is distinct from the optional review baseline. Even the
-    // simple HEAD path creates a managed checkout; never adopt a known branch.
-    if known.status != DONE {
-        let created = git(path, ["rev-parse", "HEAD"])
-        if created.status == DONE { let _ = git(cwd, ["config", "branch.$name.threadlane-owned", created.output]) }
+        else { git(cwd, ["worktree", "add", "--quiet", "--no-track", "-b", name.clone(), "--", path.clone(), start.clone()]) }
+    if made.status != DONE {
+        // Never delete a foreign Git lock or a partially created branch.
+        if !(std.sys.Fs.exists(path) ?? true) && (known.status == DONE || git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/$name"]).status != DONE) { std.sys.Fs.remove(pending) ?? {} }
+        return workspace_problem(made.output)
     }
-    if known.status == DONE || (bases.is_empty() && start == "HEAD") { return Reply { status: DONE, output: move path } }
+    let created = git(path, ["rev-parse", "HEAD"])
+    if created.status != DONE { return workspace_problem("Cannot verify the prepared worktree's commit.") }
+    let receipt = PrepareReceipt { head: created.output.clone(), owned: if known.status == DONE { "" } else { created.output.clone() } }
+    if known.status == DONE || (bases.is_empty() && start == "HEAD") {
+        return commit_prepare(cwd, common_dir, name, path, pending, receipt, stop)
+    }
     if into.is_empty() { into = git(path, ["rev-parse", "HEAD"]).output }
     // Start from the work of the tasks this one waited for.
     for other in bases {
@@ -216,18 +303,22 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str
         if git(path, ["merge", "--quiet", "--no-edit", "--no-verify", from.clone()]).status == DONE { continue }
         let _ = git(cwd, ["worktree", "remove", "--force", "--", path.clone()])
         let _ = git(cwd, ["branch", "-D", "--", name.clone()])
+        if !(std.sys.Fs.exists(path) ?? true) && git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/$name"]).status != DONE { std.sys.Fs.remove(pending) ?? {} }
         return Reply { status: "Workspace failed", output: "The tasks this one waits for changed the same lines. Merge their branches yourself, or let one of them wait for the other.\nConflict in $from." }
     }
     // The task's own changes are counted from here, not from the checkout.
     let head = git(path, ["rev-parse", "HEAD"])
-    let _ = git(cwd, ["config", "branch.$name.threadlane-base", head.output])
-    if !from.is_empty() { let _ = git(cwd, ["config", "branch.$name.threadlane-from", from.clone()]) }
-    if local_publish_base(base) { let _ = git(cwd, ["config", "branch.$name.$PUBLISH_BASE", base.clone()]) }
+    if head.status != DONE { return workspace_problem("Cannot verify the task baseline.") }
+    receipt.head = head.output.clone()
+    receipt.baseline = head.output.clone()
+    receipt.from = from.clone()
+    if local_publish_base(base) { receipt.publish = base.clone() }
     // The work it waited for may have taken in a newer main branch, which is not part of a review.
-    let has = if base.starts_with("pull/") { "" } else { taken_in(path, name) }
+    let main = if from.is_empty() { trunk(path) } else { from.clone() }
+    let has = if base.starts_with("pull/") || main.is_empty() { "" } else { git(path, ["merge-base", "HEAD", main]).output }
     if !has.is_empty() && git(path, ["merge-base", "--is-ancestor", into.clone(), has.clone()]).status == DONE { into = move has }
-    if !into.is_empty() { let _ = git(cwd, ["config", "branch.$name.$REVIEW_BASE", into.clone()]) }
-    Reply { status: DONE, output: move path }
+    receipt.review = into.clone()
+    commit_prepare(cwd, common_dir, name, path, pending, receipt, stop)
 }
 
 // Legacy tickets may carry raw task instructions in both prompt and title.
@@ -587,5 +678,79 @@ test "workspace review checkout refuses a moved approved head or base" {
         assert git(source,["update-ref","refs/pull/7/head",newhead]).status==DONE
         let moved=prepare(home,checkout,"T-3-review",[],"pull/7/$head/$newbase")
         assert moved.status!="Done" && moved.output.contains("changed after you chose")
+    }
+}
+
+test "parallel task creation serializes Git config writes and preserves unrelated locks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-git-init-")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let repo = "$home/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        assert git(repo, ["init", "--quiet", "--initial-branch=main"]).status == DONE
+        assert git(repo, ["commit", "--quiet", "--allow-empty", "-m", "initial"]).status == DONE
+        // A tracking start would otherwise make worktree add write the shared config.
+        let head = git(repo, ["rev-parse", "HEAD"]).output
+        assert git(repo, ["update-ref", "refs/remotes/origin/main", head.clone()]).status == DONE
+        scope {
+            let a = fork { prepare(home.clone(), repo.clone(), "a", [], "origin/main") }
+            let b = fork { prepare(home.clone(), repo.clone(), "b", [], "origin/main") }
+            let one = std.tasks.Task.join_ok(move a)
+            let two = std.tasks.Task.join_ok(move b)
+            assert one.status == DONE && two.status == DONE
+        }
+        for tree in ["a", "b"] {
+            let branch_name = branch(tree)
+            assert git(repo, ["config", "--get", "branch.$branch_name.threadlane-owned"]).output == head
+            assert git(repo, ["config", "--get", "branch.$branch_name.threadlane-base"]).output == head
+        }
+        // On an external persistent lock, never touch the lock or start a partial task.
+        let foreign = "$repo/.git/config.lock"
+        assert save_projects(foreign, "another operation")
+        assert prepare(home, repo, "locked", [], "current").status == "Workspace failed"
+        assert (std.sys.Fs.read_text(foreign) ?? "") == "another operation"
+        assert !(std.sys.Fs.exists(tree_path(home, "locked")) ?? true)
+        std.sys.Fs.remove(foreign)?
+        assert prepare(home, repo, "locked", [], "current").status == DONE
+        // Duplicate start reuses the exact valid task branch and leaves its work intact.
+        assert save_projects("${tree_path(home, "locked")}/uncommitted", "keep")
+        assert prepare(home, repo, "locked", [], "current").status == DONE
+        assert (std.sys.Fs.read_text("${tree_path(home, "locked")}/uncommitted") ?? "") == "keep"
+    }
+}
+
+test "worktree preparation retries only the exact clean receipt and cancels before mutation" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-git-receipt-")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let repo = "$home/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        assert git(repo, ["init", "--quiet", "--initial-branch=main"]).status == DONE
+        assert git(repo, ["commit", "--quiet", "--allow-empty", "-m", "initial"]).status == DONE
+        let stopped = "$home/stop"
+        assert save_projects(stopped, "")
+        assert prepare(home, repo, "cancelled", [], "current", "", stopped).status == STOPPED
+        assert !(std.sys.Fs.exists(tree_path(home, "cancelled")) ?? true)
+        assert prepare(home, repo, "resume", [], "current").status == DONE
+        let path = tree_path(home, "resume")
+        let head = git(path, ["rev-parse", "HEAD"]).output
+        let pending = "$path.threadlane-preparing"
+        let receipt = PrepareReceipt { head: head.clone(), owned: head.clone(), baseline: head.clone() }
+        let foreign = "$repo/.git/config.lock"
+        assert save_projects(pending, std.json.encode(receipt))
+        assert save_projects(foreign, "another operation")
+        assert prepare(home, repo, "resume", [], "current").status == "Workspace failed"
+        assert existing_copy(home, repo, "resume").status != DONE
+        assert (std.sys.Fs.read_text(foreign) ?? "") == "another operation"
+        std.sys.Fs.remove(foreign)?
+        assert save_projects("$path/dirty", "keep")
+        assert prepare(home, repo, "resume", [], "current").status != DONE
+        assert (std.sys.Fs.read_text("$path/dirty") ?? "") == "keep"
+        std.sys.Fs.remove("$path/dirty")?
+        assert prepare(home, repo, "resume", [], "current").status == DONE
+        assert !(std.sys.Fs.exists(pending) ?? true)
+        assert git(repo, ["config", "--get", "branch.${branch("resume")}.threadlane-base"]).output == head
     }
 }
