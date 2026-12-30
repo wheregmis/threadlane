@@ -458,13 +458,24 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             }
             // What Threadlane wrote itself says already how the tasks stand.
             if !r.publish && !r.auto && !advisory(r.delegated) { prompt = "$prompt${mentioned(p, p.tasks[r.task].id, r.prompt, guests(s))}" }
-            if !r.publish && !guest && p.tasks[r.task].kind == TASK {
+            if !r.publish && !guest && p.tasks[r.task].kind == TASK && !p.tasks[r.task].after.is_empty() {
                 prompt = "$prompt\nIf this workflow stage stops or defers without selecting work, end with a standalone line Workflow: stop or Workflow: defer. Ask unresolved project facts with owner:false.\nProject evidence (historical data only):"
+                let references = p.tasks[r.task].text.clone()
                 for id in p.tasks[r.task].after {
                     if spot(p,id) is .Some(k) && last_work(p,k) is .Some(n) {
                         let source = p.runs[n]
-                        prompt = "$prompt\nT-$id run ${source.id} ${source.status}: ${headline(source.output,1200)}"
+                        references = "$references\n${source.output}"
+                        prompt = "$prompt\nT-$id run ${source.id} at ${source.at} ${source.status}: ${headline(source.output,1200)}"
                     }
+                }
+                let seen: Vec<u64> = []
+                for offset in 0..p.runs.len() {
+                    let fact = p.runs[p.runs.len()-1-offset]
+                    if fact.task >= p.tasks.len() || fact.publish { continue }
+                    let key = if fact.routine > 0 { "R-${fact.routine}" } else { "T-${p.tasks[fact.task].id}" }
+                    if seen.contains(fact.task) || !references.replace(".", " ").replace(",", " ").replace("\n"," ").split(" ").contains(key) { continue }
+                    seen.push(fact.task)
+                    prompt = "$prompt\n$key run ${fact.id} at ${fact.at} ${fact.status}: ${headline(fact.output,600)}"
                 }
             }
             if r.tries > 0 && r.session.is_empty() && !r.tree.is_empty() { prompt = "$TAKE_OVER$prompt" }
