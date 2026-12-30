@@ -502,6 +502,7 @@ fn finish(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs } f
     let (kind, quiet, output) = classify_routine(mut db, r, reply)?
     let finished = run_sql(mut db, "UPDATE runs SET waiting = '', failure = ?, status = ?, output = ?, session = ?, changes = ?, routine_result = ?, routine_quiet = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
         [txt(lead_failure(reply)), txt(reply.status), txt(output), txt(session), txt(reply.changes), txt(kind), num(if quiet { 1 } else { 0 }), num(r.id)])?
+    if finished == 1 { settle_news_fix(mut db, r, reply)? }
     if finished == 1 && r.routine > 0 && kind == "meaningful" && reply.status == DONE { record_finding(mut db,r,output)? }
 }
 
