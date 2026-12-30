@@ -372,9 +372,9 @@ test "W-134 successful stop and deferred selection block dependent dispatch" {
                 let _ = sync(mut db,mut s)?
                 finish(mut db,s.projects[0].runs[s.projects[0].runs.len()-1],Reply { status:DONE,output:"Verified issue #42" })?
             }
-            let _ = enqueue(mut db,w.tasks[stage],Run { task:stage,agent:"Codex",status:"",node:"Local" })?
+            if stage == 0 { let _ = enqueue(mut db,w.tasks[stage],Run { task:stage,agent:"Codex",status:"",node:"Local" })? }
             let _ = sync(mut db,mut s)?
-            let run = s.projects[0].runs[s.projects[0].runs.len()-1].clone()
+            let run = s.projects[0].runs[stage].clone()
             let output = if stage == 0 { "No eligible finding.\nWorkflow: stop" } else { "No issue selected.\nWorkflow: defer" }
             finish(mut db,run,Reply { status:DONE,output:output.clone() })?
             for attempt in 0..2 {
@@ -394,10 +394,12 @@ test "W-134 successful stop and deferred selection block dependent dispatch" {
                 if attempt == 0 {
                     act(mut db,mut fresh,.Run)?
                 } else {
-                    let code = obey(mut db,mut fresh,["run","T-${w.tasks[stage+1]}",AGENTS[0].clone()],"/code")?
-                    assert code == 0
+                    let code = obey(mut db,mut fresh,["run","T-${w.tasks[stage+2]}",AGENTS[0].clone()],"/code")?
+                    // The disposable process host may reject hub startup after the queue write.
+                    assert code == 0 || (code == 2 && fresh.view.notice.is_empty())
                 }
                 let _ = sync(mut db,mut fresh)?
+                assert fresh.projects[0].runs.any(|entry| entry.task == stage+1+attempt && entry.live)
                 assert fresh.live.all(|job| job.request.is_empty())
                 for n in 0..fresh.projects[0].runs.len() {
                     let queued = fresh.projects[0].runs[n]
