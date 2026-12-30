@@ -1071,6 +1071,9 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             if msg is .Tick && ticks % 10 == 1 { state.free = stored_disk(state.home) }
             // The hub normally outlives this window. Bring it back if it stopped with work or routines left.
             if shared || (msg is .Tick && !(state.live.is_empty() && state.routines.is_empty()) && ticks % 10 == 0) { let _ = ensure_hub(state.home) }
+            if msg is .Tick && away is .None && state.view.page != .Machines && ticks % 4 == 0 && !state.live.is_empty() {
+                update_queue_reports(mut state)
+            }
             state.now = unix_now()
             // What was on screen when the person did something, and what is there now.
             let theirs = !(msg is .Tick || msg is .Scan || msg is .Asked)

@@ -113,12 +113,12 @@ priv fn room_words(s: State, node: str, agent: u64, lead: Run) -> str needs { st
     if node == "Local" && s.free > 0 && s.free < DISK_STOP { return "low on disk space, so new work waits" }
     if !benchmark_state(s, node).is_empty() { return "running a benchmark, so new work waits" }
     let cap = effective_slots(s, node).slots
-    if cap == 0 { return "short of resources, so new work waits" }
-    let used = taken(s, node, "")
-    if node == lead.node && !lead.job.is_empty() && !s.live.any(|job| job.dir == lead.job) { used += 1 }
+    let extra = if node == lead.node && !lead.publish && !lead.job.is_empty() && !s.live.any(|job| job.dir == lead.job) { 1u64 } else { 0u64 }
+    let (leases, occupied) = lease_words(node)
+    let slots = slot_words(s, node, cap, leases, extra)
     let limit = if limited(s, AGENTS[agent], node) { ", ${AGENTS[agent]} is at its usage limit" } else { "" }
-    let slots = "$used of $cap slot${if cap == 1 { "" } else { "s" }} in use"
-    if used >= cap { "busy, $slots, so new work waits$limit" } else { "$slots$limit" }
+    let wait = if cap == 0 { "resource hold" } else if occupied >= cap { "lease limit reached" } else if taken(s, node, "") + extra >= cap { "dispatch limit reached" } else { "" }
+    if wait.is_empty() { "$slots$limit" } else { "$slots · $wait, work can queue but execution waits$limit" }
 }
 
 /// Everyone a lead can give work to, wherever it would run. What the plan may start without a yes is decided elsewhere.
@@ -516,4 +516,43 @@ test "a plan from Chat asks unless the project's lead answers the person within 
     assert !answers_person(p, p.runs[2])
     r.prompt = "${DECLINED_PLAN}Too much"
     assert !answers_person(p, r)
+}
+
+test "seven tickets with three leases above a reduced limit" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("THREADLANE_RELAY_HOME", "/isolated")
+        std.sys.Clock.sleep(std.time.seconds(100))
+        let root = physical_slots()
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all("/board/jobs")?
+        assert save_projects(capacity_path("/board/jobs", "Local"), std.json.encode(Capacity { slots: 2, sampled: unix_now() }))
+        let .Some(a) = std.sys.Fs.try_lock_path("$root/slot-0")? else { assert false; return }
+        defer a.release()
+        let .Some(b) = std.sys.Fs.try_lock_path("$root/slot-1")? else { assert false; return }
+        defer b.release()
+        let .Some(c) = std.sys.Fs.try_lock_path("$root/slot-3")? else { assert false; return }
+        defer c.release()
+        let s = State { home: "/board", nodes: ["Local"], projects: [Project {}], options: [Choose { name: "slots:Local", value: "4" }] }
+        for i in 0..7u64 {
+            s.projects[0].runs.push(Run { task: i, agent: "Codex", node: "Local", job: "/job$i", live: true, status: if i < 3 { RUNNING } else { APPROVED }, waiting: if i < 3 { "" } else { "Waiting for a slot" } })
+            s.live.push(Live { project: 0, index: i, dir: "/job$i" })
+        }
+        let lead = s.projects[0].runs[0].clone()
+        let queued = Run { task: 7, agent: "Codex", status: QUEUED, live: true, node: "Local" }
+        assert taken(s, "Local", "") == 7
+        let summary = "configured slots 4, dynamic limit 2, 3 running leases across Spaces · Space tickets: 3 running, 0 reserved, 4 waiting"
+        assert room_words(s, "Local", 0, lead).contains("$summary · lease limit reached, work can queue but execution waits")
+        update_machines(mut s)
+        assert queue_detail(s, "Local") == summary && s.capacities[0].contains(summary)
+        let board = Project { tasks: [Task { id: 8, text: "Next" }], runs: [Run { task: 0, ..queued.clone() }] }
+        assert describe(board, 0, s).contains(summary) && placed_worker(s, 0, queued).contains(summary)
+        s.projects[0].runs[3].waiting = NOT_BEGUN
+        s.projects[0].runs[4].publish = true
+        assert ticket_words(s, "Local") == "Space tickets: 3 running, 1 reserved, 2 waiting"
+        assert taken(s, "Local", "") == 6
+        let .Some(gate) = std.sys.Fs.try_lock_path("$root/admission")? else { assert false; return }
+        defer gate.release()
+        update_queue_reports(mut s)
+        assert queue_detail(s, "Local").contains("running leases unknown")
+    }
 }
