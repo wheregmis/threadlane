@@ -155,8 +155,10 @@ fn draft_wording(title: str, body: str) -> bool {
 }
 
 test "manual public wording is explicit" {
-    assert manual_draft("Private prompt").title.is_empty()
-    let d = manual_draft("PR\nPreview import rules\nPartial mapping.")
+    assert manual_draft("Private prompt", 224).title.is_empty()
+    let d = manual_draft("PR T-224\nPreview import rules\nPartial mapping.", 224)
+    assert manual_draft("PR T-224\nPreview import rules\nPartial mapping.", 225).title.is_empty()
+    assert deed_words(d) == "Publish the task branch: Preview import rules\n   Partial mapping."
     assert d.title == "Preview import rules" && d.text == "Partial mapping."
     assert !draft_wording("Threadlane task T-219", d.text)
     assert !draft_wording(d.title, " ")

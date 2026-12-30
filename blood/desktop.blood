@@ -79,9 +79,9 @@ fn publish_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { s
     if r.tree.is_empty() || r.changes.is_empty() { return }
     let run = Run { task: r.task, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), tree: r.tree.clone(), publish: true }
     if prior_drafts(s.projects[i].runs, run).is_empty() {
-        let words = manual_draft(s.view.follow)
+        let words = manual_draft(s.view.follow, s.projects[i].tasks[r.task].id)
         if !draft_wording(words.title, words.text) {
-            s.view.notice = "In the follow-up box enter PR on its own line, then your title, then a public summary on the next line. Mark unfinished work clearly. Click Open draft pull request again."
+            s.view.notice = "In the follow-up box enter PR T-${s.projects[i].tasks[r.task].id} on its own line, then your title, then a public summary on the next line. Mark unfinished work clearly. Click Open draft pull request again."
             return
         }
         run.plan = std.json.encode(Plan { github: [words] })
@@ -89,9 +89,9 @@ fn publish_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { s
     if queue(mut db, mut s, i, r.task, run)? && !run.plan.is_empty() { s.view.follow = "" }
 }
 
-fn manual_draft(input: str) -> Deed {
+fn manual_draft(input: str, task: u64) -> Deed {
     let lines = std.text.lines(input.trim())
-    if lines.len() < 3 || lines[0] != "PR" { return Deed {} }
+    if lines.len() < 3 || lines[0] != "PR T-$task" { return Deed {} }
     let summary: Vec<str> = []
     for n in 2..lines.len() { summary.push(lines[n].clone()) }
     Deed { act: "pull_request", title: lines[1].trim(), text: std.text.join(summary, "\n").trim() }
