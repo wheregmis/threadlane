@@ -325,7 +325,7 @@ priv fn routine_news(s: State, p: Project, k: u64, r: Routine, mut v: ui.View<Ms
             let run = p.runs[j]
             let (symbol, color) = tone(run.status)
             if run.live {
-                (symbol, color, if run.status == RUNNING { "Running now" } else if run.status == WAITING { "Waits for your answer in Inbox" } else if run.waiting.is_empty() { run.status.clone() } else { run.waiting.clone() })
+                (symbol, color, if run.status == RUNNING { "Running now" } else if run.status == WAITING { "Waits for your answer in Inbox" } else if run.waiting.is_empty() { run.status.clone() } else { worker_wait_words(s, run.waiting) })
             } else {
                 let said = if run.output.is_empty() { run.status.clone() } else { plain_line(run.output) }
                 let when = ago(s.now, run.at)
