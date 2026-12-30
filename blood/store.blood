@@ -3,7 +3,7 @@ namespace threadlane
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
 // Older boards would try to use a stable worker ID as its hostname.
-const SCHEMA_VERSION: u64 = 38
+const SCHEMA_VERSION: u64 = 39
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -228,6 +228,18 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
                 "CREATE TABLE IF NOT EXISTS merge_trust(project INTEGER PRIMARY KEY, reviewer TEXT NOT NULL)",
                 "CREATE TABLE IF NOT EXISTS merge_history(id INTEGER PRIMARY KEY,created TEXT DEFAULT CURRENT_TIMESTAMP,target TEXT,policy TEXT,reviewer TEXT,result TEXT)"
             ] { let _ = tx.exec(sql)? }
+        }
+        if found < 39 {
+            // Preserve receipts across a change of origin. The pinned binding,
+            // never the current checkout, identifies the original repository.
+            let rows = tx.query("SELECT project,issue,source,binding,queued,child FROM findings")?
+            let _ = tx.exec("DROP TABLE findings")?
+            let _ = tx.exec("CREATE TABLE findings(project INTEGER, repo TEXT NOT NULL DEFAULT '', issue INTEGER, source INTEGER UNIQUE, binding TEXT, queued INTEGER DEFAULT 0, child INTEGER DEFAULT 0, PRIMARY KEY(project,repo,issue))")?
+            for i in 0..rows.len() {
+                let binding = text_at(rows,i,3)
+                let b = std.json.decode<LinkConfig>(binding) ?? LinkConfig {}
+                let _ = run_sql(mut tx,"INSERT INTO findings VALUES(?,?,?,?,?,?,?)",[num(num_at(rows,i,0)),txt(b.repo.lower()),num(num_at(rows,i,1)),num(num_at(rows,i,2)),txt(binding),num(num_at(rows,i,4)),num(num_at(rows,i,5))])?
+            }
         }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
@@ -564,6 +576,14 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
     if load_pulls(mut db, mut s)? { changed = true }
     if load_flags(mut db, mut s)? { changed = true }
     if load_guesses(mut db, mut s)? { changed = true }
+    if s.view.page == .Workflows && s.project < s.projects.len() && linked(s).is_none() {
+        let rows: Vec<Choose> = []
+        let p = s.projects[s.project]
+        for w in project_workflows(s,p.id) {
+            rows.push(Choose { name:"${w.tasks[0]}",value:intake_summary(mut db,s,p,w.tasks[0])? })
+        }
+        if std.json.encode(rows) != std.json.encode(s.intake) { s.intake = move rows; changed = true }
+    }
     if load_choices(mut db, mut s)? { changed = true }
     // Another window may have archived the project whose settings are open here.
     if s.project < s.projects.len() && s.projects[s.project].gone_as > 0 { s.view.managing = false }
