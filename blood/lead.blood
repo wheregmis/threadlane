@@ -290,7 +290,27 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
             reply.output = "${a.problem} Reply to the lead to ask for a new one.\n\n${reply.output}"
         } else {
             if hold_management(mut db, s, r, dir, reply, a)? { return }
-            if project_of(s, r.id) is .Some(i) && r.task < s.projects[i].tasks.len() && is_dream(s, s.projects[i].tasks[r.task].id) { only_notes(mut a) }
+            if project_of(s, r.id) is .Some(i) && r.task < s.projects[i].tasks.len() && is_dream(s, s.projects[i].tasks[r.task].id) {
+                only_notes(mut a)
+                let evidence: Vec<Run> = []
+                let batch = read_sql(mut db, "SELECT id FROM runs WHERE tidied = ?", [num(r.id)])?
+                for source in s.projects[i].runs {
+                    for j in 0..batch.len() {
+                        if source.id == num_at(batch, j, 0) && source.task < s.projects[i].tasks.len() {
+                            let item = source.clone()
+                            item.task = s.projects[i].tasks[source.task].id
+                            evidence.push(move item)
+                            break
+                        }
+                    }
+                }
+                let offers: Vec<str> = []
+                for suggestion in a.plan.suggest {
+                    let offer = nightly_offer(suggestion, evidence)
+                    if !offer.is_empty() { offers.push(offer) }
+                }
+                a.plan.suggest = move offers
+            }
             if delegate_goal(mut db, s, r, reply, a)? { discard(dir); return }
             note_down(mut db, s, r, mut reply, mut a)?
             if !a.plan.github.is_empty() { hand_over(mut db, s, r, dir, move reply, a)?; return }
