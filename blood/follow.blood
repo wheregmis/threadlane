@@ -140,6 +140,12 @@ priv fn review(mut db: bsqlite.Database, mut s: State, i: u64, name: str, title:
     r.approved = mode_for(s.team, s.projects[i], r.role) > 0
     s.view.notice = ""
     db.transaction_immediate { mut tx =>
+        // A review of this exact repository/head/base already waiting is not
+        // another request. A changed head gets its own independently pinned review.
+        if review_pin(base).is_some() {
+            let pending = read_sql(mut tx, "SELECT t.id FROM tasks t JOIN runs r ON r.task=t.id WHERE t.project=? AND t.base=? AND t.gone=0 AND r.live=1 AND r.stop=0 ORDER BY r.id LIMIT 1", [num(s.projects[i].id), txt(base)])?
+            if !pending.is_empty() { s.view.notice = "A review of these exact commits is already pending."; return num_at(pending,0,0) }
+        }
         let id = add_task(mut tx, s.projects[i].id, title, TASK, after)?
         if !base.is_empty() { let _ = run_sql(mut tx, "UPDATE tasks SET base = ? WHERE id = ?", [txt(base), num(id)])? }
         let _ = enqueue(mut tx, id, r)?
