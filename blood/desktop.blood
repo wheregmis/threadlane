@@ -10,9 +10,14 @@ fn queue_in_tx(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run, s
         s.view.notice = "Restore ${tag(s.projects[i], k)} first. It is ${if away(s.projects[i], k) == LATER { "set aside for later" } else { "archived" }}."
         return false
     }
-    clear_wait(mut db, s.projects[i].tasks[k].id)?
-    if enqueue(mut db, s.projects[i].tasks[k].id, r, .Now, source)? == 0 {
-        s.view.notice = "This task already has a run in progress."
+    let task = s.projects[i].tasks[k].id
+    if read_sql(mut db, "$OPEN_TASK_SQL AND t.id = ?", [num(task)])?.is_empty() {
+        s.view.notice = "This task or project is unavailable. Restore it before sending."
+        return false
+    }
+    clear_wait(mut db, task)?
+    if enqueue(mut db, task, r, .Now, source)? == 0 {
+        s.view.notice = if read_sql(mut db, "SELECT 1 FROM runs WHERE task = ? AND live = 1 AND status <> '$NEXT'", [num(task)])?.is_empty() { "Could not queue this run." } else { "This task already has a run in progress." }
         return false
     }
     s.view.notice = ""

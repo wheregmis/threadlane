@@ -72,7 +72,7 @@ fn worker_line(p: Project, k: u64, options: Vec<Choose> = []) -> str {
 }
 
 // Render-only metadata. Index once per board, not once for every card, lane and row.
-priv struct TaskDisplay { status: str, who: str = "", when: str = "", machine: str = "" }
+priv struct TaskDisplay { status: str, who: str = "", when: str = "", machine: str = "", workflow: str = "", dependency: str = "" }
 
 priv fn task_worker(mut info: TaskDisplay, s: State, project: u64, r: Run, labels: Vec<Choose>) {
     info.who = run_name(r)
@@ -103,8 +103,53 @@ priv fn machine_line(mut v: ui.View<Msg>, machine: str) {
     }
 }
 
+// Render saved membership, not an inference from task titles. Keep the actual
+// dependency edges authoritative, including edited or removed predecessors.
+priv fn start_detail(p: Project, k: u64, status: str) -> str {
+    if p.tasks[k].gone > 0 { return "Archived or set aside" }
+    if status != "Not started" && status != QUEUED && status != APPROVED { return "" }
+    let waiting = unmet(p, k)
+    if !waiting.is_empty() { return "Waiting for $waiting" }
+    if status == "Not started" { return "Awaiting start" }
+    ""
+}
+
+priv fn workflow_labels(p: Project, workflows: Vec<WorkflowInstance>) -> Map<u64, str> {
+    let labels = Map.new<u64, str>()
+    for w in workflows {
+        let complete = 0u64
+        for id in w.tasks { if spot(p, id) is .Some(k) && finished(p, k) { complete += 1 } }
+        for i in 0..w.tasks.len() {
+            labels.insert(w.tasks[i], "W-${w.tasks[0]} · ${i + 1}/${w.tasks.len()} · $complete finished")
+        }
+    }
+    move labels
+}
+
+// Emit a workflow's stages in execution order where the latest member would
+// otherwise appear. Standalone tasks retain their normal newest-first order.
+priv fn ordered_tasks(p: Project, part: Vec<u64>, workflows: Vec<WorkflowInstance>) -> Vec<u64> {
+    let groups = Map.new<u64, u64>()
+    for i in 0..workflows.len() { for id in workflows[i].tasks { groups.insert(id, i) } }
+    let seen = Set.new<u64>()
+    let included = Set.new<u64>()
+    for k in part { let _ = included.insert(k) }
+    let out: Vec<u64> = []
+    for n in 0..part.len() {
+        let k = part[part.len() - 1 - n]
+        if seen.contains(k) { continue }
+        if groups.lookup(p.tasks[k].id) is .Some(i) {
+            for id in workflows[i].tasks {
+                if spot(p, id) is .Some(at) && included.contains(at) && !seen.contains(at) { out.push(at); let _ = seen.insert(at) }
+            }
+        } else { out.push(k); let _ = seen.insert(k) }
+    }
+    move out
+}
+
 priv fn task_displays(p: Project, now: i64, s: State) -> Vec<TaskDisplay> {
     let labels = s.options.filter(|o| o.name.starts_with("machine-name:"))
+    let workflow = workflow_labels(p, project_workflows(s, p.id))
     let last: Vec<u64> = Vec.filled(p.tasks.len(), p.runs.len())
     let statuses: Vec<u64> = Vec.filled(p.tasks.len(), p.runs.len())
     let children = Set.new<u64>()
@@ -119,11 +164,11 @@ priv fn task_displays(p: Project, now: i64, s: State) -> Vec<TaskDisplay> {
     let out: Vec<TaskDisplay> = []
     for k in 0..p.tasks.len() {
         let j = last[k]
-        if j == p.runs.len() { out.push(TaskDisplay { status: "Not started" }); continue }
+        if j == p.runs.len() { out.push(TaskDisplay { status: "Not started", workflow: if workflow.lookup(p.tasks[k].id) is .Some(w) { w.clone() } else { "" }, dependency: start_detail(p, k, "Not started") }); continue }
         let usual = if statuses[k] == p.runs.len() { QUEUED } else { task_outcome(p,p.runs[statuses[k]]) }
         let status = if p.tasks[k].kind == GOAL && usual == DONE && children.contains(p.tasks[k].id) { RUNNING } else { usual }
         let r = p.runs[j]
-        let info = TaskDisplay { status: status.clone(), when: if !r.live && column(status) != 1 { ago(now, r.at) } else { "" } }
+        let info = TaskDisplay { status: status.clone(), workflow: if workflow.lookup(p.tasks[k].id) is .Some(w) { w.clone() } else { "" }, dependency: start_detail(p, k, status), when: if !r.live && column(status) != 1 { ago(now, r.at) } else { "" } }
         // A scheduled follow-up does not own the displayed status or its machine.
         let shown = if statuses[k] == p.runs.len() { j } else { statuses[k] }
         task_worker(mut info, s, p.id, p.runs[shown], labels)
@@ -139,11 +184,13 @@ fn task_card(p: Project, k: u64, info: TaskDisplay, mut v: ui.View<Msg>) {
     }
     let status = info.status
     let name = headline(p.tasks[k].text, 110)
-    press(mut v, "task$k", "${tag(p, k)}, $name, $status${if info.machine.is_empty() { "" } else { ", ${info.machine}" }}, ${info.who}", 0u8, ui.Box {  }, card, .Task(k)) { mut v =>
+    press(mut v, "task$k", "${tag(p, k)}, $name, $status${if info.machine.is_empty() { "" } else { ", ${info.machine}" }}, ${info.who}, ${info.workflow}, ${info.dependency}", 0u8, ui.Box {  }, card, .Task(k)) { mut v =>
         v.col("lines", ui.Box { gap: 8.0 }) { mut v =>
             let title = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
             para(mut v, "title", name, title)
             machine_line(mut v, info.machine)
+            if !info.workflow.is_empty() { para(mut v, "workflow", info.workflow, meta(mut v)) }
+            if !info.dependency.is_empty() { para(mut v, "dependency", info.dependency, meta(mut v)) }
             let quiet = meta(mut v)
             let worker = info.who
             let when = info.when
@@ -161,7 +208,9 @@ fn ended_ago(p: Project, k: u64, now: i64) -> str {
 }
 
 fn task_row(p: Project, k: u64, now: i64, mut v: ui.View<Msg>, tight: bool, s: State) {
-    let info = TaskDisplay { status: state(p, k), when: ended_ago(p, k, now) }
+    let status = state(p, k)
+    let workflow = workflow_labels(p, project_workflows(s, p.id))
+    let info = TaskDisplay { status: status.clone(), workflow: if workflow.lookup(p.tasks[k].id) is .Some(w) { w.clone() } else { "" }, dependency: start_detail(p, k, status), when: ended_ago(p, k, now) }
     if last_run(p, k) is .Some(j) {
         let shown = j
         if p.runs[j].status == NEXT {
@@ -176,11 +225,12 @@ priv fn task_row_with(p: Project, k: u64, info: TaskDisplay, mut v: ui.View<Msg>
     let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, if info.machine.is_empty() { 0.0 } else { 6.0 }) }
     let status = info.status
     let name = headline(p.tasks[k].text, 90)
-    let small = !info.machine.is_empty() || tight || narrow(mut v)
+    let expanded = !info.machine.is_empty() || !info.workflow.is_empty() || !info.dependency.is_empty()
+    let small = expanded || tight || narrow(mut v)
     let who = info.who
     let when = info.when
     let detail = "$who${if !who.is_empty() && !when.is_empty() { " · " } else { "" }}$when"
-    press(mut v, "task$k", "${tag(p, k)}, $name, $status${if info.machine.is_empty() { "" } else { ", ${info.machine}" }}${if detail.is_empty() { "" } else { ", $detail" }}", 0u8, ui.Box { h: if !info.machine.is_empty() { .Hug } else { .Fixed(if small && !detail.is_empty() { 48.0 } else { 40.0 }) }, align: .Center, gap: 12.0 }, st, .Task(k)) { mut v =>
+    press(mut v, "task$k", "${tag(p, k)}, $name, $status${if info.machine.is_empty() { "" } else { ", ${info.machine}" }}${if detail.is_empty() { "" } else { ", $detail" }}, ${info.workflow}, ${info.dependency}", 0u8, ui.Box { h: if expanded { .Hug } else { .Fixed(if small && !detail.is_empty() { 48.0 } else { 40.0 }) }, align: .Center, gap: 12.0 }, st, .Task(k)) { mut v =>
         let quiet = meta(mut v)
         let title = body(mut v)
         v.text_box("id", tag(p, k), .Fixed(44.0), .Hug, quiet)
@@ -189,6 +239,8 @@ priv fn task_row_with(p: Project, k: u64, info: TaskDisplay, mut v: ui.View<Msg>
             v.col("summary", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                 v.text_box("title", name, .Fill, .Hug, title)
                 machine_line(mut v, info.machine)
+                if !info.workflow.is_empty() { para(mut v, "workflow", info.workflow, quiet) }
+                if !info.dependency.is_empty() { para(mut v, "dependency", info.dependency, quiet) }
                 if !detail.is_empty() { v.text_box("detail", detail, .Fill, .Hug, quiet) }
             }
             v.row("slot", ui.Box { w: .Fixed(116.0) }) { mut v => chip(mut v, "state", status) }
@@ -248,13 +300,14 @@ fn board(s: State, mut v: ui.View<Msg>) {
     if p.paused { banner(mut v, "paused", "pause.fill", AMBER, "This project is paused. Running agents finish, and nothing new starts.", "", .Refresh) }
     if s.view.layout == 2 && !phone(mut v) { graph(p, mut v); return }
     let info = task_displays(p, s.now, s)
+    let workflows = project_workflows(s, p.id)
     if s.view.layout == 1 || phone(mut v) {
         let cards = phone(mut v)
         v.scroll("list", ui.Box { h: .Fill, w: .Fill, gap: if cards { 8.0 } else { 0.0 } }) { mut v =>
             // One limit for all three parts, so a long list is short to draw and its end is near.
             let room = 100 * (s.view.more + 1)
             let all: Vec<u64> = []
-            for part in [open.clone(), later.clone(), old] { for n in 0..part.len() { all.push(part[part.len() - 1 - n]) } }
+            for part in [open.clone(), later.clone(), old] { for k in ordered_tasks(p, part, workflows) { all.push(k) } }
             for n in 0..all.len() {
                 if n == room { rest(mut v, "Show more tasks", all.len() - n); break }
                 if n == open.len() && !later.is_empty() { part_head(mut v, "later", "Later") }
@@ -266,7 +319,7 @@ fn board(s: State, mut v: ui.View<Msg>) {
         return
     }
     let lanes: Vec<Vec<u64>> = [[], [], [], []]
-    for n in 0..open.len() { let k = open[open.len() - 1 - n]; lanes[column(info[k].status)].push(k) }
+    for k in ordered_tasks(p, open, workflows) { lanes[column(info[k].status)].push(k) }
     let lane = v.style(ui.Style { bg: .Some(rgb(v, LANE)), radius: 11.0, pad: ui.Insets.all(8.0) })
     v.row("lanes", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
         for i in 0..4u64 {
@@ -370,6 +423,14 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 para(mut v, "title", name, title)
                 v.describe_heading()
             } else { task_editor(s, mut v) }
+            if away(p, k) == 0 {
+                let detail = start_detail(p, k, state(p, k))
+                if !detail.is_empty() { para(mut v, "start-state", detail, meta(mut v)) }
+                for id in p.tasks[k].after {
+                    if spot(p, id) is .Some(at) && !finished(p, at) { button(mut v, "dependency$id", "", "Inspect T-$id", .Quiet, .Task(at)) }
+                }
+                for w in project_workflows(s, p.id) { if w.tasks.contains(p.tasks[k].id) { button(mut v, "workflow", "", "Inspect workflow W-${w.tasks[0]}", .Secondary, .Go(.Workflows)); break } }
+            }
             if !s.view.notice.is_empty() { banner(mut v, "notice", "info.circle", AMBER, s.view.notice, "", .Refresh) }
             // One reply box continues the newest session. Older ones resume from their own row.
             let last: Option<u64> = .None
@@ -514,7 +575,14 @@ priv fn run_buttons(s: State, k: u64, running: bool, mut v: ui.View<Msg>) {
             if last_run(p, k) is .Some(j) { button(mut v, "stop", "stop.fill", if p.runs[j].stop { "Stopping…" } else { "Stop" }, .Secondary, .Stop(p.runs[j].id)) }
         }
         if last_run(p, k) is .Some(j) { give_button(s, j, mut v) }
-    } else if away(p, k) > 0 {
+    } else if away(p, k) > 0 || p.gone_as > 0 {
+        for job in s.live {
+            if job.project != s.project { continue }
+            let turn = p.runs[job.index]
+            if turn.task == k && dormant(p, turn) {
+                button(mut v, "cancel-${turn.id}", "stop.fill", if turn.status == NEXT { "Cancel follow-up" } else { "Cancel queued run" }, .Secondary, .Stop(turn.id))
+            }
+        }
         let quiet = muted(mut v)
         para(mut v, "archived", if away(p, k) == LATER { "Set aside for later. Move it to the tasks to run it." } else { "Archived. Restore this task to work on it again. Delete removes its text and results for good, and leaves its branch." }, quiet)
     } else {
@@ -1223,4 +1291,19 @@ test "inventory task status and history distinguish objective outcomes" {
         assert task_displays(p,200,State {})[0].status == shown
         assert state(p,0) == shown && column(shown) == lane
     }
+}
+
+test "workflow tasks retain stage order, actual dependencies and unrelated tasks" {
+    let p = Project { id: 1, tasks: [Task { id: 1 }, Task { id: 2, after: [1] }, Task { id: 3, after: [2] }, Task { id: 4 } ] }
+    let w = WorkflowInstance { project: 1, template: software_workflow(), goal: "Goal", tasks: [1, 2, 3] }
+    assert ordered_tasks(p, [0, 1, 2, 3], [w.clone()]) == [3u64, 0, 1, 2]
+    assert start_detail(p, 0, "Not started") == "Awaiting start"
+    assert start_detail(p, 1, "Not started") == "Waiting for T-1"
+    assert start_detail(p, 2, QUEUED) == "Waiting for T-2"
+    p.tasks[1].gone = ARCHIVED
+    assert ordered_tasks(p, [0, 2, 3], [w.clone()]) == [3u64, 0, 2]
+    assert start_detail(p, 1, "Not started") == "Archived or set aside"
+    p.tasks[2].after = [4]
+    assert start_detail(p, 2, "Not started") == "Waiting for T-4"
+    assert workflow_labels(p, [w]).lookup(2) == .Some("W-1 · 2/3 · 0 finished")
 }

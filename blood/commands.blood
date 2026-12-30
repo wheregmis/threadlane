@@ -1007,6 +1007,17 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         say("Done.")
         return 0u8
     }
+    if verb == "stop" && away(p, k) > 0 {
+        for job in s.live {
+            if job.project != at.project { continue }
+            let turn = p.runs[job.index]
+            if turn.task == k && dormant(p, turn) {
+                if !cancel(mut db, turn.id)? { return problem("The queued turn changed. Refresh and try again.") }
+                say("Cancelled the archived turn.")
+                return 0u8
+            }
+        }
+    }
     if away(p, k) > 0 { return problem("T-${p.tasks[k].id} is not on the board. Bring it back with: threadlane restore T-${p.tasks[k].id}") }
     if verb == "assign" {
         if !appoint(mut s, args[2], model) { return problem(WHO) }
