@@ -898,7 +898,7 @@ test "a GitHub request ends the agent's run and waits, in every mode" {
             hub_step(mut db, mut s)?
             let runs = s.projects[0].runs.clone()
             let work = runs[runs.len() - 2].clone()
-            assert work.status == "Done" && work.output == (if kind == TASK { "Done.\n\nAuto review: Skipped by author approval or worker restrictions." } else { "Done." }) && work.session == "s-1" && runs[runs.len() - 1].publish
+            assert work.status == "Done" && work.output == (if kind == TASK { "Done.\n\nAuto review: Skipped: The author run does not meet automatic delegation policy. After publication, use Review on the current pull request to request a fresh pinned review. A skipped review is not approval." } else { "Done." }) && work.session == "s-1" && runs[runs.len() - 1].publish
             let .Some(next) = read_ticket(s.live[0].dir) else { assert false; return }
             assert next.publish && next.deeds.len() == 1 && next.deeds[0].text == "Hi" && next.tree == t.tree
             // Its question waits, although this project approves everything else.

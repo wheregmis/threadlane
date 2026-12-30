@@ -34,7 +34,6 @@ pub struct MergePolicy {
     pub queue_ttl_secs: u64 = 21600
     pub max_attempts: u64 = 96
     @std.Json(omit_empty) pub allowed_paths: Vec<str> = []
-    pub allow_reviewed_merge_put: bool = false
 }
 
 @derive(Copy, std.Json)

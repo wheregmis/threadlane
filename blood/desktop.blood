@@ -1346,6 +1346,13 @@ test "desktop review waits for delayed GitHub pins without blocking input or dup
         assert s.pending_review is .None && child is .None
         assert s.projects[0].task_draft == "New draft" && s.projects[0].tasks.len() == 1
         assert s.projects[0].tasks[0].base == "pull/7/$head/$base/acme/repo"
+        let existing = s.projects[0].tasks[0].id
+        let got = Reply { status: DONE, output: "{\"headRefOid\":\"$head\",\"baseRefOid\":\"$base\"}" }
+        assert queue_pinned_review(mut db, mut s, 0, url, "", got)? == existing
+        assert s.view.notice.contains("already pending")
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 1
+
         act(mut db, mut s, .ReviewLink(url))?
         assert !poll_review(mut db, mut s, mut child, mut out)?
         assert git(repo, ["remote", "set-url", "origin", "https://github.com/acme/other.git"]).status == DONE

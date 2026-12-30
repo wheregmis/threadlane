@@ -575,6 +575,17 @@ test "workspace review checkout refuses a moved approved head or base" {
         let pin="pull/7/$head/$base"
         let made=prepare(home,checkout,"T-1-review",[],pin)
         assert made.status==DONE && git(made.output,["rev-parse","HEAD"]).output==head
+        // Exercise the worker entry point, not just the worktree builder.
+        let ticket = Ticket { agent: 0, prompt: "Review", node: "Office", tree: "T-1-review", base: "pull/7/$head/$base/acme/repo", existing: true }
+        let prefix = Reply { status: DONE, output: "" }
+        assert worker_checkout(home, checkout, ticket, prefix).status == NO_START
+        assert worker_checkout(home, home, ticket, Reply { status: NO_START, output: "" }).status == NO_START
+        assert git(checkout, ["remote", "set-url", "origin", "https://github.com/acme/repo.git"]).status == DONE
+        assert worker_checkout(home, checkout, ticket, prefix).status == DONE
+        let wrong = Ticket { base: "pull/7/$base/$head/acme/repo", ..ticket.clone() }
+        assert worker_checkout(home, checkout, wrong, prefix).status == NO_START
+        assert git(checkout, ["remote", "set-url", "origin", source.clone()]).status == DONE
+
         assert save_projects("$source/base.txt","new base")
         assert git(source,["add","."]).status==DONE && git(source,["commit","--quiet","-m","Moved base"]).status==DONE
         let moved=prepare(home,checkout,"T-2-review",[],pin)
