@@ -61,6 +61,17 @@ fn run_place(s: State, project: u64, r: Run) -> str {
     if !pending_placement(r) {
         return if r.node.is_empty() { "" } else { " on ${worker_name(s, r.node)}" }
     }
+    let (target, detail) = queued_machine(s, project, r)
+    if target.is_empty() { detail } else { " · Target: $target$detail" }
+}
+
+fn task_machine_name(labels: Vec<Choose>, node: str) -> str {
+    let name = worker_label(labels, node)
+    if name == node && (node.starts_with("worker-") || is_far_address(node)) { "Unnamed machine" } else { name }
+}
+
+// Keep the target separate so cards can emphasize it without parsing CLI text.
+fn queued_machine(s: State, project: u64, r: Run) -> (str, str) {
     let node = r.node.clone()
     let source = if !r.job.is_empty() { "dispatched" } else if !r.session.is_empty() { "existing session" } else { option_of(s, "placement:${r.id}:$node") }
     if node.is_empty() {
@@ -70,11 +81,11 @@ fn run_place(s: State, project: u64, r: Run) -> str {
     }
     let wait = if r.waiting == SOON { "" } else { worker_wait_words(s, r.waiting) }
     let where = ""
+    let label = ""
     if !node.is_empty() {
-        let name = worker_name(s, node)
         let missing = !s.nodes.contains(node)
-        let label = if name == node && node.starts_with("worker-") { if missing { "Removed machine" } else { "Unnamed machine" } } else { name.clone() }
-        where = " · Target: $label"
+        label = task_machine_name(s.options, node)
+        if missing && label == "Unnamed machine" { label = "Removed machine" }
         if !source.is_empty() { where = "$where ($source)" }
         // The saved reason can contain the stable ID or a previous display name.
         if wait == "$node is busy" { wait = "Busy" }
@@ -88,7 +99,7 @@ fn run_place(s: State, project: u64, r: Run) -> str {
         else if wait.starts_with("Earlier work is on ") {
             for other in s.nodes {
                 if wait == "Earlier work is on $other. Run there, or create a new task from the merged base." {
-                    wait = "Earlier work is on ${worker_name(s, other)}. Run there, or create a new task from the merged base."
+                    wait = "Earlier work is on ${task_machine_name(s.options, other)}. Run there, or create a new task from the merged base."
                     break
                 }
             }
@@ -102,7 +113,8 @@ fn run_place(s: State, project: u64, r: Run) -> str {
             where = "$where · ${taken(s, node, "")}/${slots_of(s, node)} configured slots in use"
         }
     }
-    if wait.is_empty() { where } else { "$where · $wait" }
+    let detail = if wait.is_empty() { where } else { "$where · $wait" }
+    (move label, move detail)
 }
 
 fn ssh_endpoint(s: State, node: str) -> str {

@@ -56,7 +56,34 @@ fn worker_line(p: Project, k: u64, options: Vec<Choose> = []) -> str {
 }
 
 // Render-only metadata. Index once per board, not once for every card, lane and row.
-priv struct TaskDisplay { status: str, who: str = "", when: str = "", placed: bool = false }
+priv struct TaskDisplay { status: str, who: str = "", when: str = "", machine: str = "" }
+
+priv fn task_worker(mut info: TaskDisplay, s: State, project: u64, r: Run, labels: Vec<Choose>) {
+    info.who = run_name(r)
+    if pending_placement(r) {
+        let (target, detail) = queued_machine(s, project, r)
+        info.machine = if target.is_empty() { "Unassigned" } else { "Target: $target" }
+        info.who = "${info.who}$detail"
+    } else if !r.node.is_empty() {
+        let name = task_machine_name(labels, r.node)
+        // Approval can reserve a worker before the agent starts (#1177).
+        if r.live && r.status == APPROVED {
+            info.machine = "Target: $name"
+            if !r.waiting.is_empty() { info.who = "${info.who} · ${worker_wait_words(s, r.waiting)}" }
+        } else if r.status == RUNNING { info.machine = "Running on $name" }
+        else if r.status == DONE { info.machine = "Ran on $name" }
+        else if r.status != NEXT { info.machine = "Machine: $name" }
+    }
+}
+
+priv fn machine_line(mut v: ui.View<Msg>, machine: str) {
+    if machine.is_empty() { return }
+    v.row("machine", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+        icon(mut v, "icon", "desktopcomputer", 13.0, BLUE)
+        let label = face(mut v, 12.0, ui.FACE_MEDIUM, INK)
+        para(mut v, "name", machine, label)
+    }
+}
 
 priv fn task_displays(p: Project, now: i64, s: State) -> Vec<TaskDisplay> {
     let labels = s.options.filter(|o| o.name.starts_with("machine-name:"))
@@ -78,7 +105,11 @@ priv fn task_displays(p: Project, now: i64, s: State) -> Vec<TaskDisplay> {
         let usual = if statuses[k] == p.runs.len() { QUEUED } else { p.runs[statuses[k]].status.clone() }
         let status = if p.tasks[k].kind == GOAL && usual == DONE && children.contains(p.tasks[k].id) { RUNNING } else { usual }
         let r = p.runs[j]
-        out.push(TaskDisplay { status: status.clone(), who: if active_place(r) { placed_worker(s, p.id, r) } else { worker(r, labels) }, placed: active_place(r), when: if !r.live && column(status) != 1 { ago(now, r.at) } else { "" } })
+        let info = TaskDisplay { status: status.clone(), when: if !r.live && column(status) != 1 { ago(now, r.at) } else { "" } }
+        // A scheduled follow-up does not own the displayed status or its machine.
+        let shown = if statuses[k] == p.runs.len() { j } else { statuses[k] }
+        task_worker(mut info, s, p.id, p.runs[shown], labels)
+        out.push(move info)
     }
     move out
 }
@@ -90,10 +121,11 @@ fn task_card(p: Project, k: u64, info: TaskDisplay, mut v: ui.View<Msg>) {
     }
     let status = info.status
     let name = headline(p.tasks[k].text, 110)
-    press(mut v, "task$k", "${tag(p, k)}, $name, $status, ${info.who}", 0u8, ui.Box {  }, card, .Task(k)) { mut v =>
+    press(mut v, "task$k", "${tag(p, k)}, $name, $status${if info.machine.is_empty() { "" } else { ", ${info.machine}" }}, ${info.who}", 0u8, ui.Box {  }, card, .Task(k)) { mut v =>
         v.col("lines", ui.Box { gap: 8.0 }) { mut v =>
             let title = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
             para(mut v, "title", name, title)
+            machine_line(mut v, info.machine)
             let quiet = meta(mut v)
             let worker = info.who
             let when = info.when
@@ -111,23 +143,26 @@ fn ended_ago(p: Project, k: u64, now: i64) -> str {
 }
 
 fn task_row(p: Project, k: u64, now: i64, mut v: ui.View<Msg>, tight: bool, s: State) {
-    let info = TaskDisplay { status: state(p, k), who: worker_line(p, k, s.options), when: ended_ago(p, k, now) }
-    if last_run(p, k) is .Some(j) && active_place(p.runs[j]) {
-        info.placed = true
-        info.who = placed_worker(s, p.id, p.runs[j])
+    let info = TaskDisplay { status: state(p, k), when: ended_ago(p, k, now) }
+    if last_run(p, k) is .Some(j) {
+        let shown = j
+        if p.runs[j].status == NEXT {
+            for i in 0..j { if p.runs[i].task == k && p.runs[i].status != NEXT && !taken_back(p.runs[i]) { shown = i } }
+        }
+        task_worker(mut info, s, p.id, p.runs[shown], s.options)
     }
     task_row_with(p, k, info, mut v, tight)
 }
 
 priv fn task_row_with(p: Project, k: u64, info: TaskDisplay, mut v: ui.View<Msg>, tight: bool = false) {
-    let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
+    let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, if info.machine.is_empty() { 0.0 } else { 6.0 }) }
     let status = info.status
     let name = headline(p.tasks[k].text, 90)
-    let small = info.placed || tight || narrow(mut v)
+    let small = !info.machine.is_empty() || tight || narrow(mut v)
     let who = info.who
     let when = info.when
     let detail = "$who${if !who.is_empty() && !when.is_empty() { " · " } else { "" }}$when"
-    press(mut v, "task$k", "${tag(p, k)}, $name, $status${if detail.is_empty() { "" } else { ", $detail" }}", 0u8, ui.Box { h: if info.placed { .Hug } else { .Fixed(if small && !detail.is_empty() { 48.0 } else { 40.0 }) }, align: .Center, gap: 12.0 }, st, .Task(k)) { mut v =>
+    press(mut v, "task$k", "${tag(p, k)}, $name, $status${if info.machine.is_empty() { "" } else { ", ${info.machine}" }}${if detail.is_empty() { "" } else { ", $detail" }}", 0u8, ui.Box { h: if !info.machine.is_empty() { .Hug } else { .Fixed(if small && !detail.is_empty() { 48.0 } else { 40.0 }) }, align: .Center, gap: 12.0 }, st, .Task(k)) { mut v =>
         let quiet = meta(mut v)
         let title = body(mut v)
         v.text_box("id", tag(p, k), .Fixed(44.0), .Hug, quiet)
@@ -135,6 +170,7 @@ priv fn task_row_with(p: Project, k: u64, info: TaskDisplay, mut v: ui.View<Msg>
             // Give the prompt the space of the former worker column, keeping its metadata below.
             v.col("summary", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                 v.text_box("title", name, .Fill, .Hug, title)
+                machine_line(mut v, info.machine)
                 if !detail.is_empty() { v.text_box("detail", detail, .Fill, .Hug, quiet) }
             }
             v.row("slot", ui.Box { w: .Fixed(116.0) }) { mut v => chip(mut v, "state", status) }
@@ -999,6 +1035,40 @@ test "compact task rows keep the title wide and the worker and time below it" {
     assert s.task == .Some(0)
 }
 
+test "task machines distinguish intended, started and completed work" {
+    let s = State { nodes: ["Local", "worker-123"], options: [
+        Choose { name: "machine-name:worker-123", value: "Studio" },
+        Choose { name: role_key(1, "Reviewer"), value: "Local" }
+    ] }
+    let p = Project { id: 1, tasks: [Task {}], runs: [Run { task: 0, role: "Reviewer", agent: "Codex", status: QUEUED, live: true }] }
+    assert task_displays(p, 0, s)[0].machine == "Target: Local"
+    p.runs[0].node = "worker-123"
+    p.runs[0].session = "prior"
+    let queued = task_displays(p, 0, s)[0]
+    assert queued.machine == "Target: Studio" && queued.who.contains("existing session") && !queued.who.contains("worker-")
+    s.options[0].value = "Office-Linux"
+    p.runs[0].status = APPROVED
+    assert task_displays(p, 0, s)[0].machine == "Target: Office-Linux"
+    p.runs[0].status = RUNNING
+    let running = task_displays(p, 0, s)[0]
+    assert running.machine == "Running on Office-Linux" && running.who == "Reviewer (Codex)"
+    p.runs[0].status = DONE
+    p.runs[0].live = false
+    assert task_displays(p, 0, s)[0].machine == "Ran on Office-Linux"
+    p.runs[0].node = ""
+    assert task_displays(p, 0, s)[0].machine.is_empty()
+    s.options = []
+    p.runs[0] = Run { task: 0, agent: "Codex", status: QUEUED, live: true }
+    assert task_displays(p, 0, s)[0].machine == "Unassigned"
+    p.runs[0].status = RUNNING
+    p.runs[0].node = "Local"
+    assert task_displays(p, 0, s)[0].machine == "Running on Local"
+    for node in ["worker-123", "user@host.example"] {
+        p.runs[0].node = node.clone()
+        assert task_displays(p, 0, s)[0].machine == "Running on Unnamed machine"
+    }
+}
+
 test "indexed board metadata matches the task detail helpers" {
     let p = Project { tasks: [
         Task { id: 1, kind: GOAL }, Task { id: 2, goal: 1 }, Task { id: 3, kind: CHAT }, Task { id: 4 }, Task { id: 5 }, Task { id: 6 }, Task { id: 7, kind: GOAL }
@@ -1006,7 +1076,7 @@ test "indexed board metadata matches the task detail helpers" {
         Run { task: 0, status: DONE, agent: "Codex", at: 100 },
         Run { task: 1, status: RUNNING, agent: "Claude", live: true },
         Run { task: 2, status: CANCELLED, output: TAKEN, agent: "Codex" },
-        Run { task: 3, status: DONE, agent: "Claude", role: "Reviewer", at: 120 },
+        Run { task: 3, status: DONE, agent: "Claude", role: "Reviewer", node: "Local", at: 120 },
         Run { task: 3, status: NEXT, agent: "Codex", node: "remote", at: 130 },
         Run { task: 4, status: NEXT, agent: "Codex", live: true },
         Run { task: 6, status: DONE, agent: "Codex", at: 90 },
@@ -1015,8 +1085,10 @@ test "indexed board metadata matches the task detail helpers" {
     let info = task_displays(p, 200, State {})
     assert info.len() == p.tasks.len()
     for k in 0..info.len() {
-        assert info[k].status == state(p, k) && info[k].who == worker_line(p, k) && info[k].when == ended_ago(p, k, 200)
+        assert info[k].status == state(p, k) && info[k].when == ended_ago(p, k, 200)
+        if k != 3 { assert info[k].who == worker_line(p, k) }
     }
+    assert info[3].who == "Reviewer (Claude)" && info[3].machine == "Ran on Local"
     assert info[0].status == RUNNING && info[3].status == DONE && info[2].status == "Not started" && info[4].status == QUEUED && info[6].status == DONE
 }
 
