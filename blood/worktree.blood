@@ -213,12 +213,30 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str
     Reply { status: DONE, output: move path }
 }
 
+// Legacy tickets may carry raw task instructions in both prompt and title.
+fn task_subject(tree: str) -> str {
+    let fields = tree.split("-")
+    if fields.len() >= 2 && fields[0] == "T" {
+        let id = std.text.parse_u64(fields[1]) ?? 0
+        if id > 0 { return "Threadlane task T-$id" }
+    }
+    "Threadlane task"
+}
+
+fn checkpoint_subject(tree: str, output: str) -> str {
+    let a = read_plan(output, [])
+    if a.problem.is_empty() {
+        for d in a.plan.github { if d.act == "pull_request" { return d.title.trim() } }
+    }
+    task_subject(tree)
+}
+
 /// Commit what the agent left on the task's branches and describe them against the checkouts.
-fn checkpoint(mut reply: Reply, parts: Vec<Part>, prompt: str) needs { std.sys.Process } {
+fn checkpoint(mut reply: Reply, parts: Vec<Part>, title: str) needs { std.sys.Process } {
     for p in parts {
         let added = git(p.path, ["add", "-A", "--", ".", ":(exclude,top)$IMAGES_DIR"])
         let saved = if git(p.path, ["diff", "--cached", "--quiet"]).status == DONE { move added }
-            else { git(p.path, ["commit", "--quiet", "--no-verify", "-m", subject(prompt)]) }
+            else { git(p.path, ["commit", "--quiet", "--no-verify", "-m", title.clone()]) }
         if saved.status == DONE { continue }
         reply.status = "Checkpoint failed"
         reply.output = "The work is uncommitted in ${p.path}.\n${saved.output}\n${reply.output}"
@@ -365,7 +383,16 @@ fn task_tree(p: Project, k: u64, node: str) -> str {
     ""
 }
 
-test "commit subjects use the first written line" {
+test "checkpoint subjects use only an explicit PR title or a safe task identifier" {
+    let tree = "T-75-private"
+    assert checkpoint_subject(tree, "Private instructions") == "Threadlane task T-75"
+    assert checkpoint_subject("legacy", "Private instructions") == "Threadlane task"
+    let title = "fix: preserve a reviewed pull request title past the old seventy byte cutoff"
+    let plan = Plan {github:[Deed {act:"pull_request",title:title.clone(),text:"Private body"}]}
+    assert checkpoint_subject(tree, "Private instructions\n```threadlane\n${std.json.encode(plan)}\n```") == title
+}
+
+test "task labels use the first written line" {
     assert subject("\n  Fix export\nmore") == "Fix export"
     assert subject(" ") == "Threadlane task"
 }

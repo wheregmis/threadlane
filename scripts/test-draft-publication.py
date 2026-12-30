@@ -15,6 +15,7 @@ PARENT = "threadlane-blood/parent"
 CHILD = "threadlane-blood/child"
 REPO = "fixture/repo"
 PULL = f"https://github.com/{REPO}/pull/7"
+TITLE = "fix: preserve the complete reviewed title when publishing a draft pull request"
 
 MOCK_SSH = """
 import os, shlex, sys
@@ -131,10 +132,10 @@ class Publication(unittest.TestCase):
         self.attempts += 1
         job = self.root / f".job-{self.attempts}"
         job.mkdir()
-        ticket = dict(node="Local", agent=0, tree="child", prompt="Fix: fixture",
+        ticket = dict(node="Local", agent=0, tree="child", prompt="Private fixture instructions",
                       publish=True, review=True, base=PARENT)
         if typed:
-            deed = dict(act="pull_request", title="Fix: fixture", text="Fixture")
+            deed = dict(act="pull_request", title=TITLE, text="Fixture")
             if base:
                 deed["base"] = base
             ticket["deeds"] = [deed]
@@ -150,6 +151,8 @@ class Publication(unittest.TestCase):
                         question = prompt.read_text()
                         self.assertIsNotNone(answer, f"Unexpected approval question: {question}")
                         self.assertIn(self.head, question)
+                        self.assertNotIn(ticket["prompt"], question)
+                        self.assertIn(TITLE if typed else "Draft title: Threadlane task", question)
                         target = base or PARENT
                         self.assertIn(f"into {target} at {self.remote_ref(target)}", question)
                         if while_waiting:
@@ -162,6 +165,13 @@ class Publication(unittest.TestCase):
                     worker.kill()
             self.assertEqual(bool(question), answer is not None, question)
         return json.loads((job / "result").read_text())
+
+    def test_manual_draft_keeps_instructions_private(self):
+        self.git("push", "-q", "origin", PARENT)
+        self.assertEqual(self.attempt(answer="allow")["output"], PULL)
+        create, = self.writes()
+        self.assertEqual(create[create.index("--title") + 1], "Threadlane task")
+        self.assertEqual(create[create.index("--body") + 1], "")
 
     def test_missing_and_stale_base_never_publish(self):
         self.git("update-ref", f"refs/remotes/origin/{PARENT}", self.parent_sha)
@@ -197,6 +207,8 @@ class Publication(unittest.TestCase):
         (self.root / "lost-create-response").touch()
         result = self.attempt(typed=True, answer="allow")
         self.assertIn("could not confirm a draft", result["output"])
+        create, = self.writes()
+        self.assertEqual(create[create.index("--title") + 1], TITLE)
         self.assertEqual(self.remote_ref(CHILD), self.head)
         (self.child / "more.txt").write_text("follow-up\n")
         self.git("add", "more.txt", cwd=self.child)
