@@ -73,10 +73,10 @@ test "missing job retry requires same exact job run attempt and SHA with explici
     assert !reads_github([d.clone()]) && deeds_problem([d.clone()]).is_empty()
     assert deed_words(d).contains(sha) && deed_words(d).contains("dependent jobs")
     assert !deeds_problem([d.clone(),d.clone()]).is_empty()
-    for change in [job.replace("[]","null"),job.replace("[]","[{}]"),job.replace("cancelled","success"),job.replace("34","35"),job.replace("12","13"),job.replace("attempt\":2","attempt\":3")] { assert !retry_eligible(d,run,change) }
-    assert !retry_eligible(d,run.replace("completed","in_progress"),job)
-    assert !retry_eligible(d,run.replace(sha,"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),job)
-    assert !retry_eligible(d,run.replace("attempt\":2","attempt\":3"),job)
+    // The finite eligibility proof covers every combination of stale IDs, attempts,
+    // SHAs, execution status, unsuccessful conclusion and nonempty steps.
+    // Keep the null-steps JSON regression: the proof's binary step domain is empty/nonempty.
+    assert !retry_eligible(d,run,job.replace("[]","null"))
 }
 
 test "guarded retry rechecks branch and attempt and reserves uncertain delivery" {

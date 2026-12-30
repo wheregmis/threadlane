@@ -1469,3 +1469,34 @@ credential, security, or irreversible-action permission. A changed authority
 before launch prevents automatic execution. `judge shadow ID` or `judge revoke
 ID` retires the opt-in; a contradictory owner answer also retires it. Restored
 boards do not inherit grants or unconsumed automatic execution receipts.
+
+### Bounded verification pilot
+
+The test-only `verify` dependency is pinned to the same Blood v0.0.27 release
+as the compiler, and has no runtime capability grant. Run the pure pilot with:
+
+```sh
+cd blood
+BLOOD_NO_VERDICT_CACHE=1 blood test --tag verification --slowest 10
+```
+
+The budget property uses campaign seed 494 and 200 trials over valid configured
+limits and host/resource inputs. It checks cap, pressure, minimum-one fallback,
+resource and monotonicity invariants against the actual budget function. The
+retry proof explores all 2,048 combinations (11,264 edges) of a fixed deed's
+independent identity/status/step guards; the job-report proof explores 128
+status/conclusion/step-presence combinations (127 edges). Both require
+`Proof.Proved` with exact state/edge counts and catch a deliberate test-side
+mutant; `Bounded`, `Sampled` or `Unknown` cannot satisfy the finite proof.
+This is a proof of these **bounded input domains through the production
+functions**, not of GitHub delivery, SQLite transactions, worker execution or
+the entire application. A failed property emits an in-process replay token: add
+it as `replay:` or `regress:` to the `verify.property` options to reproduce it.
+The finite proofs are deterministic, without a randomized seed.
+
+The retry proof replaces overlapping individual stale/failed-guard permutations
+in the old fixture. Keep the positive and malformed JSON checks, exact rendered
+message regressions, budget examples, and all real host, fake-gh, SSH, SQLite,
+FFI, installer and safety checks. Do not use a model verdict to waive those.
+The regular full merge/main/release test suite still runs all these tests with
+verdict caching disabled.
