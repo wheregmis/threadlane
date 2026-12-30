@@ -473,7 +473,7 @@ priv fn play(mut s: State, mut scene: ui.Scene<Msg>, mut sh: ui.Window, mut now:
 test "Chat opens at its newest message, follows new words, and leaves a reader alone" {
     provide { ui.WindowHost } {
         let s = State { projects: [Project { directory: "/code", tasks: [Task { id: 1, text: "Hi", kind: CHAT }] }] }
-        for n in 0..30u64 { s.projects[0].runs.push(Run { id: n + 1, task: 0, agent: "Codex", status: DONE, prompt: "Question $n", output: "Answer $n" }) }
+        for n in 0..30u64 { s.projects[0].runs.push(Run { id: n + 1, task: 0, agent: "Codex", status: DONE, prompt: "Question $n", output: if n == 28 { "GitHub tool output\n".repeat(100) } else { "Answer $n" } }) }
         let sh = ui.Window.open(860.0, 580.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 860.0, 580.0)
@@ -502,10 +502,24 @@ test "Chat opens at its newest message, follows new words, and leaves a reader a
         on(mut s, .Tick, mut ui.Cmds.new<Msg>())
         play(mut s, mut scene, mut sh, mut now, .Move { x: 500.0, y: 300.0 })
         assert scene.eph.scroll_of(at) == read
+        assert s.new_reply
         let button = find_label(scene, "Latest message", 580.0) ?? { assert false; (0.0, 0.0) }
         play(mut s, mut scene, mut sh, mut now, .Down { x: button.0, y: button.1 })
         play(mut s, mut scene, mut sh, mut now, .Up { x: button.0, y: button.1 })
-        assert !s.view.back && scene.eph.scroll_of(at) > longer + 20.0
+        assert !s.view.back && !s.new_reply && scene.eph.scroll_of(at) > longer + 20.0
+        for _ in 0..2u64 { play(mut s, mut scene, mut sh, mut now, .Wheel { x: 500.0, y: 300.0, dy: -60.0 }) }
+        assert s.view.back
+        play(mut s, mut scene, mut sh, mut now, .Wheel { x: 500.0, y: 300.0, dy: 500.0 })
+        assert !s.view.back
+        // A stationary first frame at the bottom is not a downward scroll.
+        let bottom = scene.scroll_of(at)
+        let .Some(range) = scene.scroll_range_of(at) else { assert false; return }
+        assert bottom > 0.0 && bottom == range.most
+        on(mut s, .ReadBack, mut ui.Cmds.new<Msg>())
+        keep_latest(mut s, mut scene)
+        assert s.history_y == bottom
+        keep_latest(mut s, mut scene)
+        assert s.view.back && scene.scroll_of(at) == bottom
     }
 }
 
