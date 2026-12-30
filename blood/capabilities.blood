@@ -4,6 +4,16 @@ namespace threadlane
 // a tag can never impersonate a detected OS or a tool installed on a worker.
 @derive(std.Json) struct Capabilities { version: u64 = 0, detected: Vec<str> = [], sampled: i64 = 0, heads: Vec<str> = [] }
 const TOOL_CAPS: [str; 8] = ["git", "cargo", "make", "cmake", "go", "xcodebuild", "adb", "nvidia-smi"]
+// Probe the exact compiler on PATH, not the version built into this app. Older
+// mapped projects may still require 0.0.26; never silently satisfy that with 0.0.27.
+fn blood_probe(status: str, output: str) -> str {
+    if status != DONE { return "blood-unverified" }
+    let version = output.trim()
+    if version.starts_with("blood 0.0.27 ") { return "blood:0_0_27" }
+    if version.starts_with("blood 0.0.26 ") { return "blood:0_0_26" }
+    "blood-unverified"
+}
+fn blood_detected(c: Capabilities) -> bool { c.detected.contains("blood:0_0_27") || c.detected.contains("blood:0_0_26") }
 fn detect_capabilities() -> Capabilities needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let c = Capabilities { version: 1 }
     let cmd = std.sys.argv_command(["/usr/bin/uname", "-m"])
@@ -19,7 +29,7 @@ fn detect_capabilities() -> Capabilities needs { std.sys.Fs, std.sys.Env, std.sy
         probe.stdout = .Capture
         std.sys.timeout(mut probe, 2000000000)
         let result = execute(probe)
-        c.detected.push(if result.status == DONE && result.output.trim().starts_with("blood 0.0.26 ") { "blood:0_0_26" } else { "blood-unverified" })
+        c.detected.push(blood_probe(result.status, result.output))
     } else { c.detected.push("blood-missing") }
     if os == "macos" && c.detected.contains("xcodebuild") {
         // The Xcode shim alone is present even on systems without the iOS SDK.
@@ -114,7 +124,8 @@ test "mapped HEAD belongs only to the sampled project" {
 }
 fn blood_status(c: Capabilities) -> str {
     if c.version == 0 { return "Capabilities unavailable or stale" }
-    let status = if c.detected.contains("blood:0_0_26") { "0.0.26 detected" }
+    let status = if c.detected.contains("blood:0_0_27") { "0.0.27 detected" }
+        else if c.detected.contains("blood:0_0_26") { "0.0.26 detected (older)" }
         else if c.detected.contains("blood-missing") { "missing" }
         else if c.detected.contains("blood-unverified") { "incompatible or probe failed" }
         else { "unknown" }
@@ -129,8 +140,27 @@ test "Blood compiler readiness is independent of agent availability" {
     assert blood_status(Capabilities { version: 1, detected: ["blood-missing"] }).contains("missing")
     assert blood_status(Capabilities { version: 1, detected: ["blood-unverified"] }).contains("incompatible")
     assert blood_status(Capabilities { version: 1, detected: ["blood:0_0_26"] }).contains("0.0.26 detected")
-    let both = blood_status(Capabilities { version: 1, detected: ["blood:0_0_26", "macos", "cargo"] })
-    assert both.contains("0.0.26 detected") && both.contains("macos, cargo")
+    let both = blood_status(Capabilities { version: 1, detected: ["blood:0_0_27", "macos", "cargo"] })
+    assert both.contains("0.0.27 detected") && both.contains("macos, cargo")
+}
+
+test "Blood probe and routing keep compiler versions exact" {
+    assert blood_probe(DONE, "blood 0.0.27 (#fcb6d629)") == "blood:0_0_27"
+    assert blood_probe(DONE, "blood 0.0.26 (#26b18274)") == "blood:0_0_26"
+    assert blood_probe(DONE, "blood 0.0.270 (not supported)") == "blood-unverified"
+    assert blood_probe(STOPPED, "blood 0.0.27 (failed)") == "blood-unverified"
+    assert blood_detected(Capabilities { version: 1, detected: ["blood:0_0_26"] })
+    assert blood_detected(Capabilities { version: 1, detected: ["blood:0_0_27"] })
+    assert !blood_detected(Capabilities { version: 1, detected: ["blood-unverified"] })
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.sleep(std.time.seconds(1))
+        std.sys.Fs.make_dir_all("/spool/mac") ?? { assert false; return }
+        let s = State { nodes: ["mac"], ssh: ["mac"], links: "/spool" }
+        save_capabilities("/spool/mac", "mac", Capabilities { version: 1, detected: ["blood:0_0_27"] })
+        assert has_capabilities(s, "mac", ["blood:0_0_27"]) && !has_capabilities(s, "mac", ["blood:0_0_26"])
+        save_capabilities("/spool/mac", "mac", Capabilities { version: 1, detected: ["blood:0_0_26"] })
+        assert has_capabilities(s, "mac", ["blood:0_0_26"]) && !has_capabilities(s, "mac", ["blood:0_0_27"])
+    }
 }
 
 fn task_routing_options(s: State, id: u64, mut v: ui.View<Msg>) {
@@ -138,8 +168,8 @@ fn task_routing_options(s: State, id: u64, mut v: ui.View<Msg>) {
     let key = "requires:$id"
     // The stored value is kept as typed; invalid/unknown required tokens hold the task instead of relaxing it.
     let box = inset(mut v)
-    v.row("require", ui.Box { style: box }) { mut v => entry(mut v, "caps", "e.g. blood:0_0_26, macos, cargo", option_of(s, key)) { move value => .Option(key.clone(), move value) } }
-    para(mut v, "build", "Require blood:0_0_26 for compiler work. Leave empty for review. A pinned machine must meet requirements. Confirm the commit separately.", muted(mut v))
+    v.row("require", ui.Box { style: box }) { mut v => entry(mut v, "caps", "e.g. blood:0_0_27, macos, cargo", option_of(s, key)) { move value => .Option(key.clone(), move value) } }
+    para(mut v, "build", "Require the project’s exact compiler (e.g. blood:0_0_27). Leave empty for review. A pinned machine must meet requirements. Confirm the commit separately.", muted(mut v))
     for i in 0..s.nodes.len() {
         if i < s.capacities.len() && guest_of(s, s.nodes[i]) == 0 {
             para(mut v, "sample$i", "${worker_name(s, s.nodes[i])} · ${s.capacities[i]}", meta(mut v))
