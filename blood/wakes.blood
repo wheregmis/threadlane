@@ -114,7 +114,7 @@ fn follow_up(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clo
             let left = FIX_LIMIT
             let slow: Vec<u64> = []
             for k in 0..p.tasks.len() {
-                if p.tasks[k].goal != p.tasks[g].id || away(p, k) > 0 || !followed(p, k) { continue }
+                if p.tasks[k].goal != p.tasks[g].id || away(p, k) > 0 || (!p.tasks[k].workflow_stage.is_some() && !followed(p, k)) { continue }
                 let .Some(n) = last_work(p, k) else { continue }
                 let r = p.runs[n]
                 let name = tag(p, k)
