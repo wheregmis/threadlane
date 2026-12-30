@@ -146,7 +146,7 @@ fn record_preference_answer(mut db: bsqlite.Database, task: u64, r: Run, p: Plan
         }
     }
     // A contradictory direct answer supersedes the earlier preference; it cannot become reusable without a new explicit save.
-    if active_format(mut db,scope)? is .Some(prior) { if prior.answer != answer { set_option(mut db,format_key(scope),"")?; set_option(mut db,suggest_key(scope),"")? } }
+    if active_format(mut db,scope)? is .Some(prior) { if prior.answer != answer { set_option(mut db,format_key(scope),"")?; set_option(mut db,suggest_key(scope),"")?; forget_auto_format(mut db,scope)? } }
     set_option(mut db,"judge-case:$id",std.json.encode(c))?
     let _=run_sql(mut db,"DELETE FROM options WHERE name LIKE ?",[txt("${shadow_prefix(r)}%")])?
 }
@@ -159,7 +159,7 @@ fn remember_preference(mut db: bsqlite.Database, id: u64) -> str needs { std.sys
             let old = std.json.decode<FormatCase>(text_at(rows,i,0)) ?? continue
             if old.decision > c.decision && same_format(old.scope,c.scope) { return "A newer answer supersedes this decision. Choose the latest eligible citation." }
         }
-        if saved_format(mut tx,format_key(c.scope))? != "$id" { set_option(mut tx,suggest_key(c.scope),"")? }
+        if saved_format(mut tx,format_key(c.scope))? != "$id" { set_option(mut tx,suggest_key(c.scope),"")?; forget_auto_format(mut tx,c.scope)? }
         set_option(mut tx,format_key(c.scope),"$id")?
         ""
     }?
@@ -171,6 +171,7 @@ fn revoke_preference(mut db: bsqlite.Database,id: u64) -> str needs { std.sys.Fs
         if saved_format(mut tx,format_key(c.scope))? != "$id" { return "That citation is not active." }
         set_option(mut tx,format_key(c.scope),"")?
         set_option(mut tx,suggest_key(c.scope),"")?
+        forget_auto_format(mut tx,c.scope)?
         ""
     }?
 }
@@ -203,6 +204,7 @@ fn suggest_preference(mut db: bsqlite.Database,id: u64,enabled: bool) -> str nee
             if !suggestion_threshold(cases,c.scope) { return "Need five different evidence revisions with exact cited agreements and zero incorrect matches in this report family. Stay in shadow evaluation." }
         }
         set_option(mut tx,suggest_key(c.scope),if enabled { "$id" } else { "" })?
+        if !enabled { forget_auto_format(mut tx,c.scope)? }
         ""
     }?
 }

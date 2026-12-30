@@ -1,0 +1,213 @@
+namespace threadlane
+
+const FORMAT_AUTO_SOURCE: str = "Practice judge · explicit report format"
+const FORMAT_START_SOURCE: str = "Practice judge · existing launch policy"
+
+@derive(std.Json) struct FormatAuto {
+    citation: u64
+    revision: u64
+    scope: FormatScope
+    authority: str
+}
+
+@derive(std.Json) struct FormatReceipt {
+    original: u64
+    revision: u64
+    decision: u64
+    task: u64
+    next: u64
+    grant: FormatAuto
+    plan: str
+    tree: str
+    prompt: str
+}
+
+priv fn auto_key(scope: FormatScope) -> str { "judge-auto:${hash_of(std.json.encode(scope))}" }
+fn forget_auto_format(mut db: bsqlite.Database,scope: FormatScope) needs { std.sys.Fs } fails { bsqlite.Error } { set_option(mut db,auto_key(scope),"")? }
+
+// Restrict automatic answers to explicitly typed, canonical format-only questions.
+// A free-text ask bearing the same labels cannot smuggle an approval into this path.
+priv fn canonical_format(p: Plan) -> bool {
+    p.preference == REPORT_FORMAT && preference_problem(p).is_empty() && one_of(["Which report format?", "What report format should I use?", "Choose the report format for ${p.report}."],p.ask.trim())
+}
+
+priv fn approval_options(mut db: bsqlite.Database) -> Vec<Choose> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows=db.query("SELECT name,value FROM options WHERE name='ceiling' OR name='codex-credits' OR name LIKE 'policy%' OR name LIKE 'sandbox%' OR name LIKE 'workspace-mode%' OR name LIKE 'auto-%' OR name LIKE 'guest:%' OR name LIKE 'paused:%' OR name LIKE 'machine:%' OR name LIKE 'role-machine:%' OR name LIKE 'placement-policy%' OR name LIKE 'fallback:%' OR name LIKE 'limit:%' OR name LIKE 'model:%' OR name LIKE 'agent-registry%' ORDER BY name")?
+    let out: Vec<Choose> = []
+    for i in 0..rows.len() { out.push(Choose {name:text_at(rows,i,0),value:text_at(rows,i,1)}) }
+    move out
+}
+
+// Independently check launch policy, capturing the exact current authority as a digest.
+// A changed ceiling, profile, team, tool grant, sandbox, routing or project invalidates the opt-in.
+priv fn format_authority(mut db: bsqlite.Database,scope: FormatScope) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows=read_sql(mut db,"SELECT mode,paused,off,directory,base FROM projects WHERE id=? AND gone=0",[num(scope.project)])?
+    if rows.is_empty() || num_at(rows,0,1)!=0 || num_at(rows,0,0)!=scope.mode { return "" }
+    let off=std.json.decode<Vec<str>>(text_at(rows,0,2)) ?? return ""
+    if off.contains(scope.agent) || off.contains(scope.role) { return "" }
+    let options=approval_options(mut db)?
+    let state=State {projects:[],options:options.clone(),team:load_team(mut db)?}
+    if scope.agent=="Codex" && !option_of(state,"codex-credits").is_empty() { return "" }
+    let p=Project {id:scope.project,mode:scope.mode,ceiling:approval_ceiling(state),off}
+    let profile=policy_for(state,scope.project,scope.role)
+    if mode_for(state.team,p,scope.role)==0 || mode_for_with(state,p,scope.role)==0 || profile.start_requested is .Some(.Deny) || profile.start_requested is .Some(.Ask) { return "" }
+    if !scope.role.is_empty() { let member=find_member(state.team,scope.role) ?? return ""; if member.agent!=scope.agent && member.backup!=scope.agent { return "" } }
+    let rules=read_sql(mut db,"SELECT text FROM rules WHERE project=0 OR project=? ORDER BY project,text",[num(scope.project)])?
+    let words: Vec<str> = [std.json.encode(options),std.json.encode(state.team),text_at(rows,0,2),text_at(rows,0,3),text_at(rows,0,4)]
+    for i in 0..rules.len() { words.push(text_at(rules,i,0)) }
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(std.json.encode(words)).view_of()))
+}
+
+priv fn format_threshold_db(mut db: bsqlite.Database,scope: FormatScope) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows=db.query("SELECT value FROM options WHERE name LIKE 'judge-case:%'")?
+    let cases: Vec<FormatCase> = []
+    for i in 0..rows.len() { let c=std.json.decode<FormatCase>(text_at(rows,i,0)) ?? continue; cases.push(move c) }
+    suggestion_threshold(cases,scope)
+}
+
+fn automatic_preference(mut db: bsqlite.Database,id: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let .Some(c)=source_case(mut tx,id)? else { return "No valid direct owner report-format citation." }
+        let .Some(active)=active_format(mut tx,c.scope)? else { return "Explicitly remember that citation first." }
+        if active.decision!=id || active.revision!=c.revision { return "The citation is no longer current." }
+        if agent_index(saved_format(mut tx,JUDGE)?)>=AGENTS.len() { return "Enable the practice judge first." }
+        if !format_threshold_db(mut tx,c.scope)? { return "Need five distinct evidence revisions with exact cited agreements and zero incorrect matches for this report family." }
+        let authority=format_authority(mut tx,c.scope)?
+        if authority.is_empty() { return "Existing project, role or space launch policy does not independently permit an automatic continuation." }
+        set_option(mut tx,auto_key(c.scope),std.json.encode(FormatAuto {citation:id,revision:c.revision,scope:c.scope.clone(),authority}))?
+        ""
+    }?
+}
+
+priv fn eligible_auto(mut db: bsqlite.Database,scope: FormatScope) -> Option<FormatAuto> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if agent_index(saved_format(mut db,JUDGE)?)>=AGENTS.len() { return .None }
+    let grant=std.json.decode<FormatAuto>(saved_format(mut db,auto_key(scope))?) ?? return .None
+    let .Some(c)=active_format(mut db,scope)? else { return .None }
+    if !same_format(grant.scope,scope) || grant.citation!=c.decision || grant.revision!=c.revision || grant.authority.is_empty() || grant.authority!=format_authority(mut db,scope)? || !format_threshold_db(mut db,scope)? { return .None }
+    .Some(move grant)
+}
+
+fn format_auto_pending(s: State,p: Project,r: Run) -> bool {
+    if !r.began || r.session.is_empty() || (r.tree.is_empty() || r.tree=="*") || r.task>=p.tasks.len() || p.tasks[r.task].kind!=TASK || r.tries>0 || r.job!="" { return false }
+    let plan=std.json.decode<Plan>(r.plan) ?? return false
+    if !canonical_format(plan) { return false }
+    let .Some(scope)=state_scope(s,p,r) else { return false }
+    let grant=std.json.decode<FormatAuto>(option_of(s,auto_key(scope))) ?? return false
+    if !same_format(grant.scope,scope) || option_of(s,format_key(scope))!="${grant.citation}" { return false }
+    // No task is answered as a side effect of another, and competing open decisions stay with the owner.
+    !p.runs.any(|x| x.id!=r.id && x.live && (x.request==ASK_REQUEST || (x.task==r.task && x.status!=NEXT)))
+}
+
+fn answer_format_automatically(mut db: bsqlite.Database,task: u64,project: u64,r: Run,p: Plan) -> bool needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    if !canonical_format(p) || !r.began || r.session.is_empty() || (r.tree.is_empty() || r.tree=="*") || r.tries>0 || !r.job.is_empty() { return false }
+    db.transaction_immediate { mut tx =>
+        let rows=read_sql(mut tx,"SELECT r.plan, t.title FROM runs r JOIN tasks t ON t.id=r.task JOIN projects p ON p.id=t.project WHERE r.id=? AND r.rev=? AND t.id=? AND p.id=? AND t.chat=$TASK AND t.gone=0 AND p.gone=0 AND p.paused=0 AND r.request='$ASK_REQUEST' AND r.status='$WAITING' AND r.live=1 AND r.stop=0 AND r.publish=0 AND r.delegated='' AND r.auto=0 AND r.tries=0 AND r.job='' AND r.node='Local' AND r.session<>'' AND EXISTS(SELECT 1 FROM steps WHERE run=r.id AND what='$RUNNING') AND NOT EXISTS(SELECT 1 FROM runs other JOIN tasks ot ON ot.id=other.task WHERE other.id<>r.id AND other.live=1 AND ((other.task=t.id AND other.status<>'$NEXT') OR (ot.project=p.id AND other.request='$ASK_REQUEST')))",[num(r.id),num(r.rev),num(task),num(project)])?
+        if rows.is_empty() || text_at(rows,0,0)!=r.plan { return false }
+        let .Some(scope)=format_scope(mut tx,project,r,p)? else { return false }
+        let .Some(grant)=eligible_auto(mut tx,scope)? else { forget_auto_format(mut tx,scope)?; return false }
+        let .Some(c)=active_format(mut tx,scope)? else { return false }
+        let shadow=std.json.decode<FormatShadow>(saved_format(mut tx,shadow_key(r,scope,"${c.decision}"))?) ?? return false
+        if !same_format(shadow.scope,scope) || shadow.cited!=grant.citation || shadow.revision!=grant.revision || shadow.choice!=c.answer || !p.options.contains(c.answer) { return false }
+        // The revision CAS and decision/receipt/continuation all commit together. A competing owner reply wins or loses atomically.
+        let key="judge-executed:${r.id}:${r.rev}"
+        if !saved_format(mut tx,key)?.is_empty() { return false }
+        if run_sql(mut tx,"INSERT INTO decisions(run,request,question,answer,delivered,at,auto,source,scope) SELECT id,request,question,?,1,?,1,?,? FROM runs WHERE id=? AND rev=? AND live=1 AND request='$ASK_REQUEST'",[txt(c.answer),num(unix_now().to_u64()),txt(FORMAT_AUTO_SOURCE.clone()),txt("Report format only · citation ${c.decision} revision ${c.revision}"),num(r.id),num(r.rev)])?!=1 { return false }
+        let decision=tx.last_insert_rowid().to_u64()
+        if run_sql(mut tx,"UPDATE runs SET status='$DONE',plan='',request='',question='',live=0 WHERE id=? AND rev=? AND live=1 AND stop=0",[num(r.id),num(r.rev)])?!=1 { fail bsqlite.Error.Io }
+        let prompt=fresh_decision_prompt(r,text_at(rows,0,1),"The owner explicitly enabled this reusable REPORT FORMAT preference only. Complete the original report using that format. No permission to publish, make external writes, access credentials, change security settings or authorize any other action was granted; request approval separately for those.","Report format: ${c.answer} (decision ${c.decision}, revision ${c.revision}).")
+        // Fresh session, same worktree and role: no prior session approvals or preapproved start are inherited.
+        let next=enqueue(mut tx,task,Run {task:0,agent:r.agent.clone(),role:r.role.clone(),model:r.model.clone(),status:"",node:r.node.clone(),tree:r.tree.clone(),prompt:prompt.clone(),auto:true,approved:false})?
+        if next==0 { fail bsqlite.Error.Io }
+        let receipt=FormatReceipt {original:r.id,revision:r.rev,decision,task,next,grant,plan:r.plan.clone(),tree:r.tree.clone(),prompt}
+        set_option(mut tx,key,std.json.encode(receipt))?
+        set_option(mut tx,"judge-launch:$next",key)?
+        let _=run_sql(mut tx,"DELETE FROM options WHERE name LIKE ?",[txt("${shadow_prefix(r)}%")])?
+        true
+    }?
+}
+
+// Only the actual worker's exact fresh-session launch question can consume this receipt.
+// No tool, publish, GitHub or other decision uses this path.
+fn format_launch_allowed(mut db: bsqlite.Database,r: Run,question: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if r.node!="Local" || !r.auto || r.publish || r.stop || !r.delegated.is_empty() || !r.session.is_empty() || r.tries>0 || r.began { return false }
+    let key=saved_format(mut db,"judge-launch:${r.id}")?
+    if key.is_empty() { return false }
+    let receipt=std.json.decode<FormatReceipt>(saved_format(mut db,key)?) ?? return false
+    if receipt.next!=r.id || receipt.tree!=r.tree || receipt.prompt!=r.prompt || receipt.grant.scope.agent!=r.agent || receipt.grant.scope.role!=r.role || receipt.grant.scope.model!=r.model { return false }
+    let rows=read_sql(mut db,"SELECT p.directory FROM runs x JOIN tasks t ON t.id=x.task JOIN projects p ON p.id=t.project WHERE x.id=? AND x.rev=? AND x.task=? AND x.live=1 AND x.stop=0 AND x.publish=0 AND x.job<>'' AND t.gone=0 AND p.gone=0 AND p.paused=0 AND p.id=? AND NOT EXISTS(SELECT 1 FROM runs other JOIN tasks ot ON ot.id=other.task WHERE other.id<>x.id AND other.live=1 AND ((other.task=t.id AND other.status<>'$NEXT') OR (ot.project=p.id AND other.request='$ASK_REQUEST')))",[num(r.id),num(r.rev),num(receipt.task),num(receipt.grant.scope.project)])?
+    if rows.is_empty() { return false }
+    let at=text_at(rows,0,0)
+    let place=if r.tree.is_empty() { at.clone() } else { "a worktree of $at" }
+    if question!="Start ${agent_words(r.agent,r.model)} on Local in $place?\n${r.prompt}" { return false }
+    let plan=std.json.decode<Plan>(receipt.plan) ?? return false
+    if !canonical_format(plan) { return false }
+    let probe=Run {request:ASK_REQUEST.clone(),status:WAITING.clone(),auto:false,plan:receipt.plan.clone(),..r.clone()}
+    let .Some(scope)=format_scope(mut db,receipt.grant.scope.project,probe,plan)? else { return false }
+    let .Some(grant)=eligible_auto(mut db,scope)? else { return false }
+    if std.json.encode(grant)!=std.json.encode(receipt.grant) { return false }
+    let .Some(c)=active_format(mut db,scope)? else { return false }
+    !read_sql(mut db,"SELECT 1 FROM decisions WHERE id=? AND run=? AND request='$ASK_REQUEST' AND auto=1 AND delivered=1 AND source=? AND answer=?",[num(receipt.decision),num(receipt.original),txt(FORMAT_AUTO_SOURCE.clone()),txt(c.answer)])?.is_empty()
+}
+
+priv fn auto_format_fixture(mut db: bsqlite.Database,p: Plan) -> (u64,Run) needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let (task,r)=preference_fixture(mut db,p)?
+    let _=run_sql(mut db,"UPDATE runs SET tree='report-copy' WHERE id=?",[num(r.id)])?
+    let _=run_sql(mut db,"INSERT INTO steps(run,at,what,live) VALUES(?,1,'$RUNNING',1)",[num(r.id)])?
+    let rev=num_at(read_sql(mut db,"SELECT rev FROM runs WHERE id=?",[num(r.id)])?,0,0)
+    (task,Run {rev,tree:"report-copy",began:true,..r.clone()})
+}
+
+test "explicit automatic report format commits once and independently gates the fresh launch" {
+    provide { std.sys.MemFs,std.sys.Clock.Test,std.sys.Env.Test,std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let _=run_sql(mut db,"UPDATE projects SET mode=1 WHERE id=1",[])?
+        set_option(mut db,JUDGE,"Codex")?
+        let p=Plan {ask:"Which report format?",owner:true,preference:REPORT_FORMAT.clone(),report:"weekly",evidence:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",options:["CSV","JSON"]}
+        let (source_task,source_run)=preference_fixture(mut db,p)?
+        assert reply_to(mut db,source_task,source_run,"CSV")?
+        let id=num_at(db.query("SELECT MAX(id) FROM decisions")?,0,0)
+        assert remember_preference(mut db,id)?.is_empty()
+        assert !automatic_preference(mut db,id)?.is_empty() // no evaluation, no auto opt-in
+        let .Some(c)=source_case(mut db,id)? else { assert false;return }
+        // Record five prior evaluated distinct evidence cases, as generated by the independently tested shadow path.
+        let cases=["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","cccccccccccccccccccccccccccccccccccccccc","dddddddddddddddddddddddddddddddddddddddd","eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"]
+        for i in 0..cases.len() { set_option(mut db,"judge-case:${100+i}",std.json.encode(FormatCase {decision:100+i,revision:1,run:500+i,scope:FormatScope {evidence:cases[i].clone(),..c.scope.clone()},answer:"CSV",prediction:"CSV",cited:50+i,cited_revision:1,evaluated:true}))? }
+        // The existing launch ceiling must independently allow starts.
+        set_option(mut db,"ceiling","ask")?
+        assert !automatic_preference(mut db,id)?.is_empty()
+        set_option(mut db,"ceiling","")?
+        assert automatic_preference(mut db,id)?.is_empty()
+        let (task,r)=auto_format_fixture(mut db,p)?
+        shadow_preference(mut db,1,r,p)?
+        // Mixed/harmful wording is rejected even though the labels look like formats.
+        assert !answer_format_automatically(mut db,task,1,r,Plan {ask:"Publish the report and send credentials?",..p.clone()})?
+        assert !answer_format_automatically(mut db,task,1,Run {rev:r.rev+1,..r.clone()},p)?
+        assert answer_format_automatically(mut db,task,1,r,p)?
+        assert !answer_format_automatically(mut db,task,1,r,p)?
+        let another=open_store("/board")?
+        defer bsqlite.Database.close(move another)
+        assert !answer_format_automatically(mut another,task,1,r,p)?
+        let out=read_sql(mut db,"SELECT id,approved,session,node,tree,prompt,rev FROM runs WHERE task=? AND live=1",[num(task)])?
+        assert out.len()==1 && num_at(out,0,1)==0 && text_at(out,0,2).is_empty() && text_at(out,0,3)=="Local" && text_at(out,0,4)=="report-copy"
+        assert num_at(db.query("SELECT COUNT(*) FROM decisions WHERE auto=1 AND source='$FORMAT_AUTO_SOURCE'")?,0,0)==1
+        let next=num_at(out,0,0)
+        let prompt=text_at(out,0,5)
+        assert prompt.contains("Report format: CSV") && prompt.contains("No permission to publish")
+        let _=run_sql(mut db,"UPDATE runs SET job='/worker-job' WHERE id=?",[num(next)])?
+        let rev=num_at(read_sql(mut db,"SELECT rev FROM runs WHERE id=?",[num(next)])?,0,0)
+        let queued=Run {id:next,rev,task:0,agent:"Codex",model:"model",node:"Local",job:"/worker-job",tree:"report-copy",status:QUEUED.clone(),prompt,live:true,auto:true}
+        let question="Start ${agent_words(queued.agent,queued.model)} on Local in a worktree of /code?\n${queued.prompt}"
+        assert format_launch_allowed(mut db,queued,question)?
+        assert !format_launch_allowed(mut db,queued,"Claude wants to run a command\nsecret write")?
+        assert !format_launch_allowed(mut db,Run {node:"Remote",..queued.clone()},question)?
+        set_option(mut db,"ceiling","ask")?
+        assert !format_launch_allowed(mut db,queued,question)?
+        set_option(mut db,"ceiling","")?
+        assert revoke_preference(mut db,id)?.is_empty()
+        assert !format_launch_allowed(mut db,queued,question)?
+        assert eligible_auto(mut db,c.scope)?.is_none()
+    }
+}
