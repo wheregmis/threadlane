@@ -410,6 +410,7 @@ fn connect(node: str, owner: u64, endpoint: str = "", cloud: bool = false) -> u8
             std.sys.Clock.sleep(std.time.millis(250))
             continue
         }
+        if !cloud { let _ = save_projects("$pool/build-status", inspect_build(node, target, false)) }
         let cmd = if cloud { cloud_command("hub", node) } else { ssh_command(target, config, ["--relay-stdio", node.clone()]) }
         let opts = std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Capture, stderr: if owner == 0 { .Inherit } else { .Null },
@@ -495,23 +496,48 @@ fn update_worker_link(node: str, endpoint: str, seen: str, force: bool, supplied
     ensure_worker(endpoint, seen, force, supplied)
 }
 
+fn inspect_build(node: str, endpoint: str, verify: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let checked = run_there(endpoint, LOOK_THERE, [], 60)
+    let read = if checked.status == DONE && said_there(checked.output, "end") == "yes" { run_there(endpoint, READ_WORKER, [], 20) } else { checked.clone() }
+    build_report(node, checked, read, verify)
+}
+
+fn build_report(node: str, checked: Reply, read: Reply, verify: bool) -> str {
+    if checked.status != DONE || said_there(checked.output, "end") != "yes" { return "Offline or timed out. Check SSH and retry." }
+    let station = std.json.decode<Station>(said_there(checked.output, "config")) ?? return "Check worker enrollment and retry."
+    if station.node != node { return "Worker identity changed. Check enrollment." }
+    let remote = std.json.decode<WorkerBuild>(said_there(read.output, "build")) ?? WorkerBuild {}
+    let platform = worker_target(said_there(checked.output, "system"), said_there(checked.output, "arch"))
+    let local = WorkerBuild { version: VERSION, relay: RELAY_VERSION, build: WORKER_BUILD }
+    let exact = read.status == DONE && matches_worker(local, remote) && said_there(checked.output, "version") == VERSION
+    if verify && !exact { return "Verification failed. Worker build unchanged or unconfirmed. Check the artifact and retry." }
+    let protocol = if remote.relay == 0 { "unknown" } else if remote.relay == RELAY_VERSION { "compatible" } else { "incompatible" }
+    let state = if exact { "Same build" } else if remote.build.is_empty() { "Build unknown" } else { "Different build" }
+    "$state · $platform · worker ${remote.version} ${remote.build} · protocol ${remote.relay} ($protocol)"
+}
+
 /// The hub selects an authenticated artifact compatible with itself; an older worker need not understand this protocol.
 fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if cloud_registered(node) { return "Update Threadlane on the relay worker locally." }
     let pool = "${links_dir()}/$node"
     let endpoint = stored_worker_endpoint(node)
     if !ssh_label(node) || !pool.starts_with("/") || !endpoint_valid(endpoint) { return "Only an enrolled SSH worker can be updated here." }
-    std.sys.Fs.make_dir_all(pool) ?? return "Cannot write to $pool."
+    std.sys.Fs.make_dir_all(pool) ?? return "Cannot write worker status."
     let _ = save_projects("$pool/update", "Checking the worker's installed build…")
     let checked = run_there(endpoint, LOOK_THERE, [], 60)
     let raw = said_there(checked.output, "config")
     let had = std.json.decode<Station>(raw) ?? Station { node: "", workspace: "" }
-    let words = if said_there(checked.output, "end").is_empty() { "Cannot reach the configured SSH endpoint: ${last_words(checked.output)}" }
-        else if !raw.is_empty() && had.node != node { "The configured endpoint has another worker identity. Nothing changed." }
+    let words = if checked.status != DONE || said_there(checked.output, "end") != "yes" { "Offline or timed out. Check SSH and retry." }
+        else if had.node != node { "The configured endpoint has another worker identity. Nothing changed." }
         else {
             let wrong = update_worker_link(node, endpoint, checked.output, true, stored_worker_artifacts())
-            if wrong.is_empty() { if raw.is_empty() { "Compatible worker installed. Attach its projects again; its worker configuration is missing." } else { "Worker is compatible with this Threadlane build." } } else { wrong.clone() }
+            if !wrong.is_empty() { wrong.clone() } else {
+                let result = inspect_build(node, endpoint, true)
+                let _ = save_projects("$pool/build-status", result)
+                if result.starts_with("Same build") { "Verified $VERSION $WORKER_BUILD after reconnect." } else { result.clone() }
+            }
         }
+    if !words.starts_with("Verified ") { let _ = save_projects("$pool/build-status", "Unconfirmed. Retry the check.") }
     let _ = save_projects("$pool/update", words)
     move words
 }
@@ -522,7 +548,12 @@ fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock 
     s.capacities.clear()
     for name in s.nodes {
         s.capacities.push("${pressure_label(effective_slots(s, name), slots_of(s, name))}\n${capability_words(s, name)}${if benchmark_state(s, name).is_empty() { "" } else { "\n${benchmark_state(s, name)}" }}")
-        s.updates.push(if s.ssh.contains(name) { std.sys.Fs.read_text("${route(s, name)}/update") ?? "" } else { "" })
+        s.updates.push(if s.ssh.contains(name) { {
+            let folder = route(s, name)
+            let status = std.sys.Fs.read_text("$folder/build-status") ?? "Checking installed build…"
+            let attempt = std.sys.Fs.read_text("$folder/update") ?? ""
+            "Target $VERSION $WORKER_BUILD · protocol $RELAY_VERSION\nLast SSH check: $status\n$attempt"
+        } } else { "" })
         let installed = if name == "Local" { installed_agents() }
             else { roster(route(s, name), name) ?? {
                 let why = if s.ssh.contains(name) { std.sys.Fs.read_text("${route(s, name)}/trouble") ?? "" } else { "" }
@@ -698,4 +729,19 @@ test "prelaunch stop cannot overwrite a competing worker claim or an existing re
         assert finish_unclaimed(dir, Reply { status: STOPPED, output: "wrong early result" })
         assert (std.sys.Fs.read_text("$dir/result") ?? "") == actual
     }
+}
+
+test "SSH build replies require fresh identity and exact executable after retry" {
+    let config = std.json.encode(Station { node: "office", workspace: "" })
+    let seen = Reply { status: DONE, output: "tl:system=Linux\ntl:arch=x86_64\ntl:version=$VERSION\ntl:config=$config\ntl:end=yes" }
+    let other = WorkerBuild { version: VERSION, relay: RELAY_VERSION, build: "different-$WORKER_BUILD" }
+    let old = Reply { status: DONE, output: "tl:build=${std.json.encode(other)}" }
+    let current = Reply { status: DONE, output: "tl:build=${worker_build_info()}" }
+    let timeout = Reply { status: TIMED_OUT, output: "private.example" }
+    assert build_report("office", seen, old, false).contains("compatible)")
+    assert build_report("office", seen, old, true).starts_with("Verification failed")
+    assert build_report("office", timeout, current, true).starts_with("Offline")
+    assert !build_report("office", timeout, current, true).contains("private.example")
+    assert build_report("other", seen, current, true).contains("identity changed")
+    assert build_report("office", seen, current, true).starts_with("Same build") == !WORKER_BUILD.is_empty()
 }

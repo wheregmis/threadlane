@@ -143,7 +143,7 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
     }
     v.row("pause", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         let quiet = muted(mut v)
-        v.text_box("about", if is_paused(s, node) { "Paused. What runs already goes on, and nothing new starts." } else { "New work can start here." }, .Fill, .Hug, quiet)
+        v.text_box("about", if is_paused(s, node) { "Paused. What runs already goes on, and nothing new starts." } else { "Scheduling allowed. Readiness depends on connection and capacity." }, .Fill, .Hug, quiet)
         button(mut v, "pause", if is_paused(s, node) { "play.fill" } else { "pause.fill" }, if is_paused(s, node) { "Resume" } else { "Pause" }, .Secondary, .Option("paused:$node", if is_paused(s, node) { "" } else { "1" }))
     }
     if can_share(s, node) {
@@ -203,7 +203,7 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
             let words = ""
             for i in 0..s.updates.len() { if i < s.nodes.len() && s.nodes[i] == node { words = s.updates[i].clone() } }
             v.text_box("about", if words.is_empty() { "Installs the matching verified worker build. Active agents keep running." } else { words }, .Fill, .Hug, quiet)
-            button(mut v, "update", "", "Update Threadlane there", .Secondary, .UpdateMachine(node.clone()))
+            if !words.contains("Last SSH check: Same build") { button(mut v, "update", "", "Check and update worker", .Secondary, .UpdateMachine(node.clone())) }
         } }
     }
     if p.id > 0 && s.nodes.len() > 1 && has_project(s, node, p.id) {

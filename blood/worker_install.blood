@@ -12,7 +12,7 @@ priv fn hex_id(s: str, size: u64) -> bool {
     true
 }
 
-priv fn worker_target(system: str, arch: str) -> str {
+fn worker_target(system: str, arch: str) -> str {
     match (system, arch) {
         ("Darwin", "arm64") => "macos-arm64"
         ("Linux", "x86_64") => "linux-x86_64"
@@ -21,8 +21,8 @@ priv fn worker_target(system: str, arch: str) -> str {
     }
 }
 
-priv fn matches_worker(here: WorkerBuild, there: WorkerBuild) -> bool {
-    here.version == there.version && here.relay == there.relay && here.build == there.build
+fn matches_worker(here: WorkerBuild, there: WorkerBuild) -> bool {
+    !here.build.is_empty() && here.version == there.version && here.relay == there.relay && here.build == there.build
 }
 
 const READ_WORKER: str = "p=\"$$HOME/.local/bin/threadlane-blood\"\n[ -x \"$$p\" ] || exit 1\ninfo=$$(\"$$p\" --worker-build 2>/dev/null | tail -n 1)\nprintf 'tl:build=%s\\n' \"$$info\""
@@ -132,7 +132,7 @@ priv fn candidate_install(endpoint: str, path: str, want: WorkerBuild, config: s
 fn ensure_worker(endpoint: str, seen: str, force: bool = false, local_folder: str = "") -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let want = WorkerBuild { version: VERSION, relay: RELAY_VERSION, build: WORKER_BUILD }
     let version = said_there(seen, "version")
-    if newer(version, VERSION) { return "$endpoint has a newer Threadlane ($version). Update this app first; the worker was not downgraded." }
+    if newer(version, VERSION) { return "Worker has a newer Threadlane ($version). Update this app first; the worker was not downgraded." }
     let prior = run_there(endpoint, READ_WORKER, [], 20)
     let have = std.json.decode<WorkerBuild>(said_there(prior.output, "build")) ?? WorkerBuild {}
     // The legacy station probe detects equal-version protocol mismatch; old workers cannot prove a build stamp.
@@ -146,7 +146,7 @@ fn ensure_worker(endpoint: str, seen: str, force: bool = false, local_folder: st
     if version == want.version && matches_worker(want, have) { return "" }
     let _ = force
     let target = worker_target(said_there(seen, "system"), said_there(seen, "arch"))
-    if target.is_empty() { return "Cannot identify a supported target system for $endpoint." }
+    if target.is_empty() { return "Cannot identify a supported target system for this worker." }
     if want.build.is_empty() { return "This app is an unstamped development build. Rebuild it using make build or the app bundle script so Threadlane can identify a matching worker artifact. Nothing was replaced." }
     let dir = "${std.os.env("TMPDIR") ?? "/tmp"}/threadlane-worker-${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}"
     if !private_folder(dir) { return "Cannot create a private worker staging folder on this computer." }
