@@ -511,7 +511,8 @@ fn refresh_worker_build(node: str) needs { std.sys.Fs, std.sys.Env, std.sys.Proc
     let report = inspect_build(node, endpoint, false)
     if worker_update_busy(pool) || stored_worker_endpoint(node) != endpoint { return }
     let path = "$pool/build-status-$RELAY_VERSION-$WORKER_BUILD"
-    if std.sys.Fs.stat(path) is .Some(meta) { if meta.modified.ns >= started { return } }
+    let meta = std.sys.Fs.stat(path) ?? return
+    if meta.modified.ns >= started { return }
     let _ = save_projects(path, report)
 }
 
