@@ -133,6 +133,17 @@ fn reviewer_name(s: State, r: Run) -> str {
     if find_member(s.team, "Reviewer").is_some() { "Reviewer" } else if r.agent == "Antigravity" { "Codex" } else if !r.role.is_empty() { r.role.clone() } else { r.agent.clone() }
 }
 
+fn review_worker(s: State, project: u64, role: str, author: str) -> str {
+    let pin = role_home_of(s,project,role)
+    if pin.is_empty() { author.clone() } else { pin }
+}
+
+test "review worker honors only the current project reviewer pin" {
+    let s = State { options:[Choose { name:role_key(1,"Reviewer"), value:"linux" }] }
+    assert review_worker(s,1,"Reviewer","Local") == "linux"
+    assert review_worker(s,2,"Reviewer","Local") == "Local"
+}
+
 // Capacity is a queue condition, not a reason to silently skip review.
 fn change_review_blocker(s: State, r: Run, changes: str) -> str {
     let i = project_of(s, r.id) ?? return "Author run is no longer on this board."
@@ -146,8 +157,7 @@ fn change_review_blocker(s: State, r: Run, changes: str) -> str {
     let author = delegation_blocker(s,p,r)
     if !author.is_empty() { return "Author: $author" }
     let by = cast(s.team, reviewer_name(s, r), "") ?? return "No eligible reviewer identity is configured."
-    let pin = role_home_of(s,p.id,by.role)
-    by.node = if pin.is_empty() { r.node.clone() } else { pin }
+    by.node = review_worker(s,p.id,by.role,r.node)
     by.task = k
     by.delegated = "review"
     if is_paused(s, by.node) { return "The review machine is paused." }
@@ -162,8 +172,7 @@ fn change_reviewer(s: State, r: Run, changes: str) -> Option<Run> {
     let p = s.projects[i]
     let k = r.task
     let by = cast(s.team, reviewer_name(s, r), "") ?? return .None
-    let pin = role_home_of(s,p.id,by.role)
-    by.node = if pin.is_empty() { r.node.clone() } else { pin }
+    by.node = review_worker(s,p.id,by.role,r.node)
     by.task = k
     by.delegated = "review"
     by.tree = "*"
