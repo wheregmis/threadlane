@@ -431,9 +431,16 @@ priv fn advance_merge(mut db: bsqlite.Database, home: str, old: MergeIntent, now
             return
         }
     }
+    // The inspection itself can take longer than the remaining approval.
+    // Re-read the clock after all external reads, not before them.
+    let send_now = unix_now().to_u64()
+    if q.ownerBatch && q.deadline <= send_now {
+        let _ = replace_merge(mut db,q,retry_merge(q,"The reviewed batch expired during verification; no merge was sent.",send_now))?
+        return
+    }
     let send = MergeIntent {status:MERGE_SENDING,reason:"Sending the approved merge; awaiting GitHub verification.",..q.clone()}
     let claimed = db.transaction_immediate { mut tx =>
-        if q_policy_changed(mut tx,q)? || !merge_project_present(mut tx,m)? || (q.ownerBatch && q.deadline <= write_now) { return false }
+        if q_policy_changed(mut tx,q)? || !merge_project_present(mut tx,m)? || (q.ownerBatch && q.deadline <= unix_now().to_u64()) { return false }
         if !q.reviewerId.is_empty() && trusted_id(mut tx,m.project)?!=q.reviewerId { return false }
         replace_merge(mut tx,q,send)?
     }?
@@ -445,6 +452,10 @@ priv fn advance_merge(mut db: bsqlite.Database, home: str, old: MergeIntent, now
         let reason = if denial.is_empty() { "GitHub cannot bind the merge to this inspection. Direct owner review required." } else { denial.clone() }
         let _ = replace_merge(mut db,send,MergeIntent {status:MERGE_STALE,reason:reason.clone(),..send.clone()})?
         record_review(mut db,m,send.policy,send.reviewerId,reason)?
+        return
+    }
+    if send.ownerBatch && send.deadline <= unix_now().to_u64() {
+        let _ = replace_merge(mut db,send,retry_merge(send,"The reviewed batch expired before submission; no merge was sent.",unix_now().to_u64()))?
         return
     }
     let result = merge_call(home,merge_args(["api","--hostname","github.com","-X","PUT","repos/${pull_path(m.url)}/merge"],m.head,m.way,m.title),fake)
@@ -796,12 +807,17 @@ test "durable merge polling with fake GitHub waits for CI, handles paginated rev
         let batch = prepare_reviewed_batch(mut db,board,m.project,batch_now,fake)?
         assert confirm_reviewed_batch(mut db,batch,batch_now)?.contains("Queued")
         let queued = merge_records(mut db)?[8].clone()
+        advance_merge(mut db,home,queued,queued.deadline,fake)?
+        assert merge_records(mut db)?[8].status==MERGE_EXPIRED && !(std.sys.Fs.exists("$home/sent") ?? false)
+        let batch = prepare_reviewed_batch(mut db,board,m.project,batch_now,fake)?
+        assert confirm_reviewed_batch(mut db,batch,batch_now)?.contains("Queued")
+        let queued = merge_records(mut db)?[9].clone()
         assert confirm_reviewed_batch(mut db,batch,batch_now)?.contains("already has an approved merge")
         advance_merge(mut db,home,queued,queued.next,fake)?
-        let sent = merge_records(mut db)?[8].clone()
+        let sent = merge_records(mut db)?[9].clone()
         assert sent.status==MERGE_SENDING && (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
         advance_merge(mut db,home,sent,sent.next,fake)?
-        assert merge_records(mut db)?[8].status==MERGED && (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
+        assert merge_records(mut db)?[9].status==MERGED && (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
     }
 }
 
