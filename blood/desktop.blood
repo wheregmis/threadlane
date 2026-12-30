@@ -109,7 +109,10 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
             }
             if !r.request.is_empty() { s.view.notice = "Answer ${chosen(s)}'s question first."; return }
             run.images = packed(s)
-            line_up(mut db, p.tasks[r.task].id, run, source)?
+            if !line_up(mut db, p.tasks[r.task].id, run, source)? {
+                s.view.notice = "This conversation is unavailable. Refresh before sending again."
+                return
+            }
             s.view.notice = ""
             s.projects[i].draft = ""
             drop_pictures(mut s)
