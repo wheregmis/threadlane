@@ -38,7 +38,7 @@ const MERGES: [str; 3] = ["merge", "squash", "rebase"]
     keep: bool = false
 }
 
-const NUMBERED: [str; 11] = ["image", "comment", "ready", "merge", "close", "reopen", "label", "edit", "assign", "review", "resolve"]
+const NUMBERED: [str; 12] = ["label_unlabelled", "image", "comment", "ready", "merge", "close", "reopen", "label", "edit", "assign", "review", "resolve"]
 // Every command `gh` may run here. Others work on another repository, change this computer, or have a request of their own.
 const GH_ALLOWED: [str; 6] = [
     "issue list view status create edit close reopen comment lock unlock pin unpin delete"
@@ -87,6 +87,7 @@ fn deeds_problem(deeds: Vec<Deed>) -> str {
         if (d.act == "pull_request" || d.act == "issue" || d.act == "report") && (d.title.trim().is_empty() || d.title.contains("\n") || d.title.contains("\r")) { return "A ${d.act} request needs a title of one line." }
         if d.act == "comment" && d.text.trim().is_empty() { return "A comment request has no text." }
         if d.act == "merge" && !d.method.is_empty() && !one_of(MERGES, d.method) { return "A merge request has an unknown method." }
+        if d.act == "label_unlabelled" && (!outside_repo(d.at) || !d.repo.is_empty() || d.text.trim().is_empty() || d.labels.is_empty() || !d.remove.is_empty()) { return "Issue proposals need a repository, additions and a reason." }
         if d.act == "label" && d.labels.is_empty() && d.remove.is_empty() { return "A label request names no labels." }
         for names in [d.labels.clone(), d.remove.clone()] { for x in names { if x.trim().is_empty() || x.contains(",") || x.contains("\n") || x.contains("\"") { return "A label request has a name that cannot be used." } } }
         if d.act == "edit" && (d.title.contains("\n") || (d.title.trim().is_empty() && d.text.trim().is_empty() && d.base.is_empty())) { return "An edit request needs a title of one line, a text or a base." }
@@ -256,7 +257,7 @@ fn deed_words(d: Deed, about: str = "") -> str {
         "review" => "Ask ${std.text.join(d.people, ", ")} to review $on"
         "resolve" => "Resolve review threads on $on${if d.text.trim().is_empty() { "" } else { ", each with this reply:" }}"
         "gh" => "Run: gh ${shell_line(d.args)}"
-        "label" => {
+        "label" | "label_unlabelled" => {
             let parts: Vec<str> = []
             if !d.labels.is_empty() { parts.push("add ${std.text.join(d.labels, ", ")}") }
             if !d.remove.is_empty() { parts.push("remove ${std.text.join(d.remove, ", ")}") }
@@ -264,7 +265,7 @@ fn deed_words(d: Deed, about: str = "") -> str {
         }
         _ => "Create the tag ${d.tag} at ${if about.is_empty() { if d.at.is_empty() { "the default branch" } else { d.at.clone() } } else { about.clone() }}"
     }
-    if one_of(["pull_request", "comment", "issue", "report", "image", "edit", "resolve"], d.act) && !d.text.trim().is_empty() { "$line\n   ${d.text.trim().replace("\n", "\n   ")}" } else { line }
+    if one_of(["pull_request", "comment", "issue", "report", "image", "edit", "resolve", "label", "label_unlabelled"], d.act) && !d.text.trim().is_empty() { "$line\n   ${d.text.trim().replace("\n", "\n   ")}" } else { line }
 }
 
 /// A command as a person would type it.
@@ -311,6 +312,11 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
                 }
             }
             finish(mut tx, r, reply)?
+            if proposal_batch(a.plan.github) {
+                let note = queue_labels(mut tx, task, r, a.plan.github)?
+                if !note.is_empty() { let _ = run_sql(mut tx, "UPDATE runs SET output = output || ? WHERE id = ?", [txt("\n$note"), num(r.id)])? }
+                return
+            }
             let id = enqueue(mut tx, task, Run { task: 0, agent: r.agent.clone(), status: "", node: r.node.clone(), prompt: words, tree: r.tree.clone(), publish: true, approved: free })?
             let _ = run_sql(mut tx, "UPDATE runs SET plan = ? WHERE id = ?", [txt(std.json.encode(a.plan)), num(id)])?
             // The publication turn has no diff. Use the author while its
@@ -333,10 +339,18 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
         else if reply.status == DONE && plan.resume { "Your GitHub request is done. Continue." }
         else { "" }
     db.transaction_immediate { mut tx =>
-        let current = read_sql(mut tx, "SELECT stop FROM runs WHERE id = ? AND live = 1 AND publish = 1", [num(r.id)])?
+        let current = read_sql(mut tx, "SELECT stop, task FROM runs WHERE id = ? AND live = 1 AND publish = 1", [num(r.id)])?
         if current.is_empty() { return }
         finish(mut tx, r, reply)?
-        if prompt.is_empty() || num_at(current, 0, 0) > 0 { return }
+        if num_at(current, 0, 0) > 0 { return }
+        if proposal_batch(plan.github) {
+            if reply.status == DONE && plan.github.len() > DEED_LIMIT {
+                let note = queue_labels(mut tx, num_at(current,0,1), r, plan.github[DEED_LIMIT..plan.github.len()].to_vec())?
+                if !note.is_empty() { let _ = run_sql(mut tx, "UPDATE runs SET output = output || ? WHERE id = ?", [txt("\n$note"), num(r.id)])? }
+            }
+            return
+        }
+        if prompt.is_empty() { return }
         for p in s.projects {
             if r.task >= p.tasks.len() { continue }
             let mine = false
@@ -395,7 +409,7 @@ fn github_results(p: Project, j: u64) -> str {
 fn deeds_of(r: Run) -> Vec<Deed> {
     if !r.publish || r.plan.is_empty() { return [] }
     let plan = std.json.decode<Plan>(r.plan) ?? return []
-    plan.github.clone()
+    if proposal_batch(plan.github) { label_batch(plan.github) } else { plan.github.clone() }
 }
 
 fn publish_name(r: Run) -> str { if r.plan.is_empty() { "Draft pull request" } else { "GitHub request" } }
@@ -558,6 +572,7 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Clock,
         if d.act == "pull_request" && t.tree.is_empty() { return Request { problem: "Only a task with its own branch can open a pull request." } }
         let at = 0u64
         for n in 0..known.len() { if d.act != "pull_request" && known[n].0 == d.repo { at = n } }
+        if d.act == "label_unlabelled" && d.at != known[at].2.lower() { return Request { problem: "The repository changed since the issue survey." } }
         let s = see(known[at].1, known[at].2, d, t.titles)
         if rabbit_request(d) && s.problem.is_empty() {
             if !s.pull { return Request { problem: "CodeRabbit review needs a pull request." } }
@@ -618,6 +633,7 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
             "resolve" => "Resolved the review threads on #${d.number}."
             "gh" => "Ran gh ${shell_line(d.args)}${if r.output.is_empty() { "" } else { "\n${short_label(r.output, if reads_github([d.clone()]) { 20000 } else { 2000 })}" }}"
             "label" => "Changed the labels on #${d.number}."
+            "label_unlabelled" => r.output.clone()
             _ => "Created the tag ${d.tag}."
         })
     }
@@ -758,6 +774,7 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
             let cmd = gh_command(dir, args, .Some(if program == "gh" { gh_env() } else { [] }), program)
             run_gh_action(cmd, args[0] == "pr" && args[1] == "checks" && reads_github(t.deeds))
         }
+        "label_unlabelled" => apply_proposal(dir, q.seen[i].repo, d, program)
         "label" => {
             // The API would create a label that does not exist. These commands refuse it.
             let args: Vec<str> = [if q.seen[i].pull { "pr" } else { "issue" }, "edit", "${d.number}", "--repo", q.seen[i].repo.clone()]

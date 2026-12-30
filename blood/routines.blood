@@ -323,7 +323,15 @@ priv fn survey(s: State, r: Routine) -> Look needs { std.sys.Fs, std.sys.Process
                 parts.push(got.output.clone())
             }
             if known && (detect_forge(dir) is .GitHub { .. }) {
+                let labels = wants_labels(p.tasks[own].text)
+                if labels {
+                    let inventory = survey_labels(dir)
+                    look.github = "$LABEL_HEADER${std.json.encode(inventory)}\n"
+                    if !inventory.problem.is_empty() { known = false }
+                    parts.push(look.github.clone())
+                }
                 for (what, fields) in [("pr", "number,title,author,isDraft,headRefOid,updatedAt,statusCheckRollup,reviewDecision,mergeable"), ("issue", "number,title,author,updatedAt,labels")] {
+                    if labels && what == "issue" { continue }
                     let got = gh(dir, [what.clone(), "list", "--state", "open", "--limit", "$LIST", "--json", fields.clone()])
                     if got.status != DONE {
                         known = false

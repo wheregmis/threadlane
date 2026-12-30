@@ -740,6 +740,13 @@ to do, which days and what time, and who does it, and shows when it runs next. O
   time zone, including summer time, or one you add, such as `daily 09:00 Europe/Berlin`.
 - If the project is on GitHub, each run gets the open pull requests, with their checks and
   reviews, and the open issues.
+- For a goal such as “Propose missing labels for every open issue”, the hub reads
+  all pages of open issues and repository labels. The lead gives a reason for
+  each proposed addition or explains why an unlabelled issue needs triage.
+  Incomplete inventories block proposals. Inbox shows at most ten issues per
+  approval. A decline or failure stops the sequence. The next survey can pick
+  up outstanding issues, excluding pending requests. Before editing, the worker
+  checks that each label still exists and skips closed or already labelled issues.
 - When the project's files, Git history, tasks, pull requests and issues are the same as
   at its last run, the routine skips that time and says so. It runs anyway once 12 hours
   have passed, and always with **Run now**.
