@@ -6,7 +6,8 @@ namespace threadlane
 // Account waiting carries a new session-preserving result meaning; older hosts must not treat it as generic provider fallback.
 // Preferred placement requires a default-account gate and verified checkpoints.
 // Claude access holds and refusals travel alongside verified Codex placement.
-const RELAY_VERSION: u64 = 34
+// Pinned PR reviews also require a verified merge base.
+const RELAY_VERSION: u64 = 35
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
 
@@ -601,7 +602,7 @@ test "a change to what workers receive comes with a new version" {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "34\nTicket node agent prompt session title asked review delegated tree existing publish deeds model bases base also place titles hours build_slots unattended heavy budget_off shelf owner_at access verified_until revision\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used revision default_at windows todo refusal\nExchange version node id ticket request answer ack stop cleanup\nUpdate version node id installed resources capabilities measurement request question result progress todo cleanup"
+        assert std.text.join(rows, "\n") == "35\nTicket node agent prompt session title asked review delegated tree existing publish deeds model bases base also place titles hours build_slots unattended heavy budget_off shelf owner_at access verified_until revision\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used revision default_at windows todo refusal\nExchange version node id ticket request answer ack stop cleanup\nUpdate version node id installed resources capabilities measurement request question result progress todo cleanup"
     }
 }
 

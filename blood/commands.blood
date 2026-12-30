@@ -520,6 +520,16 @@ priv fn tasks_command(mut s: State, move args: Vec<str>, cwd: str) -> u8
     0u8
 }
 
+fn reply_guidance(s: State, task: Task, r: Run) -> str {
+    let recovery = task.kind == RECOVERY_TASK
+    let command = "threadlane reply T-${task.id} --decision ${decision_id(r)}"
+    let lines: Vec<str> = [decision_effect(s, r, recovery)]
+    if recovery || scoped_choice(std.json.decode<Plan>(r.plan) ?? Plan {}) {
+        for option in choices(r) { lines.push("$command ${quoted(option)}") }
+    } else { lines.push("$command \"your answer\"") }
+    std.text.join(lines, "\n")
+}
+
 priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Stdio } {
     let n = args.len()
@@ -535,6 +545,7 @@ priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
         say(describe(p, r.task, s))
         if owner_asks(r) && !spoken(r).is_empty() { say("    ${spoken(r).replace("\n", "\n    ")}") }
         if !job.question.is_empty() { say("    ${job.question.replace("\n", "\n    ")}") }
+        if job.request == ASK_REQUEST { say("    ${reply_guidance(s, p.tasks[r.task], r).replace("\n", "\n    ")}") }
     }
     for x in s.pulls {
         if x.behind > 0 { count += 1; say("T-${x.task}  ${if x.url.is_empty() { UNSENT } else { "${x.url}  ${x.words}\n    $BEHIND" }}\n    Answer with: threadlane publish T-${x.task} | dismiss T-${x.task}") }
@@ -906,6 +917,8 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let node = if verb == "run" || verb == "assign" { worker_id(s, flag(mut args, "--on")) } else { "" }
     let model = if verb == "run" || verb == "reply" || verb == "assign" { flag(mut args, "--model") } else { "" }
+    let bound = verb == "reply" && args.contains("--decision")
+    let decision = if bound { flag(mut args, "--decision") } else { "" }
     if !valid_model(model) { return problem("$model is not a model name.") }
     let always = verb == "approve" && args[args.len() - 1] == "--always"
     let later = verb == "approve" && args[args.len() - 1] == "--later"
@@ -935,6 +948,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
             say("\n${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}  ${r.status}${run_place(s, p.id, r)}${if use_words(r.used).is_empty() { "" } else { "  ${use_words(r.used)}" }}")
             if !r.prompt.is_empty() && r.prompt != p.tasks[k].text { say("> ${if r.auto { headline(r.prompt, 160) } else { r.prompt }}") }
             if !r.question.is_empty() { say(r.question) }
+            if r.live && r.request == ASK_REQUEST { say(reply_guidance(s, p.tasks[k], r)) }
             if !r.output.is_empty() { say(r.output) }
             if !r.changes.is_empty() { say(r.changes) }
         }
@@ -1020,16 +1034,17 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
                     say("${now.status}\n${now.output}")
                     return if now.status == DONE { 0u8 } else { 1u8 }
                 }
-                if !now.request.is_empty() && now.request != asked {
-                    asked = now.request.clone()
-                    std.sys.Stdio.eprintln("${now.question}\nAnswer with: threadlane ${if now.request == ASK_REQUEST { "reply T-${p.tasks[k].id} TEXT" } else { "approve T-${p.tasks[k].id}" }}")
+                let key = "${now.request}\n${now.question}"
+                if !now.request.is_empty() && key != asked {
+                    asked = key.clone()
+                    std.sys.Stdio.eprintln("${now.question}\n${if now.request == ASK_REQUEST { reply_guidance(s, p.tasks[k], now) } else { "Answer with: threadlane approve T-${p.tasks[k].id}" }}")
                 }
                 std.sys.Clock.sleep(std.time.millis(500))
                 let _ = sync(mut db, mut s)?
             }
         }
         if verb == "approve" || verb == "decline" {
-            if r.request == ASK_REQUEST { return problem("T-${p.tasks[k].id} asks for an answer in words: threadlane reply T-${p.tasks[k].id} TEXT") }
+            if r.request == ASK_REQUEST { return problem("Use reply for this decision.\n${reply_guidance(s, p.tasks[k], r)}") }
             if always && rule_for(r.question).is_empty() { return problem("This question cannot be allowed for good. Use threadlane approve T-${p.tasks[k].id}.") }
             let part: Vec<u64> = []
             if !only.is_empty() {
@@ -1047,12 +1062,22 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         let from: Option<u64> = .None
         for x in 0..p.runs.len() {
             let old = p.runs[x]
-            if old.task == k && (if verb == "reply" { old.request == ASK_REQUEST || !old.session.is_empty() } else { !old.changes.is_empty() }) { from = .Some(x) }
+            if old.task != k { continue }
+            if verb == "reply" && old.live && old.request == ASK_REQUEST { from = .Some(x); break }
+            if (if verb == "reply" { !old.session.is_empty() } else { !old.changes.is_empty() }) { from = .Some(x) }
         }
         // The note about work that is not on GitHub is for one copy, and another machine may have newer work.
         if verb == "publish" { for x in pulls_of(s, p.tasks[k].id) { if x.behind > 0 { from = run_in(p, x.behind) } } }
         let .Some(x) = from else { return problem(if verb == "reply" { "T-${p.tasks[k].id} has no session to continue." } else { "T-${p.tasks[k].id} has no changes to publish." }) }
         if verb == "reply" {
+            let source = p.runs[x]
+            if bound && (!source.live || source.request != ASK_REQUEST || decision != decision_id(source)) {
+                return problem("This decision changed or closed. Check threadlane inbox.")
+            }
+            if source.request != ASK_REQUEST && one_of([INTERACTIVE_YES, INTERACTIVE_NO, RECOVERY_KEEP, RECOVERY_STOP], args[2].trim()) {
+                return problem("No matching decision is open. Check threadlane inbox.")
+            }
+            if source.request == ASK_REQUEST && !model.is_empty() { return problem("A decision keeps its original model.") }
             s.view.follow = args[2].clone()
             role = p.runs[x].role.clone()
             let wrong = model_problem(agent_index(p.runs[x].agent), model)

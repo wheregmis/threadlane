@@ -222,8 +222,26 @@ priv fn pause_restored(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Er
         for sql in ["UPDATE projects SET paused = 1, mode = 0", "UPDATE routines SET paused = 1, now = 0",
             "UPDATE runs SET live = 0, status = '$STOPPED', request = '', question = '', waiting = '', plan = '' WHERE live = 1",
             "UPDATE runs SET job = '', session = '', tree = '', approved = 0, told = 1",
+            // 0 is pending and 1 proves delivery for delegated work. Retire
+            // pending answers without claiming the worker received them.
+            "UPDATE decisions SET delivered = 2 WHERE delivered = 0",
             "DELETE FROM machines", "DELETE FROM rules",
-            "DELETE FROM options WHERE name LIKE 'machine:%' OR name LIKE 'machine-name:%' OR name LIKE 'role-machine:%' OR name LIKE 'fallback:%' OR name LIKE 'codex-check:%' OR name LIKE 'reviewed-copy:%' OR name LIKE 'prefer:%' OR name LIKE 'ssh-endpoint:%' OR name LIKE 'cloud:%' OR name LIKE 'place:%' OR name LIKE 'managed:%' OR name LIKE 'guest:%' OR name LIKE 'slots:%' OR name LIKE 'paused:%' OR name LIKE 'auto-%' OR name LIKE 'limit:%' OR name IN ('tidy', 'judge')"] { let _ = tx.exec(sql)? }
+            "DELETE FROM options WHERE name LIKE 'machine:%' OR name LIKE 'machine-name:%' OR name LIKE 'role-machine:%' OR name LIKE 'fallback:%' OR name LIKE 'codex-check:%' OR name LIKE 'reviewed-copy:%' OR name LIKE 'prefer:%' OR name LIKE 'ssh-endpoint:%' OR name LIKE 'cloud:%' OR name LIKE 'place:%' OR name LIKE 'managed:%' OR name LIKE 'guest:%' OR name LIKE 'slots:%' OR name LIKE 'paused:%' OR name LIKE 'auto-%' OR name LIKE 'limit:%' OR name IN ('tidy', 'judge', 'credit-review', 'credit-run')"] { let _ = tx.exec(sql)? }
+        // Keep the approved targets and completed outcomes. A send may have
+        // reached GitHub before the snapshot, so its outcome is unknown.
+        let rows = tx.query("SELECT id, data FROM merge_queue")?
+        for i in 0..rows.len() {
+            let q = std.json.decode<MergeIntent>(text_at(rows, i, 1)) ?? fail bsqlite.Error.Corrupt
+            if !merge_active(q) { continue }
+            if q.status == MERGE_SENDING {
+                q.status = MERGE_UNVERIFIED
+                q.reason = "Restored during a merge. Check GitHub for the outcome."
+            } else {
+                q.status = MERGE_STALE
+                q.reason = "Restored from a snapshot. Refresh and approve again to merge."
+            }
+            let _ = run_sql(mut tx, "UPDATE merge_queue SET data = ? WHERE id = ?", [txt(std.json.encode(q)), num(num_at(rows, i, 0))])?
+        }
         set_option(mut tx, "ceiling", "ask")?
         set_option(mut tx, "default-mode", "ask")?
         set_option(mut tx, "recovered", "1")?
@@ -342,6 +360,9 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
         set_option(mut db, "ssh-endpoint:remote", "host")?
         set_option(mut db, "machine:1", "remote")?
         set_option(mut db, "prefer:$task", "remote")?
+        for key in ["fallback:1:engineer", "codex-check:remote", "reviewed-copy:1", "credit-review", "credit-run", "codex-credits"] {
+            set_option(mut db, key, "remote")?
+        }
         set_option(mut db, "ceiling", "auto")?
         assert save_projects("$home/phone.json", "never copied")
         std.sys.Fs.make_dir_all("$home/account-pool")?
@@ -373,6 +394,8 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
         assert num_at(copy.query("SELECT paused FROM routines")?, 0, 0) == 1 && num_at(copy.query("SELECT paused FROM projects")?, 0, 0) == 1
         assert copy.query("SELECT node FROM machines")?.is_empty() && copy.query("SELECT value FROM options WHERE name = 'ssh-endpoint:remote'")?.is_empty()
         assert copy.query("SELECT value FROM options WHERE name LIKE 'prefer:%'")?.is_empty()
+        assert copy.query("SELECT value FROM options WHERE name LIKE 'fallback:%' OR name LIKE 'codex-check:%' OR name LIKE 'reviewed-copy:%' OR name IN ('credit-review', 'credit-run')")?.is_empty()
+        assert text_at(copy.query("SELECT value FROM options WHERE name = 'codex-credits'")?, 0, 0) == "remote"
         assert !(std.sys.Fs.exists("$recovered/phone.json") ?? true) && !(std.sys.Fs.exists("$recovered/account-pool") ?? true)
         assert !restore_snapshot(root, home, RestoreAsk { id: id.clone(), name: "Recovered", checksum: m.checksum.clone() }).is_empty()
         assert !restore_snapshot(root, home, RestoreAsk { id: id.clone(), name: "New", checksum: "wrong" }).is_empty()
@@ -411,5 +434,71 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
         let kept = snapshot_names(dir)
         assert kept.len() == SNAPSHOTS_KEEP && !kept.contains(id) && verify_snapshot(dir, kept[0]) is .Ok(_)
         assert !(std.sys.Fs.exists(unfinished) ?? true)
+    }
+}
+
+test "recovery retires worker approvals and merge intents across hub restarts" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-recovery-replay-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let home = space_home(root, MAIN)
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, root)?
+        // Leave the source worker mailboxes writable throughout recovery.
+        for worker in ["one", "two"] {
+            let task = add_task(mut db, 1, "Approval $worker", TASK, [])?
+            let request = "$root/$worker/request"
+            std.sys.Fs.make_dir_all(request)?
+            let run = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "Work" })?
+            assert run > 0
+            let _ = run_sql(mut db, "UPDATE runs SET request = ?, question = 'Proceed?', status = '$WAITING', live = 1 WHERE id = ?", [txt(request), num(run)])?
+            let _ = run_sql(mut db, "INSERT INTO decisions(run, request, question, answer, at, auto) VALUES(?, ?, 'Proceed?', 'allow', 123, ?)", [num(run), txt(request), num(if worker == "one" { 0 } else { 1 })])?
+        }
+        let fake = "$root/gh"
+        assert save_projects(fake, "#!/bin/sh\necho called >> calls\nexit 1\n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", fake.clone()])).status == DONE
+        let now = unix_now().to_u64()
+        let statuses = [MERGE_QUEUED, MERGE_WAITING, MERGE_SENDING, MERGED]
+        for i in 0..statuses.len() {
+            let m = fixture_merge(root)
+            m.url = "https://github.com/acme/repo/pull/${i + 7}"
+            let q = MergeIntent { id: i + 1, approved: m.clone(), policy: MERGE_POLICY, status: statuses[i].clone(), at: now, deadline: now + MERGE_QUEUE_LIFE, next: now }
+            let _ = run_sql(mut db, "INSERT INTO merge_queue(url, data) VALUES(?, ?)", [txt(m.url), txt(std.json.encode(q))])?
+        }
+        let history = "SELECT run, request, question, answer, at, auto FROM decisions ORDER BY id"
+        let original = db.query(history)?
+        assert backup_now(home).is_empty()
+        let dir = recovery_dir(home)
+        let id = snapshot_names(dir)[0].clone()
+        let .Ok(m) = verify_snapshot(dir, id) else { assert false; return }
+        assert restore_snapshot(root, home, RestoreAsk { id: id.clone(), name: "Recovered", checksum: m.checksum.clone() }).is_empty()
+        let recovered = space_home(root, "Recovered")
+        for _ in 0..3 {
+            let copy = open_store(recovered)?
+            defer bsqlite.Database.close(move copy)
+            let s = State { projects: [], home: recovered.clone() }
+            hub_step(mut copy, mut s)?
+            // Force a poll even when the hub would skip spawning the poller.
+            let records = merge_records(mut copy)?
+            for q in records { advance_merge(mut copy, recovered, q, unix_now().to_u64(), fake)? }
+            assert !std.sys.Fs.exists("$recovered/calls")?
+            assert !std.sys.Fs.exists("$root/one/request/answer")? && !std.sys.Fs.exists("$root/two/request/answer")?
+            let restored = copy.query(history)?
+            assert restored.len() == 2 && original.len() == 2
+            for i in 0..2 {
+                for c in [0u64, 4u64, 5u64] { assert num_at(restored, i, c) == num_at(original, i, c) }
+                for c in 1..4 { assert text_at(restored, i, c) == text_at(original, i, c) }
+            }
+            assert copy.query("SELECT id FROM decisions WHERE delivered = 2")?.len() == 2
+            assert !merge_pending(s, unix_now()) && records.len() == 4
+            assert records[0].status == MERGE_STALE && records[1].status == MERGE_STALE
+            assert records[2].status == MERGE_UNVERIFIED && records[3].status == MERGED
+        }
+        assert db.query("SELECT id FROM decisions WHERE delivered = 0")?.len() == 2
+        let source = merge_records(mut db)?
+        for i in 0..statuses.len() { assert source[i].status == statuses[i] }
+        assert verify_snapshot(dir, id) is .Ok(_)
     }
 }
