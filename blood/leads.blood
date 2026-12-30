@@ -94,15 +94,15 @@ fn leave_chat(mut s: State) {
 struct Crew { names: Vec<str> = [], out: Vec<str> = [] }
 
 /// Where a member's next task goes: its own machine, the project's, or else the lead's.
-priv fn member_node(s: State, p: Project, r: Run, name: str) -> str {
+fn member_node(s: State, p: Project, r: Run, name: str) -> str {
     let node = route_for(s, p.id, name)
     if node.is_empty() { r.node.clone() } else { node }
 }
 
 /// Why a machine can never take this work as things are set up, or empty. A machine that is only busy or away can take it later.
-priv fn unfit(s: State, p: Project, node: str, agent: u64, pinned: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn unfit(s: State, p: Project, node: str, agent: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if !s.nodes.contains(node) { return "its machine was removed" }
-    if pinned && guest_of(s, node) > 0 { return "it is assigned to a guest machine, where only the person can send work" }
+    if guest_of(s, node) > 0 { return "it is assigned to a guest machine, where only the person can send work" }
     if !has_project(s, node, p.id) { return "this project is not set up on ${worker_name(s, node)}" }
     let gone = "${AGENTS[agent]} is not available on ${worker_name(s, node)}"
     if node == "Local" { return if offers(s, node, agent) { "" } else { gone } }
@@ -116,12 +116,14 @@ priv fn room_words(s: State, node: str, agent: u64) -> str needs { std.sys.Fs, s
     if s.ssh.contains(node) && worker_update_busy(route(s, node)) { return "updating, so new work waits" }
     if node != "Local" && roster(route(s, node), node).is_none() { return "offline, so new work waits until it is back" }
     if is_paused(s, node) { return "paused, so new work waits" }
+    if node == "Local" && s.free > 0 && s.free < DISK_STOP { return "low on disk space, so new work waits" }
     if !benchmark_state(s, node).is_empty() { return "running a benchmark, so new work waits" }
     let cap = effective_slots(s, node).slots
     if cap == 0 { return "short of resources, so new work waits" }
     let used = taken(s, node, "")
     let limit = if limited(s, AGENTS[agent], node) { ", ${AGENTS[agent]} is at its usage limit" } else { "" }
-    if used >= cap { "busy with $used of $cap run${if cap == 1 { "" } else { "s" }} at once, so new work waits$limit" } else { "$used of $cap run${if cap == 1 { "" } else { "s" }} at once in use$limit" }
+    let slots = "$used of $cap slot${if cap == 1 { "" } else { "s" }} in use"
+    if used >= cap { "busy, $slots, so new work waits$limit" } else { "$slots$limit" }
 }
 
 /// Everyone a lead can give work to, wherever it would run. What the plan may start without a yes is decided elsewhere.
@@ -141,13 +143,17 @@ fn crew(s: State, p: Project, r: Run, starts: bool = false) -> Crew needs { std.
         let agent = agent_index(m.agent)
         if agent >= AGENTS.len() { continue }
         let off = switched_off(p, m.agent, m.name)
-        let why = if off.is_empty() { unfit(s, p, node, agent, !role_home_of(s, p.id, m.name).is_empty()) } else { "$off is switched off in this project" }
+        let why = if off.is_empty() { unfit(s, p, node, agent) } else { "$off is switched off in this project" }
         if !why.is_empty() { c.out.push("${m.name} ($why)"); continue }
         let facts: Vec<str> = []
         if !m.about.is_empty() { facts.push(headline(m.about, 200)) }
         facts.push("uses ${m.agent}${if m.model.is_empty() { "" } else { ", ${model_words(m.model)}" }}")
         facts.push("runs on ${worker_name(s, node)}: ${room_words(s, node, agent)}")
-        if m.most > 0 { facts.push("at most ${m.most} at once itself, ${taken(s, "", m.name)} now") }
+        if m.most > 0 {
+            let active = taken(s, "", m.name)
+            facts.push("role limit $active/${m.most} in use")
+            if active >= m.most { facts.push("${m.name} is at its limit, so new work waits") }
+        }
         let by = Run { task: r.task, agent: m.agent.clone(), role: m.name.clone(), status: "", node: r.node.clone(), delegated: "work" }
         if starts && !can_delegate(s, p, by) { facts.push("starts only after the person's yes") }
         c.names.push("${m.name} (${std.text.join(facts, "; ")})")
@@ -158,16 +164,16 @@ fn crew(s: State, p: Project, r: Run, starts: bool = false) -> Crew needs { std.
 /// How a lead reads the list of agents. An earlier list in the same session may be out of date.
 fn crew_notes(c: Crew) -> str {
     let out = if c.out.is_empty() { "" } else { "\n\nTeam members who cannot take tasks now: ${std.text.join(c.out, ", ")}." }
-    "This list is as of now and replaces any earlier one. Work for a machine that is busy or away waits for it. If the person names an agent, use that one or say why it cannot take the work. Never give the work to another instead without asking.$out"
+    "This current list replaces any earlier one. Work for a machine that is busy or away waits for it. If the person names an agent, use that one or say why it cannot take the work. Never give the work to another instead without asking.$out"
 }
 
 /// What the person's contact in Chat knows beside the files.
 fn chat_context(s: State, i: u64, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let rows: Vec<str> = []
-    let starts = !r.auto && lead_starts(s, s.projects[i], r)
+    let starts = !r.auto && lead_starts(s, s.projects[i], r) && can_delegate(s, s.projects[i], r)
     let who = crew(s, s.projects[i], r, starts)
-    if !who.names.is_empty() || !who.out.is_empty() { rows.push("Agents you can give tasks to: ${if who.names.is_empty() { "none" } else { std.text.join(who.names, ", ") }}. Choose one whose role in parentheses fits, and name it without its role. ${crew_notes(who)}") }
-    if starts { rows.push("Tasks that you propose in answer to the person's own message start at once, without a yes, and so do \"message\" and \"run\" in a board block. A plan with an agent that starts only after the person's yes waits for it as a whole. So propose them only when the person wants something done, and say how you split the work. If it is unclear what they want, ask first and leave the block out.") }
+    rows.push("Agents you can give tasks to: ${if who.names.is_empty() { "none" } else { std.text.join(who.names, ", ") }}. Choose one whose role in parentheses fits, and name it without its role. ${crew_notes(who)}")
+    if starts { rows.push("Within approval limits, tasks you propose in answer to the person's own message start at once, and so do \"message\" and \"run\" in a board block. A plan with an agent that starts only after the person's yes waits for it as a whole. So propose them only when the person wants something done, and say how you split the work. If it is unclear what they want, ask first and leave the block out.") }
     let more = lead_context(s, i, r.task)
     if !more.is_empty() { rows.push(move more) }
     std.text.join(rows, "\n\n")

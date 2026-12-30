@@ -1,7 +1,8 @@
 namespace threadlane
 
-/// A Local Codex Lead, with Claude roles pinned to one Linux machine that has a single slot. No CLI is real.
+/// A Codex Lead, with Claude roles pinned to one Linux machine that has a single slot. No CLI is real.
 priv fn mixed_board(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    std.sys.Clock.sleep(std.time.seconds(1))
     let agents: Vec<str> = ["Claude"]
     std.sys.Fs.make_dir_all("/board/worker-7") ?? fail bsqlite.Error.Io
     std.sys.Fs.make_dir_all("/board/worker-8") ?? fail bsqlite.Error.Io
@@ -24,20 +25,28 @@ test "fresh and resumed leads are offered roles on another machine" {
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
         mixed_board(mut db)?
-        for (kind, session) in [(CHAT, ""), (CHAT, "s-1"), (GOAL, ""), (GOAL, "s-2")] {
+        for kind in [CHAT, GOAL] {
             let id = add_task(mut db, 1, "Ask the team", kind, [])?
-            let run = enqueue(mut db, id, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "worker-8", session: session.clone(), prompt: "Delegate" })?
             let s = State { projects: [], home: "/board", links: "/board" }
-            hub_step(mut db, mut s)?
-            let job = text_at(read_sql(mut db, "SELECT job FROM runs WHERE id = ?", [num(run)])?, 0, 0)
-            let ticket = read_ticket(job) ?? fail bsqlite.Error.Io
-            for name in ["Reviewer", "Reporter"] { assert ticket.prompt.contains("$name ($name work.; uses Claude, opus; runs on Office-Linux: 0 of 1 run at once in use; at most 1 at once itself, 0 now") }
-            assert ticket.prompt.contains("replaces any earlier one") && !ticket.prompt.contains("worker-7")
-            // Only a turn that could start work by itself has to know who still needs a yes.
-            assert ticket.prompt.contains("0 now; starts only after the person's yes)") == (kind == CHAT || session.is_empty())
-            assert ticket.session == session
-            assert save_projects("$job/result", std.json.encode(Reply { status: DONE, output: "ok" }))
-            hub_step(mut db, mut s)?
+            for resumed in [false, true] {
+                // Move Reporter and change its provider between turns of the same conversation.
+                let agent = if resumed { "Claude" } else { "Codex" }
+                let node = if resumed { "worker-7" } else { "worker-8" }
+                assert save_member(mut db, [], Member { name: "Reporter", agent: agent.clone(), mode: 1 })?.is_empty()
+                set_option(mut db, role_key(1, "Reporter"), node)?
+                let session = if resumed { "same-session" } else { "" }
+                let run = enqueue(mut db, id, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "worker-8", session: session.clone(), prompt: "Delegate" })?
+                hub_step(mut db, mut s)?
+                let job = text_at(read_sql(mut db, "SELECT job FROM runs WHERE id = ?", [num(run)])?, 0, 0)
+                let ticket = read_ticket(job) ?? fail bsqlite.Error.Io
+                assert ticket.session == session
+                assert ticket.prompt.contains("Reviewer (Reviewer work.; uses Claude, opus; runs on Office-Linux: 0 of 1")
+                assert ticket.prompt.contains("Reporter (uses Claude; runs on Office-Linux") == resumed
+                assert ticket.prompt.contains("Reporter (uses Codex; runs on Desk") == !resumed
+                assert ticket.prompt.contains("replaces any earlier one") && !ticket.prompt.contains("worker-7")
+                assert save_projects("$job/result", std.json.encode(Reply { status: DONE, output: "ok", session: "same-session" }))
+                hub_step(mut db, mut s)?
+            }
         }
     }
 }
@@ -57,15 +66,21 @@ test "the roster follows one Linux slot through busy, offline and reconnect" {
         let _ = sync(mut db, mut s)?
         let first = s.projects[0].runs[0].clone()
         assert first.node == "worker-7" && !first.job.is_empty() && s.projects[0].runs[1].job.is_empty()
-        let lead = Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "worker-8" }
+        let lead = Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local" }
         let busy = std.text.join(crew(s, s.projects[0], lead).names, "\n")
-        assert busy.contains("Office-Linux: busy with 1 of 1 run at once, so new work waits; at most 1 at once itself, 1 now") && busy.contains("Office-Linux: busy with 1 of 1 run at once, so new work waits; at most 1 at once itself, 0 now")
+        assert busy.contains("Office-Linux: busy, 1 of 1 slot in use, so new work waits; role limit 1/1 in use") && busy.contains("Office-Linux: busy, 1 of 1 slot in use, so new work waits; role limit 0/1 in use")
+        assert save_projects(capacity_path("/board/worker-7", "worker-7"), std.json.encode(Capacity { slots: 2, sampled: unix_now() }))
+        set_option(mut db, "slots:worker-7", "2")?
+        let _ = sync(mut db, mut s)?
+        let more = std.text.join(crew(s, s.projects[0], lead).names, "\n")
+        assert more.contains("1 of 2") && more.contains("Reviewer is at its limit") && !more.contains("Reporter is at its limit")
+        set_option(mut db, "slots:worker-7", "1")?
         pause_machine(mut db, "worker-7", true)?
         let _ = sync(mut db, mut s)?
         assert std.text.join(crew(s, s.projects[0], lead).names, "\n").contains("Office-Linux: paused")
         pause_machine(mut db, "worker-7", false)?
         // No sign of life for a while. The roles stay, because their work waits for the machine.
-        std.sys.Clock.sleep(std.time.seconds(30))
+        std.sys.Fs.remove(stamp_path("/board/worker-7", "worker-7")) ?? fail bsqlite.Error.Io
         let _ = sync(mut db, mut s)?
         let away = crew(s, s.projects[0], lead)
         assert away.names.len() == 2 && away.out.is_empty() && away.names[0].contains("Office-Linux: offline, so new work waits until it is back")
@@ -73,6 +88,7 @@ test "the roster follows one Linux slot through busy, offline and reconnect" {
         assert save_projects("${first.job}/result", std.json.encode(Reply { status: DONE, output: "ok" }))
         for _ in 0..2u64 { hub_step(mut db, mut s)? }
         let second = s.projects[0].runs[1].clone()
+        assert !second.job.is_empty()
         let ticket = read_ticket(second.job) ?? fail bsqlite.Error.Io
         assert s.projects[0].runs[0].status == DONE && second.node == "worker-7" && ticket.agent == 1 && ticket.model == "opus"
         assert !std.text.join(crew(s, s.projects[0], lead).names, "\n").contains("offline")
@@ -107,6 +123,9 @@ test "a member who cannot take work is named with the reason" {
             assert !std.text.join(c.names, "\n").contains("Reviewer") && c.out.len() == 1 && c.out[0].contains(why) && crew_notes(c).contains("Reviewer (")
         }
         s.options = base.clone()
+        s.options.push(Choose { name: "machine:1", value: "worker-8" })
+        assert crew(s, p, lead).names.contains("Codex")
+        assert std.text.join(crew(s, p, lead).names, "\n").contains("uses Claude; runs on Office-Linux")
         p.off = ["Claude"]
         assert crew(s, p, lead).out == ["Reviewer (Claude is switched off in this project)"]
         // A guest that leads hears nothing about the person's other machines.
@@ -128,6 +147,9 @@ test "a remote role waits for a yes and is never replaced or moved to the lead's
         for id in [chat, goal] { let _ = enqueue(mut db, id, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", prompt: "Delegate" })? }
         let s = State { projects: [], home: "/board", links: "/board" }
         let _ = sync(mut db, mut s)?
+        let local = chat_context(s, 0, s.projects[0].runs[0])
+        assert local.contains("Reviewer work.; uses Claude, opus; runs on Office-Linux") && local.contains("starts only after the person's yes")
+        assert goal_context(s, 0, s.projects[0].runs[1]).contains("Reporter work.; uses Claude, opus; runs on Office-Linux")
         let block = "```threadlane\n{\"tasks\":[{\"title\":\"Check\",\"agent\":\"Reviewer\"}]}\n```"
         // Auto is on for this project and the member, and still neither lead starts it alone.
         assert lead_starts(s, s.projects[0], s.projects[0].runs[0])
@@ -151,5 +173,7 @@ test "a remote role waits for a yes and is never replaced or moved to the lead's
         let id = add_task(mut db, 1, "Look", TASK, [])?
         let _ = sync(mut db, mut s)?
         assert change_board(mut db, s, 0, s.projects[0].runs[0], Change { act: "run", task: id, agent: "Reviewer" })?.contains("guest machine")
+        assert change_board(mut db, s, 0, s.projects[0].runs[0], Change { act: "run", task: id, agent: "Removed" })?.contains("no longer available")
+        assert read_sql(mut db, "SELECT id FROM runs WHERE task = ?", [num(id)])?.is_empty()
     }
 }
