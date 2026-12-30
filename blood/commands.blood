@@ -393,7 +393,8 @@ priv fn import_command(mut db: bsqlite.Database, mut s: State, move args: Vec<st
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let n = args.len()
     let usage = usage_of("import")
-    if n > 3 { return problem(usage) }
+    let preview = n == 4 && args[3] == "--preview-rules"
+    if n > 3 && !preview { return problem(usage) }
     let names: Vec<str> = []
     if n > 1 { names.push(args[1].clone()) }
     else { for entry in std.sys.Fs.list(old_spaces()) ?? [] { if !entry.name.starts_with(".") { names.push(entry.name.clone()) } } }
@@ -418,6 +419,10 @@ priv fn import_command(mut db: bsqlite.Database, mut s: State, move args: Vec<st
         let pick = 0u64
         for p in found { if p.1.lower() == args[2].trim().lower() { pick = p.0 } }
         if pick == 0 { return problem("There is no project ${args[2]} in $name. List them with: threadlane import $name") }
+        if preview {
+            for line in compare_rules(mut old, pick)? { say(line) }
+            continue
+        }
         if !enter_or_add(mut db, mut s, cwd)? { return problem("Cannot add $cwd.") }
         let p = s.projects[s.project]
         for line in bring(mut db, mut old, pick, p.id, memory_dir(), std.path.file_name(from) ?? "space")? { say(line) }
