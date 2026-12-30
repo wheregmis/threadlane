@@ -315,13 +315,6 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             }
             if !any { v.row("none", ui.Box { pad: ui.Insets.all(10.0) }) { mut v => para(mut v, "words", "Nothing yet.", muted(mut v)) } }
         }
-        group(mut v, "github", "GitHub", "Each repository requires its own owner grant.") { mut v =>
-            for n in 0..GITHUB_NAMES.len() {
-                option(mut v, "github$n", GITHUB_NAMES[n], "Ask") { mut v =>
-                    icon(mut v, "ask", "questionmark.circle.fill", 12.0, AMBER)
-                }
-            }
-        }
         group(mut v, "automatic", "Automatic work", if now < 3 { "These count once this project is in Auto." } else if p.paused { "This project is paused, so nothing starts now." } else { "Agents can send project data to their providers, so use projects and accounts you trust." }) { mut v =>
             for i in 0..AUTO_FEATURES.len() {
                 let key = "auto-${AUTO_FEATURES[i]}:${p.id}"
@@ -336,6 +329,13 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             for m in s.team { switch_row(mut v, "team-${m.name}", m.name, if p.off.contains(m.agent) && !p.off.contains(m.name) { "Waits, because ${m.agent} is off" } else { "Runs on ${m.agent}" }, !p.off.contains(m.name), .Switch(m.name.clone()), m.name) }
         }
         if s.view.decided.is_empty() { return }
+        group(mut v, "github", "GitHub", "Each repository requires its own owner grant.") { mut v =>
+            for n in 0..GITHUB_NAMES.len() {
+                option(mut v, "github$n", GITHUB_NAMES[n], "Ask") { mut v =>
+                    icon(mut v, "ask", "questionmark.circle.fill", 12.0, AMBER)
+                }
+            }
+        }
         group(mut v, "history", "Past decisions", "") { mut v => for n in 0..s.view.decided.len() {
             let d = s.view.decided[n]
             let (symbol, color) = verdict_mark(d.verdict)
