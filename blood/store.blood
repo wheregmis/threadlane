@@ -526,7 +526,11 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
     let board_changed = if locked { sync_board(mut db,mut s)? } else {
         db.transaction { mut tx => sync_board(mut tx,mut s)? }?
     }
-    if board_changed { changed = true }
+    if board_changed {
+        changed = true
+        // A decision updates its run revision. Refresh visible run history when another window or a linked board answers it.
+        if s.view.page == .History && s.project < s.projects.len() { s.view.decided = run_decisions(mut db, s.projects[s.project].id)? }
+    }
     if load_options(mut db, mut s)? { changed = true }
     if load_rules(mut db, mut s)? { changed = true }
     if load_notes(mut db, mut s)? { changed = true }

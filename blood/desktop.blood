@@ -49,7 +49,7 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64, source: str = "Des
     }
     let text = "${quotes(s)}${s.view.follow.trim()}"
     if r.request == ASK_REQUEST {
-        if reply_to(mut db, s.projects[i].tasks[r.task].id, r, text, packed(s), true, source)? { s.view.follow = ""; s.view.review = Review {}; drop_pictures(mut s) }
+        if reply_to(mut db, s.projects[i].tasks[r.task].id, r, text, packed(s), true, source)? { s.view.notice = ""; s.view.follow = ""; s.view.review = Review {}; drop_pictures(mut s) }
         else { s.view.notice = "This decision changed or is no longer open. Review the current card in Inbox." }
         return
     }
@@ -215,8 +215,12 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
         .Go(page) => {
             if page == .Machines { show_usage(mut s); sweep_later("look") }
             if page == .Pulls { let _ = own_process("--opens", "") }
-            if page == .Approvals { s.view.decided = decisions(mut db, s.projects[i].id)? }
-            if page == .History { s.view.decided = run_decisions(mut db, s.projects[i].id)? }
+            if page == .Approvals || page == .History {
+                // Load the destination after sync, rather than letting the old page overwrite its history.
+                let _ = sync(mut db, mut s)?
+                s.view.decided = if page == .History { run_decisions(mut db, s.projects[i].id)? } else { decisions(mut db, s.projects[i].id)? }
+                return
+            }
             if page == .Usage {
                 show_usage(mut s)
                 s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)?
@@ -424,15 +428,16 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
         .Pause(id) => { if find_routine(s, id) is .Some(r) { pause_routine(mut db, r, !r.paused)? } }
         .Drop(id) => { drop_routine(mut db, id)?; s.view.routine_open = false; s.view.routine_edit = 0 }
         .After(id) => toggle_after(mut db, mut s, spot(s.projects[i], id) ?? return)?
-        .Answer(id, rev, path, ok) => { if !answer(mut db, id, rev, path, ok, "", source)? { s.view.notice = STALE_DECISION.clone() } }
+        .Answer(id, rev, path, ok) => { s.view.notice = if answer(mut db, id, rev, path, ok, "", source)? { "" } else { STALE_DECISION.clone() } }
         .Refuse(id, rev, path) => {
             if !s.view.why.trim().is_empty() {
                 if !answer(mut db, id, rev, path, false, s.view.why, source)? { s.view.notice = STALE_DECISION.clone(); return }
+                s.view.notice = ""
                 s.view.why = ""
                 s.view.why_for = ""
             }
         }
-        .Save(id, rev) => { if !answer(mut db, id, rev, PLAN_REQUEST, true, "later", source)? { s.view.notice = STALE_DECISION.clone() } }
+        .Save(id, rev) => { s.view.notice = if answer(mut db, id, rev, PLAN_REQUEST, true, "later", source)? { "" } else { STALE_DECISION.clone() } }
         .StartOnly(id, rev, only) => {
             let n = project_of(s, id) ?? return
             let j = run_in(s.projects[n], id) ?? return
@@ -446,7 +451,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             let p = s.projects[n]
             let titles: Vec<str> = []
             for t in (std.json.decode<Plan>(p.runs[j].plan) ?? Plan {}).tasks { titles.push(t.title.trim()) }
-            if answer(mut db, id, rev, PLAN_REQUEST, false, "", source)? { let _ = add_note(mut db, p.id, 0, "Do not suggest tasks like these: ${std.text.join(titles, "; ")}")? }
+            if answer(mut db, id, rev, PLAN_REQUEST, false, "", source)? { s.view.notice = ""; let _ = add_note(mut db, p.id, 0, "Do not suggest tasks like these: ${std.text.join(titles, "; ")}")? }
             else { s.view.notice = STALE_DECISION.clone() }
         }
         .Hold(paused) => set_paused(mut db, s.projects[i].id, paused)?
@@ -460,7 +465,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             if s.projects[n].runs[j].rev != rev { s.view.notice = STALE_DECISION.clone(); return }
             // The rule covers the question that was on screen, and only if it is still the open one.
             let question = s.projects[n].runs[j].question
-            if answer(mut db, id, rev, path, true, "", source, question)? { add_rule(mut db, s.projects[n].id, question)? }
+            if answer(mut db, id, rev, path, true, "", source, question)? { s.view.notice = ""; add_rule(mut db, s.projects[n].id, question)? }
             else { s.view.notice = STALE_DECISION.clone() }
         }
         .Reply(id, rev, text) => {
@@ -468,7 +473,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             let j = run_in(s.projects[n], id) ?? return
             let p = s.projects[n]
             let r = p.runs[j]
-            if r.rev == rev && reply_to(mut db, p.tasks[r.task].id, r, text, [], true, source)? { s.view.why = ""; s.view.why_for = "" }
+            if r.rev == rev && reply_to(mut db, p.tasks[r.task].id, r, text, [], true, source)? { s.view.notice = ""; s.view.why = ""; s.view.why_for = "" }
             else { s.view.notice = "This decision changed or is no longer open. Review the current card in Inbox." }
         }
         .FollowLink => {
@@ -503,6 +508,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             let j = run_in(p, id) ?? return
             let r = p.runs[j]
             if r.rev == rev && talk_with(s) == .Some(r.task) && reply_to(mut db, p.tasks[r.task].id, r, p.draft, packed(s), true, source)? {
+                s.view.notice = ""
                 s.projects[i].draft = ""
                 drop_pictures(mut s)
             } else { s.view.notice = STALE_DECISION.clone() }
@@ -1115,6 +1121,50 @@ test "two windows keep chat and new task edits through immediate restart" {
     }
 }
 
+test "successful decision actions clear stale notices and refresh another window's run history" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let s = State { projects: [], home: "/board" }
+        let other = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let _ = sync(mut db, mut other)?
+        let cmds = ui.Cmds.new<Msg>()
+        act(mut db, mut other, .Go(.History))?
+        on(mut other, .Go(.History), mut cmds)
+        assert other.view.decided.is_empty()
+        for n in 0..7u64 {
+            let task = add_task(mut db, 1, "Decision $n", TASK, [])?
+            let run = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local" })?
+            let request = if n == 2 || n == 3 { PLAN_REQUEST.clone() } else if n >= 5 { ASK_REQUEST.clone() } else { "/q$n" }
+            let question = if n == 4 { "Claude wants to use Read\n{}" } else { "Proceed?" }
+            let plan = if n >= 5 { Plan { ask: "Proceed?", owner: true } } else { Plan { tasks: [Step { title: "Follow up" }] } }
+            let _ = run_sql(mut db, "UPDATE runs SET status = '$WAITING', request = ?, question = ?, plan = ? WHERE id = ?", [txt(request), txt(question), txt(std.json.encode(plan)), num(run)])?
+            let _ = sync(mut db, mut s)?
+            let j = run_in(s.projects[0], run) ?? fail bsqlite.Error.Corrupt
+            let r = s.projects[0].runs[j].clone()
+            let _ = run_sql(mut db, "UPDATE runs SET question = ? WHERE id = ?", [txt(question), num(run)])?
+            // A rejected old revision must not create a decision.
+            act(mut db, mut s, .Answer(run, r.rev, request.clone(), true))?
+            assert s.view.notice == STALE_DECISION && read_sql(mut db, "SELECT id FROM decisions WHERE run = ?", [num(run)])?.is_empty()
+            let rev = s.projects[0].runs[j].rev
+            s.view.why = "Not needed"
+            s.view.follow = "Continue"
+            s.task = .Some(r.task)
+            let msg = if n == 0 { Msg.Answer(run, rev, request, true) } else if n == 1 { Msg.Refuse(run, rev, request) } else if n == 2 { Msg.Save(run, rev) } else if n == 3 { Msg.Never(run, rev) } else if n == 4 { Msg.Always(run, rev, request) } else if n == 5 { Msg.Reply(run, rev, "Continue") } else { Msg.Resume(run, rev) }
+            act(mut db, mut s, msg)?
+            assert s.view.notice.is_empty()
+            let rows = read_sql(mut db, "SELECT id FROM decisions WHERE run = ?", [num(run)])?
+            assert rows.len() == 1
+            assert !other.view.decided.any(|d| d.run == run)
+            act(mut db, mut other, .Tick)?
+            assert other.view.decided.any(|d| d.run == run && d.task == task)
+        }
+        assert other.view.decided.len() == 7
+    }
+}
+
 test "the window queues work, keeps one chat session and orders tasks" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
@@ -1173,7 +1223,9 @@ test "the window queues work, keeps one chat session and orders tasks" {
         let _ = sync(mut db, mut s)?
         on(mut s, .Edit("The first"), mut cmds)
         let card = Msg.ChatReply(4, s.projects[0].runs[3].rev)
+        s.view.notice = STALE_DECISION.clone()
         act(mut db, mut s, card)?
+        assert s.view.notice.is_empty()
         assert s.projects[0].runs[4].prompt == "The first" && s.projects[0].runs[4].task == 2 && !s.projects[0].runs[3].live && s.projects[0].draft.is_empty()
         // Lines marked in the review go in front of the reply.
         settle(mut db, Run { id: 2, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "ok" })?

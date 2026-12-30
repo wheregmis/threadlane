@@ -485,6 +485,8 @@ fn show_answer(mut db: bsqlite.Database, mut s: State, q: Asked, raw: str) needs
     let back = std.json.decode<Wish>(raw) ?? { s.view.notice = "${q.host} gave no usable answer."; return }
     let _ = sync(mut db, mut s)?
     let _ = put_view(mut s, back.view, back.at)
+    // The mirrored database may already include decisions newer than the returned view.
+    if s.view.page == .History && s.project < s.projects.len() { s.view.decided = run_decisions(mut db, s.projects[s.project].id)? }
     if !back.view.notice.starts_with("The board has just changed.") {
         s.projects[s.project].draft = back.draft.clone()
         drop_pictures(mut s)

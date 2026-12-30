@@ -45,7 +45,7 @@ fn rule_scope(question: str) -> str {
     if rule_for(question).is_empty() { return "This request only" }
     if question.starts_with(NET_ASK) { return "This host in this project" }
     if question.starts_with("${TOOL_ASK}run a command\n") { return "This exact command in this project" }
-    "This read tool on any file in this project"
+    "This read tool on any readable file, for this project"
 }
 
 /// The rule in words, for its button and the list.
@@ -321,6 +321,7 @@ test "a rule covers one exact command in one project" {
     let s = State { rules: [Grant { id: 1, project: 1, text: q.clone() }, Grant { id: 2, project: 1, text: "Claude wants to use Read" }] }
     let here = Project { id: 1 }
     assert granted(s, here, "", q) && !granted(s, Project { id: 2 }, "", q) && granted(s, here, "", "Claude wants to use Read\n{}")
+    assert rule_scope("Claude wants to use Read\n{}") == "This read tool on any readable file, for this project"
     assert !granted(s, here, "", "$q; rm -rf /") && !granted(s, here, "", "Claude wants to use Readme\n{}")
     // No mode or rule covers a launch or a push.
     for text in ["Start Claude on Local?\nClaude wants to run a command", "Push threadlane/x from Local to origin?"] { assert !granted(s, Project { id: 1, mode: 2 }, "", text) && rule_for(text).is_empty() }
