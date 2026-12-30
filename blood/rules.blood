@@ -258,7 +258,7 @@ priv fn rule_mark(text: str) -> (str, str) {
     if text.starts_with(NET_ASK) { ("globe", "Site") } else if text.contains("\n") { ("terminal", "Command") } else { ("doc.text", "Tool") }
 }
 
-const QUEUE_GUIDE: str = "Auto starts eligible work. GitHub changes still ask. In Pull requests, choose Merge, then Approve merge queue. Threadlane rechecks the approved commits before merging. Older versions may lack the queue. GitHub native auto-merge is separate and its status isn’t shown here."
+const QUEUE_GUIDE: str = "Auto starts eligible work. GitHub writes require your approval in every mode while grants are unavailable. In Pull requests, choose Merge, then Approve merge queue. Threadlane rechecks the approved commits before merging. Older versions may lack the queue. GitHub native auto-merge is separate and its status isn’t shown here."
 
 const GITHUB_SCOPES: [str; 6] = ["comment", "title", "labels", "issue", "open", "update"]
 const GITHUB_NAMES: [str; 6] = ["Post comments", "Edit issue or PR titles", "Change labels", "Create issues", "Open draft pull requests", "Update an agent-owned PR branch"]
@@ -328,7 +328,6 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             if !s.team.is_empty() { rule(mut v, "line") }
             for m in s.team { switch_row(mut v, "team-${m.name}", m.name, if p.off.contains(m.agent) && !p.off.contains(m.name) { "Waits, because ${m.agent} is off" } else { "Runs on ${m.agent}" }, !p.off.contains(m.name), .Switch(m.name.clone()), m.name) }
         }
-        if s.view.decided.is_empty() { return }
         group(mut v, "github", "GitHub", "Each repository requires its own owner grant.") { mut v =>
             for n in 0..GITHUB_NAMES.len() {
                 option(mut v, "github$n", GITHUB_NAMES[n], "Ask") { mut v =>
@@ -336,6 +335,7 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
                 }
             }
         }
+        if s.view.decided.is_empty() { return }
         group(mut v, "history", "Past decisions", "") { mut v => for n in 0..s.view.decided.len() {
             let d = s.view.decided[n]
             let (symbol, color) = verdict_mark(d.verdict)
