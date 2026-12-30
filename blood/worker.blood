@@ -463,9 +463,7 @@ fn local_slots_full(limit: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
 }
 
 fn try_admit_slot(turns: str, pool: str, node: str, seats: u64) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let admission = std.sys.Fs.try_lock_path("$turns/admission")?
-    let .Some(gate) = move admission else { return .None }
-    defer gate.release()
+    // Caller holds the physical admission gate. Recheck capacity and active locks before taking a slot.
     let max = if node == "Local" { told_slots(pool) } else { if seats > MAX_WORKER_SLOTS { MAX_WORKER_SLOTS } else { if seats == 0 { 1 } else { seats } } }
     let limit = if node == "Local" { fresh_capacity(pool, "Local", unix_now()).slots } else { max }
     let occupied = occupied_slots(turns)?
@@ -570,13 +568,11 @@ priv fn poll_slot(turns: str, entry: str, request: SlotRequest) -> Option<std.sy
         else { holding(request.dir, "Could not record slot request") }
         return .None
     }
-    for i in 0..MAX_WORKER_SLOTS {
-        let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
-        if move free is .Some(held) {
-            std.sys.Fs.remove("$entry/turn") ?? {}
-            std.sys.Fs.remove("${request.dir}/holding") ?? {}
-            return .Some(move held)
-        }
+    let admitted = try_admit_slot(turns, request.pool, request.node, request.seats) ?? return .None
+    if move admitted is .Some(held) {
+        std.sys.Fs.remove("$entry/turn") ?? {}
+        std.sys.Fs.remove("${request.dir}/holding") ?? {}
+        return .Some(move held)
     }
     .None
 }

@@ -783,6 +783,12 @@ test "a legacy run can still be opened without a worker or session" {
     assert run.session.is_empty() && run.job.is_empty()
 }
 
+priv fn fixture_admit(turns: str, jobs: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(gate) = std.sys.Fs.try_lock_path("$turns/admission")? else { return .None }
+    defer gate.release()
+    try_admit_slot(turns, jobs, "Local", 1)?
+}
+
 test "portable dispatch sees occupied Local slots from another Space" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Test, std.tasks.PoolTasks } {
         let temp = std.test.TempDir.new_in("/tmp", "threadlane-two-spaces-") ?? { assert false; return }
@@ -805,7 +811,7 @@ test "portable dispatch sees occupied Local slots from another Space" {
         assert turns == "$root/jobs"
         std.sys.Fs.make_dir_all(turns) ?? { assert false; return }
         assert save_projects("$a_jobs/slots", "1")
-        let .Some(active) = (try_admit_slot(turns, a_jobs, "Local", 1) ?? .None) else { assert false; return }
+        let .Some(active) = (fixture_admit(turns, a_jobs) ?? .None) else { assert false; return }
 
         // B owns its own queue and worker mapping, but Local shares A's physical slots.
         std.sys.Env.Test.set("THREADLANE_BLOOD_HOME", b)
@@ -845,7 +851,7 @@ test "portable dispatch sees occupied Local slots from another Space" {
         let contender_jobs = b_jobs.clone()
         scope {
             let contender = fork {
-                let slot = try_admit_slot(shared_turns, contender_jobs, "Local", 1) ?? { assert false; .None }
+                let slot = fixture_admit(shared_turns, contender_jobs) ?? { assert false; .None }
                 if move slot is .Some(held) { held.release(); true } else { false }
             }
             let admitted = std.tasks.Task.join_ok(move contender)
@@ -860,7 +866,7 @@ test "portable dispatch sees occupied Local slots from another Space" {
         // An old lock file on disk is harmless once the OS releases its lock.
         save_capacity(b_jobs, "Local", resources, unix_now())
         assert !local_slots_full(1) && choose(s, 0, 0).node == "Local"
-        let .Some(free) = (try_admit_slot(turns, b_jobs, "Local", 1) ?? .None) else { assert false; return }
+        let .Some(free) = (fixture_admit(turns, b_jobs) ?? .None) else { assert false; return }
         free.release()
     }
 }
