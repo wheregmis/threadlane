@@ -414,7 +414,8 @@ priv fn import_command(mut db: bsqlite.Database, mut s: State, move args: Vec<st
             say(name)
             for p in found {
                 say("  ${p.1}")
-                for label in prior_workers(mut old, p.0) { say("    Rust machine · ${std.json.encode(label)}") }
+                let workers = prior_workers(mut old, p.0) catch { e => { say("    Machine inventory unavailable: ${bsqlite.error_text(e)}"); [] } }
+                for label in workers { say("    Rust machine · ${std.json.encode(label)}") }
             }
             say("In Machines, pair afresh or verify an enrolled Blood worker by ID. Names can repeat. Map the project and rerun this listing to retry.")
             for node in s.ssh {
