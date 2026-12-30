@@ -386,6 +386,9 @@ In the terminal: `threadlane usage`, `threadlane usage 30` or `threadlane usage 
 wherever you pick a CLI: for a task, a goal, Chat or a routine. Threadlane puts the
 instructions before the first message of each session. A lead sees your team and
 can give each task to the member that fits. The plan you approve names them.
+It also sees each member's CLI, the machine its work runs on and whether that machine is
+busy, paused or offline, and why a member cannot take work. A plan for a member with another
+machine than the lead's always waits for your approval.
 
 A member can have a backup CLI. When a new run reaches a usage limit, the backup takes
 over at once in the same worktree, with the same instructions and its own default

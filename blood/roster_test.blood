@@ -1,0 +1,155 @@
+namespace threadlane
+
+/// A Local Codex Lead, with Claude roles pinned to one Linux machine that has a single slot. No CLI is real.
+priv fn mixed_board(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let agents: Vec<str> = ["Claude"]
+    std.sys.Fs.make_dir_all("/board/worker-7") ?? fail bsqlite.Error.Io
+    std.sys.Fs.make_dir_all("/board/worker-8") ?? fail bsqlite.Error.Io
+    assert save_projects(stamp_path("/board/worker-7", "worker-7"), std.json.encode(agents))
+    // A stamped machine stands in for this computer, whose own CLIs a test must not look for.
+    assert save_projects(stamp_path("/board/worker-8", "worker-8"), std.json.encode(["Codex"].to_vec()))
+    let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('worker-7', ''), ('worker-8', '')", [])?
+    add_project(mut db, "/code")?
+    for (key, value) in [("machine-name:worker-7", "Office-Linux"), ("machine-name:worker-8", "Desk"), ("slots:worker-7", "1"), ("place:worker-7:1", "code"), ("place:worker-8:1", "code")] { set_option(mut db, key, value)? }
+    assert save_member(mut db, [], Member { name: LEAD, agent: "Codex", mode: 3 })?.is_empty()
+    for (name, mode) in [("Reviewer", 3u64), ("Reporter", 1)] {
+        assert save_member(mut db, [], Member { name: name.clone(), about: "$name work.", agent: "Claude", model: "opus", mode, most: 1 })?.is_empty()
+        set_option(mut db, role_key(1, name), "worker-7")?
+    }
+}
+
+test "fresh and resumed leads are offered roles on another machine" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        mixed_board(mut db)?
+        for (kind, session) in [(CHAT, ""), (CHAT, "s-1"), (GOAL, ""), (GOAL, "s-2")] {
+            let id = add_task(mut db, 1, "Ask the team", kind, [])?
+            let run = enqueue(mut db, id, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "worker-8", session: session.clone(), prompt: "Delegate" })?
+            let s = State { projects: [], home: "/board", links: "/board" }
+            hub_step(mut db, mut s)?
+            let job = text_at(read_sql(mut db, "SELECT job FROM runs WHERE id = ?", [num(run)])?, 0, 0)
+            let ticket = read_ticket(job) ?? fail bsqlite.Error.Io
+            for name in ["Reviewer", "Reporter"] { assert ticket.prompt.contains("$name ($name work.; uses Claude, opus; runs on Office-Linux: 0 of 1 run at once in use; at most 1 at once itself, 0 now") }
+            assert ticket.prompt.contains("replaces any earlier one") && !ticket.prompt.contains("worker-7")
+            // Only a turn that could start work by itself has to know who still needs a yes.
+            assert ticket.prompt.contains("0 now; starts only after the person's yes)") == (kind == CHAT || session.is_empty())
+            assert ticket.session == session
+            assert save_projects("$job/result", std.json.encode(Reply { status: DONE, output: "ok" }))
+            hub_step(mut db, mut s)?
+        }
+    }
+}
+
+test "the roster follows one Linux slot through busy, offline and reconnect" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        mixed_board(mut db)?
+        for role in ["Reviewer", "Reporter"] {
+            let id = add_task(mut db, 1, "$role task", TASK, [])?
+            assert enqueue(mut db, id, Run { task: 0, agent: "Claude", role: role.clone(), model: "opus", status: "", prompt: "go", tree: "*" })? > 0
+        }
+        let s = State { projects: [], home: "/board", links: "/board" }
+        hub_step(mut db, mut s)?
+        let _ = sync(mut db, mut s)?
+        let first = s.projects[0].runs[0].clone()
+        assert first.node == "worker-7" && !first.job.is_empty() && s.projects[0].runs[1].job.is_empty()
+        let lead = Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "worker-8" }
+        let busy = std.text.join(crew(s, s.projects[0], lead).names, "\n")
+        assert busy.contains("Office-Linux: busy with 1 of 1 run at once, so new work waits; at most 1 at once itself, 1 now") && busy.contains("Office-Linux: busy with 1 of 1 run at once, so new work waits; at most 1 at once itself, 0 now")
+        pause_machine(mut db, "worker-7", true)?
+        let _ = sync(mut db, mut s)?
+        assert std.text.join(crew(s, s.projects[0], lead).names, "\n").contains("Office-Linux: paused")
+        pause_machine(mut db, "worker-7", false)?
+        // No sign of life for a while. The roles stay, because their work waits for the machine.
+        std.sys.Clock.sleep(std.time.seconds(30))
+        let _ = sync(mut db, mut s)?
+        let away = crew(s, s.projects[0], lead)
+        assert away.names.len() == 2 && away.out.is_empty() && away.names[0].contains("Office-Linux: offline, so new work waits until it is back")
+        assert save_projects(stamp_path("/board/worker-7", "worker-7"), std.json.encode(["Claude"].to_vec()))
+        assert save_projects("${first.job}/result", std.json.encode(Reply { status: DONE, output: "ok" }))
+        for _ in 0..2u64 { hub_step(mut db, mut s)? }
+        let second = s.projects[0].runs[1].clone()
+        let ticket = read_ticket(second.job) ?? fail bsqlite.Error.Io
+        assert s.projects[0].runs[0].status == DONE && second.node == "worker-7" && ticket.agent == 1 && ticket.model == "opus"
+        assert !std.text.join(crew(s, s.projects[0], lead).names, "\n").contains("offline")
+    }
+}
+
+test "a member who cannot take work is named with the reason" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        mixed_board(mut db)?
+        let s = State { projects: [], home: "/board", links: "/board" }
+        let _ = sync(mut db, mut s)?
+        s.team = [Member { name: LEAD }, Member { name: "Reviewer", agent: "Claude" }]
+        let lead = Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "worker-8" }
+        let p = s.projects[0].clone()
+        let base = s.options.clone()
+        assert crew(s, p, lead).out.is_empty()
+        for (key, value, why) in [
+            ("place:worker-7:1", "", "this project is not set up on Office-Linux")
+            ("guest:worker-7", "1", "assigned to a guest machine")
+            (role_key(1, "Reviewer"), "worker-9", "its machine was removed")
+            // Without a machine of its own it would run beside the lead, which has only Codex.
+            (role_key(1, "Reviewer"), "", "Claude is not available on Desk")
+        ] {
+            s.options = []
+            for o in base { if o.name != key { s.options.push(o.clone()) } }
+            if key.starts_with("place:") { s.options.push(Choose { name: "managed:worker-7", value: "1" }) }
+            s.options.push(Choose { name: key.clone(), value: value.clone() })
+            let c = crew(s, p, lead)
+            assert !std.text.join(c.names, "\n").contains("Reviewer") && c.out.len() == 1 && c.out[0].contains(why) && crew_notes(c).contains("Reviewer (")
+        }
+        s.options = base.clone()
+        p.off = ["Claude"]
+        assert crew(s, p, lead).out == ["Reviewer (Claude is switched off in this project)"]
+        // A guest that leads hears nothing about the person's other machines.
+        s.options.push(Choose { name: "guest:worker-8", value: "1" })
+        p.off = []
+        let c = crew(s, p, lead)
+        assert c.out.is_empty() && !std.text.join(c.names, "\n").contains("Reviewer")
+    }
+}
+
+test "a remote role waits for a yes and is never replaced or moved to the lead's machine" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        mixed_board(mut db)?
+        let chat = add_task(mut db, 1, "Ask", CHAT, [])?
+        let goal = add_task(mut db, 1, "Ship", GOAL, [])?
+        for id in [chat, goal] { let _ = enqueue(mut db, id, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", prompt: "Delegate" })? }
+        let s = State { projects: [], home: "/board", links: "/board" }
+        let _ = sync(mut db, mut s)?
+        let block = "```threadlane\n{\"tasks\":[{\"title\":\"Check\",\"agent\":\"Reviewer\"}]}\n```"
+        // Auto is on for this project and the member, and still neither lead starts it alone.
+        assert lead_starts(s, s.projects[0], s.projects[0].runs[0])
+        settle_turn(mut db, s, s.projects[0].runs[0], "/none", Reply { status: DONE, output: block.clone(), session: "s-1" })?
+        settle_lead(mut db, s, s.projects[0].runs[1], "/none", Reply { status: DONE, output: block.clone(), session: "s-2" })?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 2
+        for j in 0..2u64 { assert s.projects[0].runs[j].request == PLAN_REQUEST && s.projects[0].runs[j].question.contains("Reviewer (Claude)") }
+        assert s.projects[0].runs[0].output.contains("Reviewer (Claude) is assigned to Office-Linux")
+        // Once the person agrees, a task given to the member goes to its machine.
+        for unstarted_first in [true, false] {
+            let id = add_task(mut db, 1, "Look", TASK, [])?
+            if unstarted_first { let _ = enqueue(mut db, id, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "Look" })? }
+            let _ = sync(mut db, mut s)?
+            assert change_board(mut db, s, 0, s.projects[0].runs[0], Change { act: "run", task: id, agent: "Reviewer" })?.ends_with("Reviewer (Claude).")
+            let _ = sync(mut db, mut s)?
+            let r = s.projects[0].runs[s.projects[0].runs.len() - 1]
+            assert r.role == "Reviewer" && r.agent == "Claude" && r.node == "worker-7"
+        }
+        set_option(mut db, "guest:worker-7", "1")?
+        let id = add_task(mut db, 1, "Look", TASK, [])?
+        let _ = sync(mut db, mut s)?
+        assert change_board(mut db, s, 0, s.projects[0].runs[0], Change { act: "run", task: id, agent: "Reviewer" })?.contains("guest machine")
+    }
+}

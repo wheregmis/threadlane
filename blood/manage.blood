@@ -125,7 +125,14 @@ fn change_board(mut db: bsqlite.Database, s: State, i: u64, lead: Run, c: Change
         }
         _ => {
             let r = Run { task: 0, agent: lead.agent.clone(), model: lead.model.clone(), status: "", node: lead.node.clone() }
-            if !c.agent.is_empty() { r = cast(s.team, c.agent, "") ?? move r; r.node = lead.node.clone() }
+            if !c.agent.is_empty() {
+                r = cast(s.team, c.agent, "") ?? move r
+                r.node = lead.node.clone()
+                // A member with a machine of its own works there, not where the lead happens to run.
+                let pin = role_home_of(s, p.id, r.role)
+                if !pin.is_empty() && guest_of(s, pin) > 0 { return "$name was not started. ${r.role} is assigned to a guest machine, so only you can send work there." }
+                if !pin.is_empty() { r.node = move pin }
+            }
             else if last_work(p, k) is .Some(j) { r = Run { task: 0, agent: p.runs[j].agent.clone(), role: p.runs[j].role.clone(), model: p.runs[j].model.clone(), status: "", node: p.runs[j].node.clone() } }
             if last is .Some(j) && unstarted(p.runs[j]) && !c.agent.is_empty() {
                 return if assign(mut db, s.team, p, p.runs[j], r, "lead assignment")? { "Gave $name to ${run_name(r)}." } else { busy }
