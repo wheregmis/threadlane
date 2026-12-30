@@ -311,6 +311,9 @@ test "a project comes over from the Rust app once, with nothing started" {
         assert (std.sys.Fs.list("/board/memory-history/1/space-2") ?? []).len() == 2
         assert save_projects("/board/memory/1/space-2/notes/gone.md", "local edit")
         let again = std.text.join(bring(mut db, mut old, 2, 1, "/board/memory")?, "\n")
+        let recovered = std.sys.Fs.read_text("/board/memory-history/1/space-2/replaced/${memory_key("notes/gone.md")}-${memory_key("local edit")}") ?? ""
+        assert recovered == "local edit" && save_projects("/board/review-copy", recovered)
+        assert (std.sys.Fs.read_text("/board/review-copy") ?? "") == "local edit"
         assert again.contains("Team: 0 added, 2 already here.") && again.contains("Tasks: 0 added, 6 already here") && !again.contains("Routine added") && again.contains("Notes: 0 instructions")
         let s = State { projects: [] }
         let _ = sync(mut db, mut s)?
