@@ -93,6 +93,15 @@ $NOTE_FORM
 $FLAG_FORM$routine$known"
 }
 
+priv fn plan_decode_problem(raw: str) -> str {
+    let generic = "The plan was not valid JSON."
+    let bytes = std.bytes.of_str(raw)
+    let management = std.json.Cursor.new(bytes.view_of()).field("manage") ?? return generic
+    let revision = management.field("revision") ?? return generic
+    let _ = revision.as_u64() ?? return generic
+    "Use a quoted JSON string for manage.revision. Copy every digit from the saved state."
+}
+
 fn read_plan(text: str, team: Vec<Member>) -> Answer {
     let start = 0u64
     let found = false
@@ -110,7 +119,7 @@ fn read_plan(text: str, team: Vec<Member>) -> Answer {
     // A comment for GitHub can hold code blocks of its own, but in JSON they never begin a line.
     let end = rest.find("\n```") ?? rest.find("```") ?? rest.len()
     let message = whole[0..start].trim()
-    let plan = std.json.decode<Plan>(rest[0..end].trim()) ?? std.json.decode<Plan>(rest[0..rest.find("```") ?? rest.len()].trim()) ?? return Answer { message, plan: Plan {}, problem: "The plan was not valid JSON." }
+    let plan = std.json.decode<Plan>(rest[0..end].trim()) ?? std.json.decode<Plan>(rest[0..rest.find("```") ?? rest.len()].trim()) ?? return Answer { message, plan: Plan {}, problem: plan_decode_problem(rest[0..end].trim()) }
     let problem = ""
     for o in plan.options { if o.trim().is_empty() || o.contains("\n") { problem = "A choice in its question is not one line." } }
     if plan.pick > plan.options.len() { plan.pick = 0 }
@@ -376,7 +385,7 @@ fn report_goals(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
                 lines.push("\n## T-$id ${headline(home.tasks[k].text, 100)}\nStatus: $status")
                 if p.tasks[g].kind != CHAT { continue }
                 if review_runs(home, k) { ready = false; break }
-                if review_of(home, k) is .Some(at) { lines.push("Its review: ${if home.runs[at].live { "Has not started. ${home.runs[at].waiting}" } else { "${home.runs[at].status}\n${short_label(home.runs[at].output, 3000)}" }}"); if !home.runs[at].live { told_runs.push(home.runs[at].id) } }
+                if review_of(home, k) is .Some(at) { lines.push("Its review: ${if home.runs[at].live { "Has not started. ${worker_wait_words(s, home.runs[at].waiting)}" } else { "${home.runs[at].status}\n${short_label(home.runs[at].output, 3000)}" }}"); if !home.runs[at].live { told_runs.push(home.runs[at].id) } }
                 if followed(home, k) { mine = true; if last_work(home, k) is .Some(j) { told_runs.push(home.runs[j].id) }; if fixes_left(home, k) < left { left = fixes_left(home, k) } }
             }
             let .Some(j) = lead else { break }

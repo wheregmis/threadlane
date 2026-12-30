@@ -1,8 +1,6 @@
-<p align="center">
-  <img src="blood/icon.png" width="72" alt="">
-</p>
-
-<h1 align="center">Threadlane</h1>
+<h1 align="center">
+  <img src=".github/threadlane.png" width="420" alt="Threadlane">
+</h1>
 
 <p align="center">
   <b>Your coding agents. Your machines. You approve what ships.</b><br>
