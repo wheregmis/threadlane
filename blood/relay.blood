@@ -513,7 +513,7 @@ fn build_report(node: str, checked: Reply, read: Reply, verify: bool) -> str {
     if verify && !exact { return "Verification failed. Worker build unchanged or unconfirmed. Check the artifact and retry." }
     if platform.is_empty() { return "Unsupported platform. No matching artifact." }
     let protocol = if remote.relay == 0 { "unknown" } else if remote.relay == RELAY_VERSION { "compatible" } else { "incompatible" }
-    let state = if WORKER_BUILD.is_empty() { "Unstamped hub. Rebuild with make build before updating" } else if exact { "Same build" } else if remote.build.is_empty() { "Build unknown" } else { "Different build" }
+    let state = if remote.relay > RELAY_VERSION { "Newer worker relay. Update this app first" } else if WORKER_BUILD.is_empty() { "Unstamped hub. Rebuild with make build before updating" } else if exact { "Same build" } else if remote.build.is_empty() { "Build unknown" } else { "Different build" }
     "$state · $platform · worker ${remote.version} ${remote.build} · protocol ${remote.relay} ($protocol)"
 }
 
@@ -547,6 +547,14 @@ fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     move words
 }
 
+fn cached_build(folder: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let path = "$folder/build-status-$RELAY_VERSION-$WORKER_BUILD"
+    let meta = std.sys.Fs.stat(path) ?? return "Checking installed build…"
+    let age = std.sys.Clock.wall().ns - meta.modified.ns
+    if age < 0 || age > 300000000000 { return "Stale build observation. Check again before updating." }
+    std.sys.Fs.read_text(path) ?? "Checking installed build…"
+}
+
 fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     s.machines.clear()
     s.updates.clear()
@@ -555,7 +563,7 @@ fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock 
         s.capacities.push("${pressure_label(effective_slots(s, name), slots_of(s, name))}\n${capability_words(s, name)}${if benchmark_state(s, name).is_empty() { "" } else { "\n${benchmark_state(s, name)}" }}")
         s.updates.push(if s.ssh.contains(name) { {
             let folder = route(s, name)
-            let status = if roster(folder, name) is .None { "Offline or stale. Check SSH and retry." } else { std.sys.Fs.read_text("$folder/build-status-$RELAY_VERSION-$WORKER_BUILD") ?? "Checking installed build…" }
+            let status = if roster(folder, name) is .None { "Offline or stale. Check SSH and retry." } else { cached_build(folder) }
             let attempt = std.sys.Fs.read_text("$folder/update") ?? ""
             "Local target $VERSION $WORKER_BUILD · protocol $RELAY_VERSION\nLast SSH check: $status\nLast update attempt: $attempt"
         } } else { "" })
