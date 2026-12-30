@@ -988,6 +988,12 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             // Linking a folder starts with choosing it, which only this window can show.
             let away = far_of(state.home)
             if msg is .SyncModels && away is .Some(_) { state.sync_until[state.view.agent] = std.sys.Clock.now() + MODEL_WAIT }
+            if away.is_none() && msg is .WorkflowStep(action,id) && (action.starts_with("review-link:") || action.starts_with("enable-link:") || action == "cancel-link") {
+                let repo = github_repo(state.projects[state.project].directory)
+                review_link_action(mut db,mut state,action,id,repo) catch { e => state.view.notice = bsqlite.error_text(e) }
+                return
+            }
+            if msg is .Go(_) || msg is .Pick(_) || msg is .Space(_) || msg is .WorkflowNew(_) { state.link_review = .None }
             let picks = if msg is .AddRepos(paths) { paths.is_empty() && away is .None } else { false }
             let wish = if msg is .LinkFolder(_) && away is .None { Msg.LinkFolder(pick_folder()) } else if picks { Msg.AddRepos(pick_folders(mut state)) } else { msg.clone() }
             if !answered { try { if away is .Some(f) { act_far(mut db, mut state, f, wish)? } else { act(mut db, mut state, wish)? } } catch { e => {

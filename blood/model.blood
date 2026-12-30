@@ -211,6 +211,8 @@ namespace threadlane
 
 /// The board of the space on screen, what belongs to this computer, and the view.
 struct State {
+    intake: Vec<Choose> = []
+    link_review: Option<LinkReview> = .None
     followups: Vec<Followup> = []
     sleep: SleepWatch = SleepWatch {}
     supervised: u64 = 0

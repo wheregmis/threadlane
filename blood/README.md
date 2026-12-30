@@ -666,6 +666,13 @@ agents or team roles, and add, remove or reorder stages. A vertical timeline
 shows the tasks, independent review and your final decision. **Reuse template**
 copies an existing workflow's pinned definition without changing it; enter a
 new goal. Create makes ordinary dependent tasks but starts no agents.
+A saved workflow reserves no work. **Start once** runs its first stage under
+normal approvals. To enable automatic copies, choose **Review routine link**
+on an unstarted workflow, inspect the routine, repository and stages, then
+approve explicitly. Auto mode and text references never create a link.
+The card shows intake status and blockers. Each verified issue is keyed by
+project, GitHub repository and issue number.
+
 Use **Start next stage** and **Request review** after checking the actual
 results, or use the terminal with the same workflow records.
 

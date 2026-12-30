@@ -526,7 +526,7 @@ test "restored routine handoff requires fresh approval and cannot replay an old 
         assert git(root,["init","--quiet"]).status == DONE
         assert git(root,["remote","add","origin","https://github.com/acme/repo.git"]).status == DONE
         let fake = "$root/fake-gh"
-        assert save_projects(fake,"#!/bin/sh\n[ \"$$*\" = 'issue view 42 --repo acme/repo --json number,state,url,assignees' ] || exit 1\nprintf '%s\\n' '{\"number\":42,\"state\":\"OPEN\",\"url\":\"https://github.com/acme/repo/issues/42\",\"assignees\":[]}'\n")
+        assert save_projects(fake,"#!/bin/sh\n[ \"$$*\" = 'issue view 42 --repo acme/repo --json number,state,url,assignees,closedByPullRequestsReferences' ] || exit 1\nprintf '%s\\n' '{\"number\":42,\"state\":\"OPEN\",\"url\":\"https://github.com/acme/repo/issues/42\",\"assignees\":[],\"closedByPullRequestsReferences\":[]}'\n")
         assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status == DONE
         let home = space_home(root, MAIN)
         let routine = 0u64

@@ -106,7 +106,7 @@ fn get_workflow(mut db: bsqlite.Database, id: u64) -> Option<WorkflowInstance> n
 
 /// Check that all workflow stages still exist on the board and are active tasks.
 /// Stage text and dependencies may be edited by the user without breaking the workflow.
-priv fn workflow_matches(p: Project, w: WorkflowInstance) -> bool {
+fn workflow_matches(p: Project, w: WorkflowInstance) -> bool {
     if p.id != w.project || w.tasks.is_empty() || w.tasks.len() != w.template.stages.len() || w.template.version < WORKFLOW_VERSION { return false }
     for i in 0..w.tasks.len() {
         let k = spot(p, w.tasks[i]) ?? return false
