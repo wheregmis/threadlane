@@ -908,6 +908,12 @@ priv fn owner_route_hold(s: State, p: Project, r: Run) -> str needs { std.sys.Fs
     if (!pin.is_empty() && pin != r.node) || !r.delegated.is_empty() || r.node.is_empty() || r.session.is_empty() || r.tree.is_empty() || r.tree == "*" || !s.nodes.contains(r.node) || guest_of(s,r.node) > 0 || !has_project(s,r.node,p.id) || p.paused || is_paused(s,r.node) || !switched_off(p,r.agent,r.role).is_empty() {
         return "Check the current owned worker, session and policy. News remains pending."
     }
+    if r.node != "Local" {
+        let installed = roster(route(s,r.node),r.node) ?? return "The owning worker has no fresh heartbeat. News remains pending."
+        let spec = resolve_agent(load_registry(s),r.agent)
+        if !installed.contains(r.agent) && !(spec is .Some(agent) && (installed.contains(agent.name) || installed.contains(agent.id))) { return "The owning worker's agent is unavailable. News remains pending." }
+        if s.ssh.contains(r.node) && worker_update_busy(route(s,r.node)) { return "The owning worker is updating. News remains pending." }
+    }
     if !r.role.is_empty() {
         let m = find_member(s.team,r.role) ?? return "The owning role is no longer available. News remains pending."
         if m.agent != r.agent || (m.most > 0 && taken(s,"",r.role) >= m.most) { return "Check the owning role's agent and capacity. News remains pending." }
@@ -1171,6 +1177,9 @@ test "owned PR fix refuses successor and wrong branch while allowing eligible di
         assert owned_pr_hold(home,shown,r,100).contains("owning repository")
         let s = State { home: home.clone(), nodes: ["Local","worker"], ssh: ["worker"], links: "$home/links", options: [Choose {name:"place:worker:1",value:"mapped"},Choose {name:"machine:1",value:"worker"}] }
         let project = Project { id: 1 }
+        assert owner_route_hold(s,project,r).contains("heartbeat")
+        std.sys.Fs.make_dir_all(route(s,"worker")) ?? fail bsqlite.Error.Io
+        assert save_projects(stamp_path(route(s,"worker"),"worker"),std.json.encode(["Codex"].to_vec()))
         assert owner_route_hold(s,project,r).is_empty()
         s.options.push(Choose {name:"paused:worker",value:"1"})
         assert !owner_route_hold(s,project,r).is_empty()
