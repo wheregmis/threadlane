@@ -388,6 +388,9 @@ In the terminal: `threadlane usage`, `threadlane usage 30` or `threadlane usage 
 wherever you pick a CLI: for a task, a goal, Chat or a routine. Threadlane puts the
 instructions before the first message of each session. A lead sees your team and
 can give each task to the member that fits. The plan you approve names them.
+It also sees each member's CLI, the machine its work runs on and whether that machine is
+busy, paused or offline, and why a member cannot take work. A plan for a member with another
+machine than the lead's always waits for your approval.
 
 A member can have a backup CLI. When a new run reaches a usage limit, the backup takes
 over at once in the same worktree, with the same instructions and its own default
@@ -1095,7 +1098,16 @@ keeps going when the window closes, and there is one per account.
 - Runs queue instead of being refused. This computer runs two agents at a time, and a
   machine over SSH one. Choose 1 to 8 in **Machines**, or up to 16 with
   `threadlane machines slots Local 3`. Every question shows in the Inbox at once, and
-  approved runs take turns. A machine that shares a folder always runs one.
+  approved runs take turns. One that waits for its turn stays **Approved**, counts as queued
+  and says why it waits. It turns **Running** when its agent starts. A machine over SSH does
+  not say that it is full, only that the agent has not started. A machine that shares a
+  folder always runs one.
+  After approval and the account check, workers register for a slot on the computer.
+  The earliest eligible request goes first, even across spaces and hub restarts.
+  Local waits show the occupied slots and effective limit, a hold such as a benchmark,
+  or how many eligible requests are ahead. A paused worker or one that cannot
+  use the available slot lets other work through. A worker that stops checking
+  for five seconds no longer holds up others. Running agents keep their slots.
 - **Pause** a machine in **Machines**, or with `threadlane machines pause NAME`. What
   runs there goes on, and nothing new starts until you resume it.
 - With more than one machine, **Always run here** keeps a project's work on one of them.

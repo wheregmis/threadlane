@@ -66,7 +66,7 @@ fn recovery_cause(s: State, p: Project, r: Run) -> str needs { std.sys.Fs, std.s
         if r.status == TIMED_OUT { return "Execution timed out: ${r.node}" }
         return "Task failed: ${r.agent} on ${r.node}"
     }
-    if r.due > unix_now().to_u64() || r.waiting == WAKE_WAIT || r.status == APPROVED { return "" }
+    if r.due > unix_now().to_u64() || r.waiting == WAKE_WAIT || awaits_slot(r) { return "" }
     if !r.job.is_empty() {
         if r.node != "Local" && offline_long(s.sleep, r.node) { return "Existing work waits for its original worker: ${r.node}" }
         if !stuck_words(p, r, s.sleep).is_empty() { return "No observed progress on ${r.node}" }

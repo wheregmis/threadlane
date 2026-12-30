@@ -1,0 +1,230 @@
+namespace threadlane
+
+// #1172: a claim, an approval and a wait for a slot are not an agent at work.
+
+priv fn trail(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT what FROM steps ORDER BY id")?
+    let seen: Vec<str> = []
+    for i in 0..rows.len() { seen.push(text_at(rows, i, 0)) }
+    std.text.join(seen, " > ")
+}
+
+/// A board with one approved run whose worker has claimed `job` and asks nothing yet.
+priv fn claimed_run(mut db: bsqlite.Database, node: str, job: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    add_project(mut db, "/code")?
+    let task = add_task(mut db, 1, "Add export", TASK, [])?
+    assert enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", prompt: "go", node: node.clone(), approved: true })? == 1
+    std.sys.Fs.make_dir_all(job) ?? fail bsqlite.Error.Io
+    assert save_projects("$job/ticket", "{}")
+    let _ = run_sql(mut db, "UPDATE runs SET job = ? WHERE id = 1", [txt(job)])?
+}
+
+test "a saturated Local worker shows an approved wait until its agent starts, also after a restart" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        let job = "/board/jobs/.job-1"
+        std.sys.Fs.make_dir_all("/board/jobs") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        claimed_run(mut db, "Local", job)?
+        set_option(mut db, "slots:Local", "4")?
+        std.sys.Clock.sleep(std.time.seconds(1000))
+        save_capacity("/board/jobs", "Local", Resources { cpu: 5, cores: 32, memory: 24000000, disk: 80000000 }, unix_now())
+        let s = State { projects: [], home: "/board" }
+        // The handshake: claimed, asked, and allowed by the settings.
+        assert claim(job)
+        hub_step(mut db, mut s)?
+        assert s.projects[0].runs[0].status == QUEUED
+        std.sys.Fs.make_dir_all("$job/.ask-1") ?? fail bsqlite.Error.Io
+        assert save_projects("$job/.ask-1/question", "Start Codex on Local in /code?")
+        for _ in 0..2u64 { hub_step(mut db, mut s)? }
+        assert (std.sys.Fs.read_text("$job/.ask-1/answer") ?? "") == "allow"
+        let r = s.projects[0].runs[0].clone()
+        assert r.status == APPROVED && r.waiting == NOT_BEGUN && !awaits_slot(r)
+        // Every slot is taken.
+        assert save_projects("$job/holding", "")
+        for _ in 0..3u64 { hub_step(mut db, mut s)? }
+        r = s.projects[0].runs[0].clone()
+        assert worker_wait_words(s, r.waiting) == "Waiting for a free slot on Local (4 at once)" && awaits_slot(r)
+        assert describe(s.projects[0], 0, s) == "T-1  Approved  Codex on Local  (Waiting for a free slot on Local (4 at once))  Add export"
+        let told = std.text.join(retrace(mut db, s, s.projects[0], 0)?, "\n")
+        assert told.contains("Allowed by your settings") && told.ends_with(worker_wait_words(s, r.waiting)) && !told.contains(RUNNING)
+        assert figures(mut db, s, 0, unix_now())?.any(|f| f.value.ends_with("1 to start"))
+        // Under pressure the reason says so.
+        save_capacity("/board/jobs", "Local", Resources { cpu: 95, cores: 32, memory: 24000000, disk: 80000000 }, unix_now())
+        hub_step(mut db, mut s)?
+        r = s.projects[0].runs[0].clone()
+        assert worker_wait_words(s, r.waiting) == "Waiting for a free slot on Local (1 of 4 allowed now · CPU or memory pressure)"
+        // It still counts against admission, as before.
+        assert taken(s, "Local", "") == 1
+        // A restarted hub neither starts it again nor writes history.
+        let next = State { projects: [], home: "/board" }
+        hub_step(mut db, mut next)?
+        assert next.projects[0].runs[0].job == job && next.projects[0].runs[0].waiting == r.waiting
+        assert trail(mut db)? == "Queued > Approved"
+        // A slot is free, but the worktree is still being made.
+        std.sys.Fs.remove("$job/holding") ?? fail bsqlite.Error.Io
+        hub_step(mut db, mut next)?
+        assert next.projects[0].runs[0].status == APPROVED && next.projects[0].runs[0].waiting == NOT_BEGUN
+        assert save_projects("$job/progress", AGENT_BEGAN)
+        hub_step(mut db, mut next)?
+        r = next.projects[0].runs[0].clone()
+        assert r.status == RUNNING && r.waiting.is_empty() && r.output.is_empty()
+        // A question while it works goes back to Running, not to a wait for a slot.
+        std.sys.Fs.remove_tree("$job/.ask-1") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("$job/.ask-2") ?? fail bsqlite.Error.Io
+        assert save_projects("$job/.ask-2/question", "Run ls?")
+        hub_step(mut db, mut next)?
+        assert answer(mut db, 1, "$job/.ask-2", true)?
+        for _ in 0..2u64 { hub_step(mut db, mut next)? }
+        assert trail(mut db)? == "Queued > Approved > Running > Waiting on you > Approved > Running"
+    }
+}
+
+test "an approved run that is stopped before it has a slot keeps no reason to wait" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        let job = "/board/jobs/.job-1"
+        std.sys.Fs.make_dir_all("/board/jobs") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        claimed_run(mut db, "Local", job)?
+        let _ = run_sql(mut db, "UPDATE runs SET status = '$APPROVED' WHERE id = 1", [])?
+        assert claim(job) && save_projects("$job/holding", "")
+        let s = State { projects: [], home: "/board" }
+        hub_step(mut db, mut s)?
+        assert !s.projects[0].runs[0].waiting.is_empty()
+        assert save_projects("$job/result", std.json.encode(Reply { status: STOPPED, output: "Stopped while waiting for worker capacity." }))
+        hub_step(mut db, mut s)?
+        let r = s.projects[0].runs[0]
+        assert !r.live && r.status == STOPPED && r.waiting.is_empty() && !trail(mut db)?.contains(RUNNING)
+    }
+}
+
+test "a remote worker that holds a run is not shown as running until its agent starts" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        let job = "/links/office/.job-1"
+        let there = "/spool/.job-1"
+        for dir in ["/board", "/links/office", "/spool/.job-1"] { std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io }
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('office', '')", [])?
+        claimed_run(mut db, "office", job)?
+        let _ = run_sql(mut db, "UPDATE runs SET status = '$APPROVED' WHERE id = 1", [])?
+        let q = Exchange { node: "office", id: ".job-1", ticket: std.json.encode(Ticket { node: "office", agent: 0, prompt: "go", review: true }) }
+        let cfg = Station { node: "office", workspace: "/code" }
+        let agents: Vec<str> = ["Codex"]
+        // The other computer claimed it and has no free slot.
+        assert claim(there) && save_projects("$there/holding", "")
+        let held = worker_sync(q, cfg, "/spool", agents) ?? fail bsqlite.Error.Io
+        assert receive_update(job, held)
+        let s = State { projects: [], home: "/board", links: "/links" }
+        for _ in 0..2u64 { hub_step(mut db, mut s)? }
+        let r = s.projects[0].runs[0].clone()
+        assert r.status == APPROVED && r.waiting == NOT_BEGUN && !trail(mut db)?.contains(RUNNING)
+        // A silent worker can still be reported as stuck, as it was when this read Running.
+        r.since = 1
+        std.sys.Clock.sleep(std.time.seconds(STUCK.to_i64() + 1))
+        assert stuck_words(s.projects[0], r).contains("has shown nothing new")
+        std.sys.Fs.remove("$there/holding") ?? fail bsqlite.Error.Io
+        assert save_projects("$there/progress", AGENT_BEGAN)
+        let began = worker_sync(q, cfg, "/spool", agents) ?? fail bsqlite.Error.Io
+        assert receive_update(job, began)
+        hub_step(mut db, mut s)?
+        assert s.projects[0].runs[0].status == RUNNING && s.projects[0].runs[0].output.is_empty()
+    }
+}
+
+test "a worker marks its agent only once a held slot is released" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Test, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.new_in("/tmp", "threadlane-occupancy-") ?? { assert false; return }
+        defer temp.close_quiet()
+        let root = temp.path()
+        std.sys.Env.Test.set("THREADLANE_SPACES", root)
+        std.sys.Env.Test.set("THREADLANE_RELAY_HOME", "")
+        std.sys.Env.Test.set("THREADLANE_BLOOD_HOME", root)
+        let turns = physical_slots()
+        assert turns.starts_with(root)
+        let dir = "$root/jobs/.job-1"
+        std.sys.Fs.make_dir_all(dir) ?? { assert false; return }
+        std.sys.Fs.make_dir_all(turns) ?? { assert false; return }
+        assert save_projects("$root/jobs/slots", "1") && claim(dir)
+        save_capacity("$root/jobs", "Local", Resources { cpu: 5, cores: 2, memory: 8000000, disk: 80000000 }, unix_now())
+        let .Some(other) = (std.sys.Fs.try_lock_path("$turns/slot-0") ?? .None) else { assert false; return }
+        let r = Run { task: 0, agent: "Codex", node: "Local", status: APPROVED, job: dir.clone() }
+        scope {
+            let worker = fork {
+                let slot = take_slot(dir)
+                if move slot is .Some(held) { held.release(); true } else { false }
+            }
+            // The worker says that it waits, within moments, and it cannot go on while the slot is held.
+            let until = std.sys.Clock.now() + 20000000000
+            while !(std.sys.Fs.exists("$dir/holding") ?? false) && std.sys.Clock.now() < until {}
+            assert std.sys.Fs.exists("$dir/holding") ?? false
+            assert run_phase(r, dir) == APPROVED && !(std.sys.Fs.exists("$dir/progress") ?? true)
+            other.release()
+            assert std.tasks.Task.join_ok(move worker)
+        }
+        // It has a slot now, and still no agent.
+        assert !(std.sys.Fs.exists("$dir/holding") ?? true) && run_phase(r, dir) == APPROVED
+        assert supervise(std.sys.argv_command(["/nonexistent/agent"]), dir, 0, 10000000000).status == NO_START
+        assert run_phase(r, dir) == APPROVED
+        assert supervise(std.sys.argv_command(["/usr/bin/true"]), dir, 0, 10000000000).status == DONE
+        assert run_phase(r, dir) == RUNNING
+    }
+}
+
+test "board, sidebar, Home and machines count an approved wait as queued" {
+    let wait = "Waiting for a free slot on Local (4 at once)"
+    let s = State { projects: [Project { directory: "/code", tasks: [Task { id: 1, text: "Wait" }, Task { id: 2, text: "Work" }], runs: [
+        Run { id: 1, task: 0, agent: "Codex", node: "Local", status: APPROVED, live: true, job: "/a", waiting: move wait }, Run { id: 2, task: 1, agent: "Codex", node: "mac", status: RUNNING, live: true, job: "/b" }] }]
+        nodes: ["Local", "mac"], live: [Live { project: 0, index: 0, dir: "/a" }, Live { project: 0, index: 1, dir: "/b" }] }
+    assert column(APPROVED) == 0 && going(s) == [1u64, 0]
+    assert !busy(s, "Local") && busy(s, "mac")
+    let both = sidebar_live(s)
+    assert both.running == [true] && both.busy_nodes == 1
+    s.live = [s.live[0].clone()]
+    let one = sidebar_live(s)
+    assert one.running == [false] && one.busy_nodes == 0
+    // An answered GitHub request has no agent to wait for, and an answer to a running agent ends no work.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/claimed") ?? { assert false; return }
+        assert run_phase(Run { publish: true, ..s.projects[0].runs[0].clone() }, "/a") == RUNNING
+        assert run_phase(Run { task: 0, agent: "Codex", status: QUEUED, publish: true }, "/a") == QUEUED
+        // One that an earlier build already recorded as running goes on.
+        assert run_phase(s.projects[0].runs[1], "/a") == RUNNING
+    }
+}
+
+test "the board and History show an approved wait inside their bounds" {
+    let s = State { projects: [Project { directory: "/code", tasks: [Task { id: 1, text: "Rename the billing columns in every report and export" }], runs: [
+        Run { id: 1, task: 0, agent: "Codex", node: "Local", status: APPROVED, live: true, job: "/a", waiting: "Waiting for a free slot on Local (1 of 4 allowed now · CPU or memory pressure)" }] }]
+        live: [Live { project: 0, index: 0, dir: "/a" }] }
+    let page = ui.key("window").child("middle").child("project")
+    for wide in [860.0f32, 1240.0] {
+        let w = ui.Scene.open<Msg>(2048, wide, 760.0)
+        let sh = ui.Window.headless(.Dark)
+        navigate(mut s, .Tasks)
+        for _ in 0..2u64 { w.invalidate(); let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw) }
+        assert w.rect_of(page.child("lanes").child(LANES[0]).child("cards").child("task0")).is_some()
+        assert w.rect_of(page.child("lanes").child(LANES[1]).child("cards").child("task0")).is_none()
+        navigate(mut s, .History)
+        for _ in 0..2u64 { w.invalidate(); let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw) }
+        let row = page.child("runs").child("run0")
+        let whole = w.rect_of(row) ?? { assert false; return }
+        let why = w.rect_of(row.child("face").child("summary").child("detail")) ?? { assert false; return }
+        assert why.w > 200.0 && why.y > whole.y && why.y + why.h <= whole.y + whole.h + 1.0 && whole.x + whole.w <= wide
+    }
+}
+
+test "an approved wait names its machine by its current name and keeps its placement line" {
+    let s = State { nodes: ["Local", "worker-1"], options: [Choose { name: "machine-name:worker-1", value: "Office" }] }
+    let r = Run { task: 0, agent: "Codex", node: "worker-1", status: APPROVED, live: true, job: "/a", waiting: "$SLOT_WAIT${WAIT_MACHINE}worker-1 (1 at once)" }
+    assert active_place(r) && !pending_placement(r)
+    assert placed_worker(s, 1, r) == "Codex on Office · Waiting for a free slot on Office (1 at once)"
+    s.options[0].value = "Studio"
+    assert placed_worker(s, 1, r) == "Codex on Studio · Waiting for a free slot on Studio (1 at once)" && home_detail(s, 1, r) == "Waiting for a free slot on Studio (1 at once)"
+    r.waiting = NOT_BEGUN
+    assert placed_worker(s, 1, r) == "Codex on Studio · $NOT_BEGUN"
+    // Its answer ended the run. A finished one keeps no placement.
+    r.live = false
+    assert !active_place(r)
+}

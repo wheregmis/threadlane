@@ -21,6 +21,15 @@ const WAIT_MACHINE: str = "machine=\t"
 // The hub records the worker ID, since a name can change before the next
 // dispatch. Leave older, unmarked reasons intact as historical observations.
 fn worker_wait_words(s: State, saved: str) -> str {
+    // Guest refusals are saved with the guest ID, which can differ from the target.
+    if saved.contains(" is a guest") {
+        for reason in [" is a guest for another project", " is a guest, so it gets tasks but no plans or chats", " is a guest, so it only gets tasks that you send there"] {
+            if saved.ends_with(reason) && saved.len() > reason.len() {
+                let node = saved[0..saved.len() - reason.len()].clone()
+                return "${wait_machine(s, node)}$reason"
+            }
+        }
+    }
     let prefix = WAIT_MACHINE
     if saved.starts_with(prefix) {
         for ending in [" is paused", " is updating"] {
@@ -35,6 +44,12 @@ fn worker_wait_words(s: State, saved: str) -> str {
         let tail = saved[pressure.len()..saved.len()]
         let split = tail.find(": ") ?? return saved.clone()
         return "Resource pressure: ${wait_machine(s, tail[0..split].clone())}${tail[split..tail.len()]}"
+    }
+    let slot = "$SLOT_WAIT$WAIT_MACHINE"
+    if saved.starts_with(slot) {
+        let tail = saved[slot.len()..saved.len()]
+        let split = tail.find(" (") ?? return saved.clone()
+        return "$SLOT_WAIT${wait_machine(s, tail[0..split].clone())}${tail[split..tail.len()]}"
     }
     if saved.starts_with("Benchmark ") {
         let mark = " on ${WAIT_MACHINE}"
@@ -54,27 +69,42 @@ priv fn wait_machine(s: State, node: str) -> str {
 // worker resources while drawing. The hub supplies its last effective capacity.
 fn pending_placement(r: Run) -> bool { r.live && (r.status == QUEUED || r.status == NEXT) }
 
-fn active_place(r: Run) -> bool { pending_placement(r) || r.status == RUNNING }
-fn placed_worker(s: State, project: u64, r: Run) -> str { "${run_name(r)}${run_place(s, project, r)}" }
+fn active_place(r: Run) -> bool { pending_placement(r) || r.status == RUNNING || (r.live && r.status == APPROVED) }
+// An approved run has its machine already, and may still wait there for a slot.
+fn placed_worker(s: State, project: u64, r: Run) -> str {
+    let wait = if r.live && r.status == APPROVED && !r.waiting.is_empty() { " · ${worker_wait_words(s, r.waiting)}" } else { "" }
+    "${run_name(r)}${run_place(s, project, r)}$wait"
+}
 
 fn run_place(s: State, project: u64, r: Run) -> str {
     if !pending_placement(r) {
         return if r.node.is_empty() { "" } else { " on ${worker_name(s, r.node)}" }
     }
+    let (target, detail) = queued_machine(s, project, r)
+    if target.is_empty() { detail } else { " · Target: $target$detail" }
+}
+
+fn task_machine_name(labels: Vec<Choose>, node: str) -> str {
+    let name = worker_label(labels, node)
+    if name == node && (node.starts_with("worker-") || is_far_address(node)) { "Unnamed machine" } else { name }
+}
+
+// Keep the target separate so cards can emphasize it without parsing CLI text.
+fn queued_machine(s: State, project: u64, r: Run) -> (str, str) {
     let node = r.node.clone()
     let source = if !r.job.is_empty() { "dispatched" } else if !r.session.is_empty() { "existing session" } else { option_of(s, "placement:${r.id}:$node") }
-    if node.is_empty() {
+    if node.is_empty() && !approved_target(s, r) {
         if r.delegated.is_empty() && !r.publish { node = role_home_of(s, project, r.role) }
         source = "role assignment"
         if node.is_empty() { node = home_of(s, project); source = "project default" }
     }
     let wait = if r.waiting == SOON { "" } else { worker_wait_words(s, r.waiting) }
     let where = ""
+    let label = ""
     if !node.is_empty() {
-        let name = worker_name(s, node)
         let missing = !s.nodes.contains(node)
-        let label = if name == node && node.starts_with("worker-") { if missing { "Removed machine" } else { "Unnamed machine" } } else { name.clone() }
-        where = " · Target: $label"
+        label = task_machine_name(s.options, node)
+        if missing && label == "Unnamed machine" { label = "Removed machine" }
         if !source.is_empty() { where = "$where ($source)" }
         // The saved reason can contain the stable ID or a previous display name.
         if wait == "$node is busy" { wait = "Busy" }
@@ -88,7 +118,7 @@ fn run_place(s: State, project: u64, r: Run) -> str {
         else if wait.starts_with("Earlier work is on ") {
             for other in s.nodes {
                 if wait == "Earlier work is on $other. Run there, or create a new task from the merged base." {
-                    wait = "Earlier work is on ${worker_name(s, other)}. Run there, or create a new task from the merged base."
+                    wait = "Earlier work is on ${task_machine_name(s.options, other)}. Run there, or create a new task from the merged base."
                     break
                 }
             }
@@ -102,7 +132,8 @@ fn run_place(s: State, project: u64, r: Run) -> str {
             where = "$where · ${taken(s, node, "")}/${slots_of(s, node)} configured slots in use"
         }
     }
-    if wait.is_empty() { where } else { "$where · $wait" }
+    let detail = if wait.is_empty() { where } else { "$where · $wait" }
+    (move label, move detail)
 }
 
 fn ssh_endpoint(s: State, node: str) -> str {

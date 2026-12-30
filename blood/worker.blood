@@ -443,39 +443,140 @@ fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.ta
 // How many agents run at once on this machine, unless the person chose another number.
 const LOCAL_SLOTS: u64 = 2
 
+// Callers hold the admission gate while probing slot locks. Only live locks count.
+fn occupied_slots(turns: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let occupied = 0u64
+    for i in 0..MAX_WORKER_SLOTS {
+        let free = std.sys.Fs.try_lock_path("$turns/slot-$i")?
+        if move free is .Some(held) { held.release() } else { occupied += 1 }
+    }
+    occupied
+}
+
+// A routing hint only. Workers still acquire the gate and a slot before starting.
+fn local_slots_full(limit: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let turns = physical_slots()
+    if turns.is_empty() || !(std.sys.Fs.exists(turns) ?? false) { return false }
+    let .Some(gate) = (std.sys.Fs.try_lock_path("$turns/admission") ?? return false) else { return false }
+    defer gate.release()
+    (occupied_slots(turns) ?? return false) >= limit
+}
+
+fn try_admit_slot(turns: str, pool: str, node: str, seats: u64) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let admission = std.sys.Fs.try_lock_path("$turns/admission")?
+    let .Some(gate) = move admission else { return .None }
+    defer gate.release()
+    let max = if node == "Local" { told_slots(pool) } else { if seats > MAX_WORKER_SLOTS { MAX_WORKER_SLOTS } else { if seats == 0 { 1 } else { seats } } }
+    let limit = if node == "Local" { fresh_capacity(pool, "Local", unix_now()).slots } else { max }
+    let occupied = occupied_slots(turns)?
+    if measurement_waiting(turns) || occupied >= limit || occupied >= max { return .None }
+    for i in 0..MAX_WORKER_SLOTS {
+        let free = std.sys.Fs.try_lock_path("$turns/slot-$i")?
+        if move free is .Some(held) { return .Some(move held) }
+    }
+    .None
+}
+
 /// Wait for a turn to use this machine. Questions come first, so the queue never hides one.
 fn take_slot(dir: str, node: str = "Local", seats: u64 = 1, owner_at: u64 = 0) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let pool = std.path.parent(dir) ?? return .None
     // The spaces of this computer share its turns.
     let turns = physical_slots()
     if turns.is_empty() { return .None }
-    std.sys.Fs.make_dir_all(turns) ?? {}
-    let _ = save_projects("$dir/holding", "")
+    let queue = "$turns/waiters"
+    std.sys.Fs.make_dir_all(queue) ?? return .None
+    let entry = std.test.TempDir.new_in(queue, "turn-") ?? return .None
+    defer entry.close_quiet()
+    let .Some(lease) = (std.sys.Fs.try_lock_path("${entry.path()}/live") ?? .None) else { return .None }
+    defer lease.release()
+    let request = SlotRequest { dir: dir.clone(), pool: pool.clone(), node: node.clone(), seats: seats }
     let wake = SleepWatch {}
-    while !(std.sys.Fs.exists("$dir/stop") ?? false) {
+    while !(std.sys.Fs.exists("$dir/stop") ?? true) {
         sleep_beat(mut wake, std.sys.Clock.now(), std.sys.Clock.wall().ns)
-        if !awake_to_start(wake, "Local", owner_at > 0, owner_at.to_i64()) { std.sys.Clock.sleep(std.time.millis(500)); continue }
-        let admission = std.sys.Fs.try_lock_path("$turns/admission") ?? return .None
-        if move admission is .Some(gate) {
+        if !awake_to_start(wake, "Local", owner_at > 0, owner_at.to_i64()) {
+            std.sys.Fs.remove("${entry.path()}/turn") ?? {}
+            holding(dir, WAKE_WAIT)
+        } else {
+            // Retry a busy gate within the poll so simultaneous workers do not
+            // repeatedly miss registration on the same half-second boundary.
+            let gate = std.sys.Fs.lock_path_within("$turns/admission", std.time.seconds(1)) ?? {
+                holding(dir, "Waiting to check slot availability")
+                std.sys.Clock.sleep(std.time.millis(500))
+                continue
+            }
             defer gate.release()
-            let max = if node == "Local" { told_slots(pool) } else { if seats > MAX_WORKER_SLOTS { MAX_WORKER_SLOTS } else { if seats == 0 { 1 } else { seats } } }
-            let limit = if node == "Local" { fresh_capacity(pool, "Local", unix_now()).slots } else { max }
-            let occupied = 0u64
-            for i in 0..MAX_WORKER_SLOTS {
-                let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
-                if move free is .Some(held) { held.release() } else { occupied += 1 }
-            }
-            if !measurement_waiting(turns) && occupied < limit && occupied < max {
-                for i in 0..MAX_WORKER_SLOTS {
-                    let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
-                    if move free is .Some(held) {
-                        std.sys.Fs.remove("$dir/holding") ?? {}
-                        return .Some(move held)
-                    }
-                }
-            }
+            let slot = poll_slot(turns, entry.path(), request)
+            if move slot is .Some(held) { return .Some(move held) }
         }
         std.sys.Clock.sleep(std.time.millis(500))
+    }
+    .None
+}
+
+priv fn holding(dir: str, why: str) needs { std.sys.Fs } {
+    if (std.sys.Fs.read_text("$dir/holding") ?? "") != why { let _ = save_projects("$dir/holding", why) }
+}
+
+// Registered only after approval and account checks. The lease survives hub restarts.
+// Record the worker's own ceiling: a paused or lower-capacity space must not
+// reserve a slot it cannot take. A stalled poller loses its reservation after 5s.
+@derive(Copy, std.Json) priv struct SlotTurn { number: u64, ceiling: u64, beat: u64 }
+
+priv struct SlotRequest { dir: str, pool: str, node: str = "Local", seats: u64 = 1 }
+
+/// One poll under the physical admission lock. Rank by registration, never directory order.
+priv fn poll_slot(turns: str, entry: str, request: SlotRequest) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
+    if std.sys.Fs.exists("${request.dir}/stop") ?? true { return .None }
+    let max = if request.node == "Local" { told_slots(request.pool) } else { if request.seats > MAX_WORKER_SLOTS { MAX_WORKER_SLOTS } else { if request.seats == 0 { 1 } else { request.seats } } }
+    let cap = if request.node == "Local" { fresh_capacity(request.pool, "Local", unix_now()) } else { Capacity { slots: max } }
+    let limit = if cap.slots < max { cap.slots } else { max }
+    let occupied = 0u64
+    for i in 0..MAX_WORKER_SLOTS {
+        let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
+        if move free is .Some(held) { held.release() } else { occupied += 1 }
+    }
+    let now = std.sys.Clock.now()
+    let mine = std.json.decode<SlotTurn>(std.sys.Fs.read_text("$entry/turn") ?? "") ?? SlotTurn { number: 0, ceiling: 0, beat: 0 }
+    let last = 0u64
+    let ahead = 0u64
+    let queue = "$turns/waiters"
+    for item in std.sys.Fs.list(queue) ?? return .None {
+        if !item.name.starts_with(".turn-") { continue }
+        let path = "$queue/${item.name}"
+        if path == entry { continue }
+        let other = std.json.decode<SlotTurn>(std.sys.Fs.read_text("$path/turn") ?? "") ?? continue
+        let probe = std.sys.Fs.try_lock_path("$path/live") ?? continue
+        if move probe is .Some(dead) {
+            dead.release()
+            std.sys.Fs.remove_tree(path) ?? {}
+            continue
+        }
+        if other.number > last { last = other.number }
+        if mine.number != 0 && other.number >= mine.number { continue }
+        if other.ceiling > occupied && other.beat > 0 && now >= other.beat && now - other.beat <= 5000000000 { ahead += 1 }
+    }
+    if mine.number == 0 { mine.number = last + 1 }
+    mine.ceiling = limit
+    mine.beat = now
+    let measurement = measurement_words(turns)
+    let why = if !measurement.is_empty() { measurement.clone() }
+        else if cap.slots == 0 { "Resource hold · ${cap.reason}" }
+        else if max == 0 { "No slots enabled · paused or limited by resources" }
+        else if occupied >= limit { "Eligible · $occupied slots occupied, limit $limit · ${if cap.slots <= max { cap.reason } else { "worker limit" }}" }
+        else if ahead > 0 { "Eligible · $ahead earlier ${if ahead == 1 { "request has" } else { "requests have" }} priority for the next slot" }
+        else { "" }
+    if !why.is_empty() {
+        if save_projects("$entry/turn", std.json.encode(mine)) { holding(request.dir, why) }
+        else { holding(request.dir, "Could not record slot request") }
+        return .None
+    }
+    for i in 0..MAX_WORKER_SLOTS {
+        let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
+        if move free is .Some(held) {
+            std.sys.Fs.remove("$entry/turn") ?? {}
+            std.sys.Fs.remove("${request.dir}/holding") ?? {}
+            return .Some(move held)
+        }
     }
     .None
 }
@@ -513,6 +614,8 @@ test "a process tree is found in any order and leaves others out" {
 fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, opts) ?? return Reply { status: NO_START, output: NO_LAUNCH.clone() }
+    // Only now is an agent at work. The hub learns it from here, also over the relay.
+    let _ = save_projects("$dir/progress", AGENT_BEGAN)
     let out = std.bytes.Bytes.new()
     let err = std.bytes.Bytes.new()
     let until = std.sys.Clock.now() + limit
@@ -739,5 +842,82 @@ test "mounted worker heartbeat remains fresh through long awake work and observe
         assert !ticket_awake(w, ticket)
         assert renewed == w.last
         assert (std.sys.Fs.read_text(stamp) ?? "") == agents
+    }
+}
+
+test "1198 sustained late polls cannot take the fourth slot before an eligible waiter" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.test.TempDir.new_in("/tmp", "fair-") ?? { assert false; return }
+        defer temp.close_quiet()
+        let root = temp.path()
+        let queue = "$root/waiters"
+        let old = "$queue/.turn-old"
+        let first = SlotRequest { dir: old.clone(), pool: root.clone() }
+        std.sys.Fs.make_dir_all(old) ?? fail bsqlite.Error.Io
+        let .Some(lease) = (std.sys.Fs.try_lock_path("$old/live") ?? .None) else { assert false; return }
+        defer lease.release()
+        assert save_projects("$root/slots", "4")
+        save_capacity(root, "Local", Resources { cpu: 5, cores: 8, memory: 18000000, disk: 80000000 }, unix_now())
+        let .Some(a) = (std.sys.Fs.try_lock_path("$root/slot-0") ?? .None) else { assert false; return }
+        defer a.release()
+        let .Some(b) = (std.sys.Fs.try_lock_path("$root/slot-1") ?? .None) else { assert false; return }
+        defer b.release()
+        let .Some(c) = (std.sys.Fs.try_lock_path("$root/slot-2") ?? .None) else { assert false; return }
+        defer c.release()
+        let .Some(d) = (std.sys.Fs.try_lock_path("$root/slot-3") ?? .None) else { assert false; return }
+        if move poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
+        assert (std.sys.Fs.read_text("$old/holding") ?? "").contains("4 slots occupied")
+        d.release()
+        for i in 0..16u64 {
+            let newer = std.test.TempDir.new_in(queue, "turn-") ?? fail bsqlite.Error.Io
+            defer newer.close_quiet()
+            if move poll_slot(root, newer.path(), SlotRequest { dir: newer.path().clone(), pool: root.clone() }) is .Some(won) { won.release(); assert false }
+            assert (std.sys.Fs.read_text("${newer.path()}/holding") ?? "").contains("1 earlier")
+        }
+        let .Some(slot) = poll_slot(root, old, first) else { assert false; return }
+        slot.release()
+        assert !(std.sys.Fs.exists("$old/holding") ?? true)
+    }
+}
+
+test "1198 a paused space, pressure, measurement, stop and abandoned turns" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.test.TempDir.new_in("/tmp", "holds-") ?? { assert false; return }
+        defer temp.close_quiet()
+        let root = temp.path()
+        let old = "$root/waiters/.turn-1"
+        let next = "$root/waiters/.turn-2"
+        let first = SlotRequest { dir: old.clone(), pool: old.clone() }
+        let second = SlotRequest { dir: next.clone(), pool: next.clone() }
+        std.sys.Fs.make_dir_all(old) ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all(next) ?? fail bsqlite.Error.Io
+        {
+            let .Some(lease) = (std.sys.Fs.try_lock_path("$old/live") ?? .None) else { assert false; return }
+            defer lease.release()
+            assert save_projects("$old/slots", "0")
+            if move poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
+            assert (std.sys.Fs.read_text("$old/holding") ?? "").contains("paused")
+            let .Some(slot) = poll_slot(root, next, second) else { assert false; return }
+            slot.release()
+            assert save_projects("$old/slots", "1")
+            save_capacity(old, "Local", Resources { disk: 1 }, unix_now())
+            if move poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
+            assert (std.sys.Fs.read_text("$old/holding") ?? "").contains("Low disk")
+            std.sys.Fs.remove(capacity_path(old, "Local")) ?? fail bsqlite.Error.Io
+            let .Some(meter) = (std.sys.Fs.try_lock_path("$root/measurement.lock") ?? .None) else { assert false; return }
+            if move poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
+            assert (std.sys.Fs.read_text("$old/holding") ?? "").contains("Benchmark")
+            meter.release()
+            // A live but stalled worker cannot keep a slot reserved indefinitely.
+            let stale = SlotTurn { number: 1, ceiling: 1, beat: 0 }
+            assert save_projects("$old/turn", std.json.encode(stale))
+            let .Some(open) = poll_slot(root, next, second) else { assert false; return }
+            open.release()
+        }
+        let .Some(free) = poll_slot(root, next, second) else { assert false; return }
+        free.release()
+        assert !(std.sys.Fs.exists(old) ?? true)
+        assert save_projects("$next/stop", "")
+        if move poll_slot(root, next, second) is .Some(won) { won.release(); assert false }
     }
 }
