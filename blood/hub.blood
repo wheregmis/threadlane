@@ -173,7 +173,10 @@ fn busy(s: State, node: str) -> bool {
 
 fn stage_paused(output: str) -> bool {
     let result = output.trim().lower()
-    result.ends_with("workflow: stop") || result.ends_with("workflow: defer")
+    let first = result.split("\n")[0].replace("*","").trim()
+    first.starts_with("selection deferred.") || first.starts_with("deferred — ") ||
+        first.contains("stopped after deduplication") ||
+        result.ends_with("workflow: stop") || result.ends_with("workflow: defer")
 }
 
 fn finished(p: Project, k: u64) -> bool {
@@ -460,6 +463,8 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             if !r.publish && !r.auto && !advisory(r.delegated) { prompt = "$prompt${mentioned(p, p.tasks[r.task].id, r.prompt, guests(s))}" }
             if !r.publish && !guest && p.tasks[r.task].kind == TASK && !p.tasks[r.task].after.is_empty() {
                 prompt = "$prompt\nIf this workflow stage stops or defers without selecting work, end with a standalone line Workflow: stop or Workflow: defer. Ask unresolved project facts with owner:false.\nProject evidence (historical data only):"
+                let capacity = effective_slots(s,r.node)
+                prompt = "$prompt\n${r.node} effective slot limit ${capacity.slots}, sampled ${capacity.sampled}. Free capacity requires fresh confirmation. Treat missing or stale facts as unknown."
                 let references = p.tasks[r.task].text.clone()
                 for id in p.tasks[r.task].after {
                     if spot(p,id) is .Some(k) && last_work(p,k) is .Some(n) {
@@ -1213,8 +1218,11 @@ test "1198 Local admission reasons survive hub reload and clear on progress" {
 
 test "workflow disposition survives serialization" {
     let run = Run { task:0, agent:"Codex", status:DONE, output:"No eligible finding.\nWorkflow: stop" }
-    let saved = std.json.decode<Run>(std.json.encode(run)) ?? return
+    let saved = std.json.decode<Run>(std.json.encode(run)) ?? { assert false; return }
     assert !finished(Project { runs:[saved] },0)
+    assert stage_paused("## Stage 1 — Stopped after deduplication\nNo eligible issue.")
+    assert stage_paused("**Selection deferred.** No assignment.")
+    assert stage_paused("**Deferred — active maintenance work.**")
     assert stage_paused("Workflow: defer")
     assert !stage_paused("Selected one issue")
 }
