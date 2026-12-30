@@ -1378,7 +1378,7 @@ The Usage page also shows the last two completed local Monday–Sunday weeks. Th
 
 ### Explicit report format preferences (practice judge)
 
-This pilot is shadow-only. The agent may ask one owner question with
+This pilot starts in shadow mode. The agent may ask one owner question with
 `preference: "report-format"`, a stable `report` identifier, the full source
 `evidence` SHA (40 or 64 lowercase hex digits), and at least two distinct
 formats from CSV, JSON, Markdown, PDF, Plain text. Changed evidence, choices,
@@ -1392,9 +1392,12 @@ saved; old superseded decisions cannot be remembered again. A restored board
 has no active preferences or shadow records. Hidden predictions are evaluated
 only after the person answers; the same scope and citation count once.
 
-The threshold for any later suggestion/application experiment is at least five
-independent exact-scope agreements and zero incorrect matches on distinct
-cases for that same report family, plus a separate explicit opt-in. Automatic
-application is intentionally not implemented: a response currently starts an
-agent under existing permissions, and a prediction must not act as approval.
+After five exact cited agreements on different evidence revisions and zero
+incorrect matches in the same report family with unchanged routing and choices,
+`threadlane judge suggest ID` opts in to a **display-only** report-format hint
+on the owner question card. `threadlane judge shadow ID` switches it off without
+forgetting the preference. Revocation, correction, a stale citation, changed
+scope or an incorrect match immediately hides the suggestion. The person still
+chooses a reply; automatic application is intentionally unavailable because a
+response starts an agent. A prediction must never act as approval.
 The judge never reuses a one-time decision or bypasses a gated action.
