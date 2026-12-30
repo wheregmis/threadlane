@@ -248,7 +248,7 @@ fn workspace_work(mut db: bsqlite.Database,mut s: State,project: u64,url: str,he
     if fix { by.node="Local" }
     by.tree="*"
     by.approved=mode_for(s.team,s.projects[i],by.role)>0
-    by.prompt=if fix { "$words\n\nFix the relevant failures, conflicts or review feedback in this separate copy. Run relevant tests and report exactly what changed. Leave the original PR branch untouched.\n\n$feedback" } else { "$words\n\n$REVIEW_FORM\n\n$feedback" }
+    by.prompt=if fix { "$words\n\nFix the relevant failures, conflicts or review feedback in this separate copy. Run relevant tests and report exactly what changed. Leave the original PR branch untouched.\n\n$feedback" } else { "$words\n\n$REVIEW_FORM\n\n$feedback\n\n${feedback_form(n,head,base)}" }
     let title="${if fix { "Fix in copy" } else { "Review" }} $repo#$n: ${o.title}"
     let pin="pull/$n/$head/$base/$repo"
     let added = db.transaction_immediate { mut tx =>

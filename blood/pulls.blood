@@ -240,7 +240,11 @@ fn read_pull(raw: str, notes: str, always: bool = false) -> Pull {
     for r in rows_of(whole, "reviews") {
         if rabbit_news(mut p, r) { continue }
         let body = read(r, "body")
-        let asks = read(r, "state") == "CHANGES_REQUESTED"
+        // Keep GitHub's decision separate. Only the owning task gets actionable
+        // agent feedback, through the normal head-checked Inbox claim.
+        let agent = read(r,"state") == "COMMENTED" && body.starts_with("**Threadlane agent feedback** at ") && body.contains("<!-- threadlane-review-")
+        if agent && !always && (!workspace_sha(head) || read(r,"commit") != head) { continue }
+        let asks = read(r, "state") == "CHANGES_REQUESTED" || (agent && body.contains("\n\nChanges requested"))
         if !trusted(read(r, "authorAssociation")) || !(asks || (read(r, "state") == "COMMENTED" && !body.trim().is_empty())) { continue }
         p.news.push(News { key: if asks && !always && workspace_sha(head) && read(r,"commit") == head { "changes $head ${read(r, "id")}" } else { read(r, "id") }, text: "${who(r, "author")} ${if asks { "requested changes" } else { "reviewed" }}${if body.trim().is_empty() { "." } else { ":\n${quote(body)}" }}" })
     }
@@ -1214,4 +1218,18 @@ test "displayed dismissal is revision-bound and transient same-head failure stay
         settle_displayed_news(mut db,edited)?
         assert text_at(read_sql(mut db,"SELECT news FROM pulls WHERE task=?",[num(task)])?,0,0) == "[]"
     }
+}
+
+test "owner inbox binds agent changes to the reviewed head without granting approval" {
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let next = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let row = GhComment { id: "R1", commit: head.clone(), state: "COMMENTED", authorAssociation: "OWNER", body: "**Threadlane agent feedback** at $head against $next\n\nChanges requested: file:7 fix bounds\n\n<!-- threadlane-review-1 -->" }
+    let pr = GithubPull { state: "OPEN", headRefOid: head.clone(), reviews: [row.clone()] }
+    let news = read_pull(std.json.encode(pr),"[]").news
+    assert news.len() == 1 && news[0].key == "changes $head R1" && news[0].text.contains("fix bounds")
+    pr.headRefOid = next.clone()
+    assert read_pull(std.json.encode(pr),"[]").news.is_empty()
+    pr.reviews = [GhComment { id:"R2", commit:next.clone(), body:"**Threadlane agent feedback** at $next against $head\n\nApproved\n\n<!-- threadlane-review-2 -->", ..row.clone() }]
+    let fresh = read_pull(std.json.encode(pr),"[]").news
+    assert fresh.len() == 1 && !head_action(fresh[0])
 }
