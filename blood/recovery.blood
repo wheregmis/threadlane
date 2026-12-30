@@ -225,7 +225,8 @@ priv fn pause_restored(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Er
             // 0 is pending and 1 proves delivery for delegated work. Retire
             // pending answers without claiming the worker received them.
             "UPDATE decisions SET delivered = 2 WHERE delivered = 0",
-            "DELETE FROM machines", "DELETE FROM rules",
+            // Operator follow-ups are unconsumed instructions, not history.
+            "DELETE FROM followups", "DELETE FROM machines", "DELETE FROM rules",
             "DELETE FROM options WHERE name LIKE 'machine:%' OR name LIKE 'machine-name:%' OR name LIKE 'role-machine:%' OR name LIKE 'fallback:%' OR name LIKE 'codex-check:%' OR name LIKE 'reviewed-copy:%' OR name LIKE 'prefer:%' OR name LIKE 'ssh-endpoint:%' OR name LIKE 'cloud:%' OR name LIKE 'place:%' OR name LIKE 'managed:%' OR name LIKE 'guest:%' OR name LIKE 'slots:%' OR name LIKE 'paused:%' OR name LIKE 'auto-%' OR name LIKE 'limit:%' OR name IN ('tidy', 'judge', 'credit-review', 'credit-run')"] { let _ = tx.exec(sql)? }
         // A recovered board is a separate space, not a restart. Retire
         // its copied handoff grants and archive pending receipts before
@@ -583,5 +584,45 @@ test "restored routine handoff requires fresh approval and cannot replay an old 
             drain_findings_with(mut db,s,fake)?
             assert db.query("SELECT id FROM runs WHERE routine=0")?.len() == 1
         }
+    }
+}
+
+
+test "restored board retires queued operator followups without altering source" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-recovery-followup-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let home = space_home(root,MAIN)
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        set_option(mut db,"default-mode","ask")?
+        add_project(mut db,root)?
+        let task = add_task(mut db,1,"Work",TASK,[])?
+        let source = enqueue(mut db,task,Run { task:0,agent:"Codex",status:QUEUED,node:"Local",tree:"branch",session:"source-session" })?
+        let s = State { projects:[],home:home.clone(),task:.Some(0) }
+        let _ = sync(mut db,mut s)?
+        assert queue_followup(mut db,s,source,"Private queued message")?.is_empty()
+        finish(mut db,s.projects[0].runs[0],Reply { status:DONE,session:"source-session",output:"Work ended" })?
+        let _ = sync(mut db,mut s)?
+        assert s.followups.len()==1
+        assert backup_now(home).is_empty()
+        let dir = recovery_dir(home)
+        let id = snapshot_names(dir)[0].clone()
+        let .Ok(m) = verify_snapshot(dir,id) else { assert false; return }
+        assert restore_snapshot(root,home,RestoreAsk { id:id.clone(),name:"Recovered",checksum:m.checksum.clone() }).is_empty()
+        let recovered = space_home(root,"Recovered")
+        for _ in 0..2u64 {
+            let copy = open_store(recovered)?
+            defer bsqlite.Database.close(move copy)
+            let fresh = State { projects:[],home:recovered.clone() }
+            let _ = copy.exec("UPDATE projects SET paused=0")?
+            let _ = sync(mut copy,mut fresh)?
+            assert fresh.followups.is_empty() && !deliver_followups(mut copy,fresh)?
+            assert num_at(copy.query("SELECT COUNT(*) FROM runs")?,0,0)==1
+        }
+        assert db.query("SELECT id FROM followups")?.len()==1
+        assert deliver_followups(mut db,s)? && !deliver_followups(mut db,s)?
+        assert num_at(db.query("SELECT COUNT(*) FROM runs")?,0,0)==2
     }
 }

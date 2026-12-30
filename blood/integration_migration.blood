@@ -49,9 +49,9 @@ priv fn fixture_schema_32(mut db: bsqlite.Database) needs { std.sys.Fs } fails {
     }?
 }
 
-test "integrated board migrations preserve schema32 and both candidate schema33 shapes" {
+test "integrated board migrations preserve schema32, both candidate schema33 shapes and schema34" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        for variant in ["fresh", "32", "routine33", "queue33", "34"] {
+        for variant in ["fresh", "32", "routine33", "queue33", "34", "followups35"] {
             let db = bsqlite.Database.open_rw_trusted("/$variant.db")?
             defer bsqlite.Database.close(move db)
             if variant != "fresh" {
@@ -60,11 +60,16 @@ test "integrated board migrations preserve schema32 and both candidate schema33 
                 let _ = db.exec("INSERT INTO tasks(id,project,title,rev) VALUES(1,1,'Previous task',0)")?
                 let _ = db.exec("INSERT INTO routines(id,project,task,rule,agent,node,due,next) VALUES(1,1,1,'every 1h','Codex','Local',123,'')")?
                 let _ = db.exec("INSERT INTO runs(id,task,agent,status,node,session,job,prompt,tree,changes,publish,output,request,question,waiting,live,rev) VALUES(1,1,'Codex','$DONE','Local','','','previous','','',0,'kept output','','','',0,0)")?
-                if variant == "34" {
+                if variant == "34" || variant == "followups35" {
                     for sql in SCHEMA_33 { let _ = db.exec(sql)? }
                     let _ = db.exec(SCHEMA_34)?
                     let _ = db.exec("INSERT INTO decisions(run,request,question,answer) VALUES(1,'old','Start?', 'allow')")?
                     let _ = db.exec("PRAGMA user_version=34")?
+                    if variant == "followups35" {
+                        let _ = db.exec("CREATE TABLE followups(id INTEGER PRIMARY KEY AUTOINCREMENT, task INTEGER NOT NULL UNIQUE, source INTEGER NOT NULL, message TEXT NOT NULL, starts INTEGER NOT NULL)")?
+                        let _ = db.exec("INSERT INTO followups(task,source,message,starts) VALUES(1,1,'kept followup',0)")?
+                        let _ = db.exec("PRAGMA user_version=35")?
+                    }
                 }
                 if variant == "routine33" {
                     for sql in SCHEMA_33 { let _ = db.exec(sql)? }
@@ -80,8 +85,10 @@ test "integrated board migrations preserve schema32 and both candidate schema33 
             }
             setup(mut db)?
             setup(mut db)?
-            if variant == "34" { assert decisions(mut db, 1)?[0].provenance == "Unknown source · Unknown scope" }
+            if variant == "34" || variant == "followups35" { assert decisions(mut db, 1)?[0].provenance == "Unknown source · Unknown scope" }
             assert num_at(db.query("PRAGMA user_version")?,0,0)==SCHEMA_VERSION
+            if variant == "followups35" { assert text_at(db.query("SELECT message FROM followups")?,0,0)=="kept followup" }
+            else { assert db.query("SELECT * FROM followups")?.is_empty() }
             assert num_at(db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('routine_decision','routine_terminal','merge_queue')")?,0,0)==3
             if variant != "fresh" {
                 assert text_at(db.query("SELECT output FROM runs WHERE id=1")?,0,0)=="kept output"
@@ -95,5 +102,23 @@ test "integrated board migrations preserve schema32 and both candidate schema33 
             else { assert num_at(db.query("SELECT COUNT(*) FROM merge_queue")?,0,0)==0 }
             assert text_at(db.query("PRAGMA integrity_check")?,0,0)=="ok"
         }
+    }
+}
+
+
+test "schema36 handoff and provenance survive the operator followup migration" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_store("/migration")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("DROP TABLE followups")?
+        let _ = db.exec("PRAGMA user_version=36")?
+        let _ = db.exec("INSERT INTO decisions(run,request,question,answer,source,scope) VALUES(1,'old','Start?','allow','Desktop','This request only')")?
+        let _ = db.exec("INSERT INTO findings(project,issue,source,binding,queued,child) VALUES(1,42,1,'kept receipt',1,2)")?
+        setup(mut db)?
+        setup(mut db)?
+        assert text_at(db.query("SELECT source FROM decisions")?,0,0)=="Desktop"
+        assert text_at(db.query("SELECT binding FROM findings")?,0,0)=="kept receipt"
+        assert db.query("SELECT id FROM followups")?.is_empty()
+        assert num_at(db.query("PRAGMA user_version")?,0,0)==SCHEMA_VERSION
     }
 }

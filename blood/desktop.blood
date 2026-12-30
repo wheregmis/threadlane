@@ -1,12 +1,17 @@
 namespace threadlane
 
 fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run, source: str = "") -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx => queue_in_tx(mut tx, mut s, i, k, r, source)? }?
+}
+
+/// The caller holds the write transaction, including any checks on the action being claimed.
+fn queue_in_tx(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run, source: str = "") -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     if away(s.projects[i], k) > 0 {
         s.view.notice = "Restore ${tag(s.projects[i], k)} first. It is ${if away(s.projects[i], k) == LATER { "set aside for later" } else { "archived" }}."
         return false
     }
     clear_wait(mut db, s.projects[i].tasks[k].id)?
-    if (db.transaction_immediate { mut tx => enqueue(mut tx, s.projects[i].tasks[k].id, r, .Now, source)? }?) == 0 {
+    if enqueue(mut db, s.projects[i].tasks[k].id, r, .Now, source)? == 0 {
         s.view.notice = "This task already has a run in progress."
         return false
     }
@@ -189,6 +194,20 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             if s.projects[i].runs[j].rev != rev { s.view.notice = STALE_DECISION.clone(); return }
             resume_run(mut db, mut s, j, source)?
         }
+        .QueueFollowup(id) => {
+            if !s.pics.is_empty() { s.view.notice = "Remove images before queuing a text follow-up."; return }
+            if s.view.follow.trim().is_empty() { s.view.notice = "Enter a follow-up first."; return }
+            s.view.notice = queue_followup(mut db, s, id, "${quotes(s)}${s.view.follow.trim()}")?
+            if s.view.notice.is_empty() { s.view.follow = ""; s.view.review = Review {} }
+        }
+        .WithdrawFollowup(id) => {
+            let k = s.task ?? return
+            let task = s.projects[i].tasks[k].id
+            let q = pending_followup(s, task) ?? return
+            if q.id != id || !withdraw_followup(mut db, task, id)? { s.view.notice = "That follow-up is no longer pending."; return }
+            s.view.follow = joined(q.message, s.view.follow)
+            s.view.notice = "Follow-up withdrawn."
+        }
         .DropPic(n) => drop_picture(mut s, n)
         .TakeBack(id) => {
             let j = run_in(s.projects[i], id) ?? return
@@ -347,7 +366,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             let to = Run { task: 0, agent: AGENTS[s.view.agent], status: "", role: s.view.role.clone(), model: picked(s) }
             if !assign(mut db, s.team, s.projects[i], s.projects[i].runs[j], to)? { s.view.notice = "It has already started. Stop it, then run it with another agent." }
         }
-        .FixPull(task) => fix_pull(mut db, mut s, task)?
+        .FixPull(task, shown) => fix_shown_news(mut db, mut s, task, shown, false)?
         .SkipNews(url) => { for p in s.pulls { if pull_key(p) == url { settle_news(mut db, p)? } } }
         .AddNote => {
             let project = if s.view.note_all { 0 } else { s.projects[i].id }
@@ -1025,7 +1044,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 else if state.view.notice.is_empty() { state.view.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
             }
             if msg is .Tick { show_badge(mut state); alert(mut db, mut state, state.space, unix_now(), true) }
-            let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) | .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_, _) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(false) | .HoldAll(false) | .ChatReply(_, _) | .Submit => true, _ => false }
+            let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) | .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_, _) | .QueueFollowup(_) | .WithdrawFollowup(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(false) | .HoldAll(false) | .ChatReply(_, _) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             // A window can stay open for weeks, and a CLI's new models should not wait for the next start: every six hours.

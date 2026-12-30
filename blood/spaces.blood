@@ -193,7 +193,7 @@ fn import_space(root: str, file: str, name: str) -> str needs { std.sys.Fs, std.
 priv fn settle_import(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let db = open_store(home)?
     defer bsqlite.Database.close(move db)
-    for sql in ["DELETE FROM machines", "DELETE FROM merge_queue", "UPDATE routines SET paused = 1", "UPDATE runs SET live = 0, status = '$STOPPED', request = '', question = '', waiting = '', job = '' WHERE live = 1"] { let _ = db.exec(sql)? }
+    for sql in ["DELETE FROM machines", "DELETE FROM merge_queue", "DELETE FROM followups", "UPDATE routines SET paused = 1", "UPDATE runs SET live = 0, status = '$STOPPED', request = '', question = '', waiting = '', job = '' WHERE live = 1"] { let _ = db.exec(sql)? }
     ""
 }
 

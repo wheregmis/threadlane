@@ -17,7 +17,8 @@ namespace threadlane
 // v31 adds the durable owner-approved merge intent and cancellation.
 // v32 adds the start of a long chat, more of a long list and the answer to copy.
 // v36 combines approval provenance and revisions, merge subjects, roster targets and machine metadata.
-const FAR_VERSION: u64 = 36
+// v37 adds queue/withdrawal for operator follow-ups and exact displayed Fix news.
+const FAR_VERSION: u64 = 37
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -407,11 +408,11 @@ fn for_board(msg: Msg) -> bool {
         .SettingsTab(_, fresh) => fresh
         .Go(page) => page == .Machines || page == .Settings || page == .Usage || page == .Pulls || page == .Approvals || page == .History
         .AddMachine(_) | .DetachProject(_, _) | .Join(_) | .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Switch(_) | .Unlink(_) | .UpdateMachine(_) | .RunTeam | .Auto
-            | .Resume(_, _) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(_) | .HoldAll(_) | .Run
+            | .Resume(_, _) | .QueueFollowup(_) | .WithdrawFollowup(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(_) | .HoldAll(_) | .Run
             | .ChatReply(_, _) | .Submit | .AddRepos(_) | .MainRepo(_) | .MakeProject | .After(_) | .Plan | .Stop(_) | .StopAll(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .RoutineNotify(_, _) | .SaveProject | .PutProject(_)
             | .UpdateCli(_) | .SaveCli | .Option(_, _) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _, _) | .Mode(_) | .Always(_, _, _) | .Merge | .CancelMerge(_) | .CloseFlag(_, _)
             | .Forget(_) | .Login | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .AddNote
-            | .RevertPage(_, _) | .SaveDraft | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep
+            | .RevertPage(_, _) | .SaveDraft | .KeepNote(_, _) | .FixPull(_, _) | .SkipNews(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep
             | .SyncModels | .Period(_) | .SaveBase => true
         .MachineHost(_) | .MachineName(_) | .WorkerLabel(_) | .WorkerArtifacts(_) | .MachineFolder(_) | .Asked | .SpaceHost(_) | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .SureDelete(_) | .Scan
             | .Target(_) | .AddPics | .ChatChange(_, _, _, _, _) | .ChatLine(_) | .ChatBreak | .ChatPaste | .PastePic | .DropPic(_) | .Follow(_) | .Why(_) | .WhyText(_) | .Include(_) | .Refresh | .ReadAll | .Tick | .Agent(_) | .Task(_)
@@ -513,6 +514,59 @@ fn waiting_for(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+test "a linked Fix click claims only the news displayed before delivery" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        for dir in ["/there", "/here"] { std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io }
+        let there = open_store("/there")?
+        defer bsqlite.Database.close(move there)
+        let here = open_store("/here")?
+        defer bsqlite.Database.close(move here)
+        add_project(mut there, "/code")?
+        set_mode(mut there, 1, 0)?
+        let task = add_task(mut there, 1, "Watch CI", TASK, [])?
+        let _ = enqueue(mut there, task, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s-1", tree: "T-1-a" })?
+        let _ = run_sql(mut there, "UPDATE runs SET live = 0, status = '$DONE' WHERE task = ?", [num(task)])?
+        let url = "https://github.com/a/b/pull/7"
+        let _ = run_sql(mut there, "INSERT INTO pulls(task, url) VALUES(?, ?)", [num(task), txt(url)])?
+        let p = Pull { task, url, state: "OPEN", news: [News { key: "a", text: "Original" }] }
+        store_pull(mut there, p)?
+        let c = Call {}
+        take_part(mut here, "/here", mut c, news_for(mut there, "/there", c)?)?
+        let client = State { projects: [], home: "/here" }
+        let host = State { projects: [], home: "/there" }
+        let _ = sync(mut here, mut client)?
+        assert client.pulls[0].news[0].text == "Original"
+        let msg = pull_fix_click(client, task)
+        assert for_board(msg)
+        // act_far also refreshes the sender before serializing the already drawn action.
+        client.pulls = []
+        let click = std.json.encode(wish_of(client, msg))
+        let last = ""
+        for version in 32u64..FAR_VERSION {
+            let old = Call { version, wish: click.clone() }
+            assert answer_call(mut there, mut host, mut last, std.json.encode(old)).0 == 8u8
+        }
+        // The host refreshes before handling the serialized click.
+        for key in ["b", "a"] {
+            let replacement = if key == "b" { "Original" } else { "Replacement" }
+            p.news = [News { key: key.clone(), text: replacement.clone() }]
+            store_pull(mut there, p)?
+            let _ = do_wish(mut there, mut host, click)?
+            let _ = sync(mut there, mut host)?
+            assert host.projects[0].runs.len() == 1
+            assert host.pulls[0].news.len() == 1 && host.pulls[0].news[0].key == key && host.pulls[0].news[0].text == replacement
+        }
+        p.news = [News { key: "a", text: "Original" }, News { key: "c", text: "Later" }]
+        store_pull(mut there, p)?
+        let _ = do_wish(mut there, mut host, click)?
+        let _ = sync(mut there, mut host)?
+        assert host.projects[0].runs.len() == 2
+        let run = host.projects[0].runs[1]
+        assert !run.approved && run.prompt.contains("Original") && !run.prompt.contains("Later")
+        assert host.pulls[0].news.len() == 1 && host.pulls[0].news[0].key == "c"
+    }
+}
+
 test "a linked space has the other computer's board, and a click is done there" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
         for dir in ["/there", "/here"] { std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io }
@@ -582,7 +636,7 @@ test "a change to what linked computers exchange comes with a new version" {
         let all = ""
         for (file, names) in [("far", "Mark Table Call Parcel Aim Wish"), ("model", "Page Msg View"), ("combo", "Menu"), ("schedule", "Timing"), ("review", "Review"), ("mention", "Mention"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("projects", "Found"), ("join", "Joining")
             ("workflow_view", "WorkflowDraft"), ("workflows", "WorkflowStage WorkflowTemplate"), ("opens", "OpenPull OpenRepo Merging"), ("mergequeue", "MergeIntent")
-            ("lead", "Plan"), ("management", "Management")
+            ("lead", "Plan"), ("management", "Management"), ("pulls", "Pull News")
             ("clis", "Renewal"), ("usage", "Window Limits"), ("health", "Figure"), ("weekly_digest", "DigestBounds DigestCause DigestRef DigestWeek WeeklyDigest"), ("tasks", "Copies"), ("rules", "Decided")] {
             let source = std.sys.Fs.read_text("$file.blood")?
             for name in names.split(" ") {
@@ -592,7 +646,8 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "36 9794178385940661963"
+        say("$FAR_VERSION ${hash_of(all)}")
+        assert "$FAR_VERSION ${hash_of(all)}" == "37 0"
     }
 }
 
