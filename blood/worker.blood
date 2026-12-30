@@ -325,7 +325,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if !reply.windows.is_empty() {
         reply.quota_at = unix_now()
         if !selected.folder.is_empty() && !selected.identity.is_empty() {
-            reply.quota_profile = identity_hash(selected.identity, identity_hash(selected.folder))
+            reply.quota_profile = quota_alias(base_dir(), selected.folder, selected.identity)
         }
     }
     judge(mut reply)
@@ -729,5 +729,39 @@ test "mounted worker heartbeat remains fresh through long awake work and observe
         assert !ticket_awake(w, ticket)
         assert renewed == w.last
         assert (std.sys.Fs.read_text(stamp) ?? "") == agents
+    }
+}
+
+fn alias_record(path: str, fresh: u64) -> u64 needs { std.sys.Fs } {
+    let old = std.json.decode<u64>(std.sys.Fs.read_text(path) ?? "") ?? 0
+    if old > 0 { return old }
+    if fresh == 0 || !save_projects(path, "$fresh") { return 0 }
+    fresh
+}
+
+fn quota_alias(home: str, folder: str, identity: str) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    if folder.is_empty() || identity.is_empty() { return 0 }
+    let root = account_root(home)
+    let lock = std.sys.Fs.try_lock_path("$root/quota.lock") ?? return 0
+    let path = "$root/quota-${identity_hash(folder)}-${identity_hash(identity)}.json"
+    let old = alias_record(path, 0)
+    if old > 0 { return old }
+    let cmd = std.sys.argv_command(["/usr/bin/uuidgen"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 1000000000)
+    let result = execute(cmd)
+    if result.status != DONE || result.output.trim().len() != 36 { return 0 }
+    alias_record(path, identity_hash(result.output))
+}
+
+test "opaque quota alias survives restart and corrupt records never use a guessed identity" {
+    provide { std.sys.MemFs } {
+        assert alias_record("/alias", 0) == 0
+        assert alias_record("/alias", 71) == 71
+        assert alias_record("/alias", 99) == 71
+        assert save_projects("/alias", "broken")
+        assert alias_record("/alias", 0) == 0
+        assert alias_record("/alias", 93) == 93
     }
 }
