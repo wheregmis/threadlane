@@ -718,6 +718,12 @@ test "a reusable worker can attach a project and pin a team member without re-en
         assert tap(mut h, mut db, mut scene, mut sh, "Cancel")
         set_option(mut db, "place:OfficeLinux:1", "code-1")?
         let _ = load_options(mut db, mut h.s)?
+        assert tap(mut h, mut db, mut scene, mut sh, "Prefer OfficeLinux (Linux), fall back to Local Mac")
+        let _ = load_options(mut db, mut h.s)?
+        assert option_of(h.s, fallback_key(1, "Engineer")) == "OfficeLinux" && route_for(h.s, 1, "Engineer").is_empty()
+        assert tap(mut h, mut db, mut scene, mut sh, "Disable preferred placement")
+        let _ = load_options(mut db, mut h.s)?
+        assert option_of(h.s, fallback_key(1, "Engineer")).is_empty()
         assert tap(mut h, mut db, mut scene, mut sh, "Team · code")
         assert tap(mut h, mut db, mut scene, mut sh, "Edit")
         assert tap(mut h, mut db, mut scene, mut sh, "OfficeLinux")

@@ -226,7 +226,7 @@ priv fn pause_restored(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Er
             // pending answers without claiming the worker received them.
             "UPDATE decisions SET delivered = 2 WHERE delivered = 0",
             "DELETE FROM machines", "DELETE FROM rules",
-            "DELETE FROM options WHERE name LIKE 'machine:%' OR name LIKE 'machine-name:%' OR name LIKE 'role-machine:%' OR name LIKE 'prefer:%' OR name LIKE 'ssh-endpoint:%' OR name LIKE 'cloud:%' OR name LIKE 'place:%' OR name LIKE 'managed:%' OR name LIKE 'guest:%' OR name LIKE 'slots:%' OR name LIKE 'paused:%' OR name LIKE 'auto-%' OR name LIKE 'limit:%' OR name IN ('tidy', 'judge')"] { let _ = tx.exec(sql)? }
+            "DELETE FROM options WHERE name LIKE 'machine:%' OR name LIKE 'machine-name:%' OR name LIKE 'role-machine:%' OR name LIKE 'fallback:%' OR name LIKE 'codex-check:%' OR name LIKE 'reviewed-copy:%' OR name LIKE 'prefer:%' OR name LIKE 'ssh-endpoint:%' OR name LIKE 'cloud:%' OR name LIKE 'place:%' OR name LIKE 'managed:%' OR name LIKE 'guest:%' OR name LIKE 'slots:%' OR name LIKE 'paused:%' OR name LIKE 'auto-%' OR name LIKE 'limit:%' OR name IN ('tidy', 'judge', 'credit-review', 'credit-run')"] { let _ = tx.exec(sql)? }
         // A recovered board is a separate space, not a restart. Retire
         // its copied handoff grants and archive pending receipts before
         // ordinary unpause can make their source configuration match again.
@@ -364,6 +364,9 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
         set_option(mut db, "ssh-endpoint:remote", "host")?
         set_option(mut db, "machine:1", "remote")?
         set_option(mut db, "prefer:$task", "remote")?
+        for key in ["fallback:1:engineer", "codex-check:remote", "reviewed-copy:1", "credit-review", "credit-run", "codex-credits"] {
+            set_option(mut db, key, "remote")?
+        }
         set_option(mut db, "ceiling", "auto")?
         assert save_projects("$home/phone.json", "never copied")
         std.sys.Fs.make_dir_all("$home/account-pool")?
@@ -395,6 +398,8 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
         assert num_at(copy.query("SELECT paused FROM routines")?, 0, 0) == 1 && num_at(copy.query("SELECT paused FROM projects")?, 0, 0) == 1
         assert copy.query("SELECT node FROM machines")?.is_empty() && copy.query("SELECT value FROM options WHERE name = 'ssh-endpoint:remote'")?.is_empty()
         assert copy.query("SELECT value FROM options WHERE name LIKE 'prefer:%'")?.is_empty()
+        assert copy.query("SELECT value FROM options WHERE name LIKE 'fallback:%' OR name LIKE 'codex-check:%' OR name LIKE 'reviewed-copy:%' OR name IN ('credit-review', 'credit-run')")?.is_empty()
+        assert text_at(copy.query("SELECT value FROM options WHERE name = 'codex-credits'")?, 0, 0) == "remote"
         assert !(std.sys.Fs.exists("$recovered/phone.json") ?? true) && !(std.sys.Fs.exists("$recovered/account-pool") ?? true)
         assert !restore_snapshot(root, home, RestoreAsk { id: id.clone(), name: "Recovered", checksum: m.checksum.clone() }).is_empty()
         assert !restore_snapshot(root, home, RestoreAsk { id: id.clone(), name: "New", checksum: "wrong" }).is_empty()

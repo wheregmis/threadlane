@@ -1,0 +1,295 @@
+namespace threadlane
+
+test "T48 workspace credits" {
+    provide { std.sys.Clock.Test } {
+        let reply = Reply { status: "Failed (exit 1)", output: "{\"type\":\"turn.failed\",\"error\":{\"message\":\"Your workspace is out of credits. Ask your workspace owner to refill in order to continue.\"}}" }
+        unpack(mut reply, CODEX)
+        judge(mut reply)
+        assert lead_failure(reply) == CREDITS_OUT && reply.wait == 0
+    }
+}
+
+// Separate from role-machine, which is a hard constraint (including for delegation).
+fn fallback_key(project: u64, role: str) -> str { "fallback:$project:${role.lower()}" }
+
+// Owner observation, never a credential, balance, or inferred plan reset.
+// Only machine-local unavailability may permit a different destination.
+@derive(std.Json, Copy) struct ProviderCheck { at: i64, local_only: bool }
+fn provider_key(node: str) -> str { "codex-check:$node" }
+fn provider_check(s: State, node: str, now: i64) -> Option<ProviderCheck> {
+    let c = std.json.decode<ProviderCheck>(option_of(s, provider_key(node))) ?? return .None
+    if c.at <= 0 || c.at > now || now - c.at >= 300 { return .None }
+    .Some(c)
+}
+
+fn placement_hold(s: State, p: Project, r: Run) -> str {
+    if r.publish { return "" }
+    let source = option_of(s, "interrupted:${p.tasks[r.task].id}")
+    if !source.is_empty() {
+        for old in p.runs {
+            if "${old.id}" != source || old.task != r.task { continue }
+            let sha = option_of(s, "checkpoint:$source")
+            let reviewed = valid_merge_oid(sha) && option_of(s, "reviewed-copy:${r.id}") == sha
+            let same = r.tree == old.tree && r.agent == old.agent && r.role == old.role && r.model == old.model
+            let owned = role_eligible(s, old.node, p.id) && option_of(s, fallback_key(p.id, old.role)) == old.node
+            if reviewed && same && owned && r.node == "Local" && r.session.is_empty() && !r.auto && r.delegated.is_empty() && r.tries == 0 { return "" }
+            return "Held · run $source on ${worker_name(s, old.node)} owns the original work. Verify its worktree, revision, unpublished edits, PR ownership and prior actions before a separate owner-reviewed continuation. No replay."
+        }
+        return "Held · original run $source unavailable for verification."
+    }
+    ""
+}
+
+fn preferred_choice(s: State, p: Project, r: Run, primary: str) -> Choice needs { std.sys.Fs, std.sys.Clock } {
+    let label = "Prefer ${worker_name(s, primary)} · ${r.agent} · shared workspace"
+    if r.agent != "Codex" || !role_eligible(s, primary, p.id) || primary == "Local" || !has_capabilities(s, primary, ["linux"]) {
+        return Choice { reason: "$label · Linux worker unverified or ineligible" }
+    }
+    if !besides(s, p).is_empty() || r.status != QUEUED || r.stop || !r.job.is_empty() || !r.session.is_empty() || r.tries > 0 || r.tree != "*" || r.auto || !r.delegated.is_empty() || r.routine > 0 || p.tasks[r.task].kind != TASK || !p.tasks[r.task].after.is_empty() || p.runs.any(|old| old.task == r.task && old.id != r.id && !taken_back(old)) {
+        return Choice { reason: "$label · only new portable tasks qualify. Review existing work and choose its original machine." }
+    }
+    let now = unix_now()
+    let .Some(check) = provider_check(s, primary, now) else { return Choice { reason: "$label · availability unknown or stale. Verify in Machines." } }
+    if limited(s, r.agent, primary) || limited(s, r.agent, "Local") { return Choice { reason: "$label · provider cooldown, quota scope may be shared" } }
+    let .Some(installed) = roster(route(s, primary), primary) else { return Choice { reason: "$label · Linux disconnected or stale" } }
+    let until = check.at + 300
+    let missing = !installed.contains(r.agent)
+    let node = primary.clone()
+    let why = "provider confirmed"
+    if check.local_only || missing {
+        node = "Local"
+        why = if missing { "Linux CLI missing" } else { "Linux CLI unavailable on this machine only" }
+        if !role_eligible(s, node, p.id) || !has_capabilities(s, node, ["macos"]) { return Choice { reason: "$label · $why · Local Mac unverified or ineligible" } }
+        let .Some(local) = provider_check(s, node, now) else { return Choice { reason: "$label · $why · Local Mac availability unknown or stale" } }
+        if local.at + 300 < until { until = local.at + 300 }
+        if local.local_only { return Choice { reason: "$label · $why · Local Mac unavailable" } }
+        let .Some(accounts) = stored_accounts(s.home) else { return Choice { reason: "$label · Local account configuration unknown" } }
+        if accounts.any(|a| a.agent == CODEX) { return Choice { reason: "$label · fallback cannot select a named account" } }
+    }
+    let cap = effective_slots(s, node)
+    let used = taken(s, node, "")
+    let dest = if node == "Local" { "Local Mac" } else { worker_name(s, node) }
+    let line = "$label · $why → $dest"
+    if cap.sampled == 0 || cap.stats.cpu > 100 || cap.stats.memory == 0 || cap.stats.disk == 0 || cap.stats.cores == 0 { return Choice { reason: "$line · capacity unknown or stale" } }
+    if used >= cap.slots { return Choice { reason: "$line · 0/${cap.slots} slots free · ${cap.reason}" } }
+    Choice { node, verified_until: until, detail: "$line · ${cap.slots - used}/${cap.slots} slots free before claim" }
+}
+
+test "preferred placement requires fresh evidence on both workers and spare physical capacity" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Clock.sleep(std.time.seconds(10))
+        let ready = std.json.encode(ProviderCheck { at: unix_now(), local_only: false })
+        let down = std.json.encode(ProviderCheck { at: unix_now(), local_only: true })
+        let s = State { home: "/board", links: "/spool", nodes: ["Local", "office"], ssh: ["office"],
+            projects: [Project { id: 1, directory: "/code", tasks: [Task { id: 48 }, Task { id: 49 }], runs: [
+                Run { id: 1, task: 0, agent: "Codex", status: QUEUED, tree: "*", role: "Engineer" },
+                Run { id: 2, task: 1, agent: "Codex", status: RUNNING, node: "Local" }
+            ] }],
+            options: [Choose { name: "place:office:1", value: "app" }, Choose { name: fallback_key(1, "Engineer"), value: "office" },
+                Choose { name: provider_key("office"), value: ready.clone() }, Choose { name: provider_key("Local"), value: "" },
+                Choose { name: "slots:Local", value: "1" }, Choose { name: "machine-name:office", value: "Office-Linux" }]
+        }
+        for node in s.nodes {
+            let pool = resource_pool(s, node)
+            save_capacity(pool, node, Resources { cpu: 5, cores: 8, memory: 8000000, disk: 80000000 }, unix_now())
+            save_capabilities(pool, node, Capabilities { version: 1, detected: if node == "Local" { ["macos"] } else { ["linux"] } })
+        }
+        let path = stamp_path(route(s, "office"), "office")
+        assert save_projects(path, std.json.encode(["Codex"].to_vec()))
+        std.sys.Env.Test.set("PATH", "/board")
+        assert save_projects("/board/codex", "mock")
+        assert choose(s, 0, 0).node == "office"
+        s.options[2].value = down.clone()
+        assert choose(s, 0, 0).reason.contains("Local Mac availability unknown")
+        s.options[3].value = down.clone()
+        assert choose(s, 0, 0).reason.contains("Local Mac unavailable")
+        s.options[3].value = ready.clone()
+        s.live = [Live { project: 0, index: 1, dir: "/board/jobs/job-busy" }]
+        assert choose(s, 0, 0).reason.contains("0/1 slots")
+        s.live = []
+        let mac = choose(s, 0, 0)
+        assert mac.node == "Local" && mac.detail.contains("Office-Linux")
+        assert default_available(s.home, mac.verified_until)
+        s.options.push(Choose { name: "paused:Local", value: "1" })
+        assert choose(s, 0, 0).reason.contains("paused")
+        s.options[6].name = "guest:Local"
+        assert choose(s, 0, 0).node.is_empty()
+        s.options[6].name = "requires:48"
+        s.options[6].value = "linux"
+        assert choose(s, 0, 0).reason.contains("required capabilities")
+        s.options.push(Choose { name: role_key(1, "Engineer"), value: "office" })
+        assert choose(s, 0, 0).detail.starts_with("Strict")
+        s.options[7].value = ""
+        s.options[6].value = ""
+        s.options[2].value = ready.clone()
+        assert choose(s, 0, 0).node == "office"
+        s.options.push(Choose { name: "limit:Codex@office", value: "999" })
+        assert choose(s, 0, 0).reason.contains("cooldown")
+        s.options[8].value = ""
+        std.sys.Clock.sleep(std.time.seconds(301))
+        assert !default_available(s.home, mac.verified_until) && provider_check(s, "office", unix_now()).is_none()
+        assert choose(s, 0, 0).node.is_empty()
+    }
+}
+
+test "T48 credit failure survives restart and a new Local launch grant cannot replay it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board/jobs/job-441") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/code") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Fix publication", TASK, [])?
+        let first = Run { task: 0, agent: "Codex", status: "", node: "office", prompt: "Original", tree: "T-48-owned" }
+        let id = enqueue(mut db, task, first)?
+        let _ = run_sql(mut db, "UPDATE runs SET job = '/board/jobs/job-441' WHERE id = ?", [num(id)])?
+        let s = State { home: "/board", projects: [] }
+        let _ = sync(mut db, mut s)?
+        let reply = Reply { status: "Failed (exit 1)", output: "Working", error: "Your workspace is out of credits.", changes: "M actions.blood", session: "linux-session", limit: true, wait: 30 }
+        assert save_projects("/board/jobs/job-441/result", std.json.encode(reply))
+        watch(mut db, s, s.projects[0].runs[0], false)?
+        let next = Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "*", approved: true }
+        assert enqueue(mut db, task, next)? > 0
+        assert enqueue(mut db, task, next)? == 0
+        let other = add_task(mut db, 1, "Other", TASK, [])?
+        assert enqueue(mut db, other, next)? > 0
+        let restarted = State { home: "/board", projects: [] }
+        let _ = sync(mut db, mut restarted)?
+        let old = restarted.projects[0].runs[0]
+        assert !old.live && old.session == "linux-session" && old.tree == first.tree && old.changes == reply.changes
+        assert choose(restarted, 0, 1).reason.contains("No replay")
+        assert choose(restarted, 0, 2).reason.contains(CREDITS_OUT)
+        let _ = sync(mut db, mut restarted)?
+        dispatch(mut db, restarted, 0, 1)?
+        let _ = sync(mut db, mut restarted)?
+        assert restarted.projects[0].runs[1].job.is_empty() && restarted.projects[0].runs[1].waiting.contains("No replay")
+    }
+}
+
+fn default_available(home: str, until: i64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let now = unix_now()
+    if until <= now || until > now + 300 { return false }
+    let .Some(accounts) = stored_accounts(home) else { return false }
+    !accounts.any(|a| a.agent == CODEX)
+}
+
+fn clean_revision(home: str, cwd: str, tree: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !valid_label(tree) { return "" }
+    let copy = existing_copy(home, cwd, tree)
+    if copy.status != DONE { return "" }
+    let status = git(copy.output, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])
+    if status.status != DONE || !status.output.is_empty() { return "" }
+    let head = git(copy.output, ["rev-parse", "--verify", "HEAD"])
+    if head.status == DONE && valid_merge_oid(head.output) { head.output.clone() } else { "" }
+}
+
+// A review is scoped to one stopped run and checkpoint. Never derive a prompt
+// from its transcript or repeat a publication, even after a lost answer.
+fn review_line(id: u64, sha: str) -> str { "Approve Local Mac for run $id at $sha. I verified the handoff and no external actions." }
+
+fn review_copy(mut db: bsqlite.Database, s: State, p: Project, old: Run, text: str, home: str) -> str needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let task = p.tasks[old.task].id
+    let sha = option_of(s, "checkpoint:${old.id}")
+    let first = "${review_line(old.id, sha)}\n"
+    if !valid_merge_oid(sha) || !text.starts_with(first) || text.trim().len() <= first.len() || old.node == "Local" || old.live || old.stop || old.publish || !old.delegated.is_empty() || old.agent != "Codex" || p.tasks[old.task].kind != TASK || !besides(s, p).is_empty() || !role_eligible(s, old.node, p.id) || !route_for(s, p.id, old.role).is_empty() || option_of(s, fallback_key(p.id, old.role)) != old.node {
+        return "Held. Verify the original run, placement, handoff and external actions. Include a new instruction."
+    }
+    if home.is_empty() { return "Local home unavailable." }
+    if clean_revision(home, p.directory, old.tree) != sha { return "Held. Local must already have the matching clean task worktree and revision. No files were moved." }
+    let next = Run { task: old.task, agent: old.agent.clone(), model: old.model.clone(), role: old.role.clone(), node: "Local", tree: old.tree.clone(), status: QUEUED, prompt: "Owner-reviewed continuation of run ${old.id} at $sha. Preserve PR ownership. Do not replay earlier actions.\n\n${text[first.len()..text.len()].trim()}" }
+    let ok = db.transaction_immediate { mut tx =>
+        let rows = read_sql(mut tx, "SELECT 1 FROM runs WHERE id = ? AND task = ? AND live = 0 AND stop = 0 AND failure = ? AND tree = ? AND node = ? AND NOT EXISTS (SELECT 1 FROM runs WHERE task = ? AND (id > ? OR publish = 1)) AND EXISTS (SELECT 1 FROM options WHERE name = ? AND value = ?) AND EXISTS (SELECT 1 FROM options WHERE name = ? AND value = ?)", [num(old.id), num(task), txt(CREDITS_OUT), txt(old.tree), txt(old.node), num(task), num(old.id), txt("checkpoint:${old.id}"), txt(sha), txt("interrupted:$task"), txt("${old.id}")])?
+        if rows.is_empty() { return false }
+        let id = enqueue(mut tx, task, next)?
+        if id == 0 { return false }
+        set_option(mut tx, "reviewed-copy:$id", sha)?
+        true
+    }?
+    if ok { "" } else { "Held. The source changed, a publication needs review, or another run already exists." }
+}
+
+test "reviewed Local continuation requires the exact clean copy and consumes one owner decision" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("placement-")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let repo = "$home/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        let setup: Vec<Vec<str>> = [["init", "--quiet"], ["config", "user.name", "test"], ["config", "user.email", "test@example.org"], ["commit", "--quiet", "--allow-empty", "--no-verify", "-m", "start"]]
+        for args in setup { assert git(repo, args).status == DONE }
+        let tree = "T-48-owned"
+        let made = prepare(home, repo, tree, [], "")
+        assert made.status == DONE
+        let sha = clean_revision(home, repo, tree)
+        assert valid_merge_oid(sha) && clean_revision(home, repo, "missing").is_empty()
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, repo)?
+        let task = add_task(mut db, 1, "Fix publication", TASK, [])?
+        let r = Run { task: 0, agent: "Codex", status: QUEUED, role: "Engineer", tree: tree.clone(), node: "office", prompt: "Original instructions" }
+        let id = enqueue(mut db, task, r)?
+        r.id = id
+        finish(mut db, r, Reply { status: "Failed (exit 1)", error: "Your workspace is out of credits.", output: "Stopped", session: "office-session" })?
+        set_option(mut db, "interrupted:$task", "$id")?
+        set_option(mut db, "checkpoint:$id", sha)?
+        set_option(mut db, fallback_key(1, r.role), "office")?
+        set_option(mut db, "place:office:1", "app")?
+        let s = State { home: home.clone(), projects: [] }
+        let _ = sync(mut db, mut s)?
+        s.nodes = ["office", "Local"]
+        s.ssh = ["office"]
+        let p = s.projects[0]
+        let old = p.runs[0]
+        let review = "${review_line(id, sha)}\nCheck the tests only."
+        assert !review_copy(mut db, s, p, old, "Resume", home)?.is_empty()
+        assert save_projects("${made.output}/unpublished", "edits")
+        assert !review_copy(mut db, s, p, old, review, home)?.is_empty()
+        std.sys.Fs.remove("${made.output}/unpublished")?
+        assert review_copy(mut db, s, p, old, review, home)?.is_empty()
+        assert !review_copy(mut db, s, p, old, review, home)?.is_empty()
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 2
+        let next = s.projects[0].runs[1]
+        assert next.node == "Local" && next.tree == tree && next.session.is_empty() && !next.approved && !next.prompt.contains("Original instructions")
+        assert git(made.output, ["commit", "--quiet", "--allow-empty", "--no-verify", "-m", "changed"]).status == DONE
+        assert clean_revision(home, repo, tree) != sha
+    }
+}
+
+test "two schedulers reading the same queue produce one ticket and one worker claim" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Clock.sleep(std.time.seconds(10))
+        std.sys.Fs.make_dir_all("/pool/office") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('office', '')", [])?
+        set_option(mut db, "place:office:1", "app")?
+        set_option(mut db, fallback_key(1, "Engineer"), "office")?
+        set_option(mut db, provider_key("office"), std.json.encode(ProviderCheck { at: unix_now(), local_only: false }))?
+        save_capacity("/pool/office", "office", Resources { cpu: 5, cores: 8, memory: 8000000, disk: 80000000 }, unix_now())
+        save_capabilities("/pool/office", "office", Capabilities { version: 1, detected: ["linux"] })
+        let task = add_task(mut db, 1, "Fresh", TASK, [])?
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", role: "Engineer", tree: "*", prompt: "go" })?
+        assert save_projects(stamp_path("/pool/office", "office"), std.json.encode(["Codex"].to_vec()))
+        let s = State { home: "/board", projects: [], links: "/pool" }
+        let _ = sync(mut db, mut s)?
+        set_option(mut db, "codex-credits", "office")?
+        dispatch(mut db, s, 0, 0)?
+        assert db.query("SELECT id FROM runs WHERE job <> ''")?.is_empty()
+        set_option(mut db, "codex-credits", "")?
+        dispatch(mut db, s, 0, 0)?
+        dispatch(mut db, s, 0, 0)?
+        let _ = sync(mut db, mut s)?
+        let dir = s.projects[0].runs[0].job
+        assert !dir.is_empty() && read_ticket(dir) is .Some(t) && t.verified_until > 0
+        assert claim(dir) && !claim(dir)
+        let entries = std.sys.Fs.list("/pool/office") ?? fail bsqlite.Error.Io
+        let count = 0u64
+        for entry in entries {
+            if std.sys.Fs.exists("/pool/office/${entry.name}/ticket") ?? false { count += 1 }
+        }
+        assert count == 1
+    }
+}

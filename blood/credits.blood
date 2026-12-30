@@ -1,0 +1,176 @@
+namespace threadlane
+
+// Only classify the CLI error. Transcripts can quote billing guidance, even on success.
+const CREDITS_OUT: str = "workspace credits exhausted"
+fn workspace_empty(reply: Reply) -> bool {
+    if !reply.status.starts_with("Failed") && reply.status != "Checkpoint failed" && reply.status != "Session changed" { return false }
+    let message = reply.error.lower()
+    message.contains("workspace is out of credits") || message.contains("workspace credits exhausted") || message.contains("workspace has run out of credits")
+}
+
+// Codex usage is populated by turn.completed. A completed job alone (including
+// publication, approval or CLI setup) is not a successful provider turn.
+fn successful_turn(reply: Reply) -> bool {
+    reply.status == DONE && !reply.session.is_empty() && reply.error.is_empty() && !reply.limit && reply.wait == 0 && reply.used.output > 0
+}
+
+fn credit_notice(s: State) -> str {
+    let node = option_of(s, "codex-credits")
+    if node.is_empty() { return "" }
+    let at = std.json.decode<i64>(option_of(s, "credit-source:$node")) ?? 0
+    let scope = if at > 0 { "shared workspace" } else { "scope unknown, treated as shared" }
+    let where = if node == "?" { "unknown worker" } else { worker_name(s, node) }
+    let stamp = if at > 0 && s.now >= at { " · observed ${ago(s.now, at.to_u64())}" } else { "" }
+    "Codex · $CREDITS_OUT · $scope · $where$stamp. Check with the workspace owner. No fallback."
+}
+
+// Keep each reporting worker's observation until a later default-account
+// success on that worker. Never compare timestamps from different workers.
+// Zero means unknown scope. A successful run elsewhere cannot clear it.
+fn note_credits(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if r.agent != "Codex" || r.publish { return }
+    let empty = workspace_empty(reply)
+    if !empty && (!successful_turn(reply) || reply.default_at <= 0 || r.node.is_empty()) { return }
+    let node = if r.node.is_empty() { "?" } else { r.node.clone() }
+    let key = "credit-source:$node"
+    let profile_key = "credit-profile:$node"
+    db.transaction_immediate { mut tx =>
+        let current = text_at(tx.query("SELECT value FROM options WHERE name = 'codex-credits'")?, 0, 0)
+        let previous = text_at(read_sql(mut tx, "SELECT value FROM options WHERE name = ?", [txt(key)])?, 0, 0)
+        let observed = std.json.decode<i64>(previous) ?? 0
+        let profile = std.json.decode<u64>(text_at(read_sql(mut tx, "SELECT value FROM options WHERE name = ?", [txt(profile_key)])?, 0, 0)) ?? 0
+        if empty {
+            // Preserve existing holds from before per-worker observations.
+            if !current.is_empty() && current != node {
+                let _ = run_sql(mut tx, "INSERT OR IGNORE INTO options(name,value) VALUES(?, '0')", [txt("credit-source:$current")])?
+            }
+            let at = if node == "?" || reply.default_at <= 0 || reply.quota_profile == 0 || (!previous.is_empty() && (observed <= 0 || profile != reply.quota_profile)) { 0 } else if observed > reply.default_at { observed } else { reply.default_at }
+            set_option(mut tx, key, "$at")?
+            set_option(mut tx, profile_key, if at > 0 { "${reply.quota_profile}" } else { "0" })?
+            set_option(mut tx, "codex-credits", node)?
+            let _ = tx.exec("DELETE FROM options WHERE name LIKE 'codex-check:%' OR name IN ('credit-review','credit-run')")?
+        } else if observed > 0 && profile > 0 && profile == reply.quota_profile && reply.default_at > observed {
+            set_option(mut tx, key, "")?
+            set_option(mut tx, profile_key, "")?
+            let next = text_at(tx.query("SELECT substr(name,15) FROM options WHERE name LIKE 'credit-source:%' ORDER BY name LIMIT 1")?, 0, 0)
+            set_option(mut tx, "codex-credits", next)?
+            let _ = tx.exec("DELETE FROM options WHERE name LIKE 'codex-check:%' OR name IN ('credit-review','credit-run')")?
+        }
+    }?
+}
+
+test "report and route every supported workspace failure identically" {
+    provide { std.sys.Clock.Test } {
+        for message in ["Your workspace is out of credits. Ask your workspace owner to refill in order to continue.", "WORKSPACE CREDITS EXHAUSTED", "Workspace has run out of credits"] {
+            let r = Reply { status: "Failed (exit 1)", output: "", error: message.clone(), limit: true, wait: 30 }
+            judge(mut r)
+            assert workspace_empty(r) && lead_failure(r) == CREDITS_OUT && !r.limit && r.wait == 0
+        }
+    }
+}
+
+test "credit holds require later same-source default Codex success and preserve unknown scope" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let r = Run { task: 0, agent: "Codex", node: "office", status: RUNNING }
+        let s = State { home: "/board" }
+        let denied = Reply { status: "Failed (exit 1)", error: "Workspace has run out of credits", output: "", default_at: 100, quota_profile: 73 }
+        let done = Reply { status: DONE, output: "ok", session: "session", used: Used { output: 2 }, default_at: 102, quota_profile: 73 }
+        note_use(mut db, s.home, r, denied)?
+        let _ = load_options(mut db, mut s)?
+        assert credit_notice(s).contains(CREDITS_OUT)
+        assert use_report(s, 0).contains(credit_notice(s))
+        set_option(mut db, "codex-check:office", "ready")?
+        note_credits(mut db, r, Reply { status: DONE, output: "", default_at: 103, quota_profile: 73 })?
+        for at in [0i64, 99, 100] {
+            let other = done.clone()
+            other.default_at = at
+            note_credits(mut db, r, other)?
+        }
+        r.publish = true
+        note_credits(mut db, r, done)?
+        r.publish = false
+        r.node = "Local"
+        note_credits(mut db, r, done)?
+        let _ = load_options(mut db, mut s)?
+        assert option_of(s, "codex-credits") == "office"
+        note_credits(mut db, r, denied)?
+        note_credits(mut db, r, done)?
+        let _ = load_options(mut db, mut s)?
+        assert option_of(s, "codex-credits") == "office"
+        r.node = "office"
+        let different = done.clone()
+        different.quota_profile = 99
+        note_credits(mut db, r, different)?
+        let _ = load_options(mut db, mut s)?
+        assert !credit_notice(s).is_empty()
+        note_use(mut db, s.home, r, done)?
+        let _ = load_options(mut db, mut s)?
+        assert credit_notice(s).is_empty() && !use_report(s, 0).contains(CREDITS_OUT)
+        denied.default_at = 0
+        note_credits(mut db, r, denied)?
+        note_credits(mut db, r, done)?
+        let _ = load_options(mut db, mut s)?
+        assert credit_notice(s).contains("scope unknown")
+        assert use_report(s, 0).contains(credit_notice(s))
+        assert !workspace_empty(Reply { status: DONE, error: denied.error.clone(), output: "" })
+        assert !workspace_empty(Reply { status: "Failed", output: denied.error.clone(), error: "usage limit" })
+    }
+}
+
+// A confirmation alone cannot lift the hold or start work.
+@derive(std.Json, Copy) struct CreditReview { after: u64, at: i64 }
+fn recovery_until(s: State, p: Project, r: Run) -> i64 needs { std.sys.Clock } {
+    let node = option_of(s, "codex-credits")
+    if node.is_empty() || r.node != node || r.tree != "*" || !r.session.is_empty() || r.auto || r.routine > 0 || !r.delegated.is_empty() || r.tries > 0 || r.publish || r.agent != "Codex" { return 0 }
+    if !role_eligible(s, node, p.id) || limited(s, r.agent, node) || p.tasks[r.task].kind != TASK || p.runs.any(|x| x.task == r.task && x.id != r.id) { return 0 }
+    let pin = route_for(s, p.id, r.role)
+    if !pin.is_empty() && pin != node { return 0 }
+    if (std.json.decode<i64>(option_of(s, "credit-source:$node")) ?? 0) <= 0 { return 0 }
+    let review = std.json.decode<CreditReview>(option_of(s, "credit-review")) ?? return 0
+    let now = unix_now()
+    if r.id <= review.after || review.at <= 0 || review.at > now || now - review.at >= 300 { return 0 }
+    review.at + 300
+}
+
+test "owner confirmation allows one new explicit source task but only its successful turn restores placement" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Clock.sleep(std.time.seconds(10))
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('office', '')", [])?
+        set_option(mut db, "place:office:1", "app")?
+        let pool = "/pool/office"
+        save_capacity(pool, "office", Resources { cpu: 5, cores: 8, memory: 8000000, disk: 80000000 }, unix_now())
+        assert save_projects(stamp_path(pool, "office"), std.json.encode(["Codex"].to_vec()))
+        let s = State { home: "/board", projects: [], links: "/pool" }
+        let by = Run { task: 0, agent: "Codex", status: "", node: "office", tree: "*", prompt: "Owner task", approved: true }
+        let before = add_task(mut db, 1, "Earlier", TASK, [])?
+        let _ = enqueue(mut db, before, by)?
+        note_credits(mut db, by, Reply { status: "Failed", output: "", error: "Workspace credits exhausted", default_at: 9, quota_profile: 73 })?
+        let _ = sync(mut db, mut s)?
+        act(mut db, mut s, .Option("credit-review", "office"))?
+        let task = add_task(mut db, 1, "New explicit task", TASK, [])?
+        let id = enqueue(mut db, task, by)?
+        let _ = sync(mut db, mut s)?
+        assert choose(s, 0, 0).reason.contains(CREDITS_OUT)
+        assert choose(s, 0, 1).reason == ""
+        assert choose(s, 0, 1).node == "office"
+        dispatch(mut db, s, 0, 1)?
+        let _ = sync(mut db, mut s)?
+        assert option_of(s, "credit-run") == "$id" && option_of(s, "credit-review").is_empty()
+        assert !credit_notice(s).is_empty()
+        let r = s.projects[0].runs[1].clone()
+        let dir = r.job.clone()
+        assert !dir.is_empty() && read_ticket(dir) is .Some(t) && t.review && t.verified_until > unix_now()
+        let reply = Reply { status: DONE, output: "ok", session: "verified", used: Used { output: 2 }, default_at: 10, quota_profile: 73 }
+        assert save_projects("$dir/result", std.json.encode(reply))
+        watch(mut db, s, r, false)?
+        let _ = sync(mut db, mut s)?
+        assert credit_notice(s).is_empty() && option_of(s, "credit-run").is_empty()
+    }
+}

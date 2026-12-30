@@ -40,6 +40,9 @@ namespace threadlane
     @std.Json(omit_empty) shelf: Vec<Paper> = []
     // Original owner-created run timestamp; zero for automation or retries.
     owner_at: u64 = 0
+    @std.Json(omit_empty) access: Vec<ClaudeAccess> = []
+    verified_until: i64 = 0
+    @std.Json(omit_empty) revision: str = ""
 }
 
 /// A ticket with a worktree may edit it and `also`, its copies of other repositories. Every other run only reads.
@@ -141,6 +144,13 @@ fn unpack(mut reply: Reply, a: u64) {
             let error = row.field("error") ?? continue
             reply.error = value(error, "message")
         }
+        if a == CLAUDE && kind == "assistant" && !value(row, "error").is_empty() {
+            let message = row.field("message") ?? continue
+            let parts = message.field("content") ?? continue
+            while (parts.next_elem() ?? .None) is .Some(part) {
+                if value(part, "type") == "text" && claude_refusal(value(part, "text")) { reply.error = value(part, "text") }
+            }
+        }
         if a == CLAUDE && kind == "rate_limit_event" {
             let info = row.field("rate_limit_info") ?? continue
             reply.limit = value(info, "status") == "rejected"
@@ -173,6 +183,9 @@ fn unpack(mut reply: Reply, a: u64) {
     }
     // A CLI also reports errors it recovered from. Only the last one of a failed run matters.
     if reply.status == DONE { reply.error = "" }
+    if a == CLAUDE && reply.status.starts_with("Failed") && reply.error.is_empty() && claude_refusal(reply.output) {
+        reply.error = reply.output.clone()
+    }
     if !reply.error.is_empty() {
         if !body.is_empty() { body.push("\n\n") }
         body.push(reply.error)
@@ -187,6 +200,8 @@ fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     if t.agent >= AGENTS.len() || t.owner_at > 253402300799 || t.session.starts_with("-") || !valid_model(t.model) || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
     if !t.delegated.is_empty() && (!advisory(t.delegated) && t.delegated != "work" || !t.review || (advisory(t.delegated) && t.agent == ANTIGRAVITY) || t.node.is_empty() || t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.session.is_empty()) { return .None }
     if t.existing && (t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.delegated.is_empty() || !t.review) { return .None }
+    if !t.revision.is_empty() && (!t.existing || !valid_merge_oid(t.revision) || t.verified_until <= 0 || !t.session.is_empty() || !t.also.is_empty() || t.node != "Local") { return .None }
+    if t.verified_until != 0 && (t.agent != CODEX || !t.session.is_empty() || t.publish || !t.delegated.is_empty() || !t.review) { return .None }
     if !t.base.is_empty() && !valid_ref(t.base) && !(t.base.starts_with("pull/") && review_pin(t.base).is_some()) { return .None }
     for base in t.bases { if !valid_label(base) { return .None } }
     // Another machine takes no folders from a hub, only its own workspace.
@@ -270,10 +285,12 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             else { publish(home, t, draft, "", copies, "", wanted.draft) }
         return if save_projects("$dir/result", std.json.encode(done)) { 0u8 } else { 2u8 }
     }
-    let account = account_choice(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64())
+    if t.verified_until != 0 && !default_available(base_dir(), t.verified_until) {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: ACCOUNT_BLOCKED, output: "Provider confirmation expired or named accounts configured. No launch." })) { 0u8 } else { 2u8 }
+    }
+    let account = if t.verified_until != 0 { AccountPick {} } else { account_choice(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64(), t.access) }
     if !account.reason.is_empty() {
-        let status = if account.wait > 0 { ACCOUNT_WAIT } else { ACCOUNT_BLOCKED }
-        return if save_projects("$dir/result", std.json.encode(Reply { status, output: account.reason.clone(), wait: account.wait })) { 0u8 } else { 2u8 }
+        return if save_projects("$dir/result", std.json.encode(account_stop(account))) { 0u8 } else { 2u8 }
     }
     let slot: Option<std.sys.Fs.Lock> = take_slot(dir, node, t.build_slots, t.owner_at)
     defer { if move slot is .Some(held) { held.release() } }
@@ -282,10 +299,12 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         return if save_projects("$dir/result", std.json.encode(Reply { status: if stopped { STOPPED } else { NO_START }, output: if stopped { "Stopped while waiting for worker capacity." } else { "Could not establish worker slot admission. Check worker access and retry." } })) { 0u8 } else { 2u8 }
     }
     // Selection is worker-local. Re-check after waiting for a slot; another run may have reported a limit or the owner disabled a profile.
-    let selected = verified_account(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64())
+    if t.verified_until != 0 && !default_available(base_dir(), t.verified_until) {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: ACCOUNT_BLOCKED, output: "Provider confirmation changed while waiting for capacity." })) { 0u8 } else { 2u8 }
+    }
+    let selected = if t.verified_until != 0 { AccountPick {} } else { verified_account(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64(), t.access) }
     if !selected.reason.is_empty() {
-        let status = if selected.wait > 0 { ACCOUNT_WAIT } else { ACCOUNT_BLOCKED }
-        return if save_projects("$dir/result", std.json.encode(Reply { status, output: selected.reason.clone(), wait: selected.wait })) { 0u8 } else { 2u8 }
+        return if save_projects("$dir/result", std.json.encode(account_stop(selected))) { 0u8 } else { 2u8 }
     }
     // Explicit per-child environment: never mutate the shared worker's process environment.
     let note = ""
@@ -298,6 +317,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             return if save_projects("$dir/result", std.json.encode(made)) { 0u8 } else { 2u8 }
         }
         if !made.output.is_empty() {
+            if !t.revision.is_empty() && clean_revision(home, cwd, t.tree) != t.revision {
+                return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Reviewed worktree missing, changed or dirty. No continuation." })) { 0u8 } else { 2u8 }
+            }
             root = made.output.clone()
             place = std.path.normalize("$root/${prefix.output}")
             for b in t.also {
@@ -338,8 +360,13 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         if !problem.is_empty() { return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: move problem })) { 0u8 } else { 2u8 } }
     }
     let quota_before = if selected.name.is_empty() { default_quota_account(t.agent) } else { selected.clone() }
+    if std.sys.Fs.exists("$dir/stop") ?? false { return if save_projects("$dir/result", std.json.encode(Reply { status: STOPPED, output: "Stopped before agent launch." })) { 0u8 } else { 2u8 } }
+    if t.verified_until != 0 && (quota_before.identity.is_empty() || !default_available(base_dir(), t.verified_until)) {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: ACCOUNT_BLOCKED, output: "Default subscription identity or confirmation could not be verified. No launch." })) { 0u8 } else { 2u8 }
+    }
     let kept_to = if root.is_empty() { place.clone() } else { root.clone() }
     let limit = (if t.hours >= 1 && t.hours <= 24 { t.hours } else { 2 }) * 3600000000000
+    let started_at = unix_now()
     let bare = t.agent != CLAUDE && t.agent != OPENCODE
     let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, edit, limit, also, t.delegated, selected.folder) } else {
         if !t.delegated.is_empty() || !selected.name.is_empty() {
@@ -353,13 +380,14 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         supervise(cmd, dir, t.agent, limit)
     }
     unpack(mut reply, t.agent)
-    if !reply.windows.is_empty() {
-        reply.quota_at = unix_now()
+    if !reply.windows.is_empty() || (t.agent == CODEX && selected.name.is_empty() && (workspace_empty(reply) || successful_turn(reply))) {
+        if !reply.windows.is_empty() { reply.quota_at = unix_now() }
         let quota_after = if selected.name.is_empty() { default_quota_account(t.agent) } else { selected.clone() }
         if !quota_before.folder.is_empty() && !quota_before.identity.is_empty() && quota_before.folder == quota_after.folder && quota_before.identity == quota_after.identity && init_accounts(base_dir()) {
             reply.quota_profile = quota_alias(base_dir(), quota_before.folder, quota_before.identity)
         }
     }
+    record_refusal(base_dir(), t, selected, mut reply)
     judge(mut reply)
     account_failed(base_dir(), t.agent, selected, reply, unix_now().to_u64())
     if !selected.name.is_empty() && !reply.session.is_empty() && !bind_account(base_dir(), t.agent, reply.session, selected) {
@@ -389,6 +417,12 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         reply.output = "The CLI created a different session.\n${reply.output}"
     }
     if !root.is_empty() && !advisory(t.delegated) { checkpoint(mut reply, parts, checkpoint_subject(t.tree, reply.output)) }
+    if workspace_empty(reply) && t.agent == CODEX && !root.is_empty() && t.also.is_empty() && selected.name.is_empty() && t.delegated.is_empty() && reply.status.starts_with("Failed") {
+        reply.revision = clean_revision(home, cwd, t.tree)
+    }
+    if t.agent == CODEX && selected.name.is_empty() && reply.quota_profile > 0 && (workspace_empty(reply) || successful_turn(reply)) {
+        reply.default_at = if workspace_empty(reply) { unix_now() } else { started_at }
+    }
     if !note.is_empty() { reply.output = "$note${reply.output}" }
     if save_projects("$dir/result", std.json.encode(reply)) { 0u8 } else { 2u8 }
 }
@@ -685,7 +719,9 @@ fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply ne
     kept.push_bytes(out.view_of())
     let text = std.text.from_utf8_lossy(kept.view_of())
     if status == DONE && !text.is_empty() { return Reply { status, output: text.clone(), todo } }
-    Reply { status, todo, output: "$text\n${std.text.from_utf8_lossy(err.view_of())}" }
+    let diagnostic = std.text.from_utf8_lossy(err.view_of())
+    let error = if agent == CLAUDE && status.starts_with("Failed") && claude_refusal(diagnostic) { diagnostic.clone() } else { "" }
+    Reply { status, todo, error, output: "$text\n$diagnostic" }
 }
 
 test "ending an agent also ends a command in its own process group" {

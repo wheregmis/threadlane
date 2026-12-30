@@ -95,6 +95,7 @@ fn both(a: Used, b: Used) -> Used { Used { input: a.input + b.input, output: a.o
 
 /// Add a turn to its run. A run has more than one when it was tried again or asked something.
 fn note_use(mut db: bsqlite.Database, home: str, r: Run, reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    note_credits(mut db, r, reply)?
     let agent = agent_index(r.agent)
     if agent < 2 && !r.node.is_empty() && reply.quota_profile > 0 && reply.quota_at > 0 {
         let _ = store_quota(home, r.node, agent, Reading { profile: reply.quota_profile, at: reply.quota_at, windows: reply.windows.clone() }, unix_now())
@@ -250,6 +251,7 @@ fn use_report(s: State, period: u64) -> str needs { std.sys.Fs, std.sys.Clock } 
         for a in 0..AGENTS.len() { lines.push(provider_status(s, node, a, limits, now)) }
     }
     if !lines.is_empty() { lines.push("") }
+    if !credit_notice(s).is_empty() { lines.push(credit_notice(s)) }
     let since = use_since(period)
     let agents = group_use(s, 0, since)
     lines.push("${PERIODS[period]}: ${if agents.is_empty() { "nothing recorded" } else { use_words(total_use(agents)) }}")
@@ -263,6 +265,7 @@ fn use_report(s: State, period: u64) -> str needs { std.sys.Fs, std.sys.Clock } 
 }
 
 fn usage_page(s: State, mut v: ui.View<Msg>) {
+    if !credit_notice(s).is_empty() { para(mut v, "workspace-hold", credit_notice(s), muted(mut v)) }
     let agents = group_use(s, 0, s.view.use_from)
     v.row("period", ui.Box { align: .Center }) { mut v =>
         let title = strong(mut v)
