@@ -1,0 +1,127 @@
+namespace threadlane
+
+// Pure test-only pilot. Production code is the SUT throughout; no IO model
+// substitutes for the existing restart, fake-gh, sandbox or subprocess tests.
+
+@tag("verification")
+test "verification pilot build budget resource invariants" {
+    verify.property(seed: 494, trials: 200) { mut t =>
+        let host = Resources { cpu: t.uint_span(0, 110), cores: t.uint_span(0,128), memory: t.uint_span(0,100000000), disk: t.uint_span(0,100000000) }
+        let slots = t.uint_span(0, MAX_WORKER_SLOTS+1)
+        let heavy = t.bool()
+        let unattended = t.bool()
+        let policy = BuildPolicy { seats: slots, unattended, heavy }
+        // Only valid configured limits: non-zero memory denominator and ordered positive caps.
+        let light = t.uint_span(1,8)
+        let lim = BuildLimitPolicy { light_cap: light, heavy_cap: light+t.uint_span(0,32), cpu_throttle_pct: t.uint_span(1,100), mem_per_job_kb: t.uint_span(1,3000000) }
+        let got = build_budget_with(host,policy,lim)
+        let effective = if slots==0 || slots>MAX_WORKER_SLOTS { MAX_WORKER_SLOTS } else { slots }
+        let cpu_available = if unattended { if host.cores>1 { host.cores-1 } else { 1 } } else { if host.cores>1 {host.cores/2} else {1} }
+        let pressured=host.cores==0 || host.cpu>100 || host.cpu>=lim.cpu_throttle_pct || host.memory<lim.mem_per_job_kb
+        let cap=if heavy {lim.heavy_cap} else {lim.light_cap}
+        let override=t.uint_span(1,64)
+        got>=1 && got<=cap && (!pressured || got==1)
+            // One job is deliberately the fail-safe floor, even when resource division would yield zero.
+            && (got==1 || (got*effective<=cpu_available && got*effective<=host.memory/lim.mem_per_job_kb))
+            && build_budget_with(host,BuildPolicy {heavy:false,..policy},lim)<=build_budget_with(host,BuildPolicy {heavy:true,..policy},lim)
+            && build_budget_with(host,BuildPolicy {unattended:false,..policy},lim)<=build_budget_with(host,BuildPolicy {unattended:true,..policy},lim)
+            && (slots==0 || slots>=MAX_WORKER_SLOTS || build_budget_with(host,BuildPolicy {seats:slots+1,..policy},lim)<=got)
+            && build_budget_with(host,policy,BuildLimitPolicy {override_jobs:override,..lim})==override
+    }
+}
+
+// Each bit poisons one independent eligibility condition. All 2^11 combinations
+// are visited, including the valid root and every individually stale identity.
+const RETRY_FLAGS: u64 = 11
+@derive(Copy) struct RetryProof { ignore_job_attempt: bool = false }
+priv fn poisoned(bits: u64, at: u64) -> bool { bits & (1u64 << at) != 0 }
+
+priv fn retry_proof_case(m: RetryProof, bits: u64) -> (Deed,str,str) {
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let stale = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let d=Deed {act:"retry_job",number:12,at:sha.clone(),args:["34","2"]}
+    let run_id=if poisoned(bits,0) {13u64}else{12u64}
+    let job_id=if poisoned(bits,1) {35u64}else{34u64}
+    let job_run=if poisoned(bits,2) {13u64}else{12u64}
+    let run_attempt=if poisoned(bits,3) {3u64}else{2u64}
+    let job_attempt=if poisoned(bits,4) && !m.ignore_job_attempt {3u64}else{2u64}
+    let run_sha=if poisoned(bits,5) {stale.clone()}else{sha.clone()}
+    let job_sha=if poisoned(bits,6) {stale.clone()}else{sha.clone()}
+    let run_status=if poisoned(bits,7) {"in_progress"}else{"completed"}
+    let job_status=if poisoned(bits,8) {"queued"}else{"completed"}
+    let end=if poisoned(bits,9) {"success"}else{"cancelled"}
+    let steps=if poisoned(bits,10) {"[{}]"}else{"[]"}
+    let run="{\"id\":$run_id,\"run_attempt\":$run_attempt,\"head_sha\":\"$run_sha\",\"status\":\"$run_status\"}"
+    let job="{\"id\":$job_id,\"run_id\":$job_run,\"run_attempt\":$job_attempt,\"head_sha\":\"$job_sha\",\"status\":\"$job_status\",\"name\":\"Mac\",\"conclusion\":\"$end\",\"steps\":$steps}"
+    (move d,move run,move job)
+}
+
+impl verify.Named<u64> for RetryProof {
+    fn action_name(_m: Self, a: u64) -> str { "poison-guard-$a" }
+}
+impl verify.Model<u64,u64> for RetryProof {
+    fn init(_m: Self,mut out: Vec<u64>) { out.push(0u64) }
+    fn actions(_m: Self,s: u64,mut out: Vec<u64>) { for a in 0..RETRY_FLAGS { if !poisoned(s,a) {out.push(a)} } }
+    fn step(_m: Self,s: u64,a: u64) -> Option<u64> { if a>=RETRY_FLAGS || poisoned(s,a) {.None} else {.Some(s | (1u64 << a))} }
+    fn check(m: Self,s: u64,mut broken: Vec<verify.FailureId>) {
+        let (d,run,job)=retry_proof_case(m,s)
+        let allowed=retry_eligible(d,run,job)
+        if allowed!=(s==0) { broken.push(verify.FailureId.invariant("retry-eligibility",verify.FailureKind.Custom("stale-or-incorrect-job"))) }
+        // An allowed retry must never be a passed check, or an executed test in the reporting path.
+        if allowed {
+            let report=read_jobs("{\"jobs\":[$job]}")
+            if report.unrun.len()!=1 || report.passed!=0 || !report.failed.is_empty() || report.total!=1 { broken.push(verify.FailureId.invariant("retry-report",verify.FailureKind.Custom("false-result"))) }
+        }
+    }
+}
+
+@tag("verification")
+test "verification pilot proves exact retry eligibility over a bounded domain" {
+    let opts=verify.ExploreOptions {name:"retry-identity",max_states:.Some(3000u64),max_depth:.Some(12u64)}
+    let explored=verify.spec<RetryProof,u64,u64>(RetryProof {}).try_explore(opts)
+    assert explored.verdict is verify.Proof.Proved {stats:verify.ProofStats.Graph {states:2048,edges:11264,..}}
+    // Ignore the stale job-attempt bit in the input adapter as a test-side mutant;
+    // the model's independent expected result must catch that exact dropped guard.
+    let mutant=verify.spec<RetryProof,u64,u64>(RetryProof {ignore_job_attempt:true}).try_explore(opts)
+    verify.breaks("stale job attempt ignored",mutant.verdict,.{op:.Some("retry-eligibility"),kind:.Some(verify.FailureKind.Custom("stale-or-incorrect-job"))}).assert_caught()
+}
+
+// Finite reporting domain: four execution states, eight conclusions and four
+// step-presence representations, including absent, null, empty and executed.
+const REPORT_CASES: u64 = 128
+@derive(Copy) struct JobReportProof { collapse_null: bool = false }
+impl verify.Named<u64> for JobReportProof { fn action_name(_m: Self,_a: u64) -> str {"next-report-case"} }
+impl verify.Model<u64,u64> for JobReportProof {
+    fn init(_m: Self,mut out: Vec<u64>) {out.push(0u64)}
+    fn actions(_m: Self,s: u64,mut out: Vec<u64>) {if s+1<REPORT_CASES {out.push(0u64)}}
+    fn step(_m: Self,s: u64,a: u64) -> Option<u64> {if a!=0 || s+1>=REPORT_CASES {.None} else {.Some(s+1)}}
+    fn check(m: Self,s: u64,mut broken: Vec<verify.FailureId>) {
+        let status=["queued","in_progress","completed","waiting"][s/32]
+        let end=["success","neutral","skipped","cancelled","failure","timed_out","startup_failure","other"][(s/4)%8]
+        let step_kind=s%4
+        let step=if step_kind==0 {""} else if step_kind==1 && !m.collapse_null {",\"steps\":null"} else if step_kind==2 || step_kind==1 {",\"steps\":[]"} else {",\"steps\":[{\"name\":\"Validate\",\"conclusion\":\"failure\"}]"}
+        let got=read_jobs("{\"jobs\":[{\"name\":\"Linux\",\"status\":\"$status\",\"conclusion\":\"$end\"$step}]}")
+        let complete=status=="completed"
+        let failedish=one_of(["cancelled","failure","timed_out","startup_failure"],end)
+        let expected: Vec<u64> = [
+            if complete && one_of(["success","neutral"],end) {1u64}else{0u64},
+            if status=="queued" {1u64}else{0u64},
+            if complete && failedish && step_kind==2 {1u64}else{0u64},
+            if complete && failedish && step_kind<2 {1u64}else{0u64},
+            if complete && end=="cancelled" && step_kind==3 {1u64}else{0u64},
+            if complete && failedish && end!="cancelled" && step_kind==3 {1u64}else{0u64},
+            if complete && end=="skipped" {1u64}else{0u64},
+            if complete && end=="other" {1u64}else{0u64}]
+        let actual: Vec<u64> = [got.passed,got.queued.len(),got.unrun.len(),got.unknown.len(),got.cut.len(),got.failed.len(),got.skipped.len(),got.unclear.len()]
+        if !got.known || got.total!=1 || actual!=expected {broken.push(verify.FailureId.invariant("job-category",verify.FailureKind.Custom("false-result")))}
+    }
+}
+
+@tag("verification")
+test "verification pilot proves distinct job-report categories" {
+    let opts=verify.ExploreOptions {name:"job-status",max_states:.Some(129u64),max_depth:.Some(128u64)}
+    let explored=verify.spec<JobReportProof,u64,u64>(JobReportProof {}).try_explore(opts)
+    assert explored.verdict is verify.Proof.Proved {stats:verify.ProofStats.Graph {states:128,edges:127,..}}
+    let mutant=verify.spec<JobReportProof,u64,u64>(JobReportProof {collapse_null:true}).try_explore(opts)
+    verify.breaks("unknown steps treated as empty",mutant.verdict,.{op:.Some("job-category"),kind:.Some(verify.FailureKind.Custom("false-result"))}).assert_caught()
+}
