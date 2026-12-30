@@ -876,7 +876,7 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
         if n == 3 && args[1] == "own" { set_option(mut db, "guest:${args[2]}", "")? }
         else if n == 3 && (args[1] == "update" || args[1] == "guest") {
             if !s.ssh.contains(args[2]) { return problem("${args[2]} is not a network machine.") }
-            if args[1] == "update" { if cloud_machine(s, args[2]) { return problem("Update Threadlane on the relay worker locally.") }; say(update_machine(args[2])); return 0u8 }
+            if args[1] == "update" { if cloud_machine(s, args[2]) { return problem("Update Threadlane on the relay worker locally.") }; let result = update_machine(args[2]); say(result); return if worker_update_ok(result) { 0u8 } else { 1u8 } }
             if !enter(mut s, cwd) { return no_folder(cwd) }
             set_option(mut db, "guest:${args[2]}", "${s.projects[s.project].id}")?
         }
@@ -891,7 +891,7 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
         return 0u8
     }
     update_machines(mut s)
-    for i in 0..s.nodes.len() { say("${worker_name(s, s.nodes[i])}  ${s.machines[i]}  ${slots_of(s, s.nodes[i])} at once${if is_paused(s, s.nodes[i]) { ", paused" } else { "" }}${if guest_of(s, s.nodes[i]) > 0 { ", guest" } else { "" }}") }
+    for i in 0..s.nodes.len() { if i < s.updates.len() && !s.updates[i].is_empty() { say(s.updates[i]) }; say("${worker_name(s, s.nodes[i])}  ${s.machines[i]}  ${slots_of(s, s.nodes[i])} at once${if is_paused(s, s.nodes[i]) { ", paused" } else { "" }}${if guest_of(s, s.nodes[i]) > 0 { ", guest" } else { "" }}") }
     0u8
 }
 
