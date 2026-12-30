@@ -174,7 +174,7 @@ priv fn publish_one(target: DraftTarget, title: str, body: str) -> Reply needs {
         return Reply { status: PUBLISH_FAILED, output: "Push of ${target.name} for base ${target.base} failed. Your work is kept locally. Resolve the push error and request publication again. ${short_label(pushed.output, 600)}" }
     }
     if !target.pull.is_empty() { return Reply { status: DONE, output: target.pull.clone() } }
-    let made = gh(target.path, ["pr", "create", "--repo", "github.com/${target.repo}", "--draft", "--head", target.name.clone(), "--base", target.base.clone(), "--title", subject(title), "--body", body.clone()])
+    let made = gh(target.path, ["pr", "create", "--repo", "github.com/${target.repo}", "--draft", "--head", target.name.clone(), "--base", target.base.clone(), "--title", title.trim(), "--body", body.clone()])
     if made.status == DONE { return made }
     Reply { status: PUBLISH_FAILED, output: "Pushed ${target.name}, but could not confirm a draft into ${target.base}. Request publication again to check for an existing draft before creating one. ${gh_reason(made.output)}" }
 }

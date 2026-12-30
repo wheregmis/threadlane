@@ -300,7 +300,8 @@ test "an agent's question waits for words, and its suggestions build on its work
         let s = State { projects: [], home: "/board" }
         hub_step(mut db, mut s)?
         let .Some(t) = read_ticket(s.live[0].dir) else { assert false; return }
-        assert t.title == "Add export" && t.prompt.starts_with("Add export\n") && t.prompt.contains("\"ask\"")
+        // The worker gets the instructions in its prompt, never in the checkpoint title.
+        assert t.title == "Threadlane task T-$task" && t.prompt.starts_with("Add export\n") && t.prompt.contains("\"ask\"")
         let asked = Reply { status: "Done", output: "Half done.\n```threadlane\n{\"ask\":\"Which format?\",\"options\":[\"CSV\",\"JSON\"],\"pick\":2,\"why\":\"Keeps types\"}\n```", session: "s-1", changes: "a.txt" }
         assert save_projects("${s.live[0].dir}/result", std.json.encode(asked))
         hub_step(mut db, mut s)?
@@ -311,6 +312,7 @@ test "an agent's question waits for words, and its suggestions build on its work
         assert reply_to(mut db, task, r, "CSV")? && !reply_to(mut db, task, r, "JSON")?
         hub_step(mut db, mut s)?
         let .Some(next) = read_ticket(s.live[0].dir) else { assert false; return }
+        assert next.title == t.title
         // Another choice than the recommended one is kept for later agents. The recommended one teaches nothing.
         assert s.notes.len() == 1 && s.notes[0].task == task && s.notes[0].text == "Asked \"Which format?\", the person chose \"CSV\". The agent had recommended \"JSON\": Keeps types"
         assert lesson_of(r, "JSON").is_empty() && lesson_of(r, "What is the difference?").is_empty()

@@ -5,7 +5,7 @@ namespace threadlane
     agent: u64
     prompt: str
     session: str = ""
-    // The task in one line, for its commits. A prompt can be only an answer, such as "CSV".
+    // Retained for older workers. Never use a legacy ticket title as publication text.
     @std.Json(omit_empty) title: str = ""
     // What the person sees when a run asks to start. The prompt also holds notes and forms for the agent.
     @std.Json(omit_empty) asked: str = ""
@@ -242,7 +242,11 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     }
     // Pushing always needs an answer, whoever wrote the ticket.
     let place = if t.tree.is_empty() { cwd.clone() } else { "a worktree of $cwd" }
-    let question = if !t.deeds.is_empty() { "${wanted.question}${wanted.draft.note}" } else if t.publish { "Publish the draft pull request from $node?\n${t.prompt}${wanted.draft.note}" }
+    let draft = task_subject(t.tree)
+    if t.publish && t.deeds.is_empty() && !title_fits(t.titles, draft) {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "Request a draft with an explicit title that fits this project." })) { 0u8 } else { 2u8 }
+    }
+    let question = if !t.deeds.is_empty() { "${wanted.question}${wanted.draft.note}" } else if t.publish { "Publish the draft pull request from $node?\nDraft title: $draft${wanted.draft.note}" }
         else { "$mode ${agent_words(AGENTS[t.agent], t.model)} on $node in $place?\n${if t.asked.is_empty() { t.prompt } else { t.asked }}" }
     let said = if t.review || t.publish || !t.deeds.is_empty() { ask(dir, question, 86400, "", .Some(t.owner_at)) } else { "allow" }
     if said != "allow" {
@@ -252,7 +256,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         return 2u8
     }
     if t.publish || !t.deeds.is_empty() {
-        let done = if t.deeds.is_empty() { publish(home, t, t.prompt, t.prompt, copies, "", wanted.draft) } else { perform(home, t, wanted, copies) }
+        let done = if t.deeds.is_empty() { publish(home, t, draft, "", copies, "", wanted.draft) } else { perform(home, t, wanted, copies) }
         return if save_projects("$dir/result", std.json.encode(done)) { 0u8 } else { 2u8 }
     }
     let account = account_choice(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64())
@@ -362,7 +366,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         if !selected.name.is_empty() { reply.session = "" }
         reply.output = "The CLI created a different session.\n${reply.output}"
     }
-    if !root.is_empty() && !advisory(t.delegated) { checkpoint(mut reply, parts, if t.title.is_empty() { t.prompt } else { t.title }) }
+    if !root.is_empty() && !advisory(t.delegated) { checkpoint(mut reply, parts, checkpoint_subject(t.tree, reply.output)) }
     if !note.is_empty() { reply.output = "$note${reply.output}" }
     if save_projects("$dir/result", std.json.encode(reply)) { 0u8 } else { 2u8 }
 }

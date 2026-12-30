@@ -63,11 +63,12 @@ fn publish_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { s
     let r = s.projects[i].runs[j].clone()
     if r.tree.is_empty() || r.changes.is_empty() { return }
     let rule = title_prefixes(s, s.projects[i].id)
-    if !title_fits(rule, subject(s.projects[i].tasks[r.task].text)) {
+    let title = task_subject(r.tree)
+    if !title_fits(rule, title) {
         s.view.notice = "Titles here start with ${std.text.join(rule, ", ")}. Ask the agent to open the pull request, so it can choose a title that fits."
         return
     }
-    let run = Run { task: r.task, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), prompt: s.projects[i].tasks[r.task].text.clone(), tree: r.tree.clone(), publish: true }
+    let run = Run { task: r.task, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), prompt: title, tree: r.tree.clone(), publish: true }
     let _ = queue(mut db, mut s, i, r.task, run)?
 }
 
