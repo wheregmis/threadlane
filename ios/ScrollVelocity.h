@@ -13,6 +13,7 @@ typedef struct {
     size_t count;
     double lastMotion;
     int direction;
+    TLScrollSample turningPoint;
 } TLScrollVelocity;
 
 static inline void TLScrollRecord(TLScrollVelocity *s, double t, double y) {
@@ -24,18 +25,30 @@ static inline void TLScrollRecord(TLScrollVelocity *s, double t, double y) {
         if (t <= last.t) return;
         double delta = y - last.y;
         if (fabs(delta) >= 0.1) s->lastMotion = t;
-        // A real reversal should not average away the new flick direction.
-        // Do not reset on small input jitter around a stationary finger.
-        if (fabs(delta) >= 1.0) {
-            int sign = delta > 0 ? 1 : -1;
-            if (s->direction && sign != s->direction) {
-                s->samples[0] = last;
-                s->count = 1;
+        // Measure reversal from the furthest point in the current direction,
+        // not the last sample. A 120Hz slow reversal may travel less than one
+        // point per sample yet exceed the jitter margin across several samples.
+        double excursion = y - s->turningPoint.y;
+        if (!s->direction) {
+            if (fabs(excursion) >= 1.0) {
+                s->direction = excursion > 0 ? 1 : -1;
+                s->turningPoint = (TLScrollSample){ t, y };
             }
-            s->direction = sign;
+        } else if (excursion * s->direction > 0) {
+            s->turningPoint = (TLScrollSample){ t, y };
+        } else if (excursion * s->direction <= -1.0) {
+            // Keep the turning point and the entire new-direction history,
+            // including small increments before crossing the margin.
+            size_t keep = 0;
+            while (keep < s->count && s->samples[keep].t < s->turningPoint.t) ++keep;
+            memmove(s->samples, s->samples + keep, (s->count - keep) * sizeof(s->samples[0]));
+            s->count -= keep;
+            s->direction = -s->direction;
+            s->turningPoint = (TLScrollSample){ t, y };
         }
     } else {
         s->lastMotion = t;
+        s->turningPoint = (TLScrollSample){ t, y };
     }
     if (s->count == sizeof(s->samples) / sizeof(s->samples[0])) {
         memmove(s->samples, s->samples + 1, (s->count - 1) * sizeof(s->samples[0]));
