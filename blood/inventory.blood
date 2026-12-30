@@ -202,7 +202,8 @@ fn inventory_classify(mut db: bsqlite.Database, r: Run, reply: Reply) -> (str, b
         same = std.json.encode(scan) == std.json.encode(old.scan) && std.json.encode(record.report) == std.json.encode(old.report) && (text_at(prior,0,1) == "meaningful" || text_at(prior,0,1) == "unchanged")
     } else { record.added = ids.clone() }
     if record.report.issue > 0 && ids.contains(record.report.issue) {
-        let rows = read_sql(mut db,"SELECT child,queued FROM findings WHERE project=(SELECT project FROM routines WHERE id=?) AND issue=? AND queued>0",[num(r.routine),num(record.report.issue)])?
+        let binding = handoff_link(mut db,r.routine)?
+        let rows = read_sql(mut db,"SELECT child,queued FROM findings WHERE project=(SELECT project FROM routines WHERE id=?) AND repo=? AND issue=? AND queued>0",[num(r.routine),txt(binding.repo),num(record.report.issue)])?
         if !rows.is_empty() { record.receipt = "W-${num_at(rows,0,0)} run ${num_at(rows,0,1)}" }
     }
     let (kind, output) = inventory_result(record)

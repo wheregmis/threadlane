@@ -74,8 +74,10 @@ fn check_label_answer(s: State, r: Run, mut a: Answer, mut reply: Reply) {
             return
         }
         let proposed = !a.proposals.is_empty()
+        let original = a.message.clone()
         let problem = cover_labels(all, mut a)
         a.problem = problem
+        if r.prompt.contains(INVENTORY_FORM) { a.message = original }
         if proposed && a.problem.is_empty() { reply.output = a.message.clone() }
         return
     }
@@ -122,11 +124,11 @@ fn label_batch(deeds: Vec<Deed>) -> Vec<Deed> {
 }
 
 fn queue_labels(mut db: bsqlite.Database, task: u64, r: Run, deeds: Vec<Deed>) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = read_sql(mut db, "SELECT plan FROM runs JOIN tasks ON tasks.id = runs.task WHERE live = 1 AND publish = 1 AND tasks.project = (SELECT project FROM tasks WHERE id = ?)", [num(task)])?
+    let rows = read_sql(mut db, "SELECT plan,runs.id FROM runs JOIN tasks ON tasks.id = runs.task WHERE live = 1 AND publish = 1 AND tasks.project = (SELECT project FROM tasks WHERE id = ?)", [num(task)])?
     let pending: Vec<u64> = []
     for i in 0..rows.len() {
         let plan = std.json.decode<Plan>(text_at(rows,i,0)) ?? continue
-        for d in plan.github { if (d.act == "label" || d.act == "label_unlabelled") && d.repo.is_empty() { pending.push(d.number) } }
+        for d in plan.github { if (d.act == "label" || d.act == "label_unlabelled") && d.repo.is_empty() { pending.push(d.number); inventory_proposals(mut db,r,num_at(rows,i,1),[d.clone()])? } }
     }
     let remaining: Vec<Deed> = []
     let skipped: Vec<str> = []
