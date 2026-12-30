@@ -23,6 +23,7 @@ const PLAN_LIMIT: u64 = 12
 /// What the block at the end of an agent's reply asks for: tasks to approve, or an answer.
 @derive(std.Json) struct Plan {
     tasks: Vec<Step> = []
+    @std.Json(omit_empty) targets: Vec<str> = []
     @std.Json(omit_empty) manage: Option<Management> = .None
     @std.Json(omit_empty) ask: str = ""
     // A permission or consequential choice belongs to the person, never the lead.
@@ -154,7 +155,7 @@ fn step_run(t: Step, lead: Run, team: Vec<Member>) -> Run {
 }
 
 /// Everything the approval covers, in words.
-fn plan_question(plan: Plan, r: Run, team: Vec<Member>) -> str {
+fn plan_question(plan: Plan, r: Run, team: Vec<Member>, targets: Vec<str> = []) -> str {
     let rows: Vec<str> = ["Start this plan? Tasks launch without asking again. Each uses its role’s machine, the project default, or an available compatible machine. Pull requests still ask."]
     for i in 0..plan.tasks.len() {
         let t = plan.tasks[i]
@@ -164,6 +165,7 @@ fn plan_question(plan: Plan, r: Run, team: Vec<Member>) -> str {
         let model = if by.model.is_empty() { "" } else { ", ${model_words(by.model)}" }
         let after = if wait.is_empty() { "" } else { ", after ${std.text.join(wait, " and ")}" }
         rows.push("${i + 1}. ${t.title.trim()} (${run_name(by)}$model$after${if t.project.is_empty() { "" } else { ", as a goal for ${t.project.trim()}" }})")
+        if i < targets.len() { rows.push("   Target: ${targets[i]}") }
         if has_routing(t) { rows.push("   Worker requirements: ${std.text.join(t.required, ", ")}${if t.prefer.is_empty() { "" } else { "; prefer ${t.prefer}" }}${if t.heavy { "; heavy workload" } else { "" }}") }
         if !t.goal.trim().is_empty() { rows.push("   ${t.goal.trim().replace("\n", "\n   ")}") }
     }
@@ -259,12 +261,39 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
         let made: Vec<u64> = []
         if ok {
             let plan = std.json.decode<Plan>(text_at(rows, 0, 0)) ?? Plan {}
+            // Recheck every selected assignment under the write lock, before creating even the first task.
+            let team = load_team(mut tx)?
+            let names: Vec<str> = []
+            for i in 0..plan.tasks.len() {
+                if only.is_empty() || only.contains(i + 1) { names.push(plan.tasks[i].agent.clone()) }
+            }
+            if said != "later" { for c in plan.board { names.push(c.agent.clone()) } }
+            for name in names {
+                if !name.is_empty() && cast(team, name, "").is_none() {
+                    let why = "The plan was not started because $name is no longer available. Ask for a new plan and review it again."
+                    let _ = run_sql(mut tx, "UPDATE runs SET status = ?, live = 0, plan = '', output = ? WHERE id = ?", [txt(DECLINED), txt(why), num(run)])?
+                    return
+                }
+            }
+            // A decision covers the machines shown when the plan was held, even across a hub restart.
+            let project = num_at(rows, 0, 4)
+            let current = State { projects: s.projects.clone(), team: team.clone() }
+            let _ = load_options(mut tx, mut current)?
+            let targets = plan_targets(current, project, plan)
+            if targets != plan.targets {
+                plan.targets = move targets
+                let p = if project_of(s, run) is .Some(i) { s.projects[i].clone() } else { Project { id: project } }
+                let lead = Run { task: 0, agent: text_at(rows, 0, 2), status: "", model: text_at(rows, 0, 5) }
+                let question = "Placement changed. ${whole_question(p, plan, lead, current)}"
+                let _ = run_sql(mut tx, "UPDATE runs SET status = ?, request = ?, question = ?, plan = ? WHERE id = ?", [txt(WAITING), txt(PLAN_REQUEST), txt(question), txt(std.json.encode(plan)), num(run)])?
+                return
+            }
             if said != "later" { changes = plan.board.clone() }
             // Tasks that a task suggests start from its changes, and count toward the same goal.
             let goal = if said == "later" { 0 } else if num_at(rows, 0, 7) != TASK { num_at(rows, 0, 1) } else { num_at(rows, 0, 6) }
-            // A new step inherits the Lead's CLI and model. Leave its worker open for choose.
+            // Inherit the Lead's CLI and model only. Bind the approved target below.
             let own = Run { task: 0, agent: text_at(rows, 0, 2), status: "", model: text_at(rows, 0, 5) }
-            let team = load_team(mut tx)?
+            let _ = tx.exec("DELETE FROM options WHERE name GLOB 'plan-target:*' AND NOT EXISTS (SELECT 1 FROM runs WHERE id = CAST(substr(options.name, 13) AS INTEGER) AND live = 1)")?
             let ids: Vec<u64> = []
             let unwanted: Vec<str> = []
             for t in plan.tasks {
@@ -286,7 +315,13 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
                 }
                 r.prompt = move text
                 r.approved = true
-                if said != "later" { let _ = enqueue(mut tx, id, r)? }
+                if said != "later" {
+                    r.node = plan.targets[ids.len() - 1].clone()
+                    let child = enqueue(mut tx, id, r, .Now, "approved plan")?
+                    // Keep the approved route separate from display labels. An empty target means
+                    // automatic placement, even if a role acquires a pin before the first claim.
+                    if child > 0 { set_option(mut tx, "plan-target:$child", std.json.encode(r.node))? }
+                }
             }
             if !unwanted.is_empty() { let _ = run_sql(mut tx, "UPDATE runs SET output = ltrim(output || ?, char(10)) WHERE id = ?", [txt("\n\n$UNWANTED${std.text.join(unwanted, "; ")}"), num(run)])? }
         }
@@ -446,7 +481,7 @@ test "only the chosen tasks of a plan start, and the lead hears which were not w
         add_project(mut db, "/code")?
         let goal = add_task(mut db, 1, "Ship export", GOAL, [])?
         let run = enqueue(mut db, goal, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s" })?
-        let plan = Plan { tasks: [Step { title: "Build" }, Step { title: "Document" }, Step { title: "Test", after: [1] }] }
+        let plan = Plan { targets: ["", "", ""], tasks: [Step { title: "Build" }, Step { title: "Document" }, Step { title: "Test", after: [1] }] }
         let _ = run_sql(mut db, "UPDATE runs SET request = '$PLAN_REQUEST', question = 'Start?', plan = ? WHERE id = ?", [txt(std.json.encode(plan)), num(run)])?
         let s = State { projects: [], home: "/board" }
         let _ = sync(mut db, mut s)?
@@ -478,7 +513,7 @@ test "approved Lead steps use role then project then available workers" {
         set_option(mut db, "machine:1", "Local")?
         let goal = add_task(mut db, 1, "Ship", GOAL, [])?
         let run = enqueue(mut db, goal, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "lead" })?
-        let plan = Plan { tasks: [Step { title: "Check", agent: "Reviewer" }, Step { title: "Build" }, Step { title: "Test", after: [2] }] }
+        let plan = Plan { targets: ["Office-Linux", "Local", "Local"], tasks: [Step { title: "Check", agent: "Reviewer" }, Step { title: "Build" }, Step { title: "Test", after: [2] }] }
         let _ = run_sql(mut db, "UPDATE runs SET request = '$PLAN_REQUEST', question = 'Start?', plan = ? WHERE id = ?", [txt(std.json.encode(plan)), num(run)])?
         let s = State { projects: [], home: "/board" }
         let _ = sync(mut db, mut s)?
@@ -493,7 +528,9 @@ test "approved Lead steps use role then project then available workers" {
         assert s.projects[0].runs[0].node == "Local" && s.projects[0].runs[0].session == "lead"
         for j in 1..4 {
             let child = s.projects[0].runs[j]
-            assert child.approved && child.node.is_empty() && child.session.is_empty() && child.tree == "*"
+            assert child.approved && child.node == plan.targets[j - 1] && child.session.is_empty() && child.tree == "*"
+            // Exercise ordinary, unbound scheduler choices separately below.
+            s.projects[0].runs[j].node = ""
         }
         // A stamped worker stands in for the local CLI in MemFs.
         s.pool = "/board"
