@@ -39,6 +39,24 @@ fn see_image(tree: str, d: Deed, mut s: Seen) needs { std.sys.Process, std.sys.F
 
 priv fn image_branch(sha: str) -> str { "threadlane-assets/${sha[0..if sha.len() < 12 { sha.len() } else { 12 }]}" }
 
+// Only a successful, structured GitHub image-comment response supplies evidence.
+@derive(std.Json) struct ImageReceipt {
+    repo: str = ""
+    number: u64 = 0
+    id: str = ""
+    at: str = ""
+    author: str = ""
+    body: str = ""
+}
+
+priv fn image_receipt(repo: str, number: u64, expected: str, raw: str) -> Option<ImageReceipt> {
+    let id = read(raw, "node_id")
+    let at = read(raw, "updated_at")
+    let author = who(raw, "user")
+    if id.is_empty() || at.is_empty() || author.is_empty() || author == "Someone" || read(raw, "body") != expected { return .None }
+    .Some(ImageReceipt { repo: repo.lower(), number, id, at, author, body: expected.clone() })
+}
+
 /// Put the image on its own branch and show it in a comment on pull request `number`.
 fn post_image(tree: str, repo: str, d: Deed, sha: str, number: u64) -> Reply needs { std.sys.Process, std.sys.Fs } {
     let gone = Reply { status: DEED_FAILED, output: "${d.file} changed after you were asked, so it was not sent." }
@@ -68,7 +86,13 @@ fn post_image(tree: str, repo: str, d: Deed, sha: str, number: u64) -> Reply nee
     let home = gh(tree, ["api", at.clone(), "--jq", ".html_url"])
     if home.status != DONE { return move home }
     let words = headline(d.text.replace("[", "(").replace("]", ")"), 200)
-    gh(tree, ["api", "$at/issues/$number/comments", "-f", "body=![${if words.is_empty() { "Screenshot" } else { words }}](${home.output}/blob/${commit.output}/$name?raw=true)", "--jq", ".html_url"])
+    let expected = "![${if words.is_empty() { "Screenshot" } else { words }}](${home.output}/blob/${commit.output}/$name?raw=true)"
+    let posted = gh(tree, ["api", "$at/issues/$number/comments", "-f", "body=$expected", "--jq", "{node_id, updated_at, user: {login: .user.login}, body, html_url}"])
+    if posted.status != DONE { return move posted }
+    if image_receipt(repo, number, expected, posted.output) is .Some(receipt) { posted.images_sent.push(receipt) }
+    let url = read(posted.output, "html_url")
+    posted.output = if url.is_empty() { "Image posted; receipt unavailable." } else { url }
+    move posted
 }
 
 /// The number at the end of a pull request's address.
@@ -140,4 +164,14 @@ test "an issue elsewhere gives nothing away, and only a request's own image is s
         assert read_image("/tree", "$IMAGES_DIR/a.png") is .Some(_)
         for bad in ["b.png", "$IMAGES_DIR/../b.png", "$IMAGES_DIR/c.png", "$IMAGES_DIR/none.png"] { assert read_image("/tree", bad) is .None }
     }
+}
+
+
+test "image comment provenance accepts only exact structured GitHub response" {
+    let body = "![Screenshot](https://github.com/acme/repo/blob/abc/image.png?raw=true)"
+    let raw = "{\"node_id\":\"IC_image\",\"updated_at\":\"2026-12-30T06:00:00Z\",\"user\":{\"login\":\"owner\"},\"body\":${std.json.encode(body)}}"
+    let .Some(receipt) = image_receipt("Acme/Repo", 72, body, raw) else { assert false; return }
+    assert receipt.repo == "acme/repo" && receipt.number == 72 && receipt.id == "IC_image" && receipt.body == body && receipt.author == "owner"
+    assert image_receipt("acme/repo", 72, body, "{}").is_none()
+    assert image_receipt("acme/repo", 72, "different", raw).is_none()
 }

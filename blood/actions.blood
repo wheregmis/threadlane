@@ -607,12 +607,14 @@ fn perform(home: str, t: Ticket, q: Request, copies: Vec<Part>) -> Reply needs {
 
 priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, program: str) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let rows: Vec<str> = []
+    let images_sent: Vec<ImageReceipt> = []
     let opened = 0u64
     let independent = reads_github(t.deeds)
     let failed = false
     for i in 0..t.deeds.len() {
         let d = t.deeds[i]
         let r = do_deed(home, t, q, i, copies, opened, program)
+        if d.act == "image" && r.status == DONE { for receipt in r.images_sent { images_sent.push(receipt.clone()) } }
         if d.act == "pull_request" && r.status == DONE { opened = pull_number(r.output.lines()[0]) }
         if r.status != DONE {
             for url in opened_pulls(r.output) { rows.push("$PULL_LINE$url") }
@@ -620,7 +622,7 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
             rows.push("Failed: ${deed_words(d).lines()[0]}\n$reason")
             if independent { failed = true; continue }
             if i + 1 < t.deeds.len() { rows.push("The rest was not done:\n${deeds_text(t.deeds[i + 1..t.deeds.len()].to_vec())}") }
-            return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n") }
+            return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n"), images_sent: images_sent.clone() }
         }
         rows.push(match d.act {
             "pull_request" => "$PULL_LINE${r.output.replace("\n", "\n$PULL_LINE")}"
@@ -642,7 +644,7 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
             _ => "Created the tag ${d.tag}."
         })
     }
-    Reply { status: if failed { DEED_FAILED } else { DONE }, output: std.text.join(rows, "\n") }
+    Reply { status: if failed { DEED_FAILED } else { DONE }, output: std.text.join(rows, "\n"), images_sent: images_sent.clone() }
 }
 
 // What `gh` needs to sign in and connect. The worker's other variables can hold secrets.

@@ -106,6 +106,7 @@ const TIMED_OUT: str = "Timed out"
     @std.Json(omit_empty) windows: Vec<Window> = []
     @std.Json(omit_empty) todo: Vec<Todo> = []
     @std.Json(omit_empty) refusal: Vec<ClaudeAccess> = []
+    @std.Json(omit_empty) images_sent: Vec<ImageReceipt> = []
 }
 
 fn tree_name(task: u64, job: str) -> str {
@@ -502,6 +503,7 @@ fn finish(mut db: bsqlite.Database, r: Run, reply: Reply, pending_action: bool =
     let (kind, quiet, output) = classify_routine(mut db, r, reply)?
     let finished = run_sql(mut db, "UPDATE runs SET waiting = '', failure = ?, status = ?, output = ?, session = ?, changes = ?, routine_result = ?, routine_quiet = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
         [txt(lead_failure(reply)), txt(reply.status), txt(output), txt(session), txt(reply.changes), txt(kind), num(if quiet { 1 } else { 0 }), num(r.id)])?
+    if finished == 1 && r.publish { remember_image_receipts(mut db, r, reply.images_sent)? }
     if finished == 1 && r.routine > 0 && reply.status == DONE {
         if r.prompt.contains(INVENTORY_FORM) {
             if kind == "partial" && !pending_action && r.auto && inventory_record(output) is .Some(record) {
