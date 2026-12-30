@@ -934,7 +934,21 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     }
     s.project = at.project
     s.task = .Some(k)
-    if n != (if verb == "run" || verb == "reply" || verb == "edit" || verb == "assign" || ((verb == "decline" || verb == "review") && n == 3) { 3 } else { 2 }) { return problem(usage) }
+    if n != (if verb == "queue" || verb == "withdraw" || verb == "run" || verb == "reply" || verb == "edit" || verb == "assign" || ((verb == "decline" || verb == "review") && n == 3) { 3 } else { 2 }) { return problem(usage) }
+    let task = p.tasks[k].id
+    if verb == "queue" {
+        let j = last ?? return problem("No run to follow.")
+        let wrong = queue_followup(mut db, s, p.runs[j].id, args[2])?
+        if !wrong.is_empty() { return problem(wrong) }
+        say("Queued. $FOLLOW_WHEN Withdraw with threadlane withdraw T-$task ${db.last_insert_rowid()}")
+        return if ensure_hub(s.home) { 0u8 } else { problem("Saved, but the hub could not start.") }
+    }
+    if verb == "withdraw" {
+        let id = std.json.decode<u64>(args[2]) ?? return problem(usage)
+        if id > std.i64.MAX.to_u64() || !withdraw_followup(mut db, task, id)? { return problem("That follow-up is no longer pending. Check threadlane show T-$task.") }
+        say("Follow-up withdrawn.")
+        return 0u8
+    }
     if verb == "history" {
         say(describe(p, k, s))
         for line in retrace(mut db, s, p, k)? { say(line) }
@@ -943,6 +957,9 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     if verb == "show" {
         say(describe(p, k, s))
         say(p.tasks[k].text)
+        if pending_followup(s, task) is .Some(q) {
+            say("Queued follow-up ${q.id}: ${q.message}\n${follow_when(p, q)} Withdraw with threadlane withdraw T-$task ${q.id}")
+        }
         for x in pulls_of(s, p.tasks[k].id) { say(if x.url.is_empty() { UNSENT } else { "${x.url}  ${x.words}" }) }
         for r in p.runs {
             if r.task != k { continue }

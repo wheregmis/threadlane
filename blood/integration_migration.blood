@@ -49,7 +49,7 @@ priv fn fixture_schema_32(mut db: bsqlite.Database) needs { std.sys.Fs } fails {
     }?
 }
 
-test "integrated board migrations preserve schema32 and both candidate schema33 shapes" {
+test "integrated board migrations preserve schema32, both candidate schema33 shapes and schema34" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         for variant in ["fresh", "32", "routine33", "queue33", "34"] {
             let db = bsqlite.Database.open_rw_trusted("/$variant.db")?
@@ -82,6 +82,7 @@ test "integrated board migrations preserve schema32 and both candidate schema33 
             setup(mut db)?
             if variant == "34" { assert decisions(mut db, 1)?[0].provenance == "Unknown source · Unknown scope" }
             assert num_at(db.query("PRAGMA user_version")?,0,0)==SCHEMA_VERSION
+            assert db.query("SELECT * FROM followups")?.is_empty()
             assert num_at(db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('routine_decision','routine_terminal','merge_queue')")?,0,0)==3
             if variant != "fresh" {
                 assert text_at(db.query("SELECT output FROM runs WHERE id=1")?,0,0)=="kept output"

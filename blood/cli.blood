@@ -1,7 +1,7 @@
 namespace threadlane
 
 // Every command. A test keeps this list and the help text the same.
-const COMMANDS: [str; 58] = ["benchmark", "workflow", "flags", "judge", "saved", "space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+const COMMANDS: [str; 60] = ["queue", "withdraw", "benchmark", "workflow", "flags", "judge", "saved", "space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
 
 const HELP: str = "Threadlane
 
@@ -29,6 +29,8 @@ const HELP: str = "Threadlane
   threadlane run T-1 AGENT [--on MACHINE]    Queue a task. The hub picks a machine without --on
     [--image FILE]                           Also for chat and reply: an image that goes with it
   threadlane show T-1                        Show a task's runs, results and changes
+  threadlane queue T-1 MESSAGE               Queue one follow-up after a successful run, subject to approvals
+  threadlane withdraw T-1 ID                 Withdraw that follow-up by the number in show
   threadlane reply T-1 --decision ID MESSAGE Answer the question shown by inbox
   threadlane reply T-1 MESSAGE               Send a follow-up to the last session
   threadlane publish T-1                     Ask to push the task's branch and open a draft pull request
