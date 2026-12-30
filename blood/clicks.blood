@@ -713,7 +713,8 @@ test "a reusable worker can attach a project and pin a team member without re-en
         assert (save_member(mut db, [], Member { name: "Engineer" })?).is_empty()
         let s = State { projects: [], home: "/board" }
         let _ = sync(mut db, mut s)?
-        let h = Hand { s, high: 1100.0 }
+        // The full machine form is taller on Linux; keep placement controls in the headless viewport.
+        let h = Hand { s, high: 1600.0 }
         let sh = ui.Window.open(1240.0, h.high, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 1240.0, h.high)
