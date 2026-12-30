@@ -512,6 +512,11 @@ fn update_worker_link(node: str, endpoint: str, seen: str, force: bool, supplied
     ensure_worker(endpoint, seen, force, supplied)
 }
 
+priv fn build_written_since(path: str, started: i64) -> bool needs { std.sys.Fs } {
+    let meta = std.sys.Fs.stat(path) ?? return false
+    meta.modified.ns >= started
+}
+
 fn refresh_worker_build(node: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if !ssh_label(node) || cloud_registered(node) { return }
     let pool = "${links_dir()}/$node"
@@ -521,8 +526,7 @@ fn refresh_worker_build(node: str) needs { std.sys.Fs, std.sys.Env, std.sys.Proc
     let report = inspect_build(node, endpoint, false)
     if worker_update_busy(pool) || stored_worker_endpoint(node) != endpoint { return }
     let path = "$pool/build-status-$RELAY_VERSION-$WORKER_BUILD"
-    let meta = std.sys.Fs.stat(path) ?? return
-    if meta.modified.ns >= started { return }
+    if build_written_since(path, started) { return }
     let _ = save_projects(path, report)
 }
 
@@ -557,13 +561,33 @@ fn build_report(node: str, checked: Reply, read: Reply, verify: bool) -> str {
 /// The hub selects an authenticated artifact compatible with itself; an older worker need not understand this protocol.
 fn worker_update_ok(words: str) -> bool { words.starts_with("Verified installation") || words.starts_with("Already up to date") }
 
+@derive(std.Json) struct WorkerUpdateAttempt {
+    target: WorkerBuild
+    words: str
+}
+
+priv fn write_worker_attempt(pool: str, words: str) needs { std.sys.Fs } {
+    let target = WorkerBuild { version: VERSION, relay: RELAY_VERSION, build: WORKER_BUILD }
+    let _ = save_projects("$pool/update", std.json.encode(WorkerUpdateAttempt { target, words: words.clone() }))
+}
+
+// The update result is an event, never a current compatibility observation.
+// Older unscoped files and results against prior hub builds stay explicitly historical.
+priv fn worker_attempt_words(raw: str, local: WorkerBuild) -> str {
+    if raw.is_empty() { return "None recorded" }
+    let attempt = std.json.decode<WorkerUpdateAttempt>(raw) ?? return "Historical (target unknown): $raw"
+    let t = attempt.target
+    let scope = if matches_worker(local, t) { "Recorded for this target" } else { "Historical (different hub target)" }
+    "$scope · ${t.version} ${t.build} · protocol ${t.relay}: ${attempt.words}"
+}
+
 fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if cloud_registered(node) { return "Update Threadlane on the relay worker locally." }
     let pool = "${links_dir()}/$node"
     let endpoint = stored_worker_endpoint(node)
     if !ssh_label(node) || !pool.starts_with("/") || !endpoint_valid(endpoint) { return "Only an enrolled SSH worker can be updated here." }
     std.sys.Fs.make_dir_all(pool) ?? return "Cannot write worker status."
-    let _ = save_projects("$pool/update", "Checking the worker's installed build…")
+    write_worker_attempt(pool, "Checking the worker's installed build…")
     let checked = run_there(endpoint, LOOK_THERE, [], 60)
     let raw = said_there(checked.output, "config")
     let had = std.json.decode<Station>(raw) ?? Station { node: "", workspace: "" }
@@ -571,7 +595,7 @@ fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         else if had.node != node { "The configured endpoint has another worker identity. Nothing changed." }
         else {
             let platform = worker_target(said_there(checked.output, "system"), said_there(checked.output, "arch"))
-            let _ = save_projects("$pool/update", "Checking trusted artifact for $platform · $VERSION $WORKER_BUILD and verifying worker…")
+            write_worker_attempt(pool, "Checking trusted artifact for $platform · $VERSION $WORKER_BUILD and verifying worker…")
             let wrong = update_worker_link(node, endpoint, checked.output, true, stored_worker_artifacts())
             if !wrong.is_empty() && !wrong.starts_with("Already up to date") { wrong.clone() } else {
                 let result = inspect_build(node, endpoint, true)
@@ -580,13 +604,16 @@ fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Pro
             }
         }
     if !worker_update_ok(words) { let _ = save_projects("$pool/build-status-$RELAY_VERSION-$WORKER_BUILD", "Unconfirmed. Retry the check.") }
-    let _ = save_projects("$pool/update", words)
+    write_worker_attempt(pool, words.clone())
     move words
 }
 
 fn worker_action(status: str) -> str {
-    if status.contains("Last SSH check: Same build") || status.contains("Newer worker relay") { return "" }
-    if status.contains("retry") || status.contains("Retry") { return "Retry worker update" }
+    // Only the current check may disable the update action; history cannot.
+    let check = status.clone()
+    for line in status.split("\n") { if line.starts_with("Last SSH check: ") { check = line.clone(); break } }
+    if check.starts_with("Last SSH check: Same build") || check.starts_with("Last SSH check: Newer worker relay") { return "" }
+    if check.contains("retry") || check.contains("Retry") || check.contains("Stale") { return "Retry worker update" }
     "Check and update worker"
 }
 
@@ -594,8 +621,15 @@ fn cached_build(folder: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     let path = "$folder/build-status-$RELAY_VERSION-$WORKER_BUILD"
     let meta = std.sys.Fs.stat(path) ?? return "Checking installed build…"
     let age = std.sys.Clock.wall().ns - meta.modified.ns
-    if age < 0 || age > 300000000000 { return "Stale build observation. Check again before updating." }
-    std.sys.Fs.read_text(path) ?? "Checking installed build…"
+    let report = std.sys.Fs.read_text(path) ?? return "Checking installed build…"
+    let checked = day_label(meta.modified.ns / 1000000000)
+    if age < 0 || age > 300000000000 { return "Stale build observation. Check again before updating. Historical ($checked): $report" }
+    "$report · checked $checked"
+}
+
+priv fn worker_attempt_time(folder: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let meta = std.sys.Fs.stat("$folder/update") ?? return " · time unavailable"
+    " · recorded ${day_label(meta.modified.ns / 1000000000)}"
 }
 
 fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -610,9 +644,15 @@ fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock 
         s.capacities.push("${pressure_label(cap, slots_of(s, name))}\n$report\n${capability_words(s, name)}${if benchmark_state(s, name).is_empty() { "" } else { "\n${benchmark_state(s, name)}" }}")
         s.updates.push(if s.ssh.contains(name) { {
             let folder = route(s, name)
-            let status = if roster(folder, name) is .None { "Offline or stale. Check SSH and retry." } else { cached_build(folder) }
-            let attempt = std.sys.Fs.read_text("$folder/update") ?? ""
-            "Local target $VERSION $WORKER_BUILD · protocol $RELAY_VERSION\nLast SSH check: $status\nLast update attempt: $attempt"
+            let transport = if roster(folder, name) is .None { "Offline or stale" } else { "Connected" }
+            let status = cached_build(folder)
+            let raw = std.sys.Fs.read_text("$folder/update") ?? ""
+            let local = WorkerBuild { version: VERSION, relay: RELAY_VERSION, build: WORKER_BUILD }
+            let attempt = worker_attempt_words(raw, local)
+            let at = if raw.is_empty() { "" } else {
+                worker_attempt_time(folder)
+            }
+            "Local target $VERSION $WORKER_BUILD · protocol $RELAY_VERSION\nTransport: $transport\nLast SSH check: $status\nLast update attempt: $attempt$at"
         } } else { "" })
         let installed = if name == "Local" { installed_agents() }
             else { roster(route(s, name), name) ?? {
@@ -816,4 +856,21 @@ test "Machines action and CLI exit distinguish retry, refusal, match and install
     assert worker_update_ok("Verified installation after reconnect.")
     assert !worker_update_ok("Verification failed")
     assert !worker_update_ok("Update this app first")
+}
+
+test "upgrading only the hub cannot turn historical compatibility into a current match" {
+    let before = WorkerBuild { version: "0.2.3", relay: 38, build: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    let after = WorkerBuild { version: "0.2.3", relay: 39, build: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+    let raw = std.json.encode(WorkerUpdateAttempt { target: before.clone(), words: "Already up to date. No installation needed." })
+    assert worker_attempt_words(raw, before).starts_with("Recorded for this target")
+    let historical = worker_attempt_words(raw, after)
+    assert historical.starts_with("Historical (different hub target)") && historical.contains("protocol 38")
+    assert worker_attempt_words("Worker is compatible with this build.", after).starts_with("Historical (target unknown)")
+    assert worker_action("Transport: Offline or stale\nLast SSH check: Different build · incompatible\nLast update attempt: $historical") == "Check and update worker"
+    assert worker_action("Last SSH check: Different build · incompatible\nLast update attempt: Newer worker relay") == "Check and update worker"
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert !build_written_since("/new-build", 0)
+        assert save_projects("/new-build", "Different build")
+        assert build_written_since("/new-build", 0)
+    }
 }
