@@ -200,6 +200,8 @@ jobs:
         if: steps.plan.outputs.full != 'false'
       - run: python3 -B scripts/test_publish_blood.py
         if: steps.plan.outputs.full != 'false'
+      - run: scripts/test-ios-scroll-velocity.sh
+        if: steps.plan.outputs.full != 'false'
       - run: blood check
         if: steps.plan.outputs.mode == 'quick' || steps.plan.outputs.mode == 'relay'
         working-directory: blood
