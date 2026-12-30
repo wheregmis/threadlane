@@ -921,7 +921,7 @@ test "finished work without a pull request waits for the person" {
 
 
 test "image receipt filtering preserves edited comments, replies, other authors, and unrelated PRs" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
