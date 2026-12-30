@@ -236,11 +236,15 @@ cp "$root/old-worker" "$there/.local/bin/stale-new"
 mv "$there/.local/bin/stale-new" "$there/.local/bin/threadlane-blood"
 mkdir -p "$there/.threadlane-jobs/.job-test-updating"
 touch "$there/.threadlane-jobs/.job-test-updating/ticket"
-out=$(threadlane "$root/My app" machines update "$label"); says "unfinished work"
+if out=$(threadlane "$root/My app" machines update "$label"); then
+    echo "Busy worker update unexpectedly succeeded" >&2
+    exit 1
+fi
+says "unfinished work"
 cmp "$root/old-worker" "$there/.local/bin/threadlane-blood"
 cmp "$root/station-before-update" "$there/.threadlane-worker.json"
 rm -rf "$there/.threadlane-jobs/.job-test-updating"
-out=$(threadlane "$root/My app" machines update "$label"); says "Worker is compatible with this Threadlane build"
+out=$(threadlane "$root/My app" machines update "$label"); says "Verified installation"
 cmp "$program" "$there/.local/bin/threadlane-blood"
 cmp "$root/station-before-update" "$there/.threadlane-worker.json"
 for _ in {1..60}; do
