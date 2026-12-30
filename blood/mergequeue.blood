@@ -431,16 +431,9 @@ priv fn advance_merge(mut db: bsqlite.Database, home: str, old: MergeIntent, now
         replace_merge(mut tx,q,send)?
     }?
     if !claimed { return }
-    let allow_reviewed_put = false
+    // GitHub's PUT only pins the head; neither configuration nor an
+    // independent inspection can make it bind the base and review atomically.
     if !send.reviewerId.is_empty() {
-        let mp_raw = text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("merge-policy:${m.project}")])?, 0, 0)
-        if mp_raw.is_empty() { mp_raw = text_at(read_sql(mut db, "SELECT value FROM options WHERE name = 'merge-policy'", [])?, 0, 0) }
-        if !mp_raw.is_empty() {
-            let mp = std.json.decode<MergePolicy>(mp_raw) ?? MergePolicy {}
-            allow_reviewed_put = mp.allow_reviewed_merge_put
-        }
-    }
-    if !send.reviewerId.is_empty() && !allow_reviewed_put {
         let denial = routine_evidence(m,[send.reviewerId.clone()],send.policy,fake)
         let reason = if denial.is_empty() { "GitHub cannot bind the merge to this inspection. Direct owner review required." } else { denial.clone() }
         let _ = replace_merge(mut db,send,MergeIntent {status:MERGE_STALE,reason:reason.clone(),..send.clone()})?
@@ -743,6 +736,9 @@ test "durable merge polling with fake GitHub waits for CI, handles paginated rev
         assert !(std.sys.Fs.exists("$home/sent") ?? false)
         assert save_projects("$home/evidence",evidence)
         assert reviewed_card(mut again,m,q.next,fake)?.is_empty()
+        // A generic policy from an older build must never bypass this boundary.
+        set_option(mut again, "merge-policy", "{\"allow_reviewed_merge_put\":true}")?
+        set_option(mut again, "merge-policy:${m.project}", "{\"allow_reviewed_merge_put\":true}")?
         let second = merge_records(mut again)?[4].clone()
         advance_merge(mut again,home,second,second.next,fake)?
         assert merge_records(mut again)?[4].reason.contains("cannot bind")

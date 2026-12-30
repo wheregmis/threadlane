@@ -61,7 +61,7 @@ fn run_report(name: str, raw: str) -> str {
     if !j.known { return first }
     let lines: Vec<str> = ["$first ${j.passed} of ${j.total} jobs passed."]
     if !j.failed.is_empty() { lines.push("Failed: ${std.text.join(j.failed, "; ")}.") }
-    if !j.unrun.is_empty() { lines.push("Ended before any step ran, so nothing was tested: ${std.text.join(j.unrun, "; ")}. GitHub may have had no free runner. The job's page says why. This is not a failed test, and the result is still missing.") }
+    if !j.unrun.is_empty() { lines.push("Ended before any step ran, so nothing was tested: ${std.text.join(j.unrun, "; ")}. GitHub may have had no free runner. The job's page says why. This is not a failed test, and the result is still missing. A guarded retry can be requested for the exact job after checking its ID and run attempt.") }
     if !j.unknown.is_empty() { lines.push("GitHub did not report whether any step ran: ${std.text.join(j.unknown, "; ")}.") }
     if !j.cut.is_empty() { lines.push("Cancelled while it ran, so the result is still missing: ${std.text.join(j.cut, "; ")}.") }
     if !j.unclear.is_empty() { lines.push("Ended without a clear result: ${std.text.join(j.unclear, "; ")}.") }

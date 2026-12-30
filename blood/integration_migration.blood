@@ -125,3 +125,23 @@ test "schema36 handoff and provenance survive the operator followup migration" {
         assert num_at(db.query("PRAGMA user_version")?,0,0)==SCHEMA_VERSION
     }
 }
+
+test "schema38 handoff retains queued and pending identities across repository changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_store("/identity")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("DROP TABLE findings")?
+        let _ = db.exec("CREATE TABLE findings(project INTEGER, issue INTEGER, source INTEGER UNIQUE, binding TEXT, queued INTEGER DEFAULT 0, child INTEGER DEFAULT 0, PRIMARY KEY(project,issue))")?
+        let _ = db.exec("PRAGMA user_version=38")?
+        let binding = std.json.encode(LinkConfig { project:1,repo:"Acme/Repo" })
+        let _ = run_sql(mut db,"INSERT INTO findings VALUES(1,42,1,?,7,8),(1,43,2,?,0,0)",[txt(binding),txt(binding)])?
+        setup(mut db)?
+        setup(mut db)?
+        assert db.query("SELECT source FROM findings WHERE repo='acme/repo' AND queued=7 AND child=8")?.len()==1
+        assert db.query("SELECT source FROM findings WHERE repo='acme/repo' AND queued=0")?.len()==1
+        let _ = db.exec("INSERT OR IGNORE INTO findings(project,repo,issue,source) VALUES(1,'acme/repo',42,3),(1,'other/repo',42,4)")?
+        assert db.query("SELECT source FROM findings WHERE issue=42")?.len()==2
+        assert db.query("SELECT source FROM findings WHERE source=3")?.is_empty()
+        assert text_at(db.query("PRAGMA integrity_check")?,0,0)=="ok"
+    }
+}

@@ -407,7 +407,7 @@ a project. Use the run number to match an answer to **Run history** or
 never a person. Scope describes the request or project rule at the time. Later
 settings changes leave that record intact. Older entries show unknown source
 and scope when the board did not record them. Update linked clients and the
-hub together for board schema 38 and linked protocol 38.
+hub together for board schema 39 and linked protocol 40.
 
 ## Give agents a role
 
@@ -666,6 +666,13 @@ agents or team roles, and add, remove or reorder stages. A vertical timeline
 shows the tasks, independent review and your final decision. **Reuse template**
 copies an existing workflow's pinned definition without changing it; enter a
 new goal. Create makes ordinary dependent tasks but starts no agents.
+A saved workflow reserves no work. **Start once** runs its first stage under
+normal approvals. To enable automatic copies, choose **Review routine link**
+on an unstarted workflow, inspect the routine, repository and stages, then
+approve explicitly. Auto mode and text references never create a link.
+The card shows intake status and blockers. Each verified issue is keyed by
+project, GitHub repository and issue number.
+
 Use **Start next stage** and **Request review** after checking the actual
 results, or use the terminal with the same workflow records.
 
@@ -740,6 +747,13 @@ to do, which days and what time, and who does it, and shows when it runs next. O
   time zone, including summer time, or one you add, such as `daily 09:00 Europe/Berlin`.
 - If the project is on GitHub, each run gets the open pull requests, with their checks and
   reviews, and the open issues.
+- For a goal such as “Propose missing labels for every open issue”, the hub reads
+  all pages of open issues and repository labels. The lead gives a reason for
+  each proposed addition or explains why an unlabelled issue needs triage.
+  Incomplete inventories block proposals. Inbox shows at most ten issues per
+  approval. A decline or failure stops the sequence. The next survey can pick
+  up outstanding issues, excluding pending requests. Before editing, the worker
+  checks that each label still exists and skips closed or already labelled issues.
 - When the project's files, Git history, tasks, pull requests and issues are the same as
   at its last run, the routine skips that time and says so. It runs anyway once 12 hours
   have passed, and always with **Run now**.
@@ -906,11 +920,11 @@ The hub, relay and mounted workers also preserve clock observations across proce
 
 An existing relay ticket is reconciled by its original ID. A claimed worker whose process lock is still held is not restarted. A genuinely abandoned claim gets a terminal failure with its existing edits left in the original worktree; it is not automatically replayed. See [Noop's sleep watchdog](https://github.com/huacnlee/noop/blob/03047dcd19ac0cd029234380064183be8319faa1/backend/src/stall.ts) for the motivating maintenance-wake failure mode.
 
-Enrollment and **Update Threadlane there** use the hub's build, not merely the latest GitHub release or a matching version string. The hub checks platform, version, worker protocol and embedded build fingerprint, verifies a signed release or exact trusted successful CI artifact, then transfers the candidate through the pinned SSH connection and checks it can start before atomically replacing the worker. Existing station configuration and in-flight work are preserved; an unfinished remote job blocks replacement. An already-compatible worker is not reinstalled. When both computers use the same platform, the hub can transfer its own stamped executable. A missing or incompatible artifact leaves the previous installation untouched.
+Enrollment and **Update Threadlane there** use the hub's build, not merely the latest GitHub release or a matching version string. The hub checks platform, version, worker protocol and embedded build fingerprint, verifies a signed release or exact trusted successful CI artifact, then transfers the candidate through the pinned SSH connection and checks it can start before atomically replacing the worker. Existing station configuration and in-flight work are preserved; an unfinished remote job blocks replacement. A worker that proves the exact same build is not reinstalled; a different build can be updated even if its protocol is compatible. The SSH transport and observed build are shown separately in Machines and the CLI; prior update results retain the hub target and are historical rather than evidence of current compatibility. When both computers use the same platform, the hub can transfer its own stamped executable. A missing or incompatible artifact leaves the previous installation untouched.
 
 For clean development builds, `make build` stamps the exact commit. The normal Ubuntu CI job saves a Linux x86_64 worker for seven days, and a validation-only Blood dispatch can select a different platform (`publish=false`, `worker_target=linux-arm64` or `macos-arm64`); no additional CI runners are added to ordinary checks. The signed stable release still requires all three platform jobs. A dirty development build requires a matching source-tree build on the target platform: run `make build` there (or in your trusted build environment), then `scripts/worker-artifact.sh /absolute/output/dir`, and copy the generated binary and `.sha256` into the hub's selected **Worker updates** folder (or set `THREADLANE_WORKER_ARTIFACTS` for CLI use). Do not select an untrusted folder. Bare `blood build` is unstamped; use `make build` for managed worker installation.
 
-Schema 32 and linked protocol 24 introduced the separation between stable worker IDs and SSH aliases. The current board schema, linked-board protocol, and worker ticket protocol are all 38. Update linked boards and workers together. The Cloudflare relay transport remains separate and does not yet remotely install worker binaries.
+Schema 32 and linked protocol 24 introduced the separation between stable worker IDs and SSH aliases. The current board schema is 39, and the linked-board and worker ticket protocols are 40. Update linked boards and workers together. The Cloudflare relay transport remains separate and does not yet remotely install worker binaries.
 
 Open **Machines** and choose **Add machine**. Pick a computer from your SSH settings or type an address such as
 `you@192.168.1.50`, and choose the project. Threadlane then signs in there and
@@ -1344,7 +1358,7 @@ approvals. Threadlane presents its own fixed choices and verifies the same
 machine/worktree before applying an explicit answer. It never reuses the
 delegated session, changes the project, or grants a blanket exemption from
 action gates. If the original worktree or one of its linked copies is missing,
-the worker fails without creating a replacement. The current worker ticket and linked-board protocols are both 38; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
+the worker fails without creating a replacement. The current worker ticket and linked-board protocols are both 40; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
 
 This follows [Noop's decision workflow](https://github.com/huacnlee/noop/blob/03047dc/backend/src/runner.ts)
 (preparation first; pause and resume by decision) without copying its
@@ -1375,3 +1389,36 @@ The hub periodically classifies the queue without a model call. Already answered
 Scheduled checks can report an exact unchanged result without adding a new-result badge or a completion toast. The first check and recovery after a failure or blocker remain visible; text merely saying "no change" is not suppressed. A blocked or failed run and any owner question still surface. Exact repeated non-action blockers coalesce their completion notifications but remain in history. Open the routine's task or run `threadlane routine history R-1` to inspect every completed result, including silent checks and recorded usage. The routine card's notification control or `threadlane routine notify R-1 all` switches back to every scheduled result. Manual tasks and **Run now** retain their ordinary behavior.
 
 The Usage page also shows the last two completed local Monday–Sunday weeks. The weekly digest counts first completed ordinary tasks and reviews, rework, retries, failures and blocker/decision outcomes without another model call. Waits use complete transition histories only; provider-reported API-equivalent estimates are not bills; actual subscription charges and paid API bills are not recorded. Missing data is labeled. Usage is attributed to the last recorded turn, as in Usage. Deleted tasks no longer have enough detail to count as a delivery or review; their recorded usage and timings remain. `threadlane usage digest` reports the current space; add `project` to restrict it to the current folder's project. Enable the optional once-weekly notification with the Usage control or `threadlane usage digest notify on`; it observes quiet hours, does not alert for an empty completed week and opens Usage. The app computes each calendar boundary in local time, including daylight-saving changes.
+
+### Paired reviewer evidence
+
+When an independent reviewer reports environment-dependent failures, use two
+clean worktrees with the exact base and candidate commits, the same pinned
+compiler and the same existing reviewer permissions. For example:
+
+```
+python3 scripts/reviewer-evidence.py --base /work/base --head /work/head \
+  --blood /tools/blood --out /work/reviewer-evidence
+```
+
+Add `-k 'exact test name'` to reproduce a specific failure on both commits.
+The evidence records revisions, compiler version, exact command, capability
+probes and separate unmodified stdout/stderr and exit codes. Preserve those
+files securely, not in the release artifacts. Compare named diagnostics, not
+just counts. Identical failures may indicate an environment constraint, but
+are not passes; a candidate-only failure needs investigation. A timeout or
+interrupted run is incomplete. Do not grant a reviewer wider permissions or
+waive required native checks to get a green result. Compare with exact-head
+executed CI steps and obtain all missing release validation before publishing.
+
+#### Retrying a hosted runner that did not start
+
+When a workflow reports that a job ended before any steps ran, the agent can ask
+for `retry_job` with the workflow run ID (`number`), full `at` commit SHA, and
+`args` containing the numeric job ID and run attempt as strings. The owner sees
+this exact identity. Threadlane verifies explicitly empty steps and a failed or
+cancelled completed job before asking and again before sending GitHub's single-job
+rerun request. The run must still point at its current branch head in the same repository; fork retries require owner-managed handling. A new attempt needs a new approval; uncertain delivery is reserved and must
+be reconciled on GitHub, not blindly retried. GitHub may also run dependent jobs,
+including publication, so approve only with that intent. This is not permission
+to mark checks passed or a release gate satisfied. A retry request is not a result.
