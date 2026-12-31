@@ -294,7 +294,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let kept = tree_path(home, t.tree)
     let at = if !t.tree.is_empty() && (std.sys.Fs.exists("$kept/.git") ?? false) { kept } else { cwd.clone() }
     let copies = parts_of(home, t, cwd, at)
-    let wanted = if t.deeds.is_empty() { Request {} } else { prepare_deeds(t, copies) }
+    let wanted = if t.deeds.is_empty() { Request {} } else { prepare_deeds(t, copies, home) }
     if !wanted.problem.is_empty() {
         return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "${wanted.problem} Nothing was done." })) { 0u8 } else { 2u8 }
     }
