@@ -197,7 +197,7 @@ priv fn settle_import(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fail
         // Imported spaces keep history and ordinary exported rules, but
         // a new space must not inherit another board's live merge or handoff authority.
         for sql in ["DELETE FROM machines", "DELETE FROM merge_queue", "DELETE FROM followups",
-            "DELETE FROM merge_rules", "DELETE FROM merge_trust", "DELETE FROM limitation_grants", "UPDATE routines SET paused = 1",
+            "DELETE FROM merge_rules", "DELETE FROM merge_trust", "DELETE FROM merge_evidence_policy", "DELETE FROM merge_local_evidence", "DELETE FROM merge_local_verdicts", "DELETE FROM limitation_grants", "UPDATE routines SET paused = 1",
             "UPDATE runs SET live = 0, status = '$STOPPED', request = '', question = '', waiting = '', job = '' WHERE live = 1"] { let _ = tx.exec(sql)? }
         // A role-only rule was confirmed for the original board, not a copy.
         forget_imported_comments(mut tx,0,"","")?
@@ -373,6 +373,9 @@ test "spaces keep boards apart, and one can move to another computer" {
         assert save_merge_rule(mut db,0,REVIEWED_MERGE)?.is_empty()
         assert save_merge_rule(mut db,1,REVIEWED_MERGE)?.is_empty()
         assert set_reviewer(mut db,1,"fixture-reviewer")?.is_empty()
+        assert save_merge_evidence_policy(mut db,1,EVIDENCE_LOCAL)?.is_empty()
+        let _ = run_sql(mut db,"INSERT INTO merge_local_evidence(project,repo,url,head,base,base_oid,data) VALUES(1,'acme/repo','https://github.com/acme/repo/pull/7','h','main','b','{}')",[])?
+        let _ = run_sql(mut db,"INSERT INTO merge_local_verdicts(evidence,project,repo,url,head,base,base_oid,data) VALUES(1,1,'acme/repo','https://github.com/acme/repo/pull/7','h','main','b','{}')",[])?
         let _ = db.exec("INSERT INTO merge_history(target,policy,reviewer,result) VALUES('target','policy','fixture-reviewer','recorded')")?
         let _ = db.exec("INSERT INTO rules(project,text) VALUES(1,'ordinary exported rule')")?
         let _ = run_sql(mut db,"INSERT INTO rules(project,text) VALUES(1,?)",[txt(imported_comment_key("acme/repo",Member {name:"Engineer"}))])?
@@ -388,7 +391,9 @@ test "spaces keep boards apart, and one can move to another computer" {
         defer bsqlite.Database.close(move copy)
         assert text_at(copy.query("SELECT title FROM tasks")?, 0, 0) == "Secret plan" && copy.query("SELECT node FROM machines")?.is_empty()
         assert copy.query("SELECT project FROM merge_rules")?.is_empty() && copy.query("SELECT reviewer FROM merge_trust")?.is_empty()
+        assert copy.query("SELECT project FROM merge_evidence_policy")?.is_empty() && copy.query("SELECT id FROM merge_local_evidence")?.is_empty() && copy.query("SELECT id FROM merge_local_verdicts")?.is_empty()
         assert !reviewed_enabled(mut copy,1)? && effective_merge_rule(stored_rules(mut copy)?,1)==APPROVED_QUEUE
+        assert num_at(db.query("SELECT COUNT(*) FROM merge_evidence_policy")?,0,0)==1 && num_at(db.query("SELECT COUNT(*) FROM merge_local_evidence")?,0,0)==1 && num_at(db.query("SELECT COUNT(*) FROM merge_local_verdicts")?,0,0)==1
         assert copy.query("SELECT routine FROM routine_links")?.is_empty()
         assert text_at(copy.query("SELECT binding FROM retired_findings")?,0,0)=="pending receipt"
         assert text_at(copy.query("SELECT binding FROM findings")?,0,0)=="queued receipt"

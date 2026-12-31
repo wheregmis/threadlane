@@ -91,6 +91,14 @@ fn rule_choices(s: State, mut v: ui.View<Msg>, project: u64, label: str) {
                 pill(mut v,if mode==REVIEWED_MERGE { "Reviewed evidence only" } else { mode.clone() },selected_rule(s.merge_rules,project)==mode,.MergeRule(project,mode.clone()))
             }
         }
+        para(mut v,"evidence-title",evidence_rule_title(s,project,label),meta(mut v))
+        if project > 0 {
+            v.row("evidence",ui.Box {gap:8.0}) { mut v =>
+                let evidence = merge_evidence_mode_for_state(s,project)
+                pill(mut v,"Hosted checks",evidence==EVIDENCE_HOSTED,.MergeRule(project,"evidence:hosted"))
+                pill(mut v,"Local evidence",evidence==EVIDENCE_LOCAL,.MergeRule(project,"evidence:local"))
+            }
+        }
     }
 }
 
@@ -173,17 +181,31 @@ test "merge controls preserve old boards and reject agent CLI edits" {
 fn rule_title(rules: Vec<MergeRuleRow>, project: u64, label: str) -> str {
     let choice = if rules.is_empty() { "Legacy owner approval" } else { selected_rule(rules,project) }
     let effective = effective_merge_rule(rules,project)
-    "$label · $choice · Effective $effective · Green checks required. No checks blocks queueing. Reviewed evidence never sends a merge; owner approval remains required."
+    "$label · $choice · Effective $effective · Evidence mode and exact requirements are shown below. Hosted checks are required by default. Reviewed evidence never sends a merge; owner approval remains required."
+}
+
+fn save_merge_choice(mut db: bsqlite.Database, project: u64, choice: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if choice.starts_with("evidence:") {
+        let mode = choice[9..choice.len()].clone()
+        if mode != EVIDENCE_HOSTED && mode != EVIDENCE_LOCAL { return "Unknown merge evidence mode" }
+        return save_merge_evidence_policy(mut db,project,mode)?
+    }
+    save_merge_rule(mut db,project,choice)?
 }
 
 // Legacy explicit cards remain valid until either scope is edited.
 fn consent_stamp(mut db: bsqlite.Database, project: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let rules = stored_rules(mut db)?
-    if rules.is_empty() { return MERGE_POLICY }
+    let evidence_rev = merge_evidence_revision(mut db,project)?
+    let suffix = if evidence_rev > 0 { "/evidence:$evidence_rev" } else { "" }
+    if rules.is_empty() {
+        if suffix.is_empty() { return MERGE_POLICY }
+        return "$MERGE_POLICY$suffix"
+    }
     let mode = effective_merge_rule(rules,project)
     if mode==MANUAL_MERGE { return "" }
     let rows = read_sql(mut db,"SELECT COALESCE(MAX(CASE WHEN project=0 THEN revision END),0),COALESCE(MAX(CASE WHEN project=? THEN revision END),0) FROM merge_rules",[num(project)])?
-    "$MERGE_POLICY/$mode/${num_at(rows,0,0)}/${num_at(rows,0,1)}"
+    "$MERGE_POLICY/$mode/${num_at(rows,0,0)}/${num_at(rows,0,1)}$suffix"
 }
 
 

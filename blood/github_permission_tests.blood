@@ -637,6 +637,7 @@ test "old boards keep narrow legacy grants and never activate new scopes" {
         setup(mut db)?
         assert num_at(db.query("PRAGMA user_version")?, 0, 0) == SCHEMA_VERSION
         assert db.query("SELECT run FROM permission_reviews")?.is_empty()
+        assert db.query("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('merge_evidence_policy','merge_local_evidence','merge_local_verdicts')")?.len() == 3
         assert db.query("SELECT id FROM rules WHERE project=1 AND text='github:acme/repo:comment'")?.len() == 1
         assert db.query("SELECT name FROM options WHERE name LIKE 'permission-review:%'")?.is_empty()
         assert change_github(mut db, s, s.projects[0], "acme/repo", "issue", true)?

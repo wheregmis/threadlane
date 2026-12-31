@@ -316,6 +316,8 @@ struct State {
     // The open pull requests of every project, for their page.
     opens: Vec<OpenRepo> = []
     merge_rules: Vec<MergeRuleRow> = []
+    merge_evidence_policies: Vec<MergeEvidencePolicyRow> = []
+    local_evidence: Vec<LocalMergeEvidence> = []
     merges: Vec<MergeIntent> = []
     flags: Vec<Flag> = []
     guesses: Vec<Guess> = []

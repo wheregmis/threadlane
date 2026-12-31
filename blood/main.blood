@@ -37,6 +37,7 @@ pub fn main() -> u8 {
         if args.len() == 1 && args[0] == "--routines" { return poll_routines() }
         if args.len() == 2 && args[0] == "--skills" { return save_offer(base_dir(), args[1]) }
         if args.len() > 0 && args[0] == "--merge-policy" { return rule_cli(args) }
+        if args.len() > 0 && args[0] == "--merge-evidence" { return merge_evidence_cli(args) }
         if args.len() == 1 && args[0] == "--clis" { return check_clis() }
         if args.len() == 2 && args[0] == "--update-cli" && agent_index(args[1]) < AGENTS.len() { let _ = update_cli(base_dir(), agent_index(args[1])); return 0u8 }
         if args.len() == 2 && args[0] == "--sign-in" && agent_index(args[1]) < 2 { let _ = sign_in(agent_index(args[1])); return check_clis() }

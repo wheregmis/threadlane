@@ -90,6 +90,7 @@ test "integrated board migrations preserve schema32, both candidate schema33 sha
             if variant == "followups35" { assert text_at(db.query("SELECT message FROM followups")?,0,0)=="kept followup" }
             else { assert db.query("SELECT * FROM followups")?.is_empty() }
             assert num_at(db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('routine_decision','routine_terminal','merge_queue')")?,0,0)==3
+            assert num_at(db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('merge_evidence_policy','merge_local_evidence','merge_local_verdicts')")?,0,0)==3
             if variant != "fresh" {
                 assert text_at(db.query("SELECT output FROM runs WHERE id=1")?,0,0)=="kept output"
                 let row = db.query("SELECT routine,routine_result,routine_quiet FROM runs WHERE id=1")?
@@ -163,7 +164,7 @@ test "role memory upgrades preserve knowledge and reviewer receipts" {
                 let _ = db.exec("PRAGMA user_version=$version")?
                 setup(mut db)?
                 setup(mut db)?
-                assert num_at(db.query("PRAGMA user_version")?,0,0) == 42
+                assert num_at(db.query("PRAGMA user_version")?,0,0) == SCHEMA_VERSION
                 assert role_tables_present(mut db)? && limitation_tables_present(mut db)? && permission_table_present(mut db)?
                 assert db.query("SELECT name FROM options WHERE name LIKE 'permission-review:%'")?.is_empty()
                 let active = db.query("SELECT id FROM role_memory WHERE project=1 AND role='Engineer' AND body='Run lint' AND proof='T-3 run 9' AND state='Active' AND used=10 AND applied=11 AND history='Edited' AND revision=3")?

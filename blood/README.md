@@ -933,6 +933,32 @@ policies or invoke the merge policy CLI. Changing policy or reviewer retires
 prior queued consent; restored spaces inherit neither policy authority nor
 reviewer trust.
 
+**Local evidence** is an explicit per-project alternative to waiting for
+automatic hosted PR checks. Every project defaults to **Hosted checks** and
+other projects are unchanged. The owner chooses **Local evidence** in Pull
+requests, or with `threadlane --merge-evidence PROJECT local` (and can return
+to `hosted` or inspect all projects with `threadlane --merge-evidence`). In
+this mode a fresh PR with no hosted checks can be queued, but before anything
+is sent the queue requires a durable record captured from the clean local
+checkout pinned to the exact approved head and base: actual `check`, `lint`
+and relevant `tests` commands must all pass, and an independent named
+`Reviewer` run must supply the durable verdict for that exact evidence. The
+record binds project, repository, PR, author, head, base and tree; stale,
+missing, malformed, failed or fabricated records and evidence from another
+target, author or reviewer fail closed. The owner can capture it with
+`threadlane --merge-evidence capture PROJECT PR_URL --check CMD --lint CMD --tests CMD`
+(optionally `--cwd` inside the checkout and `--dir` for a project's registered
+folder); the verdict must come from the configured authenticated Reviewer
+role/run, not a CLI argument. Local evidence never writes or forges GitHub
+checks: existing hosted checks, required reviews, every review thread,
+mergeability, title/head/base, branch and ruleset gates and the project's
+merge permissions remain authoritative. Hosted failures, running checks,
+stale and unknown statuses still block. Only explicitly cancelled checks from
+a known routine CI are shown as cancelled without a result, separately from
+local validation, and may pass only when GitHub reports no required gate
+blocking the merge. Policy changes retire prior consent; restored or imported
+spaces do not inherit local evidence or its policy.
+
 ### Changes on GitHub that agents ask for
 
 An agent can ask to open its draft pull request, comment, open an issue, change labels,
