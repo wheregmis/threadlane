@@ -144,6 +144,7 @@ priv fn agent_settings(s: State, mut v: ui.View<Msg>) {
             ui.kit.segments(mut v, "days", ["Never", "1 day", "1 week", "30 days"], place_in(TIDY_DAYS, std.json.decode<u64>(option_of(s, "tidy")) ?? 0), 256.0, theme(v)) { n => .Option("tidy", if n == 0 { "" } else { "${TIDY_DAYS[n]}" }) }
         }
     }
+    permission_card(s,mut v)
     judge_card(s, mut v)
 }
 

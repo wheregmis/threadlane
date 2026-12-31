@@ -138,6 +138,7 @@ fn publish_question_allowed(mut db: bsqlite.Database, s: State, r: Run, question
         if rc.digest != digest || rc.nonce != nonce { return false }
         return receipt_effect_ok(mut db, s, p, r, index)?
     }
+    if reviewer_selected(s,p,r) { return false }
     if !question.starts_with("Do this on GitHub in ") || !question.contains(" from ${r.node}?") { return false }
     let .Some(rc) = load_receipt(mut db, r.id)? else {
         // Legacy in-flight local grant: only the original three narrow scopes.
@@ -391,7 +392,7 @@ fn bound_repo(r: Run) -> str {
 // Local workers consult the board directly. Remote workers validate the
 // scoped, expiring receipt and ask the hub to recheck revocation and current
 // policy before every external effect. Neither trusts agent text or raw gh.
-fn still_granted(job: str, t: Ticket, q: Request, i: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn still_granted(job: str, t: Ticket, q: Request, i: u64, copies: Vec<Part> = []) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if q.seen.len() != t.deeds.len() || i >= t.deeds.len() { return false }
     if t.node != "Local" {
         if job.is_empty() || !receipt_local_ok(t, q, i) { return false }
@@ -409,7 +410,15 @@ fn still_granted(job: str, t: Ticket, q: Request, i: u64) -> bool needs { std.sy
     let s = State { home: root.clone(), projects: [] }
     let _ = sync(mut db, mut s)?
     let answers = read_sql(mut db, "SELECT id FROM decisions WHERE run = ? AND answer = 'allow' AND source = ?", [num(run_id), txt(GRANT_SOURCE)])?
-    if answers.is_empty() { return false }
+    if answers.is_empty() {
+        // A separate single-use decision still needs the exact live owner grant below.
+        let .Some(rc) = t.github_receipt else { return false }
+        if t.deeds.len() != 1 || rc.scopes.len() != 1 || !one_of(["title","labels","update"],rc.scopes[0]) { return false }
+        let question = if q.update.url.is_empty() { q.question.clone() } else { update_question(q.update,t,q.question,copies) }
+        let decision = read_sql(mut db,"SELECT source FROM decisions WHERE run=? AND answer='allow' AND delivered=1 AND question=? AND (auto=0 OR source=?)",[num(run_id),txt(question),txt(PERMISSION_SOURCE.clone())])?
+        if decision.len() != 1 { return false }
+        if text_at(decision,0,0) == PERMISSION_SOURCE && !(std.sys.Fs.exists("$job/permission") ?? false) { return false }
+    }
     let .Some(k) = project_of(s, run_id) else { return false }
     let p = s.projects[k]
     for r in p.runs {

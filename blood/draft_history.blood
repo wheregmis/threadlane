@@ -112,7 +112,7 @@ fn check_update(home: str, t: Ticket, parts: Vec<Part>, wip: bool = false) -> Dr
     if origin.status != DONE || push.status != DONE || repo.is_empty() || github_id(push.output).lower() != repo || (!prior.url.is_empty() && owner != repo) { return refused }
     let access = gh(path, ["repo", "view", "github.com/$repo", "--json", "viewerPermission", "--jq", ".viewerPermission"])
     if access.status != DONE || !one_of(["ADMIN", "MAINTAIN", "WRITE"], access.output) { return refused }
-    let found = gh(path, ["pr", "list", "--repo", "github.com/$repo", "--head", name.clone(), "--state", "open", "--limit", "2", "--json", "url,headRefName,headRefOid,baseRefName,isCrossRepository,state"])
+    let found = gh(path, ["pr", "list", "--repo", "github.com/$repo", "--head", name.clone(), "--state", "open", "--limit", "2", "--json", "url,headRefName,headRefOid,baseRefName,isCrossRepository,state,isDraft"])
     if found.status != DONE { return DraftUpdate { problem: "Cannot check open pull requests for $original. Retry when GitHub is available." } }
     let rows = std.json.decode<Vec<GithubPull>>(found.output) ?? return DraftUpdate { problem: "GitHub returned an unreadable pull request list for $original. Retry when GitHub is available." }
     if rows.is_empty() {
@@ -234,10 +234,10 @@ fn check_update(home: str, t: Ticket, parts: Vec<Part>, wip: bool = false) -> Dr
     let conflict_note = if check.conflicted { " WIP draft: $name at ${head.output} intentionally conflicts with $base at $base_head in ${check.paths}. Approving publishes this conflicting draft without rebasing or merging it." } else { "" }
     let spec = "${head.output}:refs/heads/$name"
     if git(path, ["push", "--dry-run", "--no-verify", "--no-follow-tags", "--recurse-submodules=no", push.output.clone(), spec]).status != DONE { return refused }
-    DraftUpdate { note: "Update ${row.url} on $repo:$name from $old to ${head.output} from $local on ${t.node}, targeting $base at $base_head.$conflict_note No replacement will be opened.", remote: push.output.clone(), old, name, head: head.output.clone(), url: row.url.clone() }
+    DraftUpdate { note: "Update ${row.url} on $repo:$name from $old to ${head.output} from $local on ${t.node}, targeting $base at $base_head.$conflict_note No replacement will be opened.${if row.isDraft { " Existing draft." } else { "" }}", remote: push.output.clone(), old, name, head: head.output.clone(), url: row.url.clone() }
 }
 
-fn send_update(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, approved: DraftUpdate, wip: bool = false) -> Reply needs { std.sys.Process, std.sys.Fs } {
+fn send_update(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, approved: DraftUpdate, wip: bool = false, job: str = "", question: str = "") -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let now = check_update(home, t, parts, wip)
     if !now.problem.is_empty() || now.note != approved.note || now.remote != approved.remote ||
         now.head != approved.head || now.name != approved.name || now.old != approved.old || now.fresh != approved.fresh {
@@ -255,6 +255,9 @@ fn send_update(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, ap
         if (now.fresh || !now.replacement_base.is_empty()) && !rc.scopes.contains("open") {
             return Reply { status: "Publish failed", output: "A new draft needs the open draft pull requests grant." }
         }
+    }
+    if !job.is_empty() && !consume_permission(job,t,update_question(now,t,question,parts)) {
+        return Reply {status:DEED_FAILED,output:"Permission review changed before the draft update."}
     }
     // Push a pinned object ID only. Never let a new checkout or a moving HEAD
     // decide the source, or fall back to creation after a failed update.

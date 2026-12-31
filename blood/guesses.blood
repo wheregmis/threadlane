@@ -84,6 +84,11 @@ fn poll_guesses() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.
     defer bsqlite.Database.close(move db)
     let s = State { projects: [], home }
     let _ = sync(mut db, mut s) ?? return 2u8
+    for job in s.live {
+        let p = s.projects[job.project]
+        let r = p.runs[job.index]
+        if needs_permission_review(s,p,r) { review_permission(mut db,s,p,r) ?? return 2u8 }
+    }
     for (i, j) in to_guess(s) { guess(mut db, s, i, j) ?? return 2u8 }
     0u8
 }

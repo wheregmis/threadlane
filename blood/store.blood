@@ -3,7 +3,7 @@ namespace threadlane
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
 // Older boards would try to use a stable worker ID as its hostname.
-const SCHEMA_VERSION: u64 = 40
+const SCHEMA_VERSION: u64 = 41
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -130,6 +130,22 @@ fn read_sql(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -
     db.query_params(sql, params.view_of())?
 }
 
+// #1315 shipped reporting at 40. Earlier role-only 40 and reviewer-only 41
+// boards can lack some or all of its objects, including the lookup index.
+priv fn limitation_tables_present(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.query("SELECT name FROM sqlite_master WHERE (type='table' AND name IN ('limitations','limitation_events','limitation_grants')) OR (type='index' AND name='limitation_sources' AND tbl_name='limitation_events')")?.len() == 4
+}
+
+priv fn permission_table_present(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='permission_reviews'")?.is_empty()
+}
+
+// Keep the schema-40 role lineage readable without enabling memory use.
+// #1311 owns the feature and its subsequent schema-42 migration.
+priv fn role_tables_present(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.query("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('role_memory','role_delivery')")?.len() == 2
+}
+
 fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     db.set_busy_timeout(std.time.seconds(10))
     // Every command opens the file, so an open must not take a lock once the file is set up.
@@ -137,10 +153,11 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
     let version = num_at(db.query("PRAGMA user_version")?, 0, 0)
     // A newer build owns this file. Do not guess at its tables.
     if version > SCHEMA_VERSION { fail bsqlite.Error.Unsupported }
-    if version == SCHEMA_VERSION { return }
+    if version == SCHEMA_VERSION && role_tables_present(mut db)? && limitation_tables_present(mut db)? && permission_table_present(mut db)? { return }
     db.transaction_immediate { mut tx =>
         // Another process may have just made or upgraded the tables.
         let found = num_at(tx.query("PRAGMA user_version")?, 0, 0)
+        if found > SCHEMA_VERSION { fail bsqlite.Error.Unsupported }
         if found < 1 { for sql in SCHEMA { let _ = tx.exec(sql)? } }
         if found < 2 { for sql in SCHEMA_2 { let _ = tx.exec(sql)? } }
         if found < 3 { let _ = tx.exec(SCHEMA_3)? }
@@ -241,11 +258,18 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
                 let _ = run_sql(mut tx,"INSERT INTO findings VALUES(?,?,?,?,?,?,?)",[num(num_at(rows,i,0)),txt(b.repo.lower()),num(num_at(rows,i,1)),num(num_at(rows,i,2)),txt(binding),num(num_at(rows,i,4)),num(num_at(rows,i,5))])?
             }
         }
-        if found < 40 {
+        if found < 40 || !limitation_tables_present(mut tx)? {
             let _ = tx.exec("CREATE TABLE IF NOT EXISTS limitation_events(run INTEGER PRIMARY KEY, project INTEGER NOT NULL, kind TEXT NOT NULL)")?
             let _ = tx.exec("CREATE TABLE IF NOT EXISTS limitations(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, kind TEXT NOT NULL, version TEXT NOT NULL, detail TEXT NOT NULL, verified INTEGER DEFAULT 0, result TEXT DEFAULT 'Private draft', url TEXT DEFAULT '', due INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0, sending INTEGER DEFAULT 0, UNIQUE(project,kind))")?
             let _ = tx.exec("CREATE INDEX IF NOT EXISTS limitation_sources ON limitation_events(project,kind)")?
             let _ = tx.exec("CREATE TABLE IF NOT EXISTS limitation_grants(project INTEGER, scope TEXT, PRIMARY KEY(project,scope))")?
+        }
+        if found < 41 || !permission_table_present(mut tx)? {
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS permission_reviews(run INTEGER, request TEXT, evidence TEXT NOT NULL, at INTEGER, outcome TEXT, consumed INTEGER DEFAULT 0, PRIMARY KEY(run,request))")?
+        }
+        if !role_tables_present(mut tx)? {
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS role_delivery(run INTEGER NOT NULL, memory INTEGER NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(run,memory))")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS role_memory(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, role TEXT NOT NULL COLLATE NOCASE, original TEXT NOT NULL, body TEXT NOT NULL, proof TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'Suggested', used INTEGER NOT NULL DEFAULT 0, applied INTEGER NOT NULL DEFAULT 0, history TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1, UNIQUE(project,role,original))")?
         }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
