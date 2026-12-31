@@ -92,8 +92,10 @@ fn delegate_goal(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, a: An
     if plan.tasks.is_empty() || plan.tasks.len() > max_tasks { return false }
     if !allow_mixed && (!plan.ask.is_empty() || !plan.board.is_empty() || !plan.github.is_empty() || !plan.wake.is_empty() || !plan.until.is_empty() || !plan.flag.is_empty() || !plan.remember.is_empty() || !plan.forget.is_empty() || !plan.pages.is_empty() || !plan.suggest.is_empty()) { return false }
     let goal = p.tasks[r.task].id
+    if !plan_raw_role_problem(plan.clone(), s.team.clone()).is_empty() { return false }
     for t in plan.tasks {
         let by = step_run(t, r, s.team)
+        // A pinned role still requires approval when it would run away from the lead's machine.
         by.node = r.node.clone()
         by.task = r.task
         if has_routing(t) || !t.project.is_empty() || !can_delegate(s, p, by) { return false }
@@ -101,7 +103,9 @@ fn delegate_goal(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, a: An
     db.transaction_immediate { mut tx =>
         let rows = read_sql(mut tx, "SELECT id FROM runs WHERE task = ? AND id <= ? ORDER BY id LIMIT 2", [num(goal), num(r.id)])?
         if rows.len() != 1 || !read_sql(mut tx, "SELECT task FROM routines WHERE task = ?", [num(goal)])?.is_empty() { return false }
-        let question = plan_question(plan, r, s.team)
+        let targets = plan_targets(s, p.id, plan, r)
+        let shown = targets.map(|node| if node.is_empty() { "Automatic (compatible machine)" } else { worker_name(s, node) })
+        let question = plan_question(plan, r, s.team, shown)
         if run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto, delivered, source, scope) SELECT id, '$PLAN_REQUEST', ?, 'allow', ?, 1, 1, 'Automatic · goal plan', 'This plan only' FROM runs WHERE id = ? AND live = 1 AND stop = 0", [txt(question), num(unix_now().to_u64()), num(r.id)])? != 1 { return false }
         let done = reply.clone()
         done.output = "${a.message}\n\nStarted automatically after checking the project, agents and dependencies.\n$question".trim()
@@ -121,7 +125,7 @@ fn start_steps(mut db: bsqlite.Database, s: State, project: u64, goal: u64, r: R
         ids.push(id)
         let _ = run_sql(mut db, "UPDATE tasks SET base = (SELECT base FROM tasks WHERE id = ?) WHERE id = ?", [num(goal), num(id)])?
         let by = step_run(t, r, s.team)
-        by.node = r.node.clone()
+        by.node = placement_for(s, project, by.role, r.node)
         by.prompt = step_text(t)
         by.tree = "*"
         by.delegated = "work"
@@ -133,7 +137,12 @@ fn start_steps(mut db: bsqlite.Database, s: State, project: u64, goal: u64, r: R
 // The same eligibility and read-only prompt are used for normal results and
 // task results that have first been held for a management decision.
 fn reviewer_name(s: State, r: Run) -> str {
-    if find_member(s.team, "Reviewer").is_some() { "Reviewer" } else if r.agent == "Antigravity" { "Codex" } else if !r.role.is_empty() { r.role.clone() } else { r.agent.clone() }
+    if find_member(s.team, "Reviewer") is .Some(m) && m.name.lower() != r.role.lower() { return m.name.clone() }
+    if r.agent == "Antigravity" { return "Codex" }
+    if !r.role.is_empty() && r.role.lower() != "reviewer" { return r.role.clone() }
+    if r.role.is_empty() { return r.agent.clone() }
+    for a in AGENTS { if a != r.agent { return a.clone() } }
+    r.agent.clone()
 }
 
 fn review_worker(s: State, project: u64, role: str, author: str) -> str {

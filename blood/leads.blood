@@ -169,7 +169,7 @@ fn crew(s: State, p: Project, r: Run, starts: bool = false) -> Crew needs { std.
 /// How a lead reads the list of agents. An earlier list in the same session may be out of date.
 fn crew_notes(c: Crew) -> str {
     let out = if c.out.is_empty() { "" } else { "\n\nTeam members who cannot take tasks now: ${std.text.join(c.out, ", ")}." }
-    "This current list replaces any earlier one. Work for a machine that is busy or away waits for it. If the person names an agent, use that one or say why it cannot take the work. Never give the work to another instead without asking.$out"
+    "This current list replaces any earlier one. Use the exact Team role name shown before its parentheses when a role fits, never its bare provider. Work for a machine that is busy or away waits for it; it does not fall back to another provider or machine. If the person names an agent, use that one or say why it cannot take the work. Never give the work to another instead without asking.$out"
 }
 
 /// What the person's contact in Chat knows beside the files.
@@ -177,7 +177,7 @@ fn chat_context(s: State, i: u64, r: Run) -> str needs { std.sys.Fs, std.sys.Env
     let rows: Vec<str> = []
     let starts = !r.auto && lead_starts(s, s.projects[i], r) && can_delegate(s, s.projects[i], r)
     let who = crew(s, s.projects[i], r, starts)
-    rows.push("Agents you can give tasks to: ${if who.names.is_empty() { "none" } else { std.text.join(who.names, ", ") }}. Choose one whose role in parentheses fits, and name it without its role. ${crew_notes(who)}")
+    rows.push("Agents you can give tasks to: ${if who.names.is_empty() { "none" } else { std.text.join(who.names, ", ") }}. Choose the exact Team role name that fits; use a raw provider only when the person explicitly asks for it or no corresponding role is configured. ${crew_notes(who)}")
     if starts { rows.push("Within approval limits, tasks you propose in answer to the person's own message start at once, and so do \"message\" and \"run\" in a board block. A plan with an agent that starts only after the person's yes waits for it as a whole. So propose them only when the person wants something done, and say how you split the work. If it is unclear what they want, ask first and leave the block out.") }
     let p = s.projects[i]
     if r.auto && root_of(p,r).prompt.starts_with(NEWS) && p.runs.any(|q| q.lead_wait && q.fact_lead == p.tasks[r.task].id) {
@@ -212,7 +212,7 @@ fn chat_context(s: State, i: u64, r: Run) -> str needs { std.sys.Fs, std.sys.Env
 fn goal_context(s: State, i: u64, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let who = crew(s, s.projects[i], r)
     let board = lead_context(s, i, r.task)
-    "Available agents: ${if who.names.is_empty() { "none" } else { std.text.join(who.names, ", ") }}. Name an agent without its role. ${crew_notes(who)}${if board.is_empty() { "" } else { "\n\n$board" }}"
+    "Available agents: ${if who.names.is_empty() { "none" } else { std.text.join(who.names, ", ") }}. Use the exact Team role name for each task, not its bare provider. ${crew_notes(who)}${if board.is_empty() { "" } else { "\n\n$board" }}"
 }
 
 /// Whether this turn answers a message that the person wrote in Chat, also when the lead first read tasks or corrected
@@ -236,14 +236,29 @@ fn blocked_words(s: State, p: Project, by: Run) -> str {
     "the settings for ${run_name(by)} or for ${if by.node == "Local" { "this computer" } else { by.node }} do not let it work alone here"
 }
 
+/// An automatic plan that names a raw provider while Team roles exist waits for the person's explicit yes.
+fn plan_raw_role_problem(plan: Plan, team: Vec<Member>) -> str {
+    if team.is_empty() { return "" }
+    for t in plan.tasks {
+        if t.agent.is_empty() { continue }
+        if cast(team.clone(), t.agent, "") is .Some(by) && by.role.is_empty() {
+            return "it uses raw provider ${by.agent} instead of the configured Team roles"
+        }
+    }
+    ""
+}
+
 /// Why a plan of a lead that may start work still waits for a yes, or empty.
 priv fn held_back(s: State, p: Project, r: Run, plan: Plan) -> str {
     if !plan.board.is_empty() { return "it also changes tasks that are already on the board" }
+    let raw = plan_raw_role_problem(plan.clone(), s.team.clone())
+    if !raw.is_empty() { return raw }
     let all: Vec<Run> = [r.clone()]
     for t in plan.tasks {
         if !t.project.is_empty() { return "it gives a goal to another project" }
         if has_routing(t) { return "it requests a different worker or workload routing" }
         let by = step_run(t, r, s.team)
+        // Automatic starts stay on the lead's own machine unless the person approves remote routing.
         by.node = r.node.clone()
         by.task = r.task
         by.delegated = "work"
@@ -266,7 +281,9 @@ fn start_asked(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut a: 
     if !why.is_empty() { a.message = "${a.message}\n\nThis waits for your yes, because $why.".trim(); return false }
     let chat = p.tasks[r.task].id
     db.transaction_immediate { mut tx =>
-        if run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto, delivered, source, scope) SELECT id, '$PLAN_REQUEST', ?, 'allow', ?, 1, 1, 'Automatic · Lead chat plan', 'This plan only' FROM runs WHERE id = ? AND live = 1 AND stop = 0", [txt(plan_question(plan, r, s.team)), num(unix_now().to_u64()), num(r.id)])? != 1 { return false }
+        let targets = plan_targets(s, p.id, plan, r)
+        let shown = targets.map(|node| if node.is_empty() { "Automatic (compatible machine)" } else { worker_name(s, node) })
+        if run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto, delivered, source, scope) SELECT id, '$PLAN_REQUEST', ?, 'allow', ?, 1, 1, 'Automatic · Lead chat plan', 'This plan only' FROM runs WHERE id = ? AND live = 1 AND stop = 0", [txt(plan_question(plan, r, s.team, shown)), num(unix_now().to_u64()), num(r.id)])? != 1 { return false }
         let done = reply.clone()
         done.output = a.message.clone()
         finish(mut tx, r, done)?

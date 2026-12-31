@@ -108,6 +108,12 @@ fn pick_row(mut s: State, value: str, mut cmds: ui.Cmds<Msg>) {
         // A model of the routine's own was for the one who had it.
         if value != s.view.routine_who { s.view.routine_model = "" }
         s.view.routine_who = value.clone()
+        if s.project < s.projects.len() {
+            if find_member(s.team, value.clone()) is .Some(m) {
+                let route = route_for(s, s.projects[s.project].id, m.name)
+                if !route.is_empty() { s.view.routine_node = route }
+            }
+        }
     }
     else if s.view.menu.kind == PR_PROJECT { s.view.pr_project=std.text.parse_u64(value) ?? 0 }
     else if s.view.menu.kind == JOINS { s.view.join_project = std.text.parse_u64(value) ?? 0; s.view.join_folder = "" }

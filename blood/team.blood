@@ -35,12 +35,15 @@ fn find_member(team: Vec<Member>, name: str) -> Option<Member> {
 }
 
 /// A run by a team member or a plain CLI, whichever has this name. A model given here wins over the member's.
+/// Named Team roles win first, so a role never loses its provider, model or identity to a bare provider name.
 fn cast_with(reg: ProviderRegistry, team: Vec<Member>, name: str, model: str) -> Option<Run> {
+    if find_member(team, name) is .Some(m) {
+        return .Some(Run { task: 0, agent: m.agent.clone(), status: "", role: m.name.clone(), model: if model.is_empty() { m.model.clone() } else { model.clone() } })
+    }
     if resolve_agent(reg, name) is .Some(spec) {
         return .Some(Run { task: 0, agent: spec.name.clone(), status: "", model: model.clone() })
     }
-    let m = find_member(team, name) ?? return .None
-    .Some(Run { task: 0, agent: m.agent.clone(), status: "", role: m.name.clone(), model: if model.is_empty() { m.model.clone() } else { model.clone() } })
+    .None
 }
 
 fn cast(team: Vec<Member>, name: str, model: str) -> Option<Run> {

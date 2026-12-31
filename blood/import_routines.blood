@@ -66,12 +66,21 @@ fn routine_preview(home: str, id: u64) -> str needs { std.sys.Fs } fails { bsqli
     if home.is_empty() { fail bsqlite.Error.Usage }
     let db = bsqlite.Database.open("$home/threadlane.db")?
     defer bsqlite.Database.close(move db)
-    let rows = read_sql(mut db, "SELECT r.paused,r.rule,r.role,r.agent,r.node,o.value FROM routines r LEFT JOIN options o ON o.name='rust-schedule:' || r.project || ':' || r.task WHERE r.id=?", [num(id)])?
+    let rows = read_sql(mut db, "SELECT r.paused,r.rule,r.role,r.agent,r.node,o.value,r.model,r.project,r.task,r.due,r.next FROM routines r LEFT JOIN options o ON o.name='rust-schedule:' || r.project || ':' || r.task WHERE r.id=?", [num(id)])?
     if rows.is_empty() { return "" }
     let source = text_at(rows, 0, 5)
     let status = if num_at(rows, 0, 0) == 1 { "paused" } else { "active" }
     let current = "R-$id $status · ${text_at(rows, 0, 1)} · ${text_at(rows, 0, 2)} (${text_at(rows, 0, 3)}) on ${text_at(rows, 0, 4)}"
-    if source.is_empty() { "Rust source conditions unavailable.\nCurrent: $current" } else { "At import: $source\nCurrent: $current" }
+    let team: Vec<Member> = []
+    let team_rows = read_sql(mut db, "SELECT name,about,agent,model,backup,mode,most,skills FROM team ORDER BY name", [])?
+    for i in 0..team_rows.len() { team.push(Member { name: text_at(team_rows,i,0), about:text_at(team_rows,i,1), agent:text_at(team_rows,i,2), model:text_at(team_rows,i,3), backup:text_at(team_rows,i,4), mode:num_at(team_rows,i,5), most:num_at(team_rows,i,6), skills:std.json.decode<Vec<str>>(text_at(team_rows,i,7)) ?? [] }) }
+    let options: Vec<Choose> = []
+    let option_rows = read_sql(mut db, "SELECT name,value FROM options ORDER BY name", [])?
+    for i in 0..option_rows.len() { options.push(Choose { name:text_at(option_rows,i,0), value:text_at(option_rows,i,1) }) }
+    let view = State { team, options }
+    let routine = Routine { id, project:num_at(rows,0,7), task:num_at(rows,0,8), rule:text_at(rows,0,1), agent:text_at(rows,0,3), node:text_at(rows,0,4), due:num_at(rows,0,9), next:text_at(rows,0,10), paused:num_at(rows,0,0)==1, model:text_at(rows,0,6), role:text_at(rows,0,2) }
+    let resolved = "Resolved now: ${routine_route_words(view.clone(), routine.clone())}${if routine_binding_stale(view.clone(), routine.clone()) { "\n${routine_stale_words(view, routine)}" } else { "" }}"
+    if source.is_empty() { "Rust source conditions unavailable.\nCurrent: $current\n$resolved" } else { "At import: $source\nCurrent: $current\n$resolved" }
 }
 
 test "Rust schedule preview reports unsupported conditions without firing or granting tools" {

@@ -155,7 +155,8 @@ fn new_routine(mut s: State, idea: u64) {
     let names = talkers(s)
     s.view.routine_who = if lead_of(s, p) is .Some(m) { m.name.clone() } else if names.contains(chosen(s)) { chosen(s) } else if names.is_empty() { "" } else { names[0].clone() }
     s.view.routine_model = ""
-    s.view.routine_node = s.nodes[s.target].clone()
+    let route = if find_member(s.team, s.view.routine_who) is .Some(m) { route_for(s, p.id, m.name) } else { "" }
+    s.view.routine_node = if !route.is_empty() { route } else if s.target < s.nodes.len() { s.nodes[s.target].clone() } else { "Local" }
 }
 
 fn edit_routine(mut s: State, id: u64) {
@@ -169,8 +170,21 @@ fn edit_routine(mut s: State, id: u64) {
     s.view.routine_text = s.projects[s.project].tasks[k].text.clone()
     s.view.routine_time = timing_of(r.rule)
     s.view.routine_who = if r.role.is_empty() { r.agent.clone() } else { r.role.clone() }
-    s.view.routine_model = r.model.clone()
-    s.view.routine_node = r.node.clone()
+    // An edit shows the current role model and machine unless the routine has an explicit
+    // model pin for the same provider or a raw-provider binding.
+    let .Some(member) = find_member(s.team, r.role) else {
+        s.view.routine_model = r.model.clone()
+        s.view.routine_node = r.node.clone()
+        return
+    }
+    if r.role.is_empty() {
+        s.view.routine_model = r.model.clone()
+        s.view.routine_node = r.node.clone()
+        return
+    }
+    s.view.routine_model = if r.agent == member.agent { r.model.clone() } else { "" }
+    let route = route_for(s, s.projects[s.project].id, member.name)
+    s.view.routine_node = if route.is_empty() { r.node.clone() } else { route }
 }
 
 /// Saving a different provider explicitly drops a model pin intended for the old provider.
@@ -294,9 +308,12 @@ priv fn routine_about(s: State, r: Routine, k: u64, who: str, mut v: ui.View<Msg
         v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
             // What the sidebar, the page's edges and the rest of the card leave for the title.
             v.text("title", fitted(mut v, headline(p.tasks[k].text, 120), ui.Font.sized(13.0, ui.FACE_SEMIBOLD), v.width() - if small { 440.0 } else { 760.0 }), strong(mut v))
-            let place = if r.node == "Local" { "" } else { " on ${r.node}" }
+            let actual_node = routine_node(s, r)
+            let place = if actual_node == "Local" { "" } else { " on ${worker_name(s, actual_node)}" }
             let next = if small && !r.paused { " · next ${until_due(s.now, r.due)}" } else { "" }
             para(mut v, "when", "${rule_words(r.rule)}$next · ${routine_runner_words(s, r)}$place", muted(mut v))
+            let stale = routine_stale_words(s, r)
+            if !stale.is_empty() { para(mut v, "stale", stale, face(mut v, 12.0, ui.FACE_REGULAR, AMBER)) }
             routine_news(s, p, k, r, mut v)
             row_button(mut v, "notifications", if r.notify_all { "Notify every result" } else { "Notify changes only" }, "Change notification policy for $who", .RoutineNotify(r.id, !r.notify_all))
         }
@@ -422,11 +439,20 @@ fn routine_dialog(s: State, mut v: ui.View<Msg>) {
 /// Which model does the work. A member's own is set in Team, so it is only named here.
 priv fn who_words(s: State) -> str {
     let own = s.view.routine_model
-    if find_routine(s, s.view.routine_edit) is .Some(old) && find_member(s.team, s.view.routine_who) is .Some(m) && old.agent != m.agent && old.role == m.name {
-        return "Saving switches this routine from ${old.agent} to ${m.agent}${if own.is_empty() { "." } else { " and uses the model in Team." }}"
+    if find_routine(s, s.view.routine_edit) is .Some(old) && find_member(s.team, s.view.routine_who) is .Some(m) {
+        let stale = routine_stale_words(s, old)
+        let route = route_for(s, s.projects[s.project].id, m.name)
+        let where = if route.is_empty() { "" } else { " on ${worker_name(s, route)}" }
+        if old.agent != m.agent && old.role == m.name {
+            return "Saving switches this routine from ${old.agent} to ${m.agent}${where}${if own.is_empty() { " and uses the model in Team." } else { " and keeps the model in this dialog." }}${if stale.is_empty() { "" } else { "\n$stale" }}"
+        }
+        if !stale.is_empty() { return "Uses ${agent_words(m.agent, m.model)}$where, as set in Team.\n$stale" }
     }
     if !own.is_empty() { return "Uses ${model_words(own)}, only in this routine." }
-    let m = find_member(s.team, s.view.routine_who) ?? return "Uses its default model."
+    let m = find_member(s.team, s.view.routine_who) ?? {
+        if find_routine(s, s.view.routine_edit) is .Some(old) { let stale = routine_stale_words(s, old); if !stale.is_empty() { return "Uses its default model.\n$stale" } }
+        return "Uses its default model."
+    }
     "Uses ${agent_words(m.agent, m.model)}, as set in Team."
 }
 
@@ -491,18 +517,21 @@ test "a routine follows its member's model, unless it has its own" {
         assert save_member(mut db, load_team(mut db)?, m)?.is_empty()
         let s = State { projects: [] }
         let _ = sync(mut db, mut s)?
-        assert s.routines[0].model.is_empty() && s.routines[1].model == "opus"
-        assert runs_on(s, s.routines[0]) == ("Claude", "sonnet") && runs_on(s, s.routines[1]) == ("Claude", "opus")
+        assert s.routines[0].model == "" && s.routines[1].model == "opus" && s.routines[2].model == "haiku"
+        assert runs_on(s, s.routines[0]) == ("Claude", "sonnet") && runs_on(s, s.routines[1]) == ("Claude", "opus") && runs_on(s, s.routines[2]) == ("Claude", "haiku")
         m.agent = "Antigravity"
         m.model = "gemini"
         assert save_member(mut db, load_team(mut db)?, m)?.is_empty()
         let _ = sync(mut db, mut s)?
+        // A role-bound routine follows the role's current provider; old-provider model pins do not carry over.
+        assert runs_on(s, s.routines[0]) == ("Antigravity", "gemini") && runs_on(s, s.routines[1]) == ("Antigravity", "gemini")
+        for r in s.routines { assert r.model.is_empty() }
         for r in s.routines { assert run_routine(mut db, s, r)? }
         let _ = sync(mut db, mut s)?
         fire_routines(mut db, s)?
         let _ = sync(mut db, mut s)?
         let runs = s.projects[0].runs.clone()
-        assert runs.len() == 3 && runs[0].agent == "Claude" && runs[0].model.is_empty() && runs[1].agent == "Claude" && runs[1].model == "opus" && runs[2].agent == "Claude" && runs[2].model == "haiku" && runs[0].role == "Reviewer"
+        assert runs.len() == 3 && runs[0].agent == "Antigravity" && runs[0].model == "gemini" && runs[1].agent == "Antigravity" && runs[1].model == "gemini" && runs[2].agent == "Antigravity" && runs[2].model == "gemini" && runs[0].role == "Reviewer"
     }
 }
 
@@ -522,7 +551,7 @@ test "routine cards show the actual provider and inherited or pinned model" {
     s.team[0].agent = "Codex"
     s.team[0].model = "gpt-6"
     r.model = ""
-    assert routine_runner_words(s, r) == "Reviewer · Claude"
+    assert routine_runner_words(s, r) == "Reviewer · Codex (gpt-6)"
     r.role = ""
     assert routine_runner_words(s, r) == "Claude"
 }

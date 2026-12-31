@@ -156,8 +156,13 @@ fn queue_pinned_review(mut db: bsqlite.Database, mut s: State, i: u64, url: str,
 
 priv fn review(mut db: bsqlite.Database, mut s: State, i: u64, name: str, title: str, move ask: Run, base: str, after: Vec<u64>) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let .Some(r) = cast(s.team, if name.is_empty() { reviewer(s) } else { name.clone() }, "") else { s.view.notice = "There is no agent or team member $name."; return 0 }
-    if r.role.is_empty() && agent_index(r.agent) == s.view.agent { r.model = picked(s) }
-    r.node = ask.node.clone()
+    if r.role.is_empty() {
+        if agent_index(r.agent) == s.view.agent { r.model = picked(s) }
+        r.node = ask.node.clone()
+    } else {
+        // A named reviewer leaves placement empty so dispatch follows the role's current project pin.
+        r.node = ""
+    }
     r.tree = "*"
     r.prompt = "${ask.prompt}\n\n$REVIEW_FORM"
     if review_pin(base) is .Some(pin) {

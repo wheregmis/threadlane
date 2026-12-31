@@ -129,6 +129,8 @@ priv fn routine_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let node = worker_id(s, flag(mut args, "--on"))
     let model = flag(mut args, "--model")
+    let who = flag(mut args, "--agent")
+    if who.is_empty() { who = flag(mut args, "--role") }
     if !valid_model(model) { return problem("$model is not a model name.") }
     let n = args.len()
     let usage = usage_of("routine")
@@ -139,19 +141,49 @@ priv fn routine_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
         say("Done.")
         return 0u8
     }
-    if (n == 4 || n == 5) && args[1] == "edit" {
-        let id = std.json.decode<u64>(args[2].upper().replace("R-", "")) ?? 0
+    if n >= 3 && (args[1] == "edit" || args[1] == "rebind") && (args[2].starts_with("R-") || args[2].starts_with("r-") || (std.json.decode<u64>(args[2]) ?? 0) > 0) {
+        let id = std.json.decode<u64>(if args[2].starts_with("R-") || args[2].starts_with("r-") { args[2][2..args[2].len()].clone() } else { args[2].clone() }) ?? 0
         let .Some(r) = find_routine(s, id) else { return problem("There is no routine ${args[2]}.") }
-        let text = if n == 5 { args[4].clone() } else { "" }
-        if n == 4 { for p in s.projects { if spot(p, r.task) is .Some(k) { text = p.tasks[k].text.clone() } } }
-        r.rule = args[3].clone()
-        if !model.is_empty() { r.model = model.clone() }
-        if !node.is_empty() { r.node = node.clone() }
+        let rebind = args[1] == "rebind"
+        let text = ""
+        for p in s.projects { if spot(p, r.task) is .Some(k) { text = p.tasks[k].text.clone() } }
+        let chosen = who.clone()
+        if rebind {
+            if n >= 4 && args[3].len() > 0 { chosen = args[3].clone() } else if chosen.is_empty() { chosen = if r.role.is_empty() { r.agent.clone() } else { r.role.clone() } }
+        } else {
+            if n >= 4 { r.rule = args[3].clone() }
+            if n >= 5 { text = args[4].clone() }
+            else if n > 5 { return problem(usage) }
+        }
+        if !chosen.is_empty() {
+            let .Some(by) = cast(s.team, chosen.clone(), "") else { return problem("There is no agent or team member $chosen.") }
+            let changed = by.agent != r.agent || by.role != r.role
+            r.agent = by.agent.clone()
+            r.role = by.role.clone()
+            if !model.is_empty() { r.model = model.clone() }
+            else if changed {
+                // Switching provider drops an old provider's model pin; a role inherits its current model.
+                r.model = ""
+            }
+            if !node.is_empty() { r.node = node.clone() }
+            else if !r.role.is_empty() {
+                let route = route_for(s, r.project, r.role)
+                if !route.is_empty() { r.node = route }
+            }
+        } else {
+            if !model.is_empty() { r.model = model.clone() }
+            if !node.is_empty() { r.node = node.clone() }
+        }
         if !s.nodes.contains(r.node) { return problem("There is no machine ${r.node}.") }
+        if agent_index(r.agent) >= AGENTS.len() { return problem("Unknown agent ${r.agent}.") }
+        let wrong_model = model_problem(agent_index(r.agent), r.model)
+        if !wrong_model.is_empty() { return problem(wrong_model) }
         let wrong = change_routine(mut db, s, r, text)?
         if !wrong.is_empty() { return problem(wrong) }
         let _ = sync(mut db, mut s)?
-        if find_routine(s, id) is .Some(now) { say("R-$id  Next ${now.next}") }
+        if find_routine(s, id) is .Some(now) {
+            say("R-$id  ${routine_route_words(s, now)}  Next ${now.next}${if routine_binding_stale(s, now) { "\n${routine_stale_words(s, now)}" } else { "" }}")
+        }
         return 0u8
     }
     if n == 3 {
@@ -178,7 +210,8 @@ priv fn routine_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
     if !model_ready(mut s) { return problem(s.view.notice) }
     if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
     if !enter_or_add(mut db, mut s, cwd)? { return problem("Cannot add $cwd.") }
-    let wrong = add_routine(mut db, Routine { project: s.projects[s.project].id, rule: args[1].clone(), agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: model.clone(), node: if node.is_empty() { "Local" } else { node.clone() } }, args[3])?
+    let target = if !node.is_empty() { node.clone() } else { placement_for(s, s.projects[s.project].id, s.view.role, "Local") }
+    let wrong = add_routine(mut db, Routine { project: s.projects[s.project].id, rule: args[1].clone(), agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: model.clone(), node: target }, args[3])?
     if !wrong.is_empty() { return problem(wrong) }
     let _ = sync(mut db, mut s)?
     let r = s.routines[s.routines.len() - 1]
@@ -198,7 +231,7 @@ priv fn routines_command(mut s: State, move args: Vec<str>, cwd: str) -> u8
             if r.project != p.id { continue }
             let .Some(k) = spot(p, r.task) else { continue }
             count += 1
-            say("R-${r.id}  ${r.rule}  ${if r.paused { "Paused" } else { "Next ${r.next}" }}${if r.idle.is_empty() { "" } else { "  Nothing new ${r.idle}, not run" }}  ${if r.notify_all { "Notify all" } else { "Notify changes" }}  ${describe(p, k, s)}")
+            say("R-${r.id}  ${r.rule}  ${if r.paused { "Paused" } else { "Next ${r.next}" }}  ${routine_route_words(s, r)}${if r.idle.is_empty() { "" } else { "  Nothing new ${r.idle}, not run" }}  ${if r.notify_all { "Notify all" } else { "Notify changes" }}  ${describe(p, k, s)}${if routine_binding_stale(s, r) { "\n  ${routine_stale_words(s, r)}" } else { "" }}")
         }
     }
     if count == 0 { say("No routines for $cwd.") }

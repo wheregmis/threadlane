@@ -29,12 +29,29 @@ const WORKFLOW_STAGES: u64 = 64
     review: u64 = 0
 }
 
-fn software_workflow() -> WorkflowTemplate {
-    WorkflowTemplate { version: WORKFLOW_VERSION, name: "Software change", reviewer: "Claude", stages: [
-        WorkflowStage { title: "Build", agent: "Codex", instruction: "Implement the goal. Keep the change focused, add regression coverage and run the affected checks. Report what changed and what remains unverified." },
-        WorkflowStage { title: "Verify", agent: "Codex", instruction: "Check the inherited work against the goal. Run the project's relevant tests, lint and build; report actual commands, outcomes and any checks you could not run. Do not treat a skipped or failed check as a pass. Report problems for the person to decide instead of making fixes; do not publish." }
+fn named_role(team: Vec<Member>, candidates: Vec<str>, skip: str = "") -> str {
+    for name in candidates {
+        if !skip.is_empty() && name.lower() == skip.lower() { continue }
+        if find_member(team, name) is .Some(m) { return m.name.clone() }
+    }
+    ""
+}
+
+/// Choose named Team roles for the built-in workflow where they exist, with a clear raw fallback only when absent.
+fn software_workflow_for(team: Vec<Member>) -> WorkflowTemplate {
+    let build = named_role(team.clone(), ["Fullstack Developer", "Backend Developer", "Frontend Developer", "Engineer"], "")
+    if build.is_empty() { build = "Codex" }
+    let verify = named_role(team.clone(), ["Reporter", "Chief of Staff", "Lead", "Engineer", "Fullstack Developer"], if build == "Codex" { "" } else { build.clone() })
+    if verify.is_empty() { verify = "Codex" }
+    let reviewer = named_role(team.clone(), ["Reviewer"], "")
+    if reviewer.is_empty() { reviewer = "Claude" }
+    WorkflowTemplate { version: WORKFLOW_VERSION, name: "Software change", reviewer, stages: [
+        WorkflowStage { title: "Build", agent: build, instruction: "Implement the goal. Keep the change focused, add regression coverage and run the affected checks. Report what changed and what remains unverified." },
+        WorkflowStage { title: "Verify", agent: verify, instruction: "Check the inherited work against the goal. Run the project's relevant tests, lint and build; report actual commands, outcomes and any checks you could not run. Do not treat a skipped or failed check as a pass. Report problems for the person to decide instead of making fixes; do not publish." }
     ] }
 }
+
+fn software_workflow() -> WorkflowTemplate { software_workflow_for([]) }
 
 priv fn workflow_problem(t: WorkflowTemplate, goal: str, team: Vec<Member>) -> str {
     if std.json.encode(t).len() > WORKFLOW_BYTES { return "The template is larger than $WORKFLOW_BYTES bytes." }
@@ -42,20 +59,23 @@ priv fn workflow_problem(t: WorkflowTemplate, goal: str, team: Vec<Member>) -> s
     if t.name.trim().is_empty() || t.name.len() > 100 || t.name.contains("\n") || t.name.contains("\r") { return "Give the workflow a short, one-line name." }
     if goal.trim().is_empty() || goal.len() > 8000 { return "Give a nonempty workflow goal (up to 8000 bytes)." }
     if t.stages.is_empty() || t.stages.len() > WORKFLOW_STAGES { return "A workflow needs 1 to $WORKFLOW_STAGES stages." }
-    if cast(team, t.reviewer, "").is_none() { return "Unknown reviewer ${t.reviewer}." }
+    let reviewer = cast(team, t.reviewer, "") ?? return "Unknown reviewer ${t.reviewer}."
     let names: Vec<str> = []
     for stage in t.stages {
         if stage.title.trim().is_empty() || stage.title.len() > 100 || stage.title.contains("\n") || stage.title.contains("\r") { return "Each stage needs a short, one-line title." }
         if names.contains(stage.title.trim().lower()) { return "Duplicate stage title ${stage.title}." }
         names.push(stage.title.trim().lower())
         if stage.instruction.trim().is_empty() || stage.instruction.len() > 8000 { return "Stage ${stage.title} needs instructions (up to 8000 bytes)." }
-        if cast(team, stage.agent, "").is_none() { return "Unknown agent ${stage.agent} for stage ${stage.title}." }
+        let worker = cast(team, stage.agent, "") ?? return "Unknown agent ${stage.agent} for stage ${stage.title}."
+        let same_role = !reviewer.role.is_empty() && !worker.role.is_empty() && reviewer.role.lower() == worker.role.lower()
+        let same_raw = reviewer.role.is_empty() && worker.role.is_empty() && reviewer.agent.lower() == worker.agent.lower()
+        if same_role || same_raw { return "The independent reviewer must use a separate role or provider from stage ${stage.title}." }
     }
     ""
 }
 
-priv fn read_workflow(path: str, cwd: str) -> Result<WorkflowTemplate, str> needs { std.sys.Fs } {
-    if path == "software" { return .Ok(software_workflow()) }
+priv fn read_workflow(path: str, cwd: str, team: Vec<Member> = []) -> Result<WorkflowTemplate, str> needs { std.sys.Fs } {
+    if path == "software" { return .Ok(software_workflow_for(team)) }
     let file = if path.starts_with("/") { path.clone() } else { "$cwd/$path" }
     let raw = std.sys.Fs.read_regular_bounded_nofollow(file, WORKFLOW_BYTES) ?? return .Err("Cannot read the workflow as a regular file of at most $WORKFLOW_BYTES bytes.")
     let data = std.bytes.to_str(raw.view_of()) ?? return .Err("The workflow is not UTF-8.")
@@ -68,13 +88,27 @@ fn workflow_text(t: WorkflowTemplate, goal: str, i: u64) -> str {
     "${t.name}: ${stage.title} (${i + 1}/${t.stages.len()})\n\nWorkflow template version ${t.version}. Goal:\n${goal.trim()}\n\nStage instructions:\n${stage.instruction.trim()}\n\nReport the actual result for the person to inspect before the next stage. Do not push, merge or publish as part of this stage."
 }
 
-fn workflow_preview(t: WorkflowTemplate, goal: str) -> str {
+/// Show a template actor with the exact Team provider/model and resolved machine it will use now.
+fn workflow_actor_words(team: Vec<Member>, name: str, s: State, project: u64) -> str {
+    let .Some(by) = cast(team, name, "") else { return "$name (unknown agent)" }
+    let model = if by.model.is_empty() { "" } else { model_words(by.model) }
+    let who = if by.role.is_empty() {
+        if model.is_empty() { "${by.agent} (raw provider)" } else { "${by.agent} ($model, raw provider)" }
+    } else {
+        if model.is_empty() { "${by.role} (${by.agent})" } else { "${by.role} (${by.agent}, $model)" }
+    }
+    let route = route_for(s, project, by.role)
+    let machine = if route.is_empty() { "automatic placement" } else { "on ${worker_name(s, route)}" }
+    "$who $machine"
+}
+
+fn workflow_preview(t: WorkflowTemplate, goal: str, team: Vec<Member> = [], s: State = State {}, project: u64 = 0) -> str {
     let rows: Vec<str> = ["${t.name} (template v${t.version})", "Goal: ${goal.trim()}"]
     for i in 0..t.stages.len() {
         let stage = t.stages[i]
-        rows.push("${i + 1}. ${stage.title} — ${stage.agent}${if i == 0 { "" } else { ", after ${i}" }}\n   ${stage.instruction.trim()}")
+        rows.push("${i + 1}. ${stage.title} — ${workflow_actor_words(team, stage.agent, s, project)}${if i == 0 { "" } else { ", after ${i}" }}\n   ${stage.instruction.trim()}")
     }
-    rows.push("Final review: ${t.reviewer}, in a separate session.\nInspect checks and review findings, open a pull request, and approve any merge yourself. Nothing starts or publishes from the template alone.")
+    rows.push("Final review: ${workflow_actor_words(team, t.reviewer, s, project)}, in a separate session.\nInspect checks and review findings, open a pull request, and approve any merge yourself. Nothing starts or publishes from the template alone.")
     std.text.join(rows, "\n")
 }
 
@@ -194,11 +228,16 @@ fn workflow_launch_problem(s: State, p: Project, w: WorkflowInstance, review: bo
         if next == w.tasks.len() { return "All stage runs ended. Inspect their evidence and request the independent review." }
         let k = spot(p, w.tasks[next]) ?? return "Stage missing."
         if p.runs.any(|r| r.task == k && r.live) { return "This stage already has a run in progress." }
-        if cast(s.team, w.template.stages[next].agent, "").is_none() { return WHO.clone() }
+        let .Some(by) = cast(s.team, w.template.stages[next].agent, "") else { return WHO.clone() }
+        let off = switched_off(p, by.agent, by.role)
+        if !off.is_empty() { return "$off is switched off in this project." }
     } else {
         if next < w.tasks.len() { return "Finish the stage runs and inspect their checks before requesting a review." }
         if w.review > 0 && spot(p, w.review) is .Some(old) && p.runs.any(|r| r.task == old && r.live) { return "The earlier review is still in progress." }
-        if cast(s.team, w.template.reviewer, "").is_none() { return WHO.clone() }
+        let .Some(by) = cast(s.team, w.template.reviewer, "") else { return WHO.clone() }
+        let off = switched_off(p, by.agent, by.role)
+        if !off.is_empty() { return "$off is switched off in this project." }
+        if by.role.is_empty() { let .Some(worker) = cast(s.team, w.template.stages[w.tasks.len() - 1].agent, "") else { return WHO.clone() }; if worker.role.is_empty() && worker.agent.lower() == by.agent.lower() && !w.tasks.is_empty() { return "The independent reviewer must use a separate role or provider from every stage." } }
     }
     ""
 }
@@ -220,10 +259,14 @@ fn launch_workflow(mut db: bsqlite.Database, s: State, id: u64, project: u64, re
     if !review {
         let next = workflow_next(p, w)
         let k = spot(p, w.tasks[next]) ?? return ("Stage missing.", 0)
+        let .Some(actor) = cast(fresh.team, w.template.stages[next].agent, "") else { return (WHO.clone(), 0) }
         if !appoint(mut fresh, w.template.stages[next].agent, "") { return (WHO.clone(), 0) }
         if !model_ready(mut fresh) { return (fresh.view.notice.clone(), 0) }
+        // A named role follows its current project pin or project default. Only a raw provider
+        // with no routing keeps the legacy Local default.
+        let target = if actor.role.is_empty() { placement_for(fresh, p.id, "", "Local") } else { route_for(fresh, p.id, actor.role) }
         fresh.task = .Some(k)
-        start(mut db, mut fresh, "Local")?
+        start(mut db, mut fresh, target)?
         if !fresh.view.notice.is_empty() { return (fresh.view.notice.clone(), 0) }
         return ("", w.tasks[next])
     }
@@ -238,12 +281,16 @@ fn launch_workflow(mut db: bsqlite.Database, s: State, id: u64, project: u64, re
 fn workflow_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let usage = "Use: threadlane workflow template | preview TEMPLATE GOAL | create TEMPLATE GOAL | status W-ID | start W-ID | review W-ID"
-    if args.len() == 2 && args[1] == "template" { say(std.json.encode(software_workflow())); return 0u8 }
+    if args.len() == 2 && args[1] == "template" { say(std.json.encode(software_workflow_for(s.team))); return 0u8 }
     if args.len() == 4 && (args[1] == "create" || args[1] == "preview") {
-        let template = match read_workflow(args[2], cwd) { .Ok(t) => move t, .Err(e) => return problem(e) }
+        let template = match read_workflow(args[2], cwd, s.team) { .Ok(t) => move t, .Err(e) => return problem(e) }
         let wrong = workflow_problem(template, args[3], s.team)
         if !wrong.is_empty() { return problem(wrong) }
-        if args[1] == "preview" { say(workflow_preview(template, args[3])); return 0u8 }
+        if args[1] == "preview" {
+            let project = if enter(mut s, cwd) { s.projects[s.project].id } else { 0 }
+            say(workflow_preview(template, args[3], s.team, s, project))
+            return 0u8
+        }
         if !enter(mut s, cwd) { return problem("Add this project to Threadlane before creating a workflow.") }
         if s.projects[s.project].gone_as > 0 { return problem("Restore this project before creating a workflow.") }
         let w = create_workflow(mut db, s.projects[s.project].id, template, args[3])?
@@ -463,5 +510,83 @@ test "workflow capacity goes to Lead once while owner decisions remain visible" 
             assert fresh.projects[0].runs.len() == (if owner { 5 } else { 4 })
             if !owner { finish(mut db,fresh.projects[0].runs[3],Reply { status:DONE,output:"Done" })? }
         }
+    }
+}
+
+test "workflow launch follows named role pins and keeps the reviewer separate on Local" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        for m in [
+            Member { name: "Fullstack Developer", agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free", mode: 3 },
+            Member { name: "Reporter", agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free", mode: 3 },
+            Member { name: "Reviewer", agent: "Codex", model: "gpt-6-luna", mode: 3 },
+        ] { assert save_member(mut db, [], m)?.is_empty() }
+        set_option(mut db, role_key(1, "Fullstack Developer"), "Office-Linux")?
+        set_option(mut db, role_key(1, "Reporter"), "Office-Linux")?
+        set_option(mut db, role_key(1, "Reviewer"), "Local")?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let t = software_workflow_for(s.team)
+        let w = create_workflow(mut db, 1, t, "Ship it")?
+        let (wrong, first) = launch_workflow(mut db, s, w.tasks[0], 1, false)?
+        assert wrong.is_empty() && first == w.tasks[0]
+        let _ = sync(mut db, mut s)?
+        let build = s.projects[0].runs[0]
+        assert build.role == "Fullstack Developer" && build.agent == "OpenCode" && build.model == "opencode/deepseek-v4.1-flash-free" && build.node == "Office-Linux"
+        // A second launch while it is queued creates no duplicate.
+        let (again, none) = launch_workflow(mut db, s, w.tasks[0], 1, false)?
+        assert none == 0 && !again.is_empty()
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE', output = 'Built', tree = 'T-1-a' WHERE task = ?", [num(w.tasks[0])])?
+        let _ = sync(mut db, mut s)?
+        let (wrong, second) = launch_workflow(mut db, s, w.tasks[0], 1, false)?
+        assert wrong.is_empty() && second == w.tasks[1]
+        let _ = sync(mut db, mut s)?
+        let report = s.projects[0].runs[1]
+        assert report.role == "Reporter" && report.agent == "OpenCode" && report.node == "Office-Linux"
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE', output = 'Verified', tree = 'T-1-b' WHERE task = ?", [num(w.tasks[1])])?
+        let _ = sync(mut db, mut s)?
+        let (wrong, review) = launch_workflow(mut db, s, w.tasks[0], 1, true)?
+        assert wrong.is_empty() && review > 0
+        let _ = sync(mut db, mut s)?
+        let p = s.projects[0].clone()
+        let checked = p.runs[2].clone()
+        assert p.tasks[2].after == [w.tasks[1]] && checked.role == "Reviewer" && checked.agent == "Codex" && checked.model == "gpt-6-luna"
+        assert checked.node.is_empty() && route_for(s.clone(), 1, checked.role) == "Local"
+        let (again, none) = launch_workflow(mut db, s, w.tasks[0], 1, true)?
+        assert none == 0 && !again.is_empty()
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 3
+    }
+}
+
+test "workflow updates refuse started or historical work and leave its tasks untouched" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: LEAD, agent: "Codex", mode: 3 })?.is_empty()
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let old = create_workflow(mut db, 1, software_workflow(), "W-134 history")?
+        // Only the first stage ran, like a historical workflow with a future stage.
+        let _ = enqueue(mut db, old.tasks[0], Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "Historical" })?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE', output = 'Done' WHERE task = ?", [num(old.tasks[0])])?
+        let template = software_workflow_for(s.team)
+        let revision = workflow_revision(mut db, 1, old.tasks[0])?
+        let update = Management { act: "workflow-update", id: old.tasks[0], revision, text: "Replace", template: .Some(template.clone()) }
+        let wrong = management_check(mut db, s.team, 1, 0, update)?
+        assert wrong.contains("already started")
+        let kept = get_workflow(mut db, old.tasks[0])? ?? fail bsqlite.Error.Io
+        let _ = sync(mut db, mut s)?
+        assert kept.goal == "W-134 history" && kept.tasks == old.tasks && s.projects[0].tasks.len() == 2
+        // A completely unstarted template can still be updated unchanged in history.
+        let fresh = create_workflow(mut db, 1, software_workflow(), "Future template")?
+        let fine = Management { act: "workflow-update", id: fresh.tasks[0], revision: workflow_revision(mut db, 1, fresh.tasks[0])?, text: "Replacement", template: .Some(template) }
+        assert management_check(mut db, s.team, 1, 0, fine)?.is_empty()
+        assert workflow_revision(mut db, 1, fresh.tasks[0])?.len() > 0
     }
 }

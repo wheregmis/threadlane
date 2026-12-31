@@ -310,7 +310,8 @@ priv fn drain_checked(mut db: bsqlite.Database,s: State,source: u64,dir: str,rep
                     std.json.encode(Finding { issue, evidence:record.report.evidence.clone() })
                 } else { text_at(rows,0,2) }
                 let copy = insert_workflow(mut tx,b.project,w.template,"${w.goal}\nIssue #$issue from R-${b.routine} run $source\n$evidence")?
-                let run = Run { task:0,agent:AGENTS[fresh.view.agent],role:fresh.view.role.clone(),model:picked(fresh),status:QUEUED,node:"Local",tree:"*",prompt:workflow_text(copy.template,copy.goal,0),approved:mode_for(fresh.team,p,fresh.view.role)>0 }
+                let target = if fresh.view.role.is_empty() { placement_for(fresh, p.id, "", "Local") } else { route_for(fresh, p.id, fresh.view.role) }
+                let run = Run { task:0,agent:AGENTS[fresh.view.agent],role:fresh.view.role.clone(),model:picked(fresh),status:QUEUED,node:target,tree:"*",prompt:workflow_text(copy.template,copy.goal,0),approved:mode_for(fresh.team,p,fresh.view.role)>0 }
                 let queued = enqueue(mut tx,copy.tasks[0],run)?
                 if queued == 0 || run_sql(mut tx,"UPDATE findings SET queued=?,child=? WHERE source=? AND queued=0",[num(queued),num(copy.tasks[0]),num(source)])? != 1 { fail bsqlite.Error.Io }
                 if inventory_record(text_at(rows,0,2)) is .Some(record) {

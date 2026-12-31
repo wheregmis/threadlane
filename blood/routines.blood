@@ -174,10 +174,95 @@ fn insert_routine(mut db: bsqlite.Database, r: Routine, text: str, due: i64) -> 
     db.last_insert_rowid().to_u64()
 }
 
-/// Keep the approved provider. Only an unpinned model follows the member on that same provider.
+/// Resolve a role-bound routine to the role's current provider, model and machine.
+/// A routine with a role follows that role even after the member moves provider or machine.
+/// A routine without a role is an explicit raw-provider selection and stays as saved.
+fn routine_resolved(s: State, r: Routine) -> (str, str, str) {
+    if !r.role.is_empty() {
+        if find_member(s.team, r.role) is .Some(m) {
+            // Keep a routine's own model pin only while it still belongs to the same provider.
+            let model = if r.agent == m.agent && !r.model.is_empty() { r.model.clone() } else { m.model.clone() }
+            let node = placement_for(s, r.project, m.name, r.node.clone())
+            return (m.agent.clone(), model, node)
+        }
+    }
+    (r.agent.clone(), r.model.clone(), r.node.clone())
+}
+
+/// The current provider and model for a routine.
 fn runs_on(s: State, r: Routine) -> (str, str) {
-    if r.model.is_empty() && !r.role.is_empty() && find_member(s.team, r.role) is .Some(m) && m.agent == r.agent { return (r.agent.clone(), m.model.clone()) }
-    (r.agent.clone(), r.model.clone())
+    let (agent, model, _) = routine_resolved(s, r)
+    (agent, model)
+}
+
+fn routine_node(s: State, r: Routine) -> str {
+    let (_, _, node) = routine_resolved(s, r)
+    node
+}
+
+fn routine_role(s: State, r: Routine) -> str {
+    if !r.role.is_empty() {
+        if find_member(s.team, r.role) is .Some(m) { return m.name.clone() }
+    }
+    r.role.clone()
+}
+
+/// The exact provider, model and machine a routine will use now, for previews and warnings.
+fn routine_route_words(s: State, r: Routine, with_role: bool = true) -> str {
+    let (agent, model, node) = routine_resolved(s, r)
+    let role = if with_role && !r.role.is_empty() { "${routine_role(s, r)} · " } else { "" }
+    let model_text = if model.is_empty() { "" } else { " (${model})" }
+    "$role$agent$model_text on ${worker_name(s, node)}"
+}
+
+/// Whether a saved role binding no longer matches the current Team role or its machine.
+fn routine_binding_stale(s: State, r: Routine) -> bool {
+    if r.role.is_empty() { return false }
+    let .Some(m) = find_member(s.team, r.role) else { return true }
+    if r.role != m.name || r.agent != m.agent { return true }
+    placement_for(s, r.project, m.name, r.node.clone()) != r.node
+}
+
+/// A clear warning when a role was removed or its binding changed, including the actual route.
+fn routine_stale_words(s: State, r: Routine) -> str {
+    if !routine_binding_stale(s, r) { return "" }
+    let (agent, model, node) = routine_resolved(s, r)
+    if find_member(s.team, r.role) is .None {
+        return "Role ${r.role} is not in Team. Falling back to saved ${agent_words(r.agent, r.model)} on ${worker_name(s, node)}."
+    }
+    "Stale role binding. Current ${routine_role(s, r)} uses ${agent_words(agent, model)} on ${worker_name(s, node)}. Rebind with threadlane routine edit R-${r.id} --agent \"${routine_role(s, r)}\"."
+}
+
+/// Update saved role bindings to the current Team provider, model and machine.
+/// Only routines that name an existing role change; history, due time, pause state and runs stay untouched.
+fn migrate_routine_bindings(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if s.routines.is_empty() { return false }
+    let changed = false
+    let rows = read_sql(mut db, "SELECT id, project, task, rule, agent, node, due, next, paused, model, role, now, seen, ran, idle, github, dream, notify_all FROM routines ORDER BY id", [])?
+    let found: Vec<Routine> = []
+    for i in 0..rows.len() {
+        let r = Routine { id: num_at(rows, i, 0), project: num_at(rows, i, 1), task: num_at(rows, i, 2), rule: text_at(rows, i, 3),
+            agent: text_at(rows, i, 4), node: text_at(rows, i, 5), due: num_at(rows, i, 6), next: text_at(rows, i, 7), paused: num_at(rows, i, 8) == 1, model: text_at(rows, i, 9), role: text_at(rows, i, 10),
+            now: num_at(rows, i, 11) == 1, seen: text_at(rows, i, 12), ran: num_at(rows, i, 13), idle: text_at(rows, i, 14), github: text_at(rows, i, 15), dream: num_at(rows, i, 16) == 1, notify_all: num_at(rows, i, 17) == 1 }
+        let updated = r.clone()
+        if !r.role.is_empty() && find_member(s.team, r.role) is .Some(m) {
+            let (agent, _, node) = routine_resolved(s, r)
+            updated.agent = agent
+            updated.role = m.name.clone()
+            // Empty model inherits the role's current model. A model pin survives only
+            // while the provider stays the same; a provider change drops the old pin.
+            updated.model = if r.agent == m.agent { r.model.clone() } else { "" }
+            updated.node = node
+            if updated.agent != r.agent || updated.role != r.role || updated.model != r.model || updated.node != r.node {
+                let _ = run_sql(mut db, "UPDATE routines SET agent = ?, role = ?, model = ?, node = ? WHERE id = ? AND agent = ? AND role = ? AND model = ? AND node = ?",
+                    [txt(updated.agent), txt(updated.role), txt(updated.model), txt(updated.node), num(r.id), txt(r.agent), txt(r.role), txt(r.model), txt(r.node)])?
+                changed = true
+            }
+        }
+        found.push(updated)
+    }
+    if changed { s.routines = move found }
+    changed
 }
 
 /// When a new schedule runs first, or what is wrong with it.
@@ -197,18 +282,26 @@ priv fn tidy_rule(text: str) -> str {
     std.text.join(words, " ")
 }
 
-/// Change a routine. Its task, and with it its history, stays the same.
+/// Change a routine in place. Its task, history, due time and active runs stay unless the schedule itself changes.
+/// A role rebind keeps the schedule, due time, history and any run already in progress.
 fn change_routine(mut db: bsqlite.Database, s: State, r: Routine, text: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
     let first = first_due(r.rule)
-    let .Ok(due) = first else { return problem_of(first) }
+    let .Ok(next_due_at) = first else { return problem_of(first) }
+    let tidy = tidy_rule(r.rule)
+    let old = find_routine(s, r.id) ?? Routine { project: 0, rule: "", agent: "", node: "" }
+    let same_rule = tidy == old.rule && old.due > 0
+    let due = if same_rule { old.due } else { next_due_at.to_u64() }
+    let next = if same_rule && !old.next.is_empty() { old.next.clone() } else { day_label(due.to_i64()) }
     let wrong = "This routine is gone."
     for p in s.projects {
         let .Some(k) = spot(p, r.task) else { continue }
         db.transaction_immediate { mut tx =>
-            wrong = edit_task(mut tx, p, k, text)?
+            let current = text_at(read_sql(mut tx, "SELECT title FROM tasks WHERE id = ?", [num(p.tasks[k].id)])?, 0, 0)
+            // Editing only the agent or machine leaves the task and an active run untouched.
+            if current != text.trim() { wrong = edit_task(mut tx, p, k, text)? } else { wrong = "" }
             if wrong.is_empty() {
-                let _ = run_sql(mut tx, "UPDATE routines SET rule = ?, agent = ?, role = ?, model = ?, node = ?, due = ?, next = ?, seen = '', idle = '' WHERE id = ?",
-                    [txt(tidy_rule(r.rule)), txt(r.agent), txt(r.role), txt(r.model), txt(r.node), num(due.to_u64()), txt(day_label(due)), num(r.id)])?
+                let _ = run_sql(mut tx, "UPDATE routines SET rule = ?, agent = ?, role = ?, model = ?, node = ?, due = ?, next = ?, seen = CASE WHEN ? = 1 THEN seen ELSE '' END, idle = CASE WHEN ? = 1 THEN idle ELSE '' END WHERE id = ?",
+                    [txt(tidy), txt(r.agent), txt(r.role), txt(r.model), txt(r.node), num(due), txt(next), num(if same_rule { 1 } else { 0 }), num(if same_rule { 1 } else { 0 }), num(r.id)])?
             }
         }?
     }
@@ -225,7 +318,8 @@ fn run_routine(mut db: bsqlite.Database, s: State, r: Routine) -> bool needs { s
 fn wake(mut db: bsqlite.Database, s: State, r: Routine, scan: InventoryScan = InventoryScan {}) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     for p in s.projects {
         if spot(p, r.task) is .Some(k) {
-            let (agent, model) = runs_on(s, r)
+            let (agent, model, node) = routine_resolved(s, r)
+            let role = routine_role(s, r)
             let prompt = p.tasks[k].text.clone()
             let inventory = inventory_goal(prompt)
             if inventory {
@@ -233,7 +327,7 @@ fn wake(mut db: bsqlite.Database, s: State, r: Routine, scan: InventoryScan = In
                 let retry = last_work(p,k) is .Some(j) && unfinished(p.runs[j])
                 prompt = inventory_prompt(prompt,scan,prev,retry)
             } else if !r.now && handoff_link(mut db,r.id)?.workflow > 0 { prompt.push(FINDING_FORM) }
-            return enqueue(mut db, r.task, Run { task: 0, agent, model, role: r.role.clone(), status: "", node: r.node.clone(), prompt, approved: true, routine: if r.now && !inventory { 0 } else { r.id } }, if r.now { .Now } else { .Scheduled })? != 0
+            return enqueue(mut db, r.task, Run { task: 0, agent, model, role, status: "", node, prompt, approved: true, routine: if r.now && !inventory { 0 } else { r.id } }, if r.now { .Now } else { .Scheduled })? != 0
         }
     }
     false
@@ -311,8 +405,8 @@ priv fn survey(s: State, r: Routine) -> Look needs { std.sys.Fs, std.sys.Process
             for run in p.runs { if run.task == own { look.calm = run.status == DONE && !unfinished(run) } }
             return move look
         }
-        let (agent, model) = runs_on(s, r)
-        let parts: Vec<str> = [p.tasks[own].text.clone(), agent, r.role.clone(), model]
+        let (agent, model, node) = routine_resolved(s, r)
+        let parts: Vec<str> = [p.tasks[own].text.clone(), agent, routine_role(s, r), model, node]
         for k in 0..p.tasks.len() { if k != own { parts.push("${p.tasks[k].id} ${away(p, k)} ${p.tasks[k].text}") } }
         for run in p.runs {
             if run.task == own { if !run.publish { look.calm = run.status == DONE && !unfinished(run) } }
@@ -574,4 +668,64 @@ test "scheduled turns pause until Run now and can fail again after recovery" {
             settle(mut db, r, "/none", Reply { status: if n == 3 || n == 4 { DONE } else { "Failed" }, output: "" })?
         }
     }
+}
+
+test "saved role routines migrate in place and CLI rebind keeps due history and active runs" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/code") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: "Fullstack Developer", agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free", mode: 3 })?.is_empty()
+        assert save_member(mut db, [], Member { name: "Reviewer", agent: "Codex", model: "gpt-6-luna", mode: 3 })?.is_empty()
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('Office-Linux', '')", [])?
+        set_option(mut db, role_key(1, "Fullstack Developer"), "Office-Linux")?
+        set_option(mut db, role_key(1, "Reviewer"), "Local")?
+        let role_id = insert_routine(mut db, Routine { project: 1, rule: "every 2h", agent: "Codex", role: "Fullstack Developer", model: "gpt-old", node: "Old-Machine" }, "Look", 12345)?
+        let role_task = num_at(read_sql(mut db, "SELECT task FROM routines WHERE id = ?", [num(role_id)])?, 0, 0)
+        let _ = run_sql(mut db, "UPDATE routines SET due = 12345, next = 'Preserved', seen = 'seen-mark' WHERE id = ?", [num(role_id)])?
+        let hist = enqueue(mut db, role_task, Run { task: 0, agent: "Codex", role: "Fullstack Developer", model: "gpt-old", node: "Old-Machine", status: "", prompt: "Look", session: "old-session" })?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE', output = 'Historic' WHERE id = ?", [num(hist)])?
+        let raw_id = insert_routine(mut db, Routine { project: 1, rule: "every 3h", agent: "Codex", role: "", model: "gpt-old", node: "Local" }, "Raw", 54321)?
+        let _ = run_sql(mut db, "UPDATE routines SET due = 54321, next = 'RawNext' WHERE id = ?", [num(raw_id)])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let role = find_routine(s, role_id) ?? fail bsqlite.Error.Io
+        let raw = find_routine(s, raw_id) ?? fail bsqlite.Error.Io
+        assert role.agent == "OpenCode" && role.model == "" && role.role == "Fullstack Developer" && role.node == "Office-Linux"
+        assert runs_on(s.clone(), role.clone()) == ("OpenCode", "opencode/deepseek-v4.1-flash-free")
+        assert role.due == 12345 && role.next == "Preserved" && role.task == role_task
+        assert raw.agent == "Codex" && raw.role.is_empty() && raw.model == "gpt-old" && raw.node == "Local" && raw.due == 54321
+        assert text_at(read_sql(mut db, "SELECT agent FROM runs WHERE id = ?", [num(hist)])?, 0, 0) == "Codex"
+        assert text_at(read_sql(mut db, "SELECT session FROM runs WHERE id = ?", [num(hist)])?, 0, 0) == "old-session"
+        // An active run keeps its old identity while the routine rebinds in place.
+        let active = enqueue(mut db, role_task, Run { task: 0, agent: "OpenCode", role: "Fullstack Developer", model: "opencode/deepseek-v4.1-flash-free", node: "Office-Linux", status: "", prompt: "Look", session: "live-session" })?
+        let _ = sync(mut db, mut s)?
+        assert obey(mut db, mut s, ["routine", "edit", "R-$role_id", "--agent", "Reviewer"], "/code")? == 0u8
+        let rebound = find_routine(s, role_id) ?? fail bsqlite.Error.Io
+        assert rebound.role == "Reviewer" && rebound.agent == "Codex" && rebound.model == "" && rebound.node == "Local"
+        assert runs_on(s.clone(), rebound.clone()) == ("Codex", "gpt-6-luna")
+        assert rebound.due == 12345 && rebound.next == "Preserved" && rebound.task == role_task
+        let active_row = read_sql(mut db, "SELECT agent, role, model, node, session, live FROM runs WHERE id = ?", [num(active)])?
+        assert text_at(active_row, 0, 0) == "OpenCode" && text_at(active_row, 0, 1) == "Fullstack Developer" && text_at(active_row, 0, 2) == "opencode/deepseek-v4.1-flash-free" && text_at(active_row, 0, 3) == "Office-Linux" && text_at(active_row, 0, 4) == "live-session" && num_at(active_row, 0, 5) == 1
+        // Rebind with no schedule argument keeps the existing rule and text too.
+        assert obey(mut db, mut s, ["routine", "rebind", "R-$role_id", "Fullstack Developer", "--on", "Office-Linux"], "/code")? == 0u8
+        let again = find_routine(s, role_id) ?? fail bsqlite.Error.Io
+        assert again.role == "Fullstack Developer" && again.agent == "OpenCode" && again.node == "Office-Linux" && again.due == 12345 && again.rule == "every 2h"
+    }
+}
+
+test "stale role bindings warn with the resolved route and the edit dialog follows the role" {
+    let team: Vec<Member> = [Member { name: "Fullstack Developer", agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free" }]
+    let r = Routine { id: 1, project: 1, task: 1, rule: "every 2h", agent: "Codex", role: "Fullstack Developer", model: "gpt-old", node: "Old-Machine" }
+    let s = State { team: team.clone(), nodes: ["Local", "Office-Linux"], options: [Choose { name: role_key(1, "Fullstack Developer"), value: "Office-Linux" }], projects: [Project { id: 1, tasks: [Task { id: 1, text: "Look", kind: GOAL }] }], routines: [r.clone()], view: View { routine_edit: 1 } }
+    assert routine_binding_stale(s.clone(), r.clone())
+    let warning = routine_stale_words(s.clone(), r.clone())
+    assert warning.contains("OpenCode") && warning.contains("Office-Linux") && warning.contains("routine edit R-1 --agent")
+    assert runs_on(s.clone(), r.clone()) == ("OpenCode", "opencode/deepseek-v4.1-flash-free")
+    let mut_s = s.clone()
+    edit_routine(mut mut_s, 1)
+    assert mut_s.view.routine_who == "Fullstack Developer" && mut_s.view.routine_model.is_empty() && mut_s.view.routine_node == "Office-Linux"
+    assert who_words(mut_s).contains("Fullstack Developer") && who_words(mut_s).contains("Office-Linux")
 }

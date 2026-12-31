@@ -58,7 +58,10 @@ const HELP: str = "Threadlane
   threadlane routine WHEN AGENT TEXT [--on MACHINE]
                                              Repeat a goal: 'weekdays 09:00', 'mon,thu 8:00', 'every 2h'
   threadlane routines                        List this folder's routines
-  threadlane routine edit R-1 WHEN [TEXT]    Change when it runs, or what it does
+  threadlane routine edit R-1 [WHEN [TEXT]] [--agent MEMBER|AGENT] [--on MACHINE] [--model MODEL]
+                                             Change when it runs, what it does, or its role, provider, model or machine in place
+  threadlane routine rebind R-1 [MEMBER|AGENT] [--on MACHINE] [--model MODEL]
+                                             Rebind a saved routine to the current role/provider/model/machine, keeping due time and history
   threadlane routine preview R-1             Inspect current settings and Rust import conditions before resume
   threadlane routine run | pause | resume | remove | history R-1
   threadlane routine notify R-1 changes|all   Report changes only (default), or every result
