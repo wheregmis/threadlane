@@ -1,7 +1,7 @@
 namespace threadlane
 
 // Every command. A test keeps this list and the help text the same.
-const COMMANDS: [str; 61] = ["recovery","queue", "withdraw", "benchmark", "workflow", "flags", "judge", "saved", "space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+const COMMANDS: [str; 62] = ["recovery","queue", "withdraw", "benchmark", "workflow", "flags", "judge", "saved", "space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "continue", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
 
 const HELP: str = "Threadlane
 
@@ -25,8 +25,9 @@ const HELP: str = "Threadlane
   threadlane base [BRANCH | latest | current]
                                              Show or set what this folder's tasks start from: a branch, the latest main or this commit
   threadlane benchmark SECONDS -- COMMAND [ARGS...]  Drain owned worker agents and measure one command, up to 120 seconds
-  threadlane copies [clean]                  Show agents' copies of projects here, or remove those not in use
+  threadlane copies [clean|preview]                  Show agents' copies of projects here, or remove those not in use
   threadlane run T-1 --team [--on MACHINE]   Run a copy for each enabled member
+  threadlane continue T-1                     Continue the explicit remaining objectives on the same task
   threadlane run T-1 AGENT [--on MACHINE]    Queue a task. The hub picks a machine without --on
     [--image FILE]                           Also for chat and reply: an image that goes with it
   threadlane show T-1                        Show a task's runs, results and changes
@@ -34,7 +35,8 @@ const HELP: str = "Threadlane
   threadlane withdraw T-1 ID                 Withdraw that follow-up by the number in show
   threadlane reply T-1 --decision ID MESSAGE Answer the question shown by inbox
   threadlane reply T-1 MESSAGE               Send a follow-up to the last session
-  threadlane publish T-1                     Ask to push the task's branch and open a draft pull request
+  threadlane publish T-1 \"TITLE\" \"SUMMARY\"   Supply public wording for a new draft pull request
+  threadlane publish T-1                     Update an existing pull request
   threadlane follow LINK [T-1] | unfollow LINK   Hear about a pull request or issue on GitHub, in a task of its own or in T-1
   threadlane review T-1 | LINK [AGENT]       Let an agent review finished work, or a pull request of this project
   threadlane fix T-1 | dismiss T-1           Send GitHub's news about its pull request to its agent, or set it aside.
@@ -47,7 +49,8 @@ const HELP: str = "Threadlane
   threadlane decline T-1 --decision ID [NOTE] Deny the request and optionally explain why
   threadlane approve T-1 --decision ID --always            Also allow this command or reading tool in this folder from now on
   threadlane approvals lead|plans|reviews|workers|news on|off  Configure automatic work for this project
-  threadlane approvals github [owner/repo comment|title|labels ask|allow]  Show or change Local GitHub permissions
+  threadlane approvals github [owner/repo routine|all|comment|title|labels|issue|open|update|ready|resolve|merge|release ask|allow]
+                                             Show or change owner-only repository GitHub permissions. routine enables only comment, title, open, update and resolve. Default Ask
   threadlane approvals default MODE          Set the mode for new projects in this space
   threadlane approvals ceiling MODE          Limit all projects in this space
   threadlane approvals [ask | start | trust | auto] Show or set what this folder's agents may do without asking
@@ -59,6 +62,7 @@ const HELP: str = "Threadlane
                                              Repeat a goal: 'weekdays 09:00', 'mon,thu 8:00', 'every 2h'
   threadlane routines                        List this folder's routines
   threadlane routine edit R-1 WHEN [TEXT]    Change when it runs, or what it does
+  threadlane routine preview R-1             Inspect current settings and Rust import conditions before resume
   threadlane routine run | pause | resume | remove | history R-1
   threadlane routine notify R-1 changes|all   Report changes only (default), or every result
   threadlane notes                           List what every agent in this folder is told
@@ -96,7 +100,7 @@ const HELP: str = "Threadlane
                                              The mode can only ask more than the project's approvals do
   threadlane team remove NAME
   threadlane models AGENT                    List the models an agent offers on this computer
-  threadlane import [SPACE [PROJECT]]        Bring a project over from the Rust app, or list what it has
+  threadlane import [SPACE [PROJECT [--preview | --apply] [choices...]]]  Preview or apply a Rust import
   threadlane usage digest [project]           Compare the last two completed local calendar weeks
   threadlane usage digest notify on|off       Optional weekly summary for this space
   threadlane usage [7 | 30 | all]            Show plan limits, tokens, cost and how runs went for that many days
@@ -221,6 +225,17 @@ fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock,
     if from_agent() { return problem("An agent cannot use Threadlane's commands. Use the structured decision requests in your prompt to propose changes for the person to approve instead.") }
     if args[0] == "benchmark" { return problem("Run benchmark directly on the owned worker, without a linked-space or remote folder selector.") }
     if args[0] == "clis" && args.len() > 1 && args[1] == "accounts" { return account_command(base_dir(), real_path(std.os.env("HOME") ?? "/"), args) }
+    // A preview must never migrate a board, register machines or start the hub.
+    if args[0] == "routine" && args.len() > 1 && args[1] == "preview" {
+        if args.len() != 3 { return problem("Use threadlane routine preview R-ID.") }
+        let name = args[2].upper()
+        let id = std.json.decode<u64>(if name.starts_with("R-") { name[2..name.len()].clone() } else { name.clone() }) ?? 0
+        if id == 0 { return problem("Choose a routine by its R-ID.") }
+        let preview = routine_preview(base_dir(), id) catch { e => return problem("Cannot read the routine: ${bsqlite.error_text(e)}") }
+        if preview.is_empty() { return problem("There is no routine R-$id.") }
+        say(preview)
+        return 0u8
+    }
     let cwd = workspace()
     if args[0] == "space" { return space_command(root_dir(), args, cwd) }
     let s = State {}

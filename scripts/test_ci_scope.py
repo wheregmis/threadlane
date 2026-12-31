@@ -4,7 +4,6 @@ from pathlib import Path
 import os
 import subprocess
 import tempfile
-import textwrap
 import unittest
 
 from ci_scope import classify, choose
@@ -139,51 +138,32 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(classify(base, head, checkout, "test-pr", False).mode, "quick")
 
 
-class WorkflowPlanTests(unittest.TestCase):
-    def run_plan(self, mode, targets="", behavior="ok"):
-        source = Path(__file__).resolve().parent.parent / ".github/workflows/blood.yml"
-        section = source.read_text().split("      - name: Verify affected test selection\n", 1)[1]
-        script = textwrap.dedent(section.split("        run: |\n", 1)[1].split("\n      - ", 1)[0])
-        with tempfile.TemporaryDirectory() as root:
-            work = Path(root)
-            stub = work / "blood"
-            stub.write_text("""#!/bin/sh
-case "$BEHAVIOR" in
-  no-match) exit 2 ;;
-  unsupported) echo 'other query mode' ;;
-  empty) printf 'query-v2 test scope=reaching\\nok listed=0 picked=0 executed=0 passed=0 failed=0 skipped=0 refused=0\\n' ;;
-  ok) printf 'query-v2 test scope=reaching\\nok listed=3 picked=3 executed=0 passed=0 failed=0 skipped=0 refused=0\\n' ;;
-esac
-""")
-            stub.chmod(0o755)
-            out = work / "outputs"
-            env = {**os.environ, "PATH": root + os.pathsep + os.environ["PATH"],
-                   "BEHAVIOR": behavior, "SCOPE_MODE": mode, "SCOPE_TARGETS": targets,
-                   "SCOPE_REASON": "fixture", "GITHUB_OUTPUT": str(out),
-                   "GITHUB_STEP_SUMMARY": str(work / "summary")}
-            result = subprocess.run(["bash", "-ec", script], env=env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-            return dict(line.split("=", 1) for line in out.read_text().splitlines())
+class DailyWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.workflow = (Path(__file__).resolve().parent.parent
+                         / ".github/workflows/blood.yml").read_text()
 
-    def test_selected_targets_and_no_match_fallback(self):
-        selected = self.run_plan("quick", "faces.blood graph.blood")
-        self.assertEqual(selected["mode"], "quick")
-        self.assertEqual(selected["full"], "false")
-        for behavior in ("no-match", "unsupported", "empty"):
-            with self.subTest(behavior=behavior):
-                fallback = self.run_plan("quick", "faces.blood", behavior)
-                self.assertEqual(fallback["mode"], "full")
-                self.assertEqual(fallback["full"], "true")
+    def test_only_daily_and_manual_triggers(self):
+        trigger = self.workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual([line.strip() for line in trigger.splitlines()
+                          if line.startswith("  ") and not line.startswith("    ")],
+                         ["schedule:", "workflow_dispatch:"])
+        self.assertEqual(trigger.count("- cron:"), 1)
+        self.assertIn("default: false", trigger)
 
-    def test_bad_targets_fail_closed(self):
-        for target in ("--list", "../../faces.blood", "", "faces.blood --all-reaching"):
-            self.assertEqual(self.run_plan("quick", target)["mode"], "full")
+    def test_daily_validation_is_full(self):
+        self.assertNotIn("steps.plan.outputs", self.workflow)
+        for command in ("blood check", "blood lint", "blood test",
+                        "python3 -B scripts/test-blood-cache.py"):
+            self.assertIn(f"      - run: {command}\n", self.workflow)
+        self.assertIn("|| '[\"linux-x86_64\"]'", self.workflow)
 
-    def test_unknown_modes_go_full(self):
-        for mode in ("", "unexpected", "full"):
-            self.assertEqual(self.run_plan(mode)["mode"], "full")
-        for mode in ("docs", "relay", "site"):
-            self.assertEqual(self.run_plan(mode)["mode"], mode)
+    def test_publish_requires_manual_main_and_all_platforms(self):
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'", self.workflow)
+        self.assertIn("inputs.publish || inputs.worker_target == 'all'", self.workflow)
+        self.assertIn('["linux-x86_64","linux-arm64","macos-arm64"]', self.workflow)
+        self.assertIn("needs: check", self.workflow)
+        self.assertIn("name: Pack the worker for this build", self.workflow)
 
 
 if __name__ == "__main__":

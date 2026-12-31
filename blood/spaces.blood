@@ -197,7 +197,7 @@ priv fn settle_import(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fail
         // Imported spaces keep history and ordinary exported rules, but
         // a new space must not inherit another board's live merge or handoff authority.
         for sql in ["DELETE FROM machines", "DELETE FROM merge_queue", "DELETE FROM followups",
-            "DELETE FROM merge_rules", "DELETE FROM merge_trust", "UPDATE routines SET paused = 1",
+            "DELETE FROM merge_rules", "DELETE FROM merge_trust", "DELETE FROM limitation_grants", "UPDATE routines SET paused = 1",
             "UPDATE runs SET live = 0, status = '$STOPPED', request = '', question = '', waiting = '', job = '' WHERE live = 1"] { let _ = tx.exec(sql)? }
         retire_restored_handoffs(mut tx)?
     }?

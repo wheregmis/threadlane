@@ -5,6 +5,7 @@ program="$(cd "$(dirname "$0")/../blood" && pwd)/threadlane"
 root="$(mktemp -d)"
 root="$(cd "$root" && pwd -P)"
 trap 'rm -rf "$root"' EXIT
+trap 'exit 1' HUP INT TERM
 home="$root/home"
 board="$root/board"
 mkdir -p "$home/tools" "$board/jobs" "$root/project"
@@ -26,6 +27,9 @@ printf '{"type":"item.completed","item":{"type":"agent_message","text":"used %s"
 FAKE
 chmod 700 "$home/tools/codex"
 tl() { (cd "$root/project"; env -i HOME="$home" THREADLANE_BLOOD_HOME="$board" PATH="$home/tools:/usr/bin:/bin:/usr/sbin:/sbin" SHELL=/bin/bash OPENAI_API_KEY=fixture-must-not-inherit "$program" "$@"); }
+# Local workers consult the board for permission receipts before launching.
+tl project >/dev/null
+[[ -f "$board/threadlane.db" ]]
 tl clis accounts codex add alpha 100
 tl clis accounts codex add beta 50
 alpha=( "$home"/.threadlane-cli-accounts/*/codex-alpha )

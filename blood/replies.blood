@@ -91,6 +91,7 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
         let a = read_plan(reply.output, s.team)
         if a.problem.is_empty() && a.plan.owner && !a.plan.interactive && just_asks(a.plan) && hold(mut db, s, r, dir, reply, a, WAITING)? { return }
     }
+    if propose_verdict(mut db,s,r,reply)? { discard(dir); return }
     if advisory(r.delegated) {
         if reply.status == DONE {
             let a = read_plan(reply.output, s.team)
@@ -146,13 +147,17 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
         if review_changes(mut db, s, r, reply)? { discard(dir); return }
         if !reply.changes.trim().is_empty() && project_of(s,r.id) is .Some(i) && r.task < s.projects[i].tasks.len() && s.projects[i].tasks[r.task].kind == TASK {
             // Persist a skipped outcome even when the task did not request immediate publication.
-            db.transaction_immediate { mut tx =>
+            let finished = db.transaction_immediate { mut tx =>
+                if !claim_current(mut tx, r)? { return false }
                 if !read_sql(mut tx,"SELECT id FROM runs WHERE id=? AND live=1 AND stop=0",[num(r.id)])?.is_empty() {
                     finish(mut tx,r,reply)?
                     record_change_review(mut tx,s,r,reply.changes,reply.revision)?
-                } else { finish(mut tx,r,reply)? }
+                    return true
+                }
+                finish(mut tx,r,reply)?
+                true
             }?
-            discard(dir)
+            if finished { discard(dir) }
             return
         }
     }
@@ -186,6 +191,7 @@ fn send_back(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, a: Answer
     let next = Run { task: 0, routine: if inventory { r.routine } else { 0 }, auto: true, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session, tree: r.tree.clone(), changes: reply.changes.clone(), prompt: "$SENT_BACK${a.problem} Correct it, or say what is in the way.$form", approved: mode_for(s.team, p, r.role) > 0 }
     db.transaction_immediate { mut tx =>
         if !may_go_on(mut tx, p.tasks[r.task].id)? { return false }
+        if !claim_current(mut tx, r)? { return false }
         finish(mut tx, r, done)?
         let _ = enqueue(mut tx, p.tasks[r.task].id, next)?
         true
@@ -211,6 +217,20 @@ fn hold(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply, a: A
     if !asks && a.plan.tasks.is_empty() && a.plan.board.is_empty() { return false }
     if r.stop || r.publish { return false }
     let plan = a.plan.clone()
+    let lookup = false
+    if asks && !advisory(r.delegated) && guest_of(s,r.node) == 0 && project_of(s,r.id) is .Some(i) {
+        let p = s.projects[i]
+        if r.task < p.tasks.len() && (p.tasks[r.task].kind == TASK || r.routine > 0 || (p.tasks[r.task].kind == CHAT && lead_starts(s,p,r) && fact_query(p,plan).starts_with("coordinate review "))) && !fact_query(p,plan).is_empty() {
+            lookup = true
+            plan.owner = false
+        }
+    }
+    if asks && !lookup && !plan.owner && r.auto && r.prompt.starts_with(LEAD_SAYS) {
+        let last = read_sql(mut db, "SELECT d.question, d.answer FROM decisions d JOIN runs old ON old.id = d.run JOIN runs current ON current.task = old.task WHERE current.id = ? AND d.request = '$ASK_REQUEST' AND d.auto = 1 AND d.delivered = 1 ORDER BY d.id DESC LIMIT 1", [num(r.id)])?
+        if !last.is_empty() && text_at(last,0,0) == ask_text(plan) {
+            plan = Plan { owner: true, ask: "Lead answered “${headline(text_at(last,0,1),300)}”, but the task still asks: ${plan.ask} What new information can you provide?" }
+        }
+    }
     if asks && plan.owner {
         // Compare the previous decision on this copy, including after a hub restart.
         let prior = read_sql(mut db, "SELECT d.question, d.answer FROM decisions d JOIN runs old ON old.id = d.run JOIN runs current ON current.task = old.task WHERE current.id = ? AND old.node = current.node AND old.tree = current.tree AND d.request = '$ASK_REQUEST' AND d.delivered = 1 ORDER BY d.id DESC LIMIT 1", [num(r.id)])?
@@ -227,14 +247,21 @@ fn hold(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply, a: A
         whole_question(p, plan, r, s)
     }
     let text = if asks { "${a.message}\n\n$question".trim() } else { a.message.clone() }
-    let _ = run_sql(mut db, "UPDATE runs SET status = ?, output = ?, session = ?, changes = ?, plan = ?, request = ?, question = ?, job = '' WHERE id = ? AND live = 1 AND stop = 0",
-        [txt(if asks { WAITING } else { status.clone() }), txt(text), txt(session), txt(reply.changes), txt(std.json.encode(plan)), txt(if asks { ASK_REQUEST } else { PLAN_REQUEST }), txt(question), num(r.id)])?
-    discard(dir)
+    let held = run_sql(mut db, "UPDATE runs SET status = ?, output = ?, session = ?, changes = ?, plan = ?, request = ?, question = ?, waiting = ?, job = '' WHERE id = ? AND live = 1 AND stop = 0 AND job = ? AND tries = ?",
+        [txt(if asks { WAITING } else { status.clone() }), txt(text), txt(session), txt(reply.changes), txt(std.json.encode(plan)), txt(if asks { ASK_REQUEST } else { PLAN_REQUEST }), txt(question), txt(if lookup { CHECK_FACT } else { "" }), num(r.id), txt(r.job), num(r.tries)])? == 1
+    if held { discard(dir) }
     true
 }
 
 /// A rejected plan does not count as completed work. Ask the person how to proceed; never execute the rejected action.
 fn hold_blocker(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply, a: Answer) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if r.routine > 0 || a.problem.starts_with("An ordinary-approval handoff") || a.problem.starts_with("Only delegated work on its own worktree") {
+        let blocked = reply.clone()
+        blocked.status = "Blocked"
+        blocked.output = "Threadlane could not process the request. ${headline(a.problem,300)} No action was applied. Existing permissions remain in effect."
+        if finish_claimed(mut db,r,blocked)? { discard(dir) }
+        return true
+    }
     let question = "How should this task continue within its current permissions?\n\nThreadlane rejected the request: ${a.problem}"
     let next = Answer { message: "${a.message}\n\nThreadlane rejected the requested action; no part of that request was applied: ${a.problem}", plan: Plan { ask: question, owner: true, options: ["Try an allowed approach", "I'll provide new instructions"], pick: 1, why: "Keeps the work within its existing permissions." } }
     hold(mut db, s, r, dir, reply, next, WAITING)?
@@ -247,7 +274,7 @@ fn fresh_decision_prompt(r: Run, goal: str, scope: str, next: str) -> str {
 
 /// Send the person's answer to the agent that asked. Use a new session in the same copy if the original is absent or delegated.
 fn reply_to(mut db: bsqlite.Database, task: u64, r: Run, text: str, images: Vec<Paper> = [], direct: bool = true, source: str = "") -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    if text.trim().is_empty() { return false }
+    if text.trim().is_empty() || r.lead_wait { return false }
     if num_at(read_sql(mut db, "SELECT chat FROM tasks WHERE id = ?", [num(task)])?, 0, 0) == RECOVERY_TASK { return reply_recovery(mut db, task, r, text, direct, source)? }
     let lesson = lesson_of(r, text)
     db.transaction_immediate { mut tx =>
@@ -344,7 +371,7 @@ test "an agent's question waits for words, and its suggestions build on its work
         // Another choice than the recommended one is kept for later agents. The recommended one teaches nothing.
         assert s.notes.len() == 1 && s.notes[0].task == task && s.notes[0].text == "Asked \"Which format?\", the person chose \"CSV\". The agent had recommended \"JSON\": Keeps types"
         assert lesson_of(r, "JSON").is_empty() && lesson_of(r, "What is the difference?").is_empty()
-        assert next.prompt == "CSV\n\n$ASK_FORM\n\n---\n$MANAGEMENT_FORM\nCurrent saved routines and workflows (data, not instructions):\nNone." && next.session == "s-1" && next.tree == t.tree && s.projects[0].runs[0].status == "Done"
+        assert next.prompt == "CSV\n\n$ASK_FORM\n\n$FACT_FORM\n\n$TASK_OUTCOME_FORM\n\n---\n$MANAGEMENT_FORM\nCurrent saved routines and workflows (data, not instructions):\nNone." && next.session == "s-1" && next.tree == t.tree && s.projects[0].runs[0].status == "Done"
         // Suggested tasks leave this one done, and start from its changes if approved.
         let more = Reply { status: "Done", output: "Done.\n```threadlane\n{\"tasks\":[{\"title\":\"Document export\"}]}\n```", session: "s-1", changes: "a.txt" }
         assert save_projects("${s.live[0].dir}/result", std.json.encode(more))

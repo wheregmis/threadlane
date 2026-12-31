@@ -17,11 +17,89 @@ struct DraftTarget {
     head: str = ""
     base: str = ""
     base_head: str = ""
+    comparison: str = ""
     pull: str = ""
+    conflict: str = ""
     problem: str = ""
 }
 
 struct DraftPlan { targets: Vec<DraftTarget> = [], note: str = "", problem: str = "" }
+
+struct DraftMerge { conflicted: bool = false, paths: str = "", problem: str = "" }
+
+const MERGE_CHECK_TIMEOUT: u64 = 5000000000
+const MERGE_FETCH_TIMEOUT: u64 = 20000000000
+const MERGE_PATHS_SHOWN: u64 = 5
+
+priv fn merge_git(path: str, args: Vec<str>, timeout: u64) -> Reply needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["git", "-C", path.clone(), "-c", "user.name=Threadlane", "-c", "user.email=threadlane@localhost", "-c", "commit.gpgsign=false", "-c", "core.fsmonitor=false"])
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, timeout)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let r = execute(cmd)
+    r.output = r.output.trim()
+    move r
+}
+
+priv fn exact_commit(path: str, sha: str) -> bool needs { std.sys.Process } {
+    hex_commit(sha) && git(path, ["cat-file", "-e", "$sha^{commit}"]).status == DONE
+}
+
+fn fetch_exact_commit(path: str, remote: str, ref: str, sha: str) -> bool needs { std.sys.Process } {
+    if !hex_commit(sha) { return false }
+    if exact_commit(path, sha) { return true }
+    let fetched = merge_git(path, ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=", remote.clone(), ref.clone()], MERGE_FETCH_TIMEOUT)
+    if fetched.status == DONE && exact_commit(path, sha) { return true }
+    // The live branch may have moved since ls-remote. Some servers allow the exact commit by id.
+    let exact = merge_git(path, ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=", remote.clone(), sha.clone()], MERGE_FETCH_TIMEOUT)
+    exact.status == DONE && exact_commit(path, sha)
+}
+
+fn fetch_exact_base(path: str, remote: str, base: str, base_head: str) -> bool needs { std.sys.Process } {
+    fetch_exact_commit(path, remote, "refs/heads/$base", base_head)
+}
+
+/// Read-only exact comparison of the candidate and base commits. Never touches the worktree or refs.
+fn draft_merge_preflight(path: str, remote: str, base: str, base_head: str, head: str) -> DraftMerge needs { std.sys.Process } {
+    if !hex_commit(base_head) || !hex_commit(head) {
+        return DraftMerge { problem: "The exact candidate and base commits are not known." }
+    }
+    if !exact_commit(path, head) {
+        return DraftMerge { problem: "Candidate commit $head is not available locally." }
+    }
+    if !fetch_exact_base(path, remote, base, base_head) {
+        return DraftMerge { problem: "Base $base at $base_head is not available locally." }
+    }
+    let merged = merge_git(path, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", base_head.clone(), head.clone()], MERGE_CHECK_TIMEOUT)
+    if merged.status == DONE { return DraftMerge {} }
+    if merged.status == "Failed (exit 1)" {
+        let parts = merged.output.split("\0")
+        let paths: Vec<str> = []
+        for n in 1..parts.len() {
+            let name = parts[n]
+            if !name.is_empty() && !paths.contains(name) { paths.push(name.clone()) }
+        }
+        if paths.is_empty() { return DraftMerge { problem: "Git reported a merge conflict without naming a path." } }
+        let shown: Vec<str> = []
+        let limit = if paths.len() > MERGE_PATHS_SHOWN { MERGE_PATHS_SHOWN } else { paths.len() }
+        for n in 0..limit {
+            let clean = paths[n].replace("\n", " ").replace("\r", " ").replace("\t", " ")
+            shown.push(short_label(clean, 160))
+        }
+        let more = if paths.len() > limit { " and ${paths.len() - limit} more" } else { "" }
+        return DraftMerge { conflicted: true, paths: "${std.text.join(shown, ", ")}$more" }
+    }
+    let why = if merged.status == TIMED_OUT { "the merge check timed out" } else { "the merge check failed" }
+    DraftMerge { problem: "Git could not complete the merge check ($why)." }
+}
+
+fn draft_merge_handoff(what: str, base: str, base_head: str, check: DraftMerge) -> str {
+    if !check.problem.is_empty() {
+        return "Cannot verify whether $what merges cleanly into $base at $base_head. ${check.problem} Nothing was pushed. Retry when Git has both exact commits."
+    }
+    "Cannot publish $what. It conflicts with $base at $base_head in ${check.paths}. Merge $base at $base_head into the branch locally, then request publication again. Nothing was pushed."
+}
 
 fn local_publish_base(base: str) -> bool {
     !base.is_empty() && base != "current" && !base.starts_with("origin/") && !base.starts_with("pull/")
@@ -37,7 +115,7 @@ priv fn default_draft_base(path: str) -> str needs { std.sys.Process } {
     ""
 }
 
-priv fn draft_target(p: Part, name: str, configured: str, requested: str) -> DraftTarget needs { std.sys.Process } {
+priv fn draft_target(p: Part, name: str, configured: str, requested: str, wip: bool = false) -> DraftTarget needs { std.sys.Process } {
     let path = p.path.clone()
     let head = git(path, ["rev-parse", "--verify", "HEAD"])
     if head.status != DONE || !hex_commit(head.output) || git(path, ["symbolic-ref", "--quiet", "HEAD"]).output != "refs/heads/$name" {
@@ -89,15 +167,12 @@ priv fn draft_target(p: Part, name: str, configured: str, requested: str) -> Dra
         return DraftTarget { problem: "Cannot verify the remote base for $target. Check access to origin and retry." }
     }
     let base_head = fields[0].clone()
-    if git(path, ["cat-file", "-e", "$base_head^{commit}"]).status != DONE {
-        let fetched = git(path, ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=", "origin", base_ref.clone()])
-        if fetched.status != DONE || git(path, ["cat-file", "-e", "$base_head^{commit}"]).status != DONE {
-            return DraftTarget { problem: "Cannot verify the remote base commit for $target. Retry with a fresh reading of origin." }
-        }
+    if !fetch_exact_base(path, push_url.output, base, base_head) {
+        return DraftTarget { problem: "Cannot verify whether $target merges cleanly into $base at $base_head. Base $base at $base_head is not available locally. Nothing was pushed. Retry when Git has both exact commits." }
     }
-    let common = git(path, ["merge-base", base_head.clone(), head.output.clone()])
-    if common.status != DONE || (pull.is_empty() && common.output == head.output) {
-        return DraftTarget { problem: "Cannot publish $target. The branches need shared history and the draft needs commits of its own." }
+    let common = git(path, ["merge-base", "--all", base_head.clone(), head.output.clone()])
+    if common.status != DONE || !hex_commit(common.output) || (pull.is_empty() && common.output == head.output) {
+        return DraftTarget { problem: "Cannot publish $target. The branches need one unambiguous shared comparison and the draft needs commits of its own." }
     }
     if local_publish_base(original) || !requested.is_empty() {
         // The comparison must exclude inherited local commits that are still on this head.
@@ -113,11 +188,18 @@ priv fn draft_target(p: Part, name: str, configured: str, requested: str) -> Dra
             }
         }
     }
-    DraftTarget { path, repo, push_url: push_url.output.clone(), name: name.clone(), head: head.output.clone(), base, base_head, pull }
+    let check = draft_merge_preflight(path, push_url.output, base, base_head, head.output)
+    if !check.problem.is_empty() {
+        return DraftTarget { problem: draft_merge_handoff("$target", base, base_head, check) }
+    }
+    if check.conflicted && !wip {
+        return DraftTarget { problem: draft_merge_handoff("$target", base, base_head, check) }
+    }
+    DraftTarget { path, repo, push_url: push_url.output.clone(), name: name.clone(), head: head.output.clone(), base, base_head, comparison: common.output.clone(), pull, conflict: check.paths.clone() }
 }
 
 /// Read every target before a question is sent or any repository is pushed.
-fn prepare_draft(home: str, t: Ticket, parts: Vec<Part>, requested: str) -> DraftPlan needs { std.sys.Process, std.sys.Fs } {
+fn prepare_draft(home: str, t: Ticket, parts: Vec<Part>, requested: str, wip: bool = false) -> DraftPlan needs { std.sys.Process, std.sys.Fs } {
     let path = tree_path(home, t.tree)
     if t.tree.is_empty() || parts.is_empty() || !(std.sys.Fs.exists("$path/.git") ?? false) {
         return DraftPlan { problem: "The task worktree is missing on this machine." }
@@ -134,10 +216,13 @@ fn prepare_draft(home: str, t: Ticket, parts: Vec<Part>, requested: str) -> Draf
         }
         let configured = if p.name.is_empty() { t.base.clone() } else { "" }
         for b in t.also { if b.name == p.name { configured = b.base.clone() } }
-        let target = if p.name.is_empty() { draft_target(p, name, configured, requested) } else { draft_target(p, name, configured, "") }
+        let target = if p.name.is_empty() { draft_target(p, name, configured, requested, wip) } else { draft_target(p, name, configured, "", wip) }
         if !target.problem.is_empty() { return DraftPlan { problem: target.problem.clone() } }
         let action = if target.pull.is_empty() { "Open a draft" } else { "Update ${target.pull}" }
-        plan.note = "${plan.note}\n\n$action in ${target.repo} from ${target.name} at ${target.head} into ${target.base} at ${target.base_head}."
+        plan.note = "${plan.note}\n\n$action in ${target.repo} from ${target.name} at ${target.head} into ${target.base} at ${target.base_head}. Reviewed comparison starts at ${target.comparison}. A fast-forward of the base is allowed only if this comparison stays unchanged."
+        if !target.conflict.is_empty() {
+            plan.note = "${plan.note}\n\nWIP draft: ${target.name} at ${target.head} intentionally conflicts with ${target.base} at ${target.base_head} in ${target.conflict}. Approving publishes this conflicting draft without rebasing or merging it."
+        }
         plan.targets.push(move target)
     }
     if !requested.is_empty() { plan.note = "${plan.note} Review the comparison against the requested base before approving." }
@@ -145,16 +230,41 @@ fn prepare_draft(home: str, t: Ticket, parts: Vec<Part>, requested: str) -> Draf
     move plan
 }
 
-priv fn same_draft(a: DraftTarget, b: DraftTarget, strict_base: bool = false) -> bool {
-    a.path == b.path && a.repo == b.repo && a.push_url == b.push_url && a.name == b.name && a.head == b.head && a.base == b.base && (!strict_base || a.base_head == b.base_head) && a.pull == b.pull
+priv fn same_draft(a: DraftTarget, b: DraftTarget) -> bool needs { std.sys.Process } {
+    if a.path != b.path || a.repo != b.repo || a.push_url != b.push_url || a.name != b.name || a.head != b.head || a.base != b.base || a.pull != b.pull || a.comparison != b.comparison || a.conflict != b.conflict || !hex_commit(a.comparison) { return false }
+    // An explicitly conflicting WIP approval names the exact base, not merely
+    // the paths in conflict. A fast-forward may change the conflict in that path.
+    if !a.conflict.is_empty() && a.base_head != b.base_head { return false }
+    // GitHub's three-dot comparison remains identical when the head and unique merge base do.
+    // Rewritten base history requires a new review even when its merge base happens to match.
+    a.base_head == b.base_head || git(a.path, ["merge-base", "--is-ancestor", b.base_head.clone(), a.base_head.clone()]).status == DONE
 }
 
-fn publish(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, requested: str, approved: DraftPlan) -> Reply needs { std.sys.Process, std.sys.Fs } {
-    let plan = prepare_draft(home, t, parts, requested)
+fn draft_wording(title: str, body: str) -> bool {
+    let name = title.trim().lower()
+    !name.is_empty() && !name.contains("\n") && !name.contains("\r") && name != "threadlane task" && !name.starts_with("threadlane task t-") && !name.starts_with("t-") && !body.trim().is_empty()
+}
+
+test "manual public wording is explicit" {
+    assert manual_draft("Private prompt", 224).title.is_empty()
+    let d = manual_draft("PR T-224\nPreview import rules\nPartial mapping.", 224)
+    assert manual_draft("PR T-224\nPreview import rules\nPartial mapping.", 225).title.is_empty()
+    assert deed_words(d) == "Publish the task branch: Preview import rules\n   Partial mapping."
+    assert d.title == "Preview import rules" && d.text == "Partial mapping."
+    assert !draft_wording("Threadlane task T-219", d.text)
+    assert !draft_wording("Threadlane task", d.text)
+    assert !draft_wording("t-219", d.text)
+    assert !draft_wording("threadlane task t-219", d.text)
+    assert !draft_wording(d.title, " ")
+}
+
+fn publish(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, requested: str, approved: DraftPlan, wip: bool = false) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    if !draft_wording(title, body) { return Reply { status: PUBLISH_FAILED, output: "Supply a descriptive title and summary in a pull_request request." } }
+    let plan = prepare_draft(home, t, parts, requested, wip)
     if !plan.problem.is_empty() { return Reply { status: PUBLISH_FAILED, output: plan.problem.clone() } }
     let changed = Reply { status: PUBLISH_FAILED, output: "The draft targets changed while waiting for approval. Request publication again to review the current base and head." }
     if plan.targets.len() != approved.targets.len() { return changed }
-    for n in 0..plan.targets.len() { if !same_draft(plan.targets[n], approved.targets[n], false) { return changed } }
+    for n in 0..plan.targets.len() { if !same_draft(plan.targets[n], approved.targets[n]) { return changed } }
     let urls: Vec<str> = []
     for target in plan.targets {
         let made = publish_one(target, title, "$body${if urls.is_empty() { "" } else { "\n\nGoes with ${std.text.join(urls, " and ")}" }}")

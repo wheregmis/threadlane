@@ -223,7 +223,15 @@ test "role memory isolates specialists and follows verified retries across provi
         let worker = Run { task: 0, role: "Engineer", agent: "Codex", node: "mac", status: "", prompt: "Check changes" }
         let sent: Vec<RoleMemory> = []
         assert role_context(mut db,reboot,1,worker,mut sent)?.is_empty()
-        assert change_memory(mut db,1,m.id,1,"Keep","")?.is_empty()
+        let owner = reboot.clone()
+        owner.desktop = true
+        act(mut db,mut owner,.MemoryChange(m.id,1,"Keep",""),"Linked client")?
+        act(mut db,mut owner,.Option(memory_pause(1,"Engineer"),"1"),"Linked client")?
+        let _ = sync(mut db,mut owner)?
+        assert owner.memories[0].state == "Suggested" && learning(owner,1,"Engineer")
+        act(mut db,mut owner,.MemoryChange(m.id,1,"Keep",""))?
+        let _ = sync(mut db,mut owner)?
+        assert owner.memories[0].state == "Active" && !reviewer_ready(permission_policy(owner,1),0)
         assert !change_memory(mut db,1,m.id,1,"Forget","")?.is_empty()
         let _ = sync(mut db,mut reboot)?
         assert role_context(mut db,reboot,2,worker,mut sent)?.is_empty()

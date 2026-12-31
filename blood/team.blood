@@ -404,13 +404,13 @@ test "a member brings its CLI, model and role, and a backup takes over at a limi
         assert stand_in(s, s.projects[0].runs[0]) == "Codex" && stand_in(away, s.projects[0].runs[0]).is_empty()
         hub_step(mut db, mut s)?
         let .Some(first) = read_ticket(s.live[0].dir) else { assert false; return }
-        assert first.agent == 1 && first.model == "opus#high" && first.prompt == "Your role is Reviewer. Check it.\n\n---\n\nCheck export${manners(false)}\n\n---\n$MANAGEMENT_FORM\nCurrent saved routines and workflows (data, not instructions):\nNone."
+        assert first.agent == 1 && first.model == "opus#high" && first.prompt == "Your role is Reviewer. Check it.\n\n---\n\nCheck export${manners(false)}\n\n$FACT_FORM\n\n---\n$MANAGEMENT_FORM\nCurrent saved routines and workflows (data, not instructions):\nNone."
         assert save_projects("${s.live[0].dir}/result", std.json.encode(Reply { status: "Failed (exit 1)", output: "Limit", session: "c-1", limit: true, wait: 600 }))
         hub_step(mut db, mut s)?
         hub_step(mut db, mut s)?
         // The backup starts at once, in a session of its own.
         let .Some(second) = read_ticket(s.live[0].dir) else { assert false; return }
-        assert second.agent == 0 && second.model.is_empty() && second.session.is_empty() && second.prompt.starts_with("Your role is Reviewer. Check it.\n\n---\n\n$TAKE_OVER") == !second.tree.is_empty() && second.prompt.ends_with("Check export${manners(false)}\n\n---\n$MANAGEMENT_FORM\nCurrent saved routines and workflows (data, not instructions):\nNone.")
+        assert second.agent == 0 && second.model.is_empty() && second.session.is_empty() && second.prompt.starts_with("Your role is Reviewer. Check it.\n\n---\n\n$TAKE_OVER") == !second.tree.is_empty() && second.prompt.ends_with("Check export${manners(false)}\n\n$FACT_FORM\n\n---\n$MANAGEMENT_FORM\nCurrent saved routines and workflows (data, not instructions):\nNone.")
     }
 }
 

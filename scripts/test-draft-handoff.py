@@ -15,6 +15,7 @@ LINUX = "threadlane-blood/T-48-linux"
 MAC = "threadlane-blood/T-48-mac"
 REPO = "fixture/repo"
 PULL = f"https://github.com/{REPO}/pull/1147"
+SUPERSEDES_LINE = "Superseded merged draft: "
 
 MOCK_SSH = """
 import os, shlex, sys
@@ -45,11 +46,27 @@ elif action == ["pr", "list"]:
     if (root / "error").exists():
         sys.exit("offline")
     row = json.loads(pull.read_text())
-    print(json.dumps([row] if row["headRefName"] == args[args.index("--head")+1] else []))
+    print(json.dumps([row] if row["state"] == "OPEN" and row["headRefName"] == args[args.index("--head")+1] else []))
+elif action == ["pr", "view"]:
+    row = json.loads(pull.read_text())
+    print(json.dumps(row))
 elif action == ["pr", "create"]:
-    assert args[args.index("--head") + 1] == "threadlane-blood/T-48-mac"
+    assert args[args.index("--head") + 1] in ("threadlane-blood/T-48-mac", "threadlane-blood/T-48-linux")
     assert "--draft" in args
     print("https://github.com/fixture/repo/pull/1174")
+elif action == ["api", "repos/fixture/repo/issues/7"]:
+    print(json.dumps(dict(title="Feature", pull_request={})))
+elif action == ["api", "repos/fixture/repo/pulls/7"]:
+    row = json.loads(pull.read_text())
+    jq = args[args.index("--jq") + 1] if "--jq" in args else ""
+    if jq == ".base.ref":
+        print(row["baseRefName"])
+    elif "base.ref" in jq:
+        print(f"{row['headRefOid']} {row['headRefName']} {row['baseRefName']}")
+    else:
+        print(f"{row['headRefName']} {row['headRefOid']}")
+elif action == ["pr", "ready"]:
+    print("marked ready")
 else:
     sys.exit("unknown")
 """
@@ -115,6 +132,7 @@ class Publication(unittest.TestCase):
         self.git("commit", "-qm", "T-48-mac", cwd=self.mac)
         self.head = self.git("rev-parse", "HEAD", cwd=self.mac)
         self.attempts = 0
+        self.question = ""
 
     def git(self, *args, cwd=None):
         result = subprocess.run(
@@ -122,6 +140,23 @@ class Publication(unittest.TestCase):
             check=True, capture_output=True, text=True,
         )
         return result.stdout.strip()
+
+    def has_commit(self, sha):
+        result = subprocess.run(
+            ["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=self.repo,
+            env=self.env, capture_output=True, text=True,
+        )
+        return result.returncode == 0
+
+    def advance_base(self, files):
+        self.git("switch", "-q", "main", cwd=self.linux)
+        for path, content in files.items():
+            (self.linux / path).write_text(content)
+            self.git("add", path, cwd=self.linux)
+        self.git("commit", "-qm", "base advance", cwd=self.linux)
+        sha = self.git("rev-parse", "HEAD", cwd=self.linux)
+        self.git("push", "-q", "origin", "main", cwd=self.linux)
+        return sha
 
     def remote_ref(self, branch):
         return self.git("for-each-ref", "--format=%(objectname)",
@@ -132,16 +167,21 @@ class Publication(unittest.TestCase):
         return [args for line in log.read_text().splitlines()
                 if (args := json.loads(line))[:2] == ["pr", "create"]] if log.exists() else []
 
-    def attempt(self, *, typed=False, replace=None, answer=None, while_waiting=None):
+    def attempt(self, *, typed=False, replace=None, answer=None, while_waiting=None, wip=False, ready=False):
         self.attempts += 1
+        self.question = ""
         job = self.root / f".job-{self.attempts}"
         job.mkdir()
         ticket = dict(node="Local", agent=0, tree="T-48-mac", prompt="Fix: fixture",
                       publish=True, review=True, base="main", drafts=[self.prior])
+        if ready:
+            ticket["deeds"] = [dict(act="ready", number=7)]
         if typed:
             deed = dict(act="pull_request", title="Fix: fixture", text="Fixture")
             if replace:
                 deed["replace"] = replace
+            if wip:
+                deed["wip"] = True
             ticket["deeds"] = [deed]
         (job / "ticket").write_text(json.dumps(ticket))
         args = [BINARY, "--threadlane-worker", str(job)]
@@ -230,6 +270,41 @@ class Publication(unittest.TestCase):
         self.attempt()
         self.assert_unchanged()
 
+    def merged_prior(self):
+        self.prior = dict(tree="T-48-mac", node="Local", url=PULL)
+        self.row = dict(url=PULL, headRefName=MAC, headRefOid=self.linux_sha,
+                        state="MERGED", baseRefName="main", isCrossRepository=False)
+        self.record()
+
+    def test_merged_prior_requires_public_wording_before_approval(self):
+        self.merged_prior()
+        result = self.attempt()
+        self.assertEqual(result["status"], "Publish failed")
+        self.assertIn("descriptive title and public summary", result["output"])
+        self.assert_unchanged()
+        self.assertEqual(self.attempt(typed=True, answer="deny")["status"], "Declined")
+        self.assertIn("Fix: fixture", self.question)
+        self.assertIn("Fixture", self.question)
+        self.assert_unchanged()
+
+    def test_merged_prior_typed_request_opens_a_new_draft(self):
+        self.merged_prior()
+        result = self.attempt(typed=True, answer="allow")
+        self.assertEqual(result["status"], "Done")
+        self.assertIn("Open a new draft", self.question)
+        self.assertIn("Do this on GitHub", self.question)
+        self.assertIn("Fix: fixture", self.question)
+        self.assertIn("Fixture", self.question)
+        self.assertEqual(result["output"].splitlines(), [
+            f"Draft pull request: https://github.com/fixture/repo/pull/1174",
+            f"{SUPERSEDES_LINE}{PULL}",
+        ])
+        self.assertEqual(self.remote_ref(MAC), self.head)
+        self.assertEqual(len(self.writes()), 1)
+        args = self.writes()[0]
+        self.assertEqual(args[args.index("--title") + 1], "Fix: fixture")
+        self.assertEqual(args[args.index("--body") + 1], "Fixture")
+
     def test_remote_moves_during_approval(self):
         def move():
             self.git("update-ref", f"refs/heads/{LINUX}", self.main_sha, cwd=self.remote)
@@ -306,6 +381,136 @@ exec /usr/bin/git "$@"
         result = self.attempt(answer="allow")
         self.assertNotEqual(result["status"], "Done")
         self.assert_unchanged()
+
+    def test_clean_diverged_base_updates_without_rebase(self):
+        base_sha = self.advance_base({"base-only.txt": "base work\n"})
+        result = self.attempt(answer="allow")
+        self.assertEqual(result["output"], PULL)
+        self.assertIn(f"targeting main at {base_sha}", self.question)
+        self.assertEqual(self.remote_ref(LINUX), self.head)
+        self.assertEqual(self.remote_ref(MAC), "")
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.mac), self.head)
+        self.assertFalse((self.mac / "base-only.txt").exists())
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.mac), "")
+        self.assertEqual(self.writes(), [])
+
+    def test_conflicting_base_stops_before_approval_with_paths_and_base(self):
+        base_sha = self.advance_base({"child.txt": "base work\n"})
+        result = self.attempt()
+        output = result["output"]
+        self.assertNotEqual(result["output"], PULL)
+        self.assertIn(f"conflicts with main at {base_sha}", output)
+        self.assertIn("child.txt", output)
+        self.assertIn("Nothing was pushed", output)
+        self.assertEqual(self.question, "")
+        self.assert_unchanged()
+        self.assertEqual(self.remote_ref("main"), base_sha)
+        self.assertEqual((self.mac / "child.txt").read_text(), "child work\n")
+
+    def test_unavailable_base_object_fails_closed_before_approval(self):
+        base_sha = self.advance_base({"base-only.txt": "base work\n"})
+        (self.root / "block-fetch").touch()
+        shim = self.root / "bin" / "git"
+        shim.write_text("""#!/bin/sh
+if [ -f "$FIXTURE/block-fetch" ]; then
+  case " $* " in
+    *" fetch "*) exit 1 ;;
+  esac
+fi
+exec /usr/bin/git "$@"
+""")
+        shim.chmod(0o700)
+        result = self.attempt()
+        self.assertIn(f"Base main at {base_sha} is not available locally", result["output"])
+        self.assertIn("Nothing was pushed", result["output"])
+        self.assertEqual(self.question, "")
+        self.assert_unchanged()
+        self.assertFalse(self.has_commit(base_sha))
+
+    def test_base_conflicts_after_approval_fails_closed_without_push(self):
+        moved = ""
+
+        def move():
+            nonlocal moved
+            moved = self.advance_base({"child.txt": "base later\n"})
+
+        result = self.attempt(answer="allow", while_waiting=move)
+        self.assertNotEqual(result["output"], PULL)
+        self.assertIn(f"conflicts with main at {moved}", result["output"])
+        self.assertIn("child.txt", result["output"])
+        self.assertIn("Nothing was pushed", result["output"])
+        self.assert_unchanged()
+        self.assertEqual(self.remote_ref("main"), moved)
+
+    def test_explicit_wip_conflicting_update_needs_separate_owner_decision(self):
+        base_sha = self.advance_base({"child.txt": "base work\n"})
+        normal = self.attempt(typed=True)
+        self.assertIn(f"conflicts with main at {base_sha}", normal["output"])
+        self.assertEqual(self.question, "")
+        self.assert_unchanged()
+        denied = self.attempt(typed=True, wip=True, answer="deny")
+        self.assertEqual(denied["status"], "Declined")
+        self.assertIn("WIP draft:", self.question)
+        self.assertIn("intentionally conflicts", self.question)
+        self.assertIn("child.txt", self.question)
+        self.assertIn(f"main at {base_sha}", self.question)
+        self.assert_unchanged()
+        allowed = self.attempt(typed=True, wip=True, answer="allow")
+        self.assertIn(PULL, allowed["output"])
+        self.assertEqual(self.remote_ref(LINUX), self.head)
+        self.assertEqual(self.remote_ref(MAC), "")
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.mac), self.head)
+        self.assertEqual((self.mac / "child.txt").read_text(), "child work\n")
+        self.assertEqual(self.writes(), [])
+
+    def test_conflicting_wip_update_still_requires_exact_remote_ownership(self):
+        base_sha = self.advance_base({"child.txt": "base work\n"})
+        self.git("remote", "set-url", "--push", "origin", "git@github.com:other/repo.git")
+        result = self.attempt(typed=True, wip=True)
+        self.assertIn("ownership or write access", result["output"])
+        self.assertEqual(self.question, "")
+        self.assert_unchanged()
+        self.assertEqual(self.remote_ref("main"), base_sha)
+
+    def test_ready_stops_before_approval_when_conflicting(self):
+        base_sha = self.advance_base({"parent.txt": "base work\n"})
+        result = self.attempt(ready=True)
+        self.assertNotEqual(result["output"], PULL)
+        self.assertIn(f"conflicts with main at {base_sha}", result["output"])
+        self.assertIn("parent.txt", result["output"])
+        self.assertIn("Nothing was changed", result["output"])
+        self.assertEqual(self.question, "")
+        self.assert_unchanged()
+        self.assertEqual(self.ready_calls(), [])
+
+    def test_ready_allows_clean_diverged_base(self):
+        base_sha = self.advance_base({"base-only.txt": "base work\n"})
+        result = self.attempt(ready=True, answer="allow")
+        self.assertEqual(result["status"], "Done")
+        self.assertIn("Mark #7", self.question)
+        self.assertEqual(len(self.ready_calls()), 1)
+        self.assertEqual(self.remote_ref("main"), base_sha)
+
+    def ready_calls(self):
+        log = self.root / "gh-log"
+        return [json.loads(line) for line in log.read_text().splitlines()
+                if json.loads(line)[:2] == ["pr", "ready"]] if log.exists() else []
+
+    def test_ready_conflict_after_approval_fails_closed_without_ready(self):
+        moved = ""
+
+        def move():
+            nonlocal moved
+            moved = self.advance_base({"parent.txt": "base later\n"})
+
+        result = self.attempt(ready=True, answer="allow", while_waiting=move)
+        self.assertNotEqual(result["status"], "Done")
+        self.assertIn(f"conflicts with main at {moved}", result["output"])
+        self.assertIn("parent.txt", result["output"])
+        self.assertIn("Nothing was changed", result["output"])
+        self.assertEqual(self.ready_calls(), [])
+        self.assert_unchanged()
+        self.assertEqual(self.remote_ref("main"), moved)
 
     def test_replacement_requires_separate_request(self):
         self.git("rebase", "--onto", "main", self.linux_sha, cwd=self.mac)

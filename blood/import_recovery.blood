@@ -1,0 +1,213 @@
+namespace threadlane
+
+// Import notices are local display text. Never echo arbitrary JSON, session handles,
+// bundle paths, patch contents, file names, tool arguments or backend errors.
+fn import_display(text: str) -> str {
+    let line = text.trim().replace("\n", " ")
+    let lower = line.lower()
+    if has_key(line) { return "[withheld]" }
+    // A key may follow quotes or punctuation. The suffix in "task-7" is ordinary text.
+    let pieces = lower.split("sk-")
+    for i in 1..pieces.len() {
+        let word = false
+        for c in pieces[i - 1].chars() { word = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') }
+        if !word { return "[withheld]" }
+    }
+    for mark in ["ghu_", "ghr_", "authorization", "bearer ", "token=", "token:", "token ", "password", "secret", "cookie", "api_key", "api-key", "private key", "/users/", "/home/", "/private/", ".env"] {
+        if lower.contains(mark) { return "[withheld]" }
+    }
+    for c in line.chars() { if c < 32 || (c >= 127 && c <= 159) { return "[withheld]" } }
+    if !line.contains("://") && !line.contains("@") { return line }
+    let words: Vec<str> = []
+    for word in line.split(" ") {
+        if (word.contains("://") || word.contains("@")) && pull_path(word).is_empty() { words.push("[withheld]") }
+        else { words.push(word.clone()) }
+    }
+    std.text.join(words, " ")
+}
+
+fn import_ref(name: str) -> str {
+    if valid_ref(name) { import_display(name) } else { "unavailable" }
+}
+
+priv fn merge_evidence(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let row = std.json.Cursor.new(bytes.view_of())
+    let info = "merge ${import_ref(value(row, "repository"))} into ${import_ref(value(row, "branch"))}"
+    for key in ["base", "revision"] {
+        let oid = value(row, key)
+        if valid_merge_oid(oid) { info.push(" $key $oid") }
+    }
+    if (try row.field("conflicts")) is .Ok(conflicts) && (try conflicts.decode<Vec<str>>()) is .Ok(files) {
+        info.push(" (conflicts: ${files.len()})")
+    }
+    if row.bool_or("unchanged", false) ?? false { info.push(" unchanged") }
+    if (try row.field("diff")) is .Ok(diff) {
+        if (try diff.field("insertions")) is .Ok(add) && (try diff.field("deletions")) is .Ok(del) && (try add.decode<u64>()) is .Ok(added) && (try del.decode<u64>()) is .Ok(removed) {
+            info.push(" +$added -$removed")
+        }
+    }
+    move info
+}
+
+// Keep completed-run rendering and matching separate from the unfinished task report.
+fn recovery_result(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let row = std.json.Cursor.new(bytes.view_of())
+    let parts: Vec<str> = []
+    let summary = value(row, "summary")
+    if summary.is_empty() { summary = row.as_str() ?? "" }
+    if !summary.is_empty() { parts.push(import_display(summary)) }
+    let url = value(row, "pull_request")
+    if !pull_path(url).is_empty() && !has_key(url) && !parts.contains(url) { parts.push(url.clone()) }
+    let branch = value(row, "branch")
+    if !branch.is_empty() { parts.push("branch ${import_ref(branch)}") }
+    if (try row.field("review")) is .Ok(review) {
+        for key in ["reviewer", "submission", "run"] {
+            let id = review.u64_or(key, 0) ?? 0
+            if id > 0 { parts.push("$key #$id") }
+        }
+    }
+    let verdict = value(row, "pr_verdict")
+    if one_of(["approved", "changes_requested"], verdict) { parts.push("PR verdict $verdict") }
+    let head = value(row, "reviewed_head")
+    if valid_merge_oid(head) { parts.push("reviewed $head") }
+    for key in ["blocked", "retry_safe", "configuration_failure", "setup_failure"] {
+        if (try row.field(key)) is .Ok(field) && (try field.decode<bool>()) is .Ok(flag) { parts.push("$key=$flag") }
+    }
+    for key in ["failure_category", "backend", "model"] {
+        let name = value(row, key)
+        if !name.is_empty() { parts.push("$key ${import_ref(name)}") }
+    }
+    let agent = row.u64_or("agent_id", 0) ?? 0
+    if agent > 0 { parts.push("agent #$agent") }
+    for check in rows_of(row, "merge") { parts.push(merge_evidence(check)) }
+    if parts.is_empty() { return if raw.trim().is_empty() { "unavailable" } else { "inspect the original result privately" } }
+    std.text.join(parts, " · ")
+}
+
+// Older spaces and small exports may have only the core task and timer tables.
+fn import_columns(mut old: bsqlite.Database, table: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = old.query("PRAGMA table_info($table)")?
+    let names: Vec<str> = []
+    for i in 0..rows.len() { names.push(text_at(rows, i, 1)) }
+    move names
+}
+
+priv fn kept_evidence(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let row = std.json.Cursor.new(bytes.view_of())
+    let info = ""
+    for commit in rows_of(row, "commits") {
+        let oid = read(commit, "commit")
+        if valid_merge_oid(oid) {
+            let data = std.bytes.of_str(commit)
+            let files = std.json.Cursor.new(data.view_of()).u64_or("files", 0) ?? 0
+            info.push(" · kept ${import_ref(read(commit, "repository"))}@$oid")
+            if files > 0 { info.push(" ($files files)") }
+        }
+    }
+    let count = row.u64_or("untracked", 0) ?? 0
+    if count > 0 { info.push(" · $count untracked files left on the original machine") }
+    move info
+}
+
+struct RustHistory {
+    repositories: str = ""
+    checkpoints: str = ""
+    runs: str = ""
+}
+
+// Read only the copied database. Never follow paths in a Rust space or open its checkouts.
+fn recovery_history(mut old: bsqlite.Database, project: u64) -> Map<u64, RustHistory> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let history = Map.new<u64, RustHistory>()
+    let repositories = import_columns(mut old, "repositories")?.contains("name")
+    if repositories && import_columns(mut old, "tasks")?.contains("repositories") {
+        let names = Map.new<u64, str>()
+        let repos = read_sql(mut old, "SELECT id,name FROM repositories WHERE project_id=?", [num(project)])?
+        for i in 0..repos.len() { names.insert(num_at(repos, i, 0), import_ref(text_at(repos, i, 1))) }
+        let tasks = read_sql(mut old, "SELECT id,repositories FROM tasks WHERE project_id=?", [num(project)])?
+        for i in 0..tasks.len() {
+            let labels: Vec<str> = []
+            for id in std.json.decode<Vec<u64>>(text_at(tasks, i, 1)) ?? [] {
+                labels.push(names.lookup(id) ?? "missing repository #$id")
+            }
+            if !labels.is_empty() { history.insert(num_at(tasks, i, 0), RustHistory { repositories: std.text.join(labels, ", ") }) }
+        }
+    }
+    if repositories && import_columns(mut old, "checkpoints")?.contains("branch") {
+        let rows = read_sql(mut old, "SELECT c.task_id, r.name, c.id, c.branch, c.base_commit, c.repository_id FROM checkpoints c JOIN repositories r ON r.id=c.repository_id JOIN tasks t ON t.id=c.task_id WHERE t.project_id=? AND r.project_id=t.project_id ORDER BY c.id DESC", [num(project)])?
+        let seen = Set.new<str>()
+        for i in 0..rows.len() {
+            let task = num_at(rows, i, 0)
+            let key = "$task/${num_at(rows, i, 5)}"
+            if seen.contains(key) { continue }
+            let _ = seen.insert(key)
+            let base = text_at(rows, i, 4)
+            let item = history.lookup(task) ?? RustHistory {}
+            item.checkpoints.push(" · ${import_ref(text_at(rows, i, 1))} branch ${import_ref(text_at(rows, i, 3))} checkpoint #${num_at(rows, i, 2)} base ${if valid_merge_oid(base) { base } else { "unavailable" }}")
+            history.insert(task, move item)
+        }
+    }
+    let runs = import_columns(mut old, "runs")?
+    if runs.contains("session_id") && import_columns(mut old, "lanes")?.contains("task_id") {
+        let kept = if runs.contains("kept_work") { "r.kept_work" } else { "NULL" }
+        let rows = read_sql(mut old, "SELECT l.task_id,r.id,r.session_id,r.status,$kept FROM runs r JOIN lanes l ON l.id=r.lane_id JOIN tasks t ON t.id=l.task_id WHERE t.project_id=? AND l.project_id=t.project_id ORDER BY r.id DESC", [num(project)])?
+        let seen = Set.new<u64>()
+        for i in 0..rows.len() {
+            let task = num_at(rows, i, 0)
+            if seen.contains(task) && text_at(rows, i, 4).is_empty() { continue }
+            let _ = seen.insert(task)
+            let item = history.lookup(task) ?? RustHistory {}
+            item.runs.push(" · session #${num_at(rows, i, 2)}, run #${num_at(rows, i, 1)} (${import_ref(text_at(rows, i, 3))})${kept_evidence(text_at(rows, i, 4))}")
+            history.insert(task, move item)
+        }
+    }
+    move history
+}
+
+fn task_recovery(source: u64, destination: u64, status: str, title: str, result: str, history: Map<u64, RustHistory>) -> str {
+    let item = history.lookup(source) ?? RustHistory {}
+    let evidence = ""
+    if !item.repositories.is_empty() { evidence.push(" · repositories ${item.repositories}") }
+    if item.repositories.is_empty() && item.checkpoints.is_empty() { evidence.push(" · repository list unavailable") }
+    evidence.push(if item.checkpoints.is_empty() { " · checkpoint unavailable" } else { item.checkpoints.clone() })
+    evidence.push(if item.runs.is_empty() { " · run history unavailable" } else { item.runs.clone() })
+    let target = if destination == 0 { "new task" } else { "T-$destination" }
+    "Rust task $source (${import_ref(status)}) → $target · ${import_display(title)}$evidence. Last result: ${recovery_result(result)}. Starting creates a fresh session. Inspect the original task history and each checkout read-only before starting. If a checkout is missing, check the original machine and checkpoints. Local edits and untracked files may still be there. Blood has not copied or checked them."
+}
+
+test "Rust recovery keeps safe structured facts and leaves checkout edits on the source" {
+    provide { std.sys.MemFs } {
+        let old = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move old)
+        let oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        std.sys.Fs.make_dir_all("/dirty") ?? fail bsqlite.Error.Io
+        std.sys.write_text("/dirty/work", "unsaved edit") ?? fail bsqlite.Error.Io
+        for sql in [
+            "CREATE TABLE tasks(id INTEGER PRIMARY KEY,project_id INTEGER,repositories TEXT)",
+            "CREATE TABLE repositories(id INTEGER PRIMARY KEY,project_id INTEGER,name TEXT,remote_url TEXT)",
+            "CREATE TABLE checkpoints(id INTEGER PRIMARY KEY,task_id INTEGER,repository_id INTEGER,branch TEXT,base_commit TEXT,bundle_ref TEXT)",
+            "CREATE TABLE lanes(id INTEGER PRIMARY KEY,project_id INTEGER,task_id INTEGER)",
+            "CREATE TABLE runs(id INTEGER PRIMARY KEY,lane_id INTEGER,session_id INTEGER,status TEXT,kept_work TEXT)",
+            "INSERT INTO tasks VALUES(7,2,'[1,2,3]')",
+            "INSERT INTO repositories VALUES(1,2,'web','private-remote'),(2,2,'api','private-remote'),(3,9,'private-other','')",
+            "INSERT INTO checkpoints VALUES(1,7,1,'old','', ''),(2,7,1,'topic/task-7','$oid','/dirty/work'),(3,7,2,'topic/api','$oid','/missing'),(4,7,3,'private-branch','$oid','')",
+            "INSERT INTO lanes VALUES(5,2,7)",
+            "INSERT INTO runs VALUES(11,5,22,'abandoned','{\"commits\":[{\"repository\":\"api\",\"commit\":\"$oid\"}],\"untracked\":2,\"path\":\"private-path\"}')"
+        ] { let _ = old.exec(sql)? }
+        let history = recovery_history(mut old, 2)?
+        let result = "{\"summary\":\"Checked\",\"blocked\":false,\"pr_verdict\":\"approved\",\"reviewed_head\":\"$oid\",\"pull_request\":\"https://github.com/team/web/pull/7\",\"merge\":[{\"repository\":\"web\",\"branch\":\"main\",\"base\":\"$oid\",\"revision\":\"$oid\",\"unchanged\":true,\"conflicts\":[],\"diff\":{\"insertions\":3,\"deletions\":2,\"patch\":\"private-body\"}}],\"error\":\"private-error\"}"
+        let note = task_recovery(7, 19, "running", "Inspect", result, history)
+        for expected in ["7 (running) → T-19", "web branch topic/task-7 checkpoint #2", "api branch topic/api checkpoint #3", "missing repository #3", "run #11", "kept api@$oid", "2 untracked", "Checked", "blocked=false", "PR verdict approved", "reviewed $oid", "https://github.com/team/web/pull/7", "base $oid revision $oid", "unchanged +3 -2", "checkout is missing"] {
+            assert note.contains(expected)
+        }
+        assert !note.contains("private-") && !note.contains("checkpoint #1") && !note.contains("/dirty")
+        assert (std.sys.Fs.read_text("/dirty/work") ?? "") == "unsaved edit" && !(std.sys.Fs.exists("/missing") ?? true)
+        assert recovery_result("{\"summary\":\"See https://github.com/team/web/pull/7\",\"branch\":\"threadlane/task-7\",\"review\":{\"run\":4,\"feedback\":\"hidden\"}}") == "See https://github.com/team/web/pull/7 · branch threadlane/task-7 · run #4"
+        assert !recovery_result("{\"summary\":\"Bearer private-value\",\"pull_request\":\"https://private-value@host\"}").contains("private-value")
+        assert !recovery_result("{\"secret\":\"private-value\"}").contains("private-value")
+        assert import_display("KEY=sk-example") == "[withheld]" && import_display("\"sk-example\"") == "[withheld]"
+        assert !recovery_result("{bad private-value").contains("private-value")
+    }
+}

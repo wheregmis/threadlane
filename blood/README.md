@@ -1,6 +1,6 @@
 # Threadlane in Blood
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.27. From this folder on Apple Silicon with Xcode Command Line Tools installed, run
+Install [Blood](https://github.com/anomalyco/blood) 0.0.28. From this folder on Apple Silicon with Xcode Command Line Tools installed, run
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -495,8 +495,8 @@ to change one of them.
 - `threadlane approvals plans off` sends goal plans to Inbox for approval.
 - `threadlane approvals reviews off` stops automatic change reviews.
 - `threadlane approvals workers on` allows Claude, OpenCode, Antigravity and
-  an SSH worker pinned to this project in Machines. Turning this off limits
-  delegation to local Codex. Guest machines and
+  an SSH worker pinned to this project or one of its roles in Machines. Turning
+  this off limits delegation to local Codex. Guest machines and
   shared-folder workers are excluded. Codex needs `--ignore-user-config` and
   `--ignore-rules`. Delegated Claude and OpenCode use the OS guard and a
   proxy limited to listed model endpoints over HTTPS. This can block package
@@ -523,14 +523,60 @@ To keep an agent out of one project, switch it off under **Approvals**, or with
 `threadlane project off codex`. It gets no new work there, a lead does not plan with it,
 and it does not step in for another agent. What it is doing goes on.
 
-GitHub changes ask by default. In Approvals → GitHub, the owner can allow comments,
-title-only edits and label changes for each attached GitHub repository. Run
-`threadlane approvals github` to list settings or `threadlane approvals github owner/repo comment allow`
-to change one. Use `title` or `labels` for the other scopes and `ask` to revoke.
-Only Local runs above Ask can use a grant. Revocation stops subsequent automatic
-writes. Existing manual requests keep their original approval path. Agent questions also wait, except those the
-lead can answer in Auto. The automatic review on GitHub requests is a rules-based warning about the proposed actions.
-It cannot approve them.
+GitHub changes ask by default. In Approvals → GitHub, the owner can explicitly allow
+each supported action per attached repository: `comment`, `title`, `labels`, `issue`,
+`open` (draft pull request), `update` (push to an existing agent-owned branch), `ready`
+(mark ready and request reviewers), `resolve` (reply to and resolve exact review threads
+on the current agent-owned PR at its exact head and base), `merge`, and `release`
+(semantic version tag at a checked commit). The opt-in **Routine PR actions** preset
+enables only `comment`, `title`, `open`, `update` and `resolve` for one repository; it
+never enables merge, release, labels, issues, ready, deletes, security or force-push.
+The separate **Allow all supported repo actions** preset explicitly turns on all ten for
+one repository. Nothing is granted by default and revoking one scope or a preset takes
+effect before the next external effect. Run `threadlane approvals github` to list
+settings, or `threadlane approvals github owner/repo merge allow`. Use `routine` for the
+ordinary PR preset, `all` for the full preset, and `ask` to revoke. Every grant is scoped to that repository and project only: it
+is not unrestricted shell or network access and does not allow raw `gh`, deletes,
+credential or security changes, force-push, or edits outside the listed action shapes.
+Only Local or remote runs above Ask with fresh policy and worker evidence can use a grant;
+a scoped expiring receipt is rechecked against current policy, worker, branch and head
+before each external effect, and revocation stops subsequent automatic writes. Merge also
+requires current exact-head CI, an independent exact-head approval and protected branch
+rules. Release tags require a semantic version and checked commit and never auto-run raw
+`gh release` commands. Existing manual requests keep their original approval path. Agent
+questions also wait, except those the lead can answer in Auto. The automatic review on
+GitHub requests is a rules-based warning about the proposed actions. It cannot approve them.
+
+### Permission reviewer
+
+On the hub desktop, open Settings → Agents or the current project’s Approvals
+tab. Select one verified named Local account and a model from its CLI catalog.
+The reviewer must use a different provider from the requester. Advisory leaves
+the decision on the original Inbox card. Allow once can answer one exact worker
+request. Both selections expire after an hour. Pause keeps the selection and
+revoke removes it. A fresh selection starts paused. Each review uses the
+selected account’s capacity and may incur provider charges.
+
+- Local checks cover only Claude requests for `/bin/pwd`, `/usr/bin/uname -s`
+  or `/usr/bin/uname -m`. Existing tool rules still run first.
+- Fresh standalone worktree launches must match one of the four task names
+  shown in the selector. Follow-ups, plans and delegated work stay on their
+  existing paths.
+- A single title or label change needs the existing grant for the main
+  repository. Selecting that scope adds review to the grant. Pausing or expiry
+  leaves it waiting for you. Revoking the reviewer restores the independent
+  GitHub grant. Remove the grant in GitHub settings to stop automatic writes.
+- In Auto, you can opt into a fast-forward update of an existing draft from
+  the same task and checkout. This also requires the repository’s branch update
+  grant. New drafts, replacements, releases, merges and
+  changes to access always stay outside this reviewer.
+
+The reviewer receives the worker question as untrusted data in a fresh,
+time-limited session. There is no substitute provider or account. The board
+records the reviewer, reason, action, evidence fingerprint and commit. A
+verdict expires after two minutes. Policy or evidence changes invalidate it.
+See recent reviews in Approvals and delivered answers under Past decisions.
+The practice judge, Lead answers and code review remain separate.
 
 Agents cannot approve or start work in your name. The system lets Claude and
 OpenCode, and everything they start, write only to their copy of the project, temporary
@@ -621,6 +667,35 @@ rule counts only after you choose **Keep**.
 
 Instructions that belong in the repository still work: each CLI reads its own file, such
 as `AGENTS.md` or `CLAUDE.md`. In the terminal, use `threadlane notes`.
+
+### Report a Threadlane limitation
+
+Agents, leads and nightly review can add a single optional field to a final
+Threadlane block, even alongside a question or a note. Eligible sessions receive
+the instructions once. A resumed session can still report a defect. Independent
+reviewers, guests, news agents, recovery jobs and publication jobs receive no
+reporting instructions or report history, and their reports are ignored.
+
+```json
+{"report_threadlane_limitation":"lost-note"}
+```
+
+The hub records the observation privately before processing the rest of the reply.
+Notes shows the latest run and repeat count. Only the codes `lost-reply`,
+`duplicate-launch`, `lost-note` and `stale-inbox` have fixed public wording.
+Other descriptions stay private for owner triage. Keep identifying details out
+of observations. The next session sees only known codes in `previous_reports`.
+
+On the local desktop, verify the defect and review the generated text in Notes.
+Each project has two independent switches, both off initially. Lookup checks
+open and closed issues and pull requests in `wheregmis/threadlane`. Automatic
+filing also needs lookup and can only create issues there. Neither switch grants
+an agent GitHub access. Pausing the project stops new attempts.
+
+The outbox retries failed lookups after 15 minutes. When delivery is uncertain,
+it checks for a receipt without repeating the write. Notes shows pending results
+and links to filed issues or duplicates. Imported and restored boards require
+fresh grants.
 
 ## Give agents skills
 
@@ -875,8 +950,14 @@ commands. They are not a sandbox.
 
 Chat and a folder that is not a Git checkout run in place and read
 only. Antigravity has no read-only switch there and follows its own settings.
-Claude's tool calls in Chat each wait for you, in Chat and in the Inbox. Worktrees are not removed
-for you. Use `git worktree remove` in the checkout.
+Claude's tool calls in Chat each wait for you, in Chat and in the Inbox. Under disk pressure the hub inspects up to four local copies per hour without deleting them. It requires
+completed work, no active claims or unfinished dependents, a clean managed checkout
+(including ignored files), no open PR and a tip reachable from the current remote
+default branch. Offline or uncertain checks keep the copy. Git retains the branch.
+Run `threadlane copies preview` for a read-only inspection of checkout eligibility.
+The latest inspection records per-copy reasons in `reclaim.json` in the board folder.
+**Remove unused** (`threadlane copies clean`) uses the broader manual policy and can
+discard ignored files; archival and background cleanup only inspect copies. Stop external writers before explicitly removing copies.
 
 ### News from GitHub
 
@@ -981,9 +1062,10 @@ considered. Live/waiting tasks, resumable sessions and task dependencies are kep
 Reports include retained reasons and estimated space; use `--offset N` for the next
 bounded batch if shown. Worktree removal uses Git without force, and leaves the
 branch in place. The project checkout is never removed. The hub also checks owned
-online workers once an hour, and automatically removes only verified eligible
-copies when the worker's own free-disk sample is below the existing 2 GB admission
-threshold; it stops when the pressure is relieved. Guests are never cleaned.
+online workers once an hour and reports eligible copies without deleting them.
+Automatic requests use preview even for older workers. Stop external writers before
+explicitly applying removal; Git can discard ignored files created after inspection.
+Guests are never cleaned.
 A busy, disconnected or outdated worker defers/refuses the request. Update both
 ends together before using the new cleanup protocol.
 
@@ -1032,7 +1114,8 @@ In **Team → Edit → Machine** assign particular roles to workers for that pro
 sets it, and `any` restores the project's default. A new task defaults to the role/project route; selecting a machine
 in its run options explicitly overrides it. New conversations use the route, existing sessions stay on their original
 worker. Cross-worker dependency worktrees must be merged first; automatic delegation retains its existing approval
-and pinned-project-worker gates and will not override a different role pin. The visual workflow remains local-only.
+gates and accepts an owned SSH worker pinned to the project or that role with the project mapped, while never
+overriding a different role pin. The visual workflow remains local-only.
 
 **Prefer Linux with Local Mac fallback** is an opt-in setting for a project's Codex role under **Team placement**.
 Choose project routing for a new single-repository task without dependencies. A strict project, role or run selection
@@ -1245,6 +1328,24 @@ folder where a project's work should happen, run
 that has `hub.db`. The Rust app may be running: its files are only read, from a
 private copy that is deleted afterwards.
 
+The command previews changes. Stop here to cancel. To import, repeat it with
+`--apply`. For example, preview your choices with
+`threadlane import SPACE PROJECT --preview task-8=skip role-2=rename:ShopDev`,
+then replace `--preview` with `--apply`. Applying also copies project memory.
+
+The importer tracks Rust IDs by source folder and destination project. Keep the
+source folder stable. An existing task with matching text and no import history
+is ambiguous. Choose `task-8=create` for a separate copy or `task-8=skip` to
+remember a skip. Local edits stay in place. Use `task-8=restore` to bring back
+a skipped or deleted item. The same choices work for `routine-4`.
+
+Re-importing memory also preserves your local edits: the preview lists each
+changed memory file and leaves the local copy in place. To replace one from
+Rust after reviewing the preview, pass its exact choice shown there, for
+example `memory-notes/INDEX.md=replace`. The previous local copy is saved in
+the reported `memory-history` folder under `replaced` before the file is
+written. Files that already match are not rewritten.
+
 It brings over:
 
 - The team, with each agent's instructions, model and first other CLI as backup.
@@ -1265,12 +1366,13 @@ It brings over:
   content to a fresh local file, review the diff and back up the current file
   before replacing it. Treat paths in the archive as labels only.
 
-A team member you already have stays as it is. The import names the ones whose
-instructions differ in the Rust app.
-
-Permissions are not copied, so agents ask again. The import names what some could
-always do. Running it again adds only what is missing.
-If you removed or changed an imported item, it comes back.
+Compare the ordered Rust CLIs and models with the Blood role. The preview
+lists omitted fallbacks and models. If two names normalize to the same role,
+choose `role-2=keep` to use that existing role, `role-2=rename:ShopDev` to
+create another, `role-2=map:Engineer` to select an existing member, or
+`role-2=skip`. Repeat imports remember these decisions for the source space.
+Use `role-2=restore` for a deleted role. Results and routines that need an
+unresolved role wait for a mapping. Imported permissions stay disabled.
 
 ## Data and recovery
 
@@ -1293,20 +1395,68 @@ Run `make test`, `make check` and `make build` from the repository root.
 
 ## CI and releases
 
-Every PR receives the same Ubuntu x86-64 check, with validation matched to the changed files.
-Documentation-only and static-website checks avoid starting the Blood toolchain; selected
-rendering changes run full-project check/lint and all-reaching tests, while relay test-only
-changes exercise the native relay fixture. Unknown or shared changes, consolidated merge
-candidates, merge-queue events and main pushes run the full test, package/install and SSH
-checks. See [change-aware pull request checks](RELEASE.md#change-aware-pull-request-checks)
-for the exact scope, fallback behavior and opt-in full validation.
+Blood runs full Ubuntu x86-64 validation daily at 08:23 UTC on the default branch (main).
+PRs, pushes and merge groups do not trigger Blood. Ordinary PRs require no hosted status
+check. Main retains deletion and force-push protection.
+
+Validate the exact PR head in a clean checkout. Record the head SHA and current main SHA.
+In `blood/`, use the compiler pinned in `package.blood` (0.0.28), export
+`BLOOD_NO_VERDICT_CACHE=1` and run `blood check`, `blood lint` and `blood test`.
+Run impacted native worker tests on matching platforms and attach results to the PR.
+Obtain independent review of the exact head against current main. Refresh evidence
+when the comparison changes. Bot checks and quota notices never count as approval.
 
 Manual runs also cover Linux ARM64 and macOS ARM64. To validate all three without publishing, use `gh workflow run blood.yml --ref main -f publish=false` (or select a branch in the
 Actions UI). Every actual release still checks all platforms before signing. Blood checks restore
 only compatible dependency and native-object caches; successful main builds warm them.
 Whenever the compiler is needed it is downloaded and checksum-verified, dependencies are
-verified, selected tests execute without verdict caching, and no release binaries or signing
+verified, tests execute without verdict caching, and no release binaries or signing
 material are cached.
+
+### Validation caches and temporary files
+
+`make check`, `make test`, `make build`, `scripts/build-ios.sh`, and
+`scripts/reviewer-evidence.py` route Blood through `scripts/blood_cache.py`. Its cache container is
+owned with mode 0700 and an ownership marker under
+`~/Library/Caches/threadlane-blood/validation` on macOS and
+`${XDG_CACHE_HOME:-$HOME/.cache}/threadlane-blood/validation` elsewhere, never inside a checkout
+or a shared temporary directory. Compatible checkouts reuse its object and package caches, and
+the helper runs the official `blood cache prune --max-gb 4` after each command, including after
+a failed or interrupted validation. `make prune-cache` runs that prune directly. The CI runner
+keeps its separate `$RUNNER_TEMP` cache bounded to 1 GiB.
+
+`python3 -B scripts/blood_cache.py clean-abandoned --allow-root DIR` removes only verified
+Blood workspace stores under an explicit cache whose recorded origin checkout is gone and whose
+canonical path is under a verified allowed root; active stores (held by a Blood workspace lock),
+unknown files, worktrees, patches, logs, credentials and unrelated directories stay untouched.
+Cleanup fails closed on missing or unreadable roots, inaccessible/EIO path probes, symlinked
+cache parents, and any path that resolves outside an allowed root, then revalidates under the
+workspace lock immediately before touching the store, including directory device and inode
+identities. Only entries matching observed Blood 0.0.27/0.0.28 generated store layouts are removed.
+Unexpected files, directories, links or a concurrently replaced store are preserved by restoring
+the store or leaving it in the private `.threadlane-quarantine` directory instead of recursively
+deleting it. Locks coordinate with Blood; they are not a guarantee against arbitrary
+uncoordinated filesystem writers. Automatic sweeps require a previously observed live origin for
+that exact store and root; unknown or legacy origins are retained, including when a mount/root is
+replaced or unavailable.
+The official bounded prune still runs. For explicit `clean-abandoned` on older stores, confirm
+that the intended source volume is mounted and use `--dry-run` first. Use `--cache DIR` for an older
+explicit cache such as `/private/tmp/blood-cache-501`. Task worktrees and branches are reclaimed
+only by Threadlane's own cleanup, not by this cache helper.
+
+For isolated compiler validation, run from the Blood package:
+`python3 -B ../scripts/blood_cache.py run --scratch-db -- blood test ...`.
+This creates one private compiler database under the managed cache, removes it after
+the command exits (including failure or forwarded interruption) and its compiler lease
+has closed. A live orphan or lingering compiler descendant retains that lease; stale
+owned stores are reclaimed on later runs without touching active or unknown entries. Do not use a
+new raw temporary `--db` directory for each check. Direct agent sessions also receive
+a default cache budget when no explicit budget is configured; they keep their chosen
+cache paths and explicit environment policy.
+
+Scripts create disposable fixtures inside an explicitly owned directory and remove them from
+their `EXIT`/`finally` path on failure or interruption. Preserve reviewer evidence under its
+requested directory outside both worktrees and caches; do not bury it in a disposable temp path.
 
 ## Releases
 
@@ -1493,7 +1643,7 @@ boards do not inherit grants or unconsumed automatic execution receipts.
 
 ### Bounded verification pilot
 
-The test-only `verify` dependency is pinned to the same Blood v0.0.27 release
+The test-only `verify` dependency is pinned to the same Blood v0.0.28 release
 as the compiler, and has no runtime capability grant. Run the pure pilot with:
 
 ```sh

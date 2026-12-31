@@ -146,46 +146,36 @@ test "schema38 handoff retains queued and pending identities across repository c
     }
 }
 
-// #1313's standalone schema 41 reserved 40 but did not install its role tables.
-// Run the same upgrade matrix before and after the two drafts are combined.
-test "role memory upgrades preserve accepted knowledge and reviewer receipts" {
+// A board may have been stamped before all role tables were installed.
+test "role memory upgrades preserve knowledge and reviewer receipts" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        for shape in ["pre40", "memory40", "partial40", "review41", "partial41", "both41"] {
-            let db = open_store("/$shape")?
-            defer bsqlite.Database.close(move db)
-            let version = if shape == "pre40" { 39u64 } else if shape.ends_with("40") { 40u64 } else { 41u64 }
-            let memory = shape != "pre40" && shape != "review41"
-            if memory {
+        for version in [40u64,41u64,42u64] {
+            for missing in ["none","role_memory","role_delivery","both"] {
+                let db = open_store("/$version-$missing")?
+                defer bsqlite.Database.close(move db)
                 let _ = db.exec("INSERT INTO role_memory(id,project,role,original,body,proof,state,used,applied,history,revision) VALUES(7,1,'Engineer','lint','Run lint','T-3 run 9','Active',10,11,'Edited',3)")?
-            } else { let _ = db.exec("DROP TABLE role_memory")? }
-            if shape == "memory40" || shape == "both41" {
                 let _ = db.exec("INSERT INTO role_delivery VALUES(12,7,3)")?
-            } else { let _ = db.exec("DROP TABLE role_delivery")? }
-            if SCHEMA_VERSION >= 41 { let _ = db.exec("DROP TABLE permission_reviews")? }
-            if version == 41 {
-                let _ = db.exec("CREATE TABLE permission_reviews(run INTEGER, request TEXT, evidence TEXT NOT NULL, at INTEGER, outcome TEXT, consumed INTEGER DEFAULT 0, PRIMARY KEY(run,request))")?
-                let _ = db.exec("INSERT INTO permission_reviews VALUES(8,'allow','scope',123,'allowed',1),(9,'pending','other',124,'waiting',0)")?
-            }
-            let _ = db.exec("PRAGMA user_version=$version")?
-            if version > SCHEMA_VERSION {
-                let refused = false
-                setup(mut db) catch { e => { assert e is .Unsupported; refused = true } }
-                assert refused && num_at(db.query("PRAGMA user_version")?,0,0) == version
-            } else {
+                for table in ["role_memory","role_delivery"] {
+                    if missing == "both" || missing == table { let _ = db.exec("DROP TABLE $table")? }
+                }
+                if version == 40 { let _ = db.exec("DROP TABLE permission_reviews")? }
+                else { let _ = db.exec("INSERT INTO permission_reviews VALUES(8,'allow','scope',123,'allowed',1),(9,'pending','other',124,'waiting',0)")? }
+                let _ = db.exec("PRAGMA user_version=$version")?
                 setup(mut db)?
                 setup(mut db)?
-                assert num_at(db.query("PRAGMA user_version")?,0,0) == SCHEMA_VERSION
+                assert num_at(db.query("PRAGMA user_version")?,0,0) == 42
+                assert role_tables_present(mut db)? && limitation_tables_present(mut db)? && permission_table_present(mut db)?
+                assert db.query("SELECT name FROM options WHERE name LIKE 'permission-review:%'")?.is_empty()
                 let active = db.query("SELECT id FROM role_memory WHERE project=1 AND role='Engineer' AND body='Run lint' AND proof='T-3 run 9' AND state='Active' AND used=10 AND applied=11 AND history='Edited' AND revision=3")?
-                assert active.len() == (if memory { 1 } else { 0 })
-                let deliveries = db.query("SELECT run FROM role_delivery WHERE run=12 AND memory=7 AND revision=3")?
-                assert deliveries.len() == (if shape == "memory40" || shape == "both41" { 1 } else { 0 })
-                if version < 41 && SCHEMA_VERSION >= 41 { assert db.query("SELECT run FROM permission_reviews")?.is_empty() }
+                assert active.len() == (if missing == "none" || missing == "role_delivery" { 1 } else { 0 })
+                assert db.query("SELECT run FROM role_delivery WHERE run=12 AND memory=7 AND revision=3")?.len() == (if missing == "none" || missing == "role_memory" { 1 } else { 0 })
+                if version == 40 { assert db.query("SELECT run FROM permission_reviews")?.is_empty() }
+                else {
+                    assert db.query("SELECT run FROM permission_reviews WHERE run=8 AND evidence='scope' AND consumed=1")?.len() == 1
+                    assert db.query("SELECT run FROM permission_reviews WHERE run=9 AND evidence='other' AND consumed=0")?.len() == 1
+                }
+                assert text_at(db.query("PRAGMA integrity_check")?,0,0) == "ok"
             }
-            if version == 41 {
-                assert db.query("SELECT run FROM permission_reviews WHERE run=8 AND request='allow' AND evidence='scope' AND at=123 AND outcome='allowed' AND consumed=1")?.len() == 1
-                assert db.query("SELECT run FROM permission_reviews WHERE run=9 AND request='pending' AND evidence='other' AND consumed=0")?.len() == 1
-            }
-            assert text_at(db.query("PRAGMA integrity_check")?,0,0) == "ok"
         }
     }
 }

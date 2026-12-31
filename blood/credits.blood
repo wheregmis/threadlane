@@ -27,36 +27,38 @@ fn credit_notice(s: State) -> str {
 // Keep each reporting worker's observation until a later default-account
 // success on that worker. Never compare timestamps from different workers.
 // Zero means unknown scope. A successful run elsewhere cannot clear it.
-fn note_credits(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn note_credits_in(mut tx: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
     if r.agent != "Codex" || r.publish { return }
     let empty = workspace_empty(reply)
     if !empty && (!successful_turn(reply) || reply.default_at <= 0 || r.node.is_empty()) { return }
     let node = if r.node.is_empty() { "?" } else { r.node.clone() }
     let key = "credit-source:$node"
     let profile_key = "credit-profile:$node"
-    db.transaction_immediate { mut tx =>
-        let current = text_at(tx.query("SELECT value FROM options WHERE name = 'codex-credits'")?, 0, 0)
-        let previous = text_at(read_sql(mut tx, "SELECT value FROM options WHERE name = ?", [txt(key)])?, 0, 0)
-        let observed = std.json.decode<i64>(previous) ?? 0
-        let profile = std.json.decode<u64>(text_at(read_sql(mut tx, "SELECT value FROM options WHERE name = ?", [txt(profile_key)])?, 0, 0)) ?? 0
-        if empty {
-            // Preserve existing holds from before per-worker observations.
-            if !current.is_empty() && current != node {
-                let _ = run_sql(mut tx, "INSERT OR IGNORE INTO options(name,value) VALUES(?, '0')", [txt("credit-source:$current")])?
-            }
-            let at = if node == "?" || reply.default_at <= 0 || reply.quota_profile == 0 || (!previous.is_empty() && (observed <= 0 || profile != reply.quota_profile)) { 0 } else if observed > reply.default_at { observed } else { reply.default_at }
-            set_option(mut tx, key, "$at")?
-            set_option(mut tx, profile_key, if at > 0 { "${reply.quota_profile}" } else { "0" })?
-            set_option(mut tx, "codex-credits", node)?
-            let _ = tx.exec("DELETE FROM options WHERE name LIKE 'codex-check:%' OR name IN ('credit-review','credit-run')")?
-        } else if observed > 0 && profile > 0 && profile == reply.quota_profile && reply.default_at > observed {
-            set_option(mut tx, key, "")?
-            set_option(mut tx, profile_key, "")?
-            let next = text_at(tx.query("SELECT substr(name,15) FROM options WHERE name LIKE 'credit-source:%' ORDER BY name LIMIT 1")?, 0, 0)
-            set_option(mut tx, "codex-credits", next)?
-            let _ = tx.exec("DELETE FROM options WHERE name LIKE 'codex-check:%' OR name IN ('credit-review','credit-run')")?
+    let current = text_at(tx.query("SELECT value FROM options WHERE name = 'codex-credits'")?, 0, 0)
+    let previous = text_at(read_sql(mut tx, "SELECT value FROM options WHERE name = ?", [txt(key)])?, 0, 0)
+    let observed = std.json.decode<i64>(previous) ?? 0
+    let profile = std.json.decode<u64>(text_at(read_sql(mut tx, "SELECT value FROM options WHERE name = ?", [txt(profile_key)])?, 0, 0)) ?? 0
+    if empty {
+        // Preserve existing holds from before per-worker observations.
+        if !current.is_empty() && current != node {
+            let _ = run_sql(mut tx, "INSERT OR IGNORE INTO options(name,value) VALUES(?, '0')", [txt("credit-source:$current")])?
         }
-    }?
+        let at = if node == "?" || reply.default_at <= 0 || reply.quota_profile == 0 || (!previous.is_empty() && (observed <= 0 || profile != reply.quota_profile)) { 0 } else if observed > reply.default_at { observed } else { reply.default_at }
+        set_option(mut tx, key, "$at")?
+        set_option(mut tx, profile_key, if at > 0 { "${reply.quota_profile}" } else { "0" })?
+        set_option(mut tx, "codex-credits", node)?
+        let _ = tx.exec("DELETE FROM options WHERE name LIKE 'codex-check:%' OR name IN ('credit-review','credit-run')")?
+    } else if observed > 0 && profile > 0 && profile == reply.quota_profile && reply.default_at > observed {
+        set_option(mut tx, key, "")?
+        set_option(mut tx, profile_key, "")?
+        let next = text_at(tx.query("SELECT substr(name,15) FROM options WHERE name LIKE 'credit-source:%' ORDER BY name LIMIT 1")?, 0, 0)
+        set_option(mut tx, "codex-credits", next)?
+        let _ = tx.exec("DELETE FROM options WHERE name LIKE 'codex-check:%' OR name IN ('credit-review','credit-run')")?
+    }
+}
+
+priv fn fixture_note_credits(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx => note_credits_in(mut tx,r,reply)? }?
 }
 
 test "report and route every supported workspace failure identically" {
@@ -78,40 +80,40 @@ test "credit holds require later same-source default Codex success and preserve 
         let s = State { home: "/board" }
         let denied = Reply { status: "Failed (exit 1)", error: "Workspace has run out of credits", output: "", default_at: 100, quota_profile: 73 }
         let done = Reply { status: DONE, output: "ok", session: "session", used: Used { output: 2 }, default_at: 102, quota_profile: 73 }
-        note_use(mut db, s.home, r, denied)?
+        fixture_note_credits(mut db, r, denied)?
         let _ = load_options(mut db, mut s)?
         assert credit_notice(s).contains(CREDITS_OUT)
         assert use_report(s, 0).contains(credit_notice(s))
         set_option(mut db, "codex-check:office", "ready")?
-        note_credits(mut db, r, Reply { status: DONE, output: "", default_at: 103, quota_profile: 73 })?
+        fixture_note_credits(mut db, r, Reply { status: DONE, output: "", default_at: 103, quota_profile: 73 })?
         for at in [0i64, 99, 100] {
             let other = done.clone()
             other.default_at = at
-            note_credits(mut db, r, other)?
+            fixture_note_credits(mut db, r, other)?
         }
         r.publish = true
-        note_credits(mut db, r, done)?
+        fixture_note_credits(mut db, r, done)?
         r.publish = false
         r.node = "Local"
-        note_credits(mut db, r, done)?
+        fixture_note_credits(mut db, r, done)?
         let _ = load_options(mut db, mut s)?
         assert option_of(s, "codex-credits") == "office"
-        note_credits(mut db, r, denied)?
-        note_credits(mut db, r, done)?
+        fixture_note_credits(mut db, r, denied)?
+        fixture_note_credits(mut db, r, done)?
         let _ = load_options(mut db, mut s)?
         assert option_of(s, "codex-credits") == "office"
         r.node = "office"
         let different = done.clone()
         different.quota_profile = 99
-        note_credits(mut db, r, different)?
+        fixture_note_credits(mut db, r, different)?
         let _ = load_options(mut db, mut s)?
         assert !credit_notice(s).is_empty()
-        note_use(mut db, s.home, r, done)?
+        fixture_note_credits(mut db, r, done)?
         let _ = load_options(mut db, mut s)?
         assert credit_notice(s).is_empty() && !use_report(s, 0).contains(CREDITS_OUT)
         denied.default_at = 0
-        note_credits(mut db, r, denied)?
-        note_credits(mut db, r, done)?
+        fixture_note_credits(mut db, r, denied)?
+        fixture_note_credits(mut db, r, done)?
         let _ = load_options(mut db, mut s)?
         assert credit_notice(s).contains("scope unknown")
         assert use_report(s, 0).contains(credit_notice(s))
@@ -125,7 +127,7 @@ test "credit holds require later same-source default Codex success and preserve 
 fn recovery_until(s: State, p: Project, r: Run) -> i64 needs { std.sys.Clock } {
     let node = option_of(s, "codex-credits")
     if node.is_empty() || r.node != node || r.tree != "*" || !r.session.is_empty() || r.auto || r.routine > 0 || !r.delegated.is_empty() || r.tries > 0 || r.publish || r.agent != "Codex" { return 0 }
-    if !role_eligible(s, node, p.id) || limited(s, r.agent, node) || p.tasks[r.task].kind != TASK || p.runs.any(|x| x.task == r.task && x.id != r.id) { return 0 }
+    if !role_eligible(s, node, p.id) || limited(s, r.agent, node, r.model) || p.tasks[r.task].kind != TASK || p.runs.any(|x| x.task == r.task && x.id != r.id) { return 0 }
     let pin = route_for(s, p.id, r.role)
     if !pin.is_empty() && pin != node { return 0 }
     if (std.json.decode<i64>(option_of(s, "credit-source:$node")) ?? 0) <= 0 { return 0 }
@@ -151,7 +153,7 @@ test "owner confirmation allows one new explicit source task but only its succes
         let by = Run { task: 0, agent: "Codex", status: "", node: "office", tree: "*", prompt: "Owner task", approved: true }
         let before = add_task(mut db, 1, "Earlier", TASK, [])?
         let _ = enqueue(mut db, before, by)?
-        note_credits(mut db, by, Reply { status: "Failed", output: "", error: "Workspace credits exhausted", default_at: 9, quota_profile: 73 })?
+        fixture_note_credits(mut db, by, Reply { status: "Failed", output: "", error: "Workspace credits exhausted", default_at: 9, quota_profile: 73 })?
         let _ = sync(mut db, mut s)?
         act(mut db, mut s, .Option("credit-review", "office"))?
         let task = add_task(mut db, 1, "New explicit task", TASK, [])?

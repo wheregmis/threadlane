@@ -21,6 +21,7 @@ cleanup() {
   if [[ ${KEEP_THREADLANE_RELAY_FIXTURE:-0} == 1 ]]; then echo "Fixture retained at $root"; else rm -rf "$root"; fi
 }
 trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 umask 077
 printf 'RELAY_BOOTSTRAP_TOKEN=%s\n' "$(openssl rand -hex 32)" > "$root/dev.env"
 (cd "$repo/relay" && exec ./node_modules/.bin/wrangler dev --ip 127.0.0.1 --port "$port" --env-file "$root/dev.env" --persist-to "$root/state" --show-interactive-dev-session=false) >"$root/relay.log" 2>&1 & relay_pid=$!

@@ -55,12 +55,32 @@ priv fn fetch_pull(cwd: str, number: str, repo: str) -> (str, str) needs { std.s
     if into.status != DONE || !valid_ref(into.output) { return ("Cannot read pull request #$number: ${headline(into.output, 200)}", "") }
     let got = git(cwd, ["fetch", "--quiet", "origin", "+refs/pull/$number/head:refs/threadlane/pull/$number", "+refs/heads/${into.output}:refs/remotes/origin/${into.output}"])
     if got.status != DONE { return ("Cannot fetch pull request #$number: ${headline(got.output, 200)}", "") }
-    ("", git(cwd, ["rev-parse", "refs/remotes/origin/${into.output}"]).output)
+    let base = git(cwd, ["rev-parse", "--verify", "refs/remotes/origin/${into.output}"])
+    if base.status != DONE || !workspace_sha(base.output) { return ("Cannot resolve fetched base for #$number.", "") }
+    ("", base.output.clone())
+}
+
+priv fn check_pull_refs(cwd: str, number: str, head: str, base: str, fetched: str) -> str needs { std.sys.Process } {
+    let tip = git(cwd, ["rev-parse", "--verify", "refs/threadlane/pull/$number"])
+    if tip.status != DONE || !workspace_sha(tip.output) { return "Cannot resolve fetched head for #$number." }
+    if tip.output == head && fetched == base { return "" }
+    "The pull request changed after you chose it. Expected head $head and base $base. Fetched head ${tip.output} and base $fetched. Refresh and ask for a new review or fix."
+}
+
+struct BaseStart {
+    start: str
+    from: str = ""
+    note: str = ""
+    problem: str = ""
 }
 
 /// Get the newest state of a branch such as `origin/main`. Offline, the last known one stays.
-priv fn fetch_branch(cwd: str, name: str) needs { std.sys.Process } {
-    let _ = git(cwd, ["fetch", "--quiet", "origin", "+refs/heads/${name[7..name.len()]}:refs/remotes/$name"])
+priv fn fetch_remote_branch(cwd: str, name: str) -> bool needs { std.sys.Process } {
+    git(cwd, ["fetch", "--quiet", "origin", "+refs/heads/$name:refs/remotes/origin/$name"]).status == DONE
+}
+
+priv fn fetch_branch(cwd: str, name: str) -> bool needs { std.sys.Process } {
+    fetch_remote_branch(cwd, name[7..name.len()].clone())
 }
 
 /// The main branch on `origin`, such as `origin/main`, or empty without one.
@@ -74,17 +94,65 @@ priv fn trunk(cwd: str) -> str needs { std.sys.Process } {
 
 /// Where a task starts if nobody chose a branch: the newest main branch on `origin`.
 /// Without one, or with commits on the local main branch that are not pushed, it is the checkout's commit.
-priv fn usual_start(cwd: str, bases: Vec<str>, from: str) -> str needs { std.sys.Process } {
+priv fn usual_start(cwd: str, bases: Vec<str>, from: str) -> BaseStart needs { std.sys.Process } {
     let main = if from.is_empty() { trunk(cwd) } else { from.clone() }
-    if main.is_empty() { return "HEAD" }
-    fetch_branch(cwd, main)
-    if git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]).output == main[7..main.len()] && git(cwd, ["merge-base", "--is-ancestor", "HEAD", main.clone()]).status != DONE { return "HEAD" }
+    if main.is_empty() { return BaseStart { start: "HEAD" } }
+    let refreshed = fetch_branch(cwd, main)
+    let note = if refreshed { "" } else { "Could not refresh $main from origin; using its last known commit." }
+    if git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]).output == main[7..main.len()] && git(cwd, ["merge-base", "--is-ancestor", "HEAD", main.clone()]).status != DONE {
+        let why = if note.is_empty() { "Local ${main[7..main.len()]} has commits that are not on $main." } else { note.clone() }
+        return BaseStart { start: "HEAD", note: "$why Started from the checkout's current commit." }
+    }
     // Work that this task builds on may be from an older main branch. Starting there keeps the two from conflicting.
     for other in bases {
         let fork = git(cwd, ["merge-base", "refs/heads/${branch(other)}", main.clone()])
-        if fork.status == DONE { return fork.output.clone() }
+        if fork.status == DONE { return BaseStart { start: fork.output.clone(), note } }
     }
-    main
+    BaseStart { start: main, note }
+}
+
+/// Resolve an explicit plain branch base. When it names an origin branch and the
+/// local branch has no commits of its own, use the verified fetched remote commit.
+/// Local-only, unpushed, divergent and offline fallbacks keep the local branch and
+/// say so in the preparation note. Tags and commits fall through unchanged.
+priv fn named_start(cwd: str, base: str) -> BaseStart needs { std.sys.Process } {
+    let local = git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/$base^{commit}"])
+    let has_local = local.status == DONE && workspace_sha(local.output)
+    let remote_name = "origin/$base"
+    // The explicit branch name selects origin/<name>; a configured upstream that
+    // points somewhere else is a mismatch, never a silent substitute branch.
+    let remote_cfg = git(cwd, ["config", "--get", "branch.$base.remote"])
+    let merge_cfg = git(cwd, ["config", "--get", "branch.$base.merge"])
+    let upstream_name = if remote_cfg.status == DONE && merge_cfg.status == DONE && merge_cfg.output.starts_with("refs/heads/") { "${remote_cfg.output}/${merge_cfg.output[11..merge_cfg.output.len()].clone()}" } else { "" }
+    let mismatch = has_local && !upstream_name.is_empty() && upstream_name != remote_name
+    let refreshed = fetch_remote_branch(cwd, base)
+    if refreshed {
+        let remote = git(cwd, ["rev-parse", "--verify", "--quiet", "refs/remotes/$remote_name^{commit}"])
+        if remote.status == DONE && workspace_sha(remote.output) {
+            let local_sha = local.output.clone()
+            let remote_sha = remote.output.clone()
+            if has_local && !mismatch && git(cwd, ["merge-base", "--is-ancestor", local_sha.clone(), remote_sha.clone()]).status != DONE {
+                return BaseStart { start: local_sha.clone(), note: "Started from local branch $base at ${short_label(local_sha, 12)} because it has commits that are not on $remote_name." }
+            }
+            let note = if mismatch { "Local branch $base tracks $upstream_name, so started from $remote_name instead." } else { "" }
+            return BaseStart { start: remote_sha, from: remote_name, note }
+        }
+    }
+    if has_local && !mismatch {
+        let origin = git(cwd, ["remote", "get-url", "origin"])
+        let why = if origin.status == DONE { "$remote_name could not be refreshed" } else { "there is no origin remote" }
+        let local_sha = local.output.clone()
+        return BaseStart { start: local_sha.clone(), note: "Started from local branch $base at ${short_label(local_sha, 12)} because $why." }
+    }
+    let known = git(cwd, ["rev-parse", "--verify", "--quiet", "refs/remotes/$remote_name^{commit}"])
+    if known.status == DONE && workspace_sha(known.output) {
+        let note = if mismatch { "Local branch $base tracks $upstream_name, so started from the last known $remote_name instead." } else { "Could not refresh $remote_name from origin; started from its last known commit." }
+        return BaseStart { start: known.output.clone(), from: remote_name.clone(), note }
+    }
+    if mismatch {
+        return BaseStart { start: "", problem: "Local branch $base tracks $upstream_name, not $remote_name, and $remote_name is unavailable. Fix the local upstream or choose $remote_name explicitly." }
+    }
+    BaseStart { start: base.clone() }
 }
 
 /// The branch that was chosen for the work a task builds on, or empty. It may be deleted by now.
@@ -150,6 +218,15 @@ fn worker_checkout(home: str, cwd: str, t: Ticket, prefix: Reply, stop: str = ""
     if github_repo(cwd) != repo {
         return Reply { status: NO_START, output: "Expected GitHub origin $repo. Check this worker's project mapping and origin before retrying." }
     }
+    // A restart can reuse a clean checkout even though the remote moved
+    // while launch approval was pending. Never rewrite the approved ticket.
+    let known = git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"])
+    if t.existing || known.status == DONE || (std.sys.Fs.exists("${tree_path(home, t.tree)}/.git") ?? false) {
+        let (problem, fetched) = fetch_pull(cwd, number, repo)
+        if !problem.is_empty() { return Reply { status: NO_START, output: problem } }
+        let changed = check_pull_refs(cwd, number, head, base, fetched)
+        if !changed.is_empty() { return Reply { status: NO_START, output: changed } }
+    }
     let made = if t.existing { existing_copy(home, cwd, t.tree) } else { prepare(home, cwd, t.tree, [], "pull/$number/$head/$base", repo, stop) }
     if made.status == STOPPED { return made }
     if made.status != DONE {
@@ -179,6 +256,7 @@ fn worker_checkout(home: str, cwd: str, t: Ticket, prefix: Reply, stop: str = ""
     from: str = ""
     publish: str = ""
     review: str = ""
+    note: str = ""
 }
 
 priv fn workspace_problem(words: str) -> Reply { Reply { status: "Workspace failed", output: words.clone() } }
@@ -208,7 +286,7 @@ priv fn config_available(common: str, stop: str) -> bool needs { std.sys.Fs, std
 
 priv fn finish_prepare(cwd: str, common: str, name: str, r: PrepareReceipt, stop: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !workspace_sha(r.head) || (!r.owned.is_empty() && !workspace_sha(r.owned)) || (!r.baseline.is_empty() && !workspace_sha(r.baseline)) || (!r.review.is_empty() && !workspace_sha(r.review)) { return false }
-    for (key, value) in [("threadlane-owned", r.owned.clone()), ("threadlane-base", r.baseline.clone()), ("threadlane-from", r.from.clone()), (PUBLISH_BASE, r.publish.clone()), (REVIEW_BASE, r.review.clone())] {
+    for (key, value) in [("threadlane-owned", r.owned.clone()), ("threadlane-base", r.baseline.clone()), ("threadlane-from", r.from.clone()), (PUBLISH_BASE, r.publish.clone()), (REVIEW_BASE, r.review.clone()), ("threadlane-base-note", r.note.clone())] {
         if value.is_empty() { continue }
         if !config_available(common, stop) { return false }
         let write = git(cwd, ["config", "branch.$name.$key", value.clone()])
@@ -257,7 +335,7 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str
     let name = branch(tree)
     let known = git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/$name"])
     let _ = git(cwd, ["worktree", "prune"])
-    if known.status != DONE && base.starts_with("origin/") { fetch_branch(cwd, base) }
+    let refreshed_origin = known.status == DONE || !base.starts_with("origin/") || fetch_branch(cwd, base)
     let into = ""
     let pull_start = ""
     if known.status != DONE && base.starts_with("pull/") {
@@ -272,13 +350,26 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str
         into=move found
         pull_start="refs/threadlane/pull/$number"
         if parts.len()==3 {
-            let head=git(cwd,["rev-parse","--verify",pull_start.clone()])
-            if head.status!=DONE || head.output!=parts[1] || into!=parts[2] { return Reply {status:"Workspace failed",output:"The pull request changed after you chose it. Refresh and ask for a new review or fix."} }
+            let problem = check_pull_refs(cwd, parts[0], parts[1], parts[2], into)
+            if !problem.is_empty() { return workspace_problem(problem) }
             pull_start=parts[1].clone()
         }
     }
-    let from = if base.starts_with("origin/") { base.clone() } else if base.is_empty() { chosen_before(cwd, bases) } else { "" }
-    let start = if known.status == DONE || base == "current" { "HEAD" } else if base.is_empty() { usual_start(cwd, bases, from) } else if base.starts_with("pull/") { pull_start } else { base.clone() }
+    let named = if known.status != DONE && !base.is_empty() && base != "current" && !base.starts_with("origin/") && !base.starts_with("pull/") {
+        named_start(cwd, base)
+    } else { BaseStart { start: "" } }
+    let from = if base.starts_with("origin/") { base.clone() } else if base.is_empty() { chosen_before(cwd, bases) } else { named.from.clone() }
+    let picked = if known.status == DONE { BaseStart { start: "HEAD" } }
+        else if base == "current" { BaseStart { start: "HEAD", note: "Started from the checkout's current commit." } }
+        else if base.is_empty() { usual_start(cwd, bases, from) }
+        else if base.starts_with("pull/") { BaseStart { start: pull_start.clone() } }
+        else if base.starts_with("origin/") { BaseStart { start: base.clone(), note: if refreshed_origin { "" } else { "Could not refresh $base from origin; using its last known commit." } } }
+        else { named }
+    if !picked.problem.is_empty() {
+        return Reply { status: "Workspace failed", output: picked.problem.clone() }
+    }
+    let start = picked.start.clone()
+    let start_note = picked.note.clone()
     if known.status != DONE && git(cwd, ["rev-parse", "--verify", "--quiet", "$start^{commit}"]).status != DONE {
         return Reply { status: "Workspace failed", output: "This checkout has no branch or commit $start to start from." }
     }
@@ -294,6 +385,7 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str
     let created = git(path, ["rev-parse", "HEAD"])
     if created.status != DONE { return workspace_problem("Cannot verify the prepared worktree's commit.") }
     let receipt = PrepareReceipt { head: created.output.clone(), owned: if known.status == DONE { "" } else { created.output.clone() } }
+    receipt.note = start_note
     if known.status == DONE || (bases.is_empty() && start == "HEAD") {
         return commit_prepare(cwd, common_dir, name, path, pending, receipt, stop)
     }
@@ -616,6 +708,199 @@ test "a task starts from the newest main branch, and what it takes in later is n
     }
 }
 
+test "an explicit branch base uses the verified remote commit when local is behind" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-explicit-base-")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let far = "$home/far"
+        let repo = "$home/repo"
+        std.sys.Fs.make_dir_all(far)?
+        for args in [["init", "--quiet", "--initial-branch=main"].to_vec(), ["commit", "--quiet", "--allow-empty", "-m", "start"].to_vec()] { assert git(far, args).status == DONE }
+        assert save_projects("$far/base.txt", "base\n")
+        assert git(far, ["add", "."]).status == DONE && git(far, ["commit", "--quiet", "-m", "base"]).status == DONE
+        assert git(far, ["clone", "--quiet", far.clone(), repo.clone()]).status == DONE
+        let old = git(repo, ["rev-parse", "main"]).output
+        far_moves(far, "one")
+        let newest = git(far, ["rev-parse", "HEAD"]).output
+        assert old != newest
+        let made = prepare(home, repo, "fresh", [], "main")
+        assert made.status == DONE && git(repo, ["config", "--get", "branch.${branch("fresh")}.threadlane-base-note"]).status != DONE
+        assert git(made.output, ["rev-parse", "HEAD"]).output == newest
+        assert git(repo, ["config", "--get", "branch.${branch("fresh")}.threadlane-base"]).output == newest
+        assert git(repo, ["config", "--get", "branch.${branch("fresh")}.$REVIEW_BASE"]).output == newest
+        assert git(repo, ["config", "--get", "branch.${branch("fresh")}.threadlane-from"]).output == "origin/main"
+        assert std.sys.Fs.exists("${made.output}/one")?
+        // The mapped checkout keeps its local branch and clean files.
+        assert git(repo, ["rev-parse", "main"]).output == old && git(repo, ["symbolic-ref", "--short", "HEAD"]).output == "main" && git(repo, ["status", "--porcelain"]).output.is_empty()
+        // Finishing without edits does not commit baseline files.
+        let before = git(made.output, ["rev-parse", "HEAD"]).output
+        let r = Reply { status: DONE, output: "" }
+        checkpoint(mut r, only(repo, made.output), "No edits")
+        assert r.changes.is_empty() && git(made.output, ["rev-parse", "HEAD"]).output == before
+        // An existing task branch keeps its identity even when origin moves.
+        far_moves(far, "two")
+        let again = prepare(home, repo, "fresh", [], "main")
+        assert again.status == DONE && again.output == made.output && git(again.output, ["rev-parse", "HEAD"]).output == newest
+    }
+}
+
+test "explicit branch bases preserve divergent, local-only, offline and current work" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-local-base-")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let far = "$home/far"
+        let repo = "$home/repo"
+        std.sys.Fs.make_dir_all(far)?
+        for args in [["init", "--quiet", "--initial-branch=main"].to_vec(), ["commit", "--quiet", "--allow-empty", "-m", "start"].to_vec()] { assert git(far, args).status == DONE }
+        assert save_projects("$far/base.txt", "base\n")
+        assert git(far, ["add", "."]).status == DONE && git(far, ["commit", "--quiet", "-m", "base"]).status == DONE
+        assert git(far, ["clone", "--quiet", far.clone(), repo.clone()]).status == DONE
+        far_moves(far, "remote")
+        assert save_projects("$repo/local.txt", "local\n") && git(repo, ["add", "."]).status == DONE && git(repo, ["commit", "--quiet", "-m", "local"]).status == DONE
+        let local = git(repo, ["rev-parse", "main"]).output
+        let made = prepare(home, repo, "diverged", [], "main")
+        assert made.status == DONE && git(made.output, ["rev-parse", "HEAD"]).output == local
+        let diverged_note = git(repo, ["config", "--get", "branch.${branch("diverged")}.threadlane-base-note"]).output
+        assert diverged_note.contains("local branch main") && diverged_note.contains("not on origin/main")
+        assert git(repo, ["config", "--get", "branch.${branch("diverged")}.threadlane-base"]).output == local
+        // A branch that exists only locally stays local and is explained.
+        assert git(repo, ["branch", "local-only", "main"]).status == DONE
+        let local_only = git(repo, ["rev-parse", "local-only"]).output
+        let side = prepare(home, repo, "local-only-copy", [], "local-only")
+        assert side.status == DONE && git(side.output, ["rev-parse", "HEAD"]).output == local_only
+        assert git(repo, ["config", "--get", "branch.${branch("local-only-copy")}.threadlane-base-note"]).output.contains("local branch local-only")
+        // Explicit current ignores a moved origin and says which commit it used.
+        far_moves(far, "three")
+        let current = git(repo, ["rev-parse", "HEAD"]).output
+        let at = prepare(home, repo, "current-copy", [], "current")
+        assert at.status == DONE && git(at.output, ["rev-parse", "HEAD"]).output == current
+        assert git(repo, ["config", "--get", "branch.${branch("current-copy")}.threadlane-base-note"]).output.contains("current commit")
+        // Offline fallback keeps the local branch behind a last-known origin and explains it.
+        let far2 = "$home/far2"
+        let repo2 = "$home/repo2"
+        std.sys.Fs.make_dir_all(far2)?
+        for args in [["init", "--quiet", "--initial-branch=main"].to_vec(), ["commit", "--quiet", "--allow-empty", "-m", "start"].to_vec()] { assert git(far2, args).status == DONE }
+        assert save_projects("$far2/base.txt", "base\n")
+        assert git(far2, ["add", "."]).status == DONE && git(far2, ["commit", "--quiet", "-m", "base"]).status == DONE
+        assert git(far2, ["clone", "--quiet", far2.clone(), repo2.clone()]).status == DONE
+        far_moves(far2, "newer")
+        assert git(repo2, ["fetch", "--quiet", "origin"]).status == DONE
+        let behind = git(repo2, ["rev-parse", "main"]).output
+        assert behind != git(repo2, ["rev-parse", "origin/main"]).output
+        assert git(repo2, ["remote", "set-url", "origin", "$home/missing-origin"]).status == DONE
+        let offline = prepare(home, repo2, "offline", [], "main")
+        assert offline.status == DONE && git(offline.output, ["rev-parse", "HEAD"]).output == behind
+        let offline_note = git(repo2, ["config", "--get", "branch.${branch("offline")}.threadlane-base-note"]).output
+        assert offline_note.contains("local branch main") && offline_note.contains("could not be refreshed")
+        assert git(repo2, ["config", "--get", "branch.${branch("offline")}.threadlane-base"]).output == behind
+        let fixed = prepare(home, repo2, "offline-current", [], "current")
+        assert fixed.status == DONE && git(fixed.output, ["rev-parse", "HEAD"]).output == behind
+    }
+}
+
+test "an explicit main base ignores a mismatched upstream mapping" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-mismatch-base-")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let far = "$home/far"
+        let repo = "$home/repo"
+        std.sys.Fs.make_dir_all(far)?
+        for args in [["init", "--quiet", "--initial-branch=main"].to_vec(), ["commit", "--quiet", "--allow-empty", "-m", "start"].to_vec()] { assert git(far, args).status == DONE }
+        assert save_projects("$far/base.txt", "base\n")
+        assert git(far, ["add", "."]).status == DONE && git(far, ["commit", "--quiet", "-m", "base"]).status == DONE
+        assert git(far, ["clone", "--quiet", far.clone(), repo.clone()]).status == DONE
+        assert git(far, ["checkout", "--quiet", "-b", "v2"]).status == DONE
+        far_moves(far, "v2")
+        let v2 = git(far, ["rev-parse", "HEAD"]).output
+        assert git(far, ["checkout", "--quiet", "main"]).status == DONE
+        far_moves(far, "main")
+        let main_sha = git(far, ["rev-parse", "HEAD"]).output
+        assert v2 != main_sha && git(repo, ["fetch", "--quiet", "origin"]).status == DONE
+        // The local main branch points at v2 and tracks origin/v2, while the explicit base is main.
+        assert git(repo, ["reset", "--hard", v2.clone()]).status == DONE && git(repo, ["branch", "--set-upstream-to=origin/v2", "main"]).status == DONE
+        let made = prepare(home, repo, "mismatch-main", [], "main")
+        assert made.status == DONE && git(made.output, ["rev-parse", "HEAD"]).output == main_sha && git(made.output, ["rev-parse", "HEAD"]).output != v2
+        assert std.sys.Fs.exists("${made.output}/main")? && !(std.sys.Fs.exists("${made.output}/v2") ?? false)
+        assert git(repo, ["config", "--get", "branch.${branch("mismatch-main")}.threadlane-base"]).output == main_sha
+        assert git(repo, ["config", "--get", "branch.${branch("mismatch-main")}.threadlane-from"]).output == "origin/main"
+        assert git(repo, ["config", "--get", "branch.${branch("mismatch-main")}.$PUBLISH_BASE"]).output == "main"
+        let note = git(repo, ["config", "--get", "branch.${branch("mismatch-main")}.threadlane-base-note"]).output
+        assert note.contains("tracks origin/v2") && note.contains("origin/main")
+        // The disposable mapped checkout and its tracking configuration stay untouched.
+        assert git(repo, ["rev-parse", "main"]).output == v2 && git(repo, ["config", "--get", "branch.main.merge"]).output == "refs/heads/v2"
+        // With no origin/main available, the mismatch stops clearly instead of using v2.
+        let far2 = "$home/far2"
+        let repo2 = "$home/repo2"
+        std.sys.Fs.make_dir_all(far2)?
+        for args in [["init", "--quiet", "--initial-branch=main"].to_vec(), ["commit", "--quiet", "--allow-empty", "-m", "start"].to_vec()] { assert git(far2, args).status == DONE }
+        assert save_projects("$far2/base.txt", "base\n")
+        assert git(far2, ["add", "."]).status == DONE && git(far2, ["commit", "--quiet", "-m", "base"]).status == DONE
+        assert git(far2, ["clone", "--quiet", far2.clone(), repo2.clone()]).status == DONE
+        assert git(far2, ["checkout", "--quiet", "-b", "v2"]).status == DONE
+        far_moves(far2, "v2")
+        let v2_again = git(far2, ["rev-parse", "HEAD"]).output
+        assert git(far2, ["branch", "-D", "main"]).status == DONE
+        assert git(repo2, ["fetch", "--quiet", "origin"]).status == DONE
+        assert git(repo2, ["reset", "--hard", v2_again.clone()]).status == DONE && git(repo2, ["branch", "--set-upstream-to=origin/v2", "main"]).status == DONE
+        assert git(repo2, ["update-ref", "-d", "refs/remotes/origin/main"]).status == DONE
+        let stopped = prepare(home, repo2, "mismatch-stop", [], "main")
+        assert stopped.status == "Workspace failed" && stopped.output.contains("tracks origin/v2") && stopped.output.contains("origin/main")
+        assert !(std.sys.Fs.exists(tree_path(home, "mismatch-stop")) ?? false)
+    }
+}
+
+test "a mapped worker job starts an explicit main base from fetched origin" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-worker-base-")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let far = "$home/far"
+        let repo = "$home/repo"
+        std.sys.Fs.make_dir_all(far)?
+        for args in [["init", "--quiet", "--initial-branch=main"].to_vec(), ["commit", "--quiet", "--allow-empty", "-m", "start"].to_vec()] { assert git(far, args).status == DONE }
+        assert save_projects("$far/base.txt", "base\n")
+        assert git(far, ["add", "."]).status == DONE && git(far, ["commit", "--quiet", "-m", "base"]).status == DONE
+        assert git(far, ["clone", "--quiet", far.clone(), repo.clone()]).status == DONE
+        let old = git(repo, ["rev-parse", "main"]).output
+        far_moves(far, "one")
+        let newest = git(far, ["rev-parse", "HEAD"]).output
+        let board = "$home/board"
+        let links = "$home/links"
+        let pool = "$links/office"
+        std.sys.Fs.make_dir_all(board)?
+        std.sys.Fs.make_dir_all(pool)?
+        let db = open_store(board)?
+        defer bsqlite.Database.close(move db)
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('office', '')", [])?
+        add_project(mut db, repo)?
+        let task = add_task(mut db, 1, "Fresh mapped work", TASK, [])?
+        let _ = run_sql(mut db, "UPDATE tasks SET base = 'main' WHERE id = ?", [num(task)])?
+        set_option(mut db, "place:office:1", "mapped")?
+        set_option(mut db, "machine:1", "office")?
+        assert save_projects(stamp_path(pool, "office"), std.json.encode(["Codex"].to_vec()))
+        save_capacity(pool, "office", Resources { cpu: 5, cores: 8, memory: 8000000, disk: 80000000 }, unix_now())
+        save_capabilities(pool, "office", Capabilities { version: 1, detected: ["linux"] })
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "office", tree: "*", prompt: "go" })?
+        let s = State { home: board.clone(), links: links.clone(), projects: [] }
+        let _ = sync(mut db, mut s)?
+        dispatch(mut db, s, 0, 0)?
+        let _ = sync(mut db, mut s)?
+        let job = s.projects[0].runs[0].job.clone()
+        assert !job.is_empty()
+        let .Some(t) = read_ticket(job) else { assert false; return }
+        assert t.base == "main" && t.place == "mapped"
+        let prefix = git(repo, ["rev-parse", "--show-prefix"])
+        let made = worker_checkout(home, repo, t, prefix)
+        assert made.status == DONE
+        assert git(made.output, ["rev-parse", "HEAD"]).output == newest
+        assert git(repo, ["config", "--get", "branch.${branch(t.tree)}.threadlane-base"]).output == newest
+        assert git(repo, ["rev-parse", "main"]).output == old && git(repo, ["status", "--porcelain"]).output.is_empty()
+    }
+}
+
 test "an approved handoff only reuses the original worktree without recreating it" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("threadlane-handoff-")?
@@ -665,6 +950,15 @@ test "workspace review checkout refuses a moved approved head or base" {
         let old=std.os.env("PATH") ?? ""
         defer set_env("PATH",old)
         set_env("PATH","$home:/usr/bin:/bin")
+        // Fail only the lookup after a successful fetch, with both refs present.
+        for part in ["head", "base"] {
+            let refname = if part == "head" { "refs/threadlane/pull/7" } else { "refs/remotes/origin/main" }
+            assert save_projects("$home/git", "#!/bin/sh\ncase \" $$* \" in\n *' rev-parse --verify $refname '*) exit 1 ;;\nesac\nexec /usr/bin/git \"$$@\"\n")
+            assert execute(std.sys.argv_command(["/bin/chmod","700","$home/git"])).status==DONE
+            let failed = prepare(home, checkout, "T-lookup-$part", [], "pull/7/$head/$base")
+            assert failed.status != DONE && failed.output.contains("Cannot resolve fetched $part for #7")
+        }
+        std.sys.Fs.remove("$home/git")?
         let pin="pull/7/$head/$base"
         let made=prepare(home,checkout,"T-1-review",[],pin)
         assert made.status==DONE && git(made.output,["rev-parse","HEAD"]).output==head
@@ -674,9 +968,12 @@ test "workspace review checkout refuses a moved approved head or base" {
         assert worker_checkout(home, checkout, ticket, prefix).status == NO_START
         assert worker_checkout(home, home, ticket, Reply { status: NO_START, output: "" }).status == NO_START
         assert git(checkout, ["remote", "set-url", "origin", "https://github.com/acme/repo.git"]).status == DONE
+        assert save_projects("$home/git", "#!/bin/sh\ncase \" $$* \" in\n *' fetch '*) exec /usr/bin/git -c 'url.$source.insteadOf=https://github.com/acme/repo.git' \"$$@\" ;;\n *) exec /usr/bin/git \"$$@\" ;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700","$home/git"])).status==DONE
         assert worker_checkout(home, checkout, ticket, prefix).status == DONE
         let wrong = Ticket { base: "pull/7/$base/$head/acme/repo", ..ticket.clone() }
         assert worker_checkout(home, checkout, wrong, prefix).status == NO_START
+        std.sys.Fs.remove("$home/git")?
         assert git(checkout, ["remote", "set-url", "origin", source.clone()]).status == DONE
 
         assert save_projects("$source/base.txt","new base")
@@ -684,13 +981,15 @@ test "workspace review checkout refuses a moved approved head or base" {
         let moved=prepare(home,checkout,"T-2-review",[],pin)
         assert moved.status!="Done" && moved.output.contains("changed after you chose")
         let newbase=git(source,["rev-parse","HEAD"]).output
+        assert moved.output.contains("Fetched head $head and base $newbase")
         assert git(source,["switch","--quiet","feature"]).status==DONE
         assert save_projects("$source/feature.txt","new head")
         assert git(source,["add","."]).status==DONE && git(source,["commit","--quiet","-m","Moved head"]).status==DONE
         let newhead=git(source,["rev-parse","HEAD"]).output
-        assert git(source,["update-ref","refs/pull/7/head",newhead]).status==DONE
+        assert git(source,["update-ref","refs/pull/7/head",newhead.clone()]).status==DONE
         let moved=prepare(home,checkout,"T-3-review",[],"pull/7/$head/$newbase")
         assert moved.status!="Done" && moved.output.contains("changed after you chose")
+        assert moved.output.contains("Fetched head $newhead and base $newbase")
     }
 }
 

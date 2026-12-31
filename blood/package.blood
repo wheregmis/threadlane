@@ -16,6 +16,6 @@ Package {
         linux: Link { c_sources: ["confine.c", "notify_linux.c"] }
         macos: Link { c_sources: ["notify.m", "window.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit", "Foundation", "UserNotifications"] }
     }
-    toolchain: "0.0.27"
+    toolchain: "0.0.28"
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

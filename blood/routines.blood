@@ -228,11 +228,20 @@ fn wake(mut db: bsqlite.Database, s: State, r: Routine, scan: InventoryScan = In
             let (agent, model) = runs_on(s, r)
             let prompt = p.tasks[k].text.clone()
             let inventory = inventory_goal(prompt)
+            let link = handoff_link(mut db,r.id)?
+            let binding = if !r.now && link.workflow > 0 {
+                let words = handoff_words(mut db,link)?
+                let state = handoff_status(mut db,link)?
+                "W-${link.workflow}: $words${if state == "stale" { " Do not claim a workflow launch or receipt; explain this binding status in the report or handoff field." } else { "" }}"
+            } else { "" }
             if inventory {
                 let prev = inventory_previous(p,k,r.id)
                 let retry = last_work(p,k) is .Some(j) && unfinished(p.runs[j])
-                prompt = inventory_prompt(prompt,scan,prev,retry)
-            } else if !r.now && handoff_link(mut db,r.id)?.workflow > 0 { prompt.push(FINDING_FORM) }
+                prompt = inventory_prompt(prompt,scan,prev,retry,binding)
+            } else if !binding.is_empty() {
+                prompt.push("\n\nRoutine workflow binding $binding")
+                if handoff_status(mut db,link)? == "enabled" { prompt.push(FINDING_FORM) }
+            }
             return enqueue(mut db, r.task, Run { task: 0, agent, model, role: r.role.clone(), status: "", node: r.node.clone(), prompt, approved: true, routine: if r.now && !inventory { 0 } else { r.id } }, if r.now { .Now } else { .Scheduled })? != 0
         }
     }
@@ -374,6 +383,13 @@ fn pause_routine(mut db: bsqlite.Database, r: Routine, paused: bool) needs { std
 
 /// Remove the schedule. Its task and past runs stay.
 fn drop_routine(mut db: bsqlite.Database, id: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        remove_routine_rows(mut tx, id)?
+    }?
+}
+
+fn remove_routine_rows(mut db: bsqlite.Database, id: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = run_sql(mut db, "DELETE FROM options WHERE name IN (SELECT 'rust-schedule:' || project || ':' || task FROM routines WHERE id = ?)", [num(id)])?
     let _ = run_sql(mut db, "DELETE FROM routines WHERE id = ?", [num(id)])?
 }
 

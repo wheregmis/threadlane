@@ -14,6 +14,63 @@ fn binding_revision(m: Management) -> str {
 
 const FINDING_FORM: str = "\nFor one newly verified actionable unassigned repository issue only, return exactly JSON like {\"issue\":42,\"evidence\":\"reproduction and canonical https://github.com/OWNER/REPO/issues/42 URL\"}. Otherwise report normally."
 @derive(std.Json) struct Finding { issue: u64, evidence: str }
+const LINK_EVIDENCE_VERSION: u64 = 1
+
+// Everything the owner approved that changes what a routine's handoff does.
+// Task revisions and scheduler telemetry stay out: the task_rev trigger bumps
+// a revision on every UPDATE, even when none of these fields changed.
+@derive(std.Json) struct BindingSource {
+    task: u64 = 0
+    title: str = ""
+    rule: str = ""
+    agent: str = ""
+    role: str = ""
+    model: str = ""
+    node: str = ""
+}
+
+@derive(std.Json) struct BindingStage {
+    id: u64 = 0
+    title: str = ""
+    after: Vec<u64> = []
+    base: str = ""
+    gone: u64 = 0
+    chat: u64 = 0
+}
+
+@derive(std.Json) struct BindingWorkflow {
+    template: str = ""
+    goal: str = ""
+    stages: Vec<BindingStage> = []
+}
+
+@derive(std.Json) struct BindingRoute {
+    role: str = ""
+    found: bool = false
+    agent: str = ""
+    model: str = ""
+    mode: u64 = 0
+    most: u64 = 0
+    backup: str = ""
+    machine: str = ""
+}
+
+@derive(std.Json) struct BindingPolicy {
+    mode: u64 = 0
+    ceiling: u64 = 0
+    off: str = ""
+    project_machine: str = ""
+    handoff: str = ""
+}
+
+@derive(std.Json) struct LinkEvidence {
+    version: u64 = 0
+    source: BindingSource = BindingSource {}
+    workflow: BindingWorkflow = BindingWorkflow {}
+    routes: Vec<BindingRoute> = []
+    policy: BindingPolicy = BindingPolicy {}
+}
+
 @derive(std.Json) struct LinkConfig {
     project: u64 = 0
     routine: u64 = 0
@@ -22,6 +79,9 @@ const FINDING_FORM: str = "\nFor one newly verified actionable unassigned reposi
     target: str = ""
     since: u64 = 0
     repo: str = ""
+    // Older bindings have only source/target hashes and no semantic snapshot.
+    // They fail closed until the owner explicitly reviews and rebinds them.
+    evidence: Option<LinkEvidence> = .None
 }
 
 fn handoff_link(mut db: bsqlite.Database,id: u64) -> LinkConfig needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -33,9 +93,9 @@ fn handoff_link(mut db: bsqlite.Database,id: u64) -> LinkConfig needs { std.sys.
 
 // A bare reference belongs to this project. A qualified reference must
 // name this repository, including when it is a canonical issue URL.
-priv fn mentions_issue(text: str, repo: str, issue: u64) -> bool {
+fn mentions_issue(text: str, repo: str, issue: u64, kind: str = "issues") -> bool {
     let words = text.lower()
-    for mark in ["#$issue", "https://github.com/$repo/issues/$issue"] {
+    for mark in ["#$issue", "https://github.com/$repo/$kind/$issue"] {
         let parts = words.split(mark)
         for i in 1..parts.len() {
             let tail = parts[i]
@@ -88,19 +148,258 @@ priv fn existing_work(s: State,p: Project,repo: str,issue: u64) -> str {
     ""
 }
 
-priv fn source_config(mut db: bsqlite.Database,p: u64,id: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = read_sql(mut db,"SELECT r.task,t.title,r.rule,r.agent,r.role,r.model,r.node FROM routines r JOIN tasks t ON t.id=r.task WHERE r.id=? AND r.project=? AND t.project=r.project AND t.gone=0 AND t.chat=$GOAL AND r.dream=0 AND r.paused=0",[num(id),num(p)])?
+priv fn link_option(mut db: bsqlite.Database,name: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(name)])?
+    if rows.is_empty() { "" } else { text_at(rows,0,0) }
+}
+
+priv fn git_config_path(dir: str) -> str needs { std.sys.Fs } {
+    let dot = "$dir/.git"
+    let found = std.sys.Fs.lstat(dot) ?? return ""
+    if found.kind is .Dir { return "$dot/config" }
+    if found.kind is .File {
+        let raw = std.sys.Fs.read_text(dot) ?? return ""
+        let line = raw.trim()
+        if !line.starts_with("gitdir:") { return "" }
+        let rel = line[7..line.len()].trim().clone()
+        let base = if rel.starts_with("/") { rel } else { "$dir/$rel" }
+        let common = std.path.normalize("$base/../../config")
+        if std.sys.Fs.exists(common) ?? false { return common }
+        return std.path.normalize("$base/config")
+    }
+    ""
+}
+
+priv fn git_origin_url(config: str) -> str {
+    let inside = false
+    for raw in config.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            let low = line.lower()
+            inside = low.starts_with("[remote \"origin\"]") || low.starts_with("[remote 'origin']") || low.starts_with("[remote.origin]")
+            continue
+        }
+        if !inside { continue }
+        let eq = line.find("=") ?? continue
+        let key = line[0..eq].trim()
+        if key.lower() == "url" { return line[eq + 1..line.len()].trim().clone() }
+    }
+    ""
+}
+
+/// The current canonical GitHub identity of the project, read without
+/// spawning git so UI sync and handoff decisions stay consistent.
+priv fn current_project_repo(mut db: bsqlite.Database,p: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = read_sql(mut db,"SELECT directory FROM projects WHERE id=? AND gone=0",[num(p)])?
     if rows.is_empty() { return "" }
-    let parts: Vec<str> = ["${num_at(rows,0,0)}"]
-    for i in 1..7u64 { parts.push(text_at(rows,0,i)) }
-    std.json.encode(parts)
+    let config = git_config_path(text_at(rows,0,0))
+    if config.is_empty() { return "" }
+    let raw = std.sys.Fs.read_text(config) ?? return ""
+    let origin = git_origin_url(raw)
+    if origin.is_empty() { return "" }
+    match parse_forge_url(origin) {
+        .GitHub { repo, .. } => repo
+        _ => ""
+    }
+}
+
+priv fn repository_diff(saved: str, cur: str) -> str {
+    if saved == cur { return "" }
+    "project repository changed: expected $saved, current ${if cur.is_empty() { "none" } else { cur }}"
+}
+
+priv fn current_source(mut db: bsqlite.Database,p: u64,id: u64) -> (BindingSource, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = read_sql(mut db,"SELECT r.task,t.title,r.rule,r.agent,r.role,r.model,r.node,r.paused,t.project,t.gone,t.chat FROM routines r LEFT JOIN tasks t ON t.id=r.task WHERE r.id=? AND r.project=? AND r.dream=0",[num(id),num(p)])?
+    if rows.is_empty() { return (BindingSource {}, "routine is missing") }
+    let src = BindingSource { task:num_at(rows,0,0), title:text_at(rows,0,1), rule:text_at(rows,0,2), agent:text_at(rows,0,3), role:text_at(rows,0,4), model:text_at(rows,0,5), node:text_at(rows,0,6) }
+    if num_at(rows,0,8) != p { return (move src, "routine task is missing or in another project") }
+    if num_at(rows,0,9) != 0 { return (move src, "routine task is archived or removed") }
+    if num_at(rows,0,10) != GOAL { return (move src, "routine task is no longer a goal") }
+    if num_at(rows,0,7) != 0 { return (move src, "routine is paused") }
+    (move src, "")
+}
+
+priv fn source_diff(saved: BindingSource, cur: BindingSource) -> str {
+    let parts: Vec<str> = []
+    if saved.task != cur.task { parts.push("task") }
+    if saved.title != cur.title { parts.push("task title") }
+    if saved.rule != cur.rule { parts.push("rule") }
+    if saved.agent != cur.agent { parts.push("agent") }
+    if saved.role != cur.role { parts.push("role") }
+    if saved.model != cur.model { parts.push("model") }
+    if saved.node != cur.node { parts.push("node") }
+    if parts.is_empty() { return "" }
+    "routine changed: ${std.text.join(parts, ", ")}"
+}
+
+priv fn current_workflow(mut db: bsqlite.Database,p: u64,id: u64) -> (BindingWorkflow, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let w = get_workflow(mut db,id)? ?? return (BindingWorkflow {}, "workflow is missing")
+    if w.project != p || w.tasks.is_empty() || w.tasks[0] != id || w.tasks.len() != w.template.stages.len() { return (BindingWorkflow {}, "workflow is missing or invalid") }
+    let stages: Vec<BindingStage> = []
+    for task in w.tasks {
+        let rows = read_sql(mut db,"SELECT title,after,base,gone,chat FROM tasks WHERE id=? AND project=?",[num(task),num(p)])?
+        if rows.is_empty() { return (BindingWorkflow {}, "stage T-$task is missing") }
+        let gone = num_at(rows,0,3)
+        if gone != 0 { return (BindingWorkflow {}, "stage T-$task is archived or removed") }
+        if num_at(rows,0,4) != TASK { return (BindingWorkflow {}, "stage T-$task is no longer a task") }
+        stages.push(BindingStage { id:task, title:text_at(rows,0,0), after:std.json.decode<Vec<u64>>(text_at(rows,0,1)) ?? [], base:text_at(rows,0,2), gone, chat:num_at(rows,0,4) })
+    }
+    (BindingWorkflow { template:std.json.encode(w.template), goal:w.goal, stages:move stages }, "")
+}
+
+priv fn workflow_diff(saved: BindingWorkflow, cur: BindingWorkflow) -> str {
+    if saved.template != cur.template {
+        let old = std.json.decode<WorkflowTemplate>(saved.template) ?? WorkflowTemplate { version:0, name:"", stages:[], reviewer:"" }
+        let now = std.json.decode<WorkflowTemplate>(cur.template) ?? WorkflowTemplate { version:0, name:"", stages:[], reviewer:"" }
+        if old.version != now.version { return "workflow template version changed" }
+        if old.name != now.name { return "workflow template name changed" }
+        if old.reviewer != now.reviewer { return "workflow template reviewer changed" }
+        if old.stages.len() != now.stages.len() { return "workflow template stages changed" }
+        for i in 0..old.stages.len() {
+            let a = old.stages[i].clone()
+            let b = now.stages[i].clone()
+            if a.title != b.title { return "workflow template stage ${i + 1} title changed" }
+            if a.instruction != b.instruction { return "workflow template stage ${i + 1} instructions changed" }
+            if a.agent != b.agent { return "workflow template stage ${i + 1} agent changed" }
+        }
+        return "workflow template changed"
+    }
+    if saved.goal != cur.goal { return "workflow goal changed" }
+    if saved.stages.len() != cur.stages.len() { return "workflow stages changed" }
+    for i in 0..cur.stages.len() {
+        let a = cur.stages[i].clone()
+        let s = saved.stages[i].clone()
+        if a.id != s.id { return "workflow stage identities changed" }
+        let fields: Vec<str> = []
+        if a.title != s.title { fields.push("title") }
+        if std.json.encode(a.after) != std.json.encode(s.after) { fields.push("dependencies") }
+        if a.base != s.base { fields.push("base") }
+        if a.gone != s.gone { fields.push("gone") }
+        if a.chat != s.chat { fields.push("kind") }
+        if !fields.is_empty() { return "stage T-${a.id} changed: ${std.text.join(fields, ", ")}" }
+    }
+    ""
+}
+
+priv fn binding_route(mut db: bsqlite.Database,p: u64,role: str) -> BindingRoute needs { std.sys.Fs } fails { bsqlite.Error } {
+    let team = load_team(mut db)?
+    let out = BindingRoute { role: role.clone() }
+    if find_member(team,role) is .Some(m) {
+        out.found = true
+        out.agent = m.agent.clone()
+        out.model = m.model.clone()
+        out.mode = m.mode
+        out.most = m.most
+        out.backup = m.backup.clone()
+    }
+    // Project default routing lives in the policy snapshot; this is the role pin.
+    out.machine = link_option(mut db,role_key(p,role))?
+    move out
+}
+
+priv fn binding_roles(src: BindingSource, wf_raw: str) -> Vec<str> {
+    let roles: Vec<str> = []
+    if !src.role.is_empty() { roles.push(src.role.clone()) }
+    let wf = std.json.decode<WorkflowTemplate>(wf_raw) ?? return move roles
+    for stage in wf.stages {
+        let found = false
+        for r in roles { if r.lower() == stage.agent.lower() { found = true } }
+        if !found && !stage.agent.is_empty() { roles.push(stage.agent.clone()) }
+    }
+    let found = false
+    for r in roles { if r.lower() == wf.reviewer.lower() { found = true } }
+    if !found && !wf.reviewer.is_empty() { roles.push(wf.reviewer.clone()) }
+    move roles
+}
+
+priv fn binding_routes(mut db: bsqlite.Database,p: u64,src: BindingSource,wf_raw: str) -> Vec<BindingRoute> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<BindingRoute> = []
+    for role in binding_roles(src,wf_raw) { out.push(binding_route(mut db,p,role)?) }
+    move out
+}
+
+priv fn binding_policy(mut db: bsqlite.Database,p: u64) -> BindingPolicy needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = read_sql(mut db,"SELECT mode,off FROM projects WHERE id=?",[num(p)])?
+    let raw_cap = link_option(mut db,"ceiling")?
+    let raw_pol = link_option(mut db,"handoff-policy:$p")?
+    let chosen = if raw_pol.is_empty() { link_option(mut db,"handoff-policy")? } else { raw_pol }
+    let hp = if chosen.is_empty() { HandoffPolicy {} } else { std.json.decode<HandoffPolicy>(chosen) ?? HandoffPolicy {} }
+    BindingPolicy {
+        mode: if rows.is_empty() { 0 } else { num_at(rows,0,0) }
+        ceiling: approval_setting(raw_cap)
+        off: if rows.is_empty() { "[]" } else { text_at(rows,0,1) }
+        project_machine: link_option(mut db,"machine:$p")?
+        handoff: std.json.encode(hp)
+    }
+}
+
+priv fn routes_diff(mut db: bsqlite.Database,p: u64,saved: Vec<BindingRoute>) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    for old in saved {
+        let cur = binding_route(mut db,p,old.role)?
+        if old.found && !cur.found { return "role ${old.role} is missing" }
+        if cur.found != old.found || cur.agent != old.agent || cur.model != old.model || cur.mode != old.mode || cur.most != old.most || cur.backup != old.backup { return "role routing changed for ${old.role}" }
+        if cur.machine != old.machine { return "role machine routing changed for ${old.role}" }
+    }
+    ""
+}
+
+priv fn policy_diff(saved: BindingPolicy, cur: BindingPolicy) -> str {
+    if saved.mode != cur.mode || saved.ceiling != cur.ceiling { return "project approval settings changed" }
+    if saved.off != cur.off { return "project disabled agents or roles changed" }
+    if saved.handoff != cur.handoff { return "handoff policy changed" }
+    if saved.project_machine != cur.project_machine { return "project machine routing changed" }
+    ""
+}
+
+/// Why the approved binding no longer matches the current semantics, or empty
+/// when it is enabled. Disabled is separate: no workflow is bound.
+fn handoff_reason(mut db: bsqlite.Database,b: LinkConfig) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if b.workflow == 0 { return "" }
+    if b.repo.is_empty() { return "repository is missing" }
+    let repo_why = repository_diff(b.repo,current_project_repo(mut db,b.project)?)
+    if !repo_why.is_empty() { return repo_why }
+    let .Some(ev) = b.evidence.clone() else { return "binding has no semantic evidence (legacy schema)" }
+    if ev.version != LINK_EVIDENCE_VERSION { return "binding evidence version is unsupported" }
+    let (src, src_bad) = current_source(mut db,b.project,b.routine)?
+    if !src_bad.is_empty() { return src_bad }
+    let sdiff = source_diff(ev.source,src)
+    if !sdiff.is_empty() { return sdiff }
+    let (wf, wf_bad) = current_workflow(mut db,b.project,b.workflow)?
+    if !wf_bad.is_empty() { return wf_bad }
+    let wdiff = workflow_diff(ev.workflow,wf)
+    if !wdiff.is_empty() { return wdiff }
+    let rdiff = routes_diff(mut db,b.project,ev.routes)?
+    if !rdiff.is_empty() { return rdiff }
+    policy_diff(ev.policy,binding_policy(mut db,b.project)?)
 }
 
 fn handoff_status(mut db: bsqlite.Database,b: LinkConfig) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     if b.workflow == 0 { return "disabled" }
-    if b.repo.is_empty() { return "stale" }
-    if source_config(mut db,b.project,b.routine)? != b.source || workflow_revision(mut db,b.project,b.workflow)? != b.target { return "stale" }
-    "enabled"
+    if handoff_reason(mut db,b)?.is_empty() { "enabled" } else { "stale" }
+}
+
+/// Status words for the routine prompt, workflow card and report. Stale and
+/// disabled are distinct and stale always says why and how to recover.
+fn handoff_words(mut db: bsqlite.Database,b: LinkConfig) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let status = handoff_status(mut db,b)?
+    if status != "stale" { return status }
+    "stale — ${handoff_reason(mut db,b)?}. Review the routine link to approve a rebind, or unbind to disable."
+}
+
+// The approval question itself commits to the versioned semantic snapshot.
+// Rebuild it at delivery and compare before saving the approved link.
+fn binding_review_context(mut db: bsqlite.Database,p: u64,m: Management,repo: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !outside_repo(repo) { return "" }
+    let (src,src_bad) = current_source(mut db,p,m.id)?
+    let (wf,wf_bad) = current_workflow(mut db,p,binding_target(m))?
+    if !src_bad.is_empty() || !wf_bad.is_empty() { return "" }
+    let routes = binding_routes(mut db,p,src,wf.template)?
+    let policy = binding_policy(mut db,p)?
+    let evidence = LinkEvidence { version:LINK_EVIDENCE_VERSION,source:src,workflow:wf,routes:routes.clone(),policy:policy.clone() }
+    let lines: Vec<str> = ["Repository: ${repo.lower()}","Approval scope: existing project policy, mode ${policy.mode}, ceiling ${policy.ceiling}"]
+    for r in routes { lines.push("${r.role}: ${if r.found {r.agent.clone()} else {r.role.clone()}} ${r.model} on ${if r.machine.is_empty() {"project default"} else {r.machine.clone()}}") }
+    lines.push("Binding evidence v${LINK_EVIDENCE_VERSION}: ${hash_of(std.json.encode(evidence))}")
+    std.text.join(lines,"\n")
 }
 
 // The management decision and receipt retirement share one transaction.
@@ -123,12 +422,22 @@ fn save_link(mut db: bsqlite.Database,p: u64,m: Management,repo: str = "") -> st
         let _ = run_sql(mut db,"DELETE FROM routine_links WHERE routine=?",[num(m.id)])?
         return "Disabled R-${m.id} handoff."
     }
-    let source = source_config(mut db,p,m.id)?
-    if !outside_repo(repo) || source.is_empty() || binding_revision(m).is_empty() || workflow_revision(mut db,p,binding_target(m))? != binding_revision(m) { return "Stale handoff." }
+    if !outside_repo(repo) { return "Stale handoff — the project repository is unavailable." }
+    let repo_why = repository_diff(repo.lower(),current_project_repo(mut db,p)?)
+    if !repo_why.is_empty() { return "Stale handoff — $repo_why." }
+    let (src, src_bad) = current_source(mut db,p,m.id)?
+    if !src_bad.is_empty() { return "Stale handoff — $src_bad." }
+    if binding_revision(m).is_empty() || workflow_revision(mut db,p,binding_target(m))? != binding_revision(m) { return "Stale handoff — the routine or workflow changed. Review the current link again." }
+    let (wf, wf_bad) = current_workflow(mut db,p,binding_target(m))?
+    if !wf_bad.is_empty() { return "Stale handoff — $wf_bad." }
+    let routes = binding_routes(mut db,p,src,wf.template)?
+    let policy = binding_policy(mut db,p)?
+    let evidence = LinkEvidence { version:LINK_EVIDENCE_VERSION, source:src.clone(), workflow:wf.clone(), routes, policy }
+    let target = hash_of(std.json.encode(wf))
     retire_pending_binding(mut db,p,m.id)?
     let _ = run_sql(mut db,"DELETE FROM routine_links WHERE routine=?",[num(m.id)])?
     let since = num_at(read_sql(mut db,"SELECT COALESCE(MAX(id),0) FROM runs",[])?,0,0)
-    let config = LinkConfig { project:p,routine:m.id,workflow:binding_target(m),source,target:binding_revision(m).clone(),since,repo:repo.lower() }
+    let config = LinkConfig { project:p,routine:m.id,workflow:binding_target(m),source:std.json.encode(src),target,since,repo:repo.lower(),evidence:.Some(evidence) }
     let _ = run_sql(mut db,"INSERT INTO routine_links VALUES(?,?)",[num(m.id),txt(std.json.encode(config))])?
     "Enabled R-${m.id} → W-${binding_target(m)}."
 }
@@ -242,6 +551,11 @@ priv fn drain_handoff_fixture(mut db: bsqlite.Database,s: State) needs { std.sys
     for i in 0..pending.len() { drain_checked(mut db,s,num_at(pending,i,0),text_at(pending,i,1),"acme/repo")? }
 }
 
+priv fn fake_origin(dir: str, repo: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("$dir/.git") ?? {}
+    let _ = save_projects("$dir/.git/config", "[remote \"origin\"]\n\turl = https://github.com/$repo.git\n")
+}
+
 test "handoff accepts only a fresh matching open unassigned GitHub issue" {
     let good = "{\"number\":42,\"state\":\"OPEN\",\"url\":\"https://github.com/acme/repo/issues/42\",\"assignees\":[],\"closedByPullRequestsReferences\":[]}"
     assert issue_verified(good,"acme/repo",42)
@@ -332,6 +646,7 @@ test "handoff persists a scheduled result and only queues a new first stage once
             set_option(mut db,"default-mode","ask")?
         set_option(mut db,"default-mode","ask")?
             add_project(mut db,"/code")?
+        fake_origin("/code","acme/repo")
             let id = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Inspect",1)?
             let w = insert_workflow(mut db,1,software_workflow(),"Investigate #42")?
             let target = w.tasks[0]
@@ -409,8 +724,10 @@ test "handoff checks project ownership and current approval before immediate del
         let s = State { projects: [], home: "/immediate", reads: Reads { known:true } }
         set_option(mut db,"default-mode","ask")?
         add_project(mut db,"/code")?
+        fake_origin("/code","acme/repo")
         set_option(mut db,"default-mode","ask")?
         add_project(mut db,"/other")?
+        fake_origin("/other","acme/other")
         let id = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Inspect",1)?
         let w = insert_workflow(mut db,1,software_workflow(),"Investigate")?
         let target = w.tasks[0]
@@ -472,6 +789,7 @@ test "reapproved routine handoff retires only pending receipts and accepts fresh
         defer bsqlite.Database.close(move db)
         set_option(mut db,"default-mode","ask")?
         add_project(mut db,"/code")?
+        fake_origin("/code","acme/repo")
         let s = State { projects:[],home:"/binding-refresh",reads:Reads { known:true } }
         let routine = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Inspect",1)?
         let w = insert_workflow(mut db,1,software_workflow(),"Investigate")?
@@ -521,23 +839,33 @@ test "inventory handoff stays partial until a real workflow receipt commits" {
         defer bsqlite.Database.close(move db)
         let s = State { projects:[], home:"/receipt", reads:Reads { known:true } }
         add_project(mut db,"/code")?
+        fake_origin("/code","acme/repo")
         let id = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Open issue inventory",1)?
         let w = insert_workflow(mut db,1,software_workflow(),"Investigate")?
         let target = w.tasks[0]
         let revision = workflow_revision(mut db,1,target)?
         let _ = save_link(mut db,1,Management { act:"routine-bind",id,text:"$target $revision" },"acme/repo")?
         let _ = sync(mut db,mut s)?
+        let read = enqueue(mut db,s.routines[0].task,Run { task:0,agent:"Codex",node:"Local",status:"",routine:id,publish:true,prompt:"Inventory read from 1" })?
+        let _ = sync(mut db,mut s)?
+        let job = s.projects[0].runs[0].clone()
+        assert job.id == read
+        finish(mut db,job,Reply { status:DONE,output:std.json.encode(Finding { issue:42,evidence:"forged https://github.com/acme/repo/issues/42" }) })?
+        let _ = sync(mut db,mut s)?
+        drain_handoff_fixture(mut db,s)?
+        assert read_sql(mut db,"SELECT source FROM findings",[])?.is_empty()
+        assert s.projects[0].runs[0].routine_result == "intermediate" && s.projects[0].runs[0].routine_quiet
         assert wake(mut db,s,s.routines[0],InventoryScan { pages:[[42u64].to_vec()],complete:true })?
         let _ = sync(mut db,mut s)?
-        let r = s.projects[0].runs[0]
+        let r = s.projects[0].runs[1]
         let report = InventoryReport { items:[InventoryItem { issue:42,checked:"reproduced",labels:"verified" }],review:"CI checked",issue:42,evidence:"repro A https://github.com/acme/repo/issues/42" }
         finish(mut db,r,Reply { status:DONE,output:std.json.encode(report) })?
         let _ = sync(mut db,mut s)?
-        assert s.projects[0].runs[0].routine_result == "partial"
+        assert s.projects[0].runs[1].routine_result == "partial"
         drain_handoff_fixture(mut db,s)?
         let _ = sync(mut db,mut s)?
-        assert s.projects[0].runs[0].routine_result == "meaningful"
-        let .Some(record) = inventory_record(s.projects[0].runs[0].output) else { assert false; return }
+        assert s.projects[0].runs[1].routine_result == "meaningful"
+        let .Some(record) = inventory_record(s.projects[0].runs[1].output) else { assert false; return }
         assert record.receipt.starts_with("W-")
     }
 }
@@ -558,9 +886,9 @@ fn intake_summary(mut db: bsqlite.Database,s: State,p: Project,target: u64) -> s
         if r.project != p.id || r.dream { continue }
         let b = handoff_link(mut db,r.id)?
         if b.workflow != target || b.project != p.id { continue }
-        let status = handoff_status(mut db,b)?
-        if get_workflow(mut db,target)? is .Some(w) && workflow_started(p,w) { status = "blocked · choose a fresh template" }
-        let last = read_sql(mut db,"SELECT id,live,status,output FROM runs WHERE routine=? AND id>? ORDER BY id DESC LIMIT 1",[num(r.id),num(b.since)])?
+        let status = handoff_words(mut db,b)?
+        if handoff_status(mut db,b)? == "enabled" && get_workflow(mut db,target)? is .Some(w) && workflow_started(p,w) { status = "blocked · choose a fresh template" }
+        let last = read_sql(mut db,"SELECT id,live,status,output FROM runs WHERE publish=0 AND routine=? AND id>? ORDER BY id DESC LIMIT 1",[num(r.id),num(b.since)])?
         let reason = "No intake attempts since approval"
         if !last.is_empty() {
             let run = num_at(last,0,0)
@@ -588,7 +916,7 @@ fn intake_summary(mut db: bsqlite.Database,s: State,p: Project,target: u64) -> s
             lines.push("${b.repo}#${num_at(rows,i,1)} · run $source · $why")
         }
     }
-    if lines.is_empty() { return "No routine connected · No intake attempts on an active link" }
+    if lines.is_empty() { return "No routine connected · disabled · No intake attempts on an active link" }
     std.text.join(lines,"\n")
 }
 
@@ -597,6 +925,7 @@ test "handoff review pins both revisions and requires explicit local confirmatio
         let db = open_store("/review")?
         defer bsqlite.Database.close(move db)
         add_project(mut db,"/code")?
+        fake_origin("/code","acme/repo")
         let id = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Check W-2",1)?
         let w = insert_workflow(mut db,1,software_workflow(),"Use R-1")?
         let target = w.tasks[0]
@@ -610,6 +939,10 @@ test "handoff review pins both revisions and requires explicit local confirmatio
         review_link_action(mut db,mut s,review,id,"acme/repo")?
         assert s.link_review.is_some() && s.intake[0].value.contains("No routine connected")
         let _ = db.exec("UPDATE routines SET rule='every 2h'")?
+        review_link_action(mut db,mut s,enable,id,"acme/repo")?
+        assert handoff_link(mut db,id)?.workflow == 0
+        review_link_action(mut db,mut s,review,id,"acme/repo")?
+        set_option(mut db,"role-machine:1:codex","other-machine")?
         review_link_action(mut db,mut s,enable,id,"acme/repo")?
         assert handoff_link(mut db,id)?.workflow == 0
         review_link_action(mut db,mut s,review,id,"acme/repo")?
@@ -639,4 +972,250 @@ test "handoff identity distinguishes repositories, pending owners and open pull 
     let plan = Plan { github:[Deed { act:"assign",number:43,people:["owner"] }] }
     p.runs.push(Run { task:0,agent:"Codex",status:WAITING,live:true,request:PLAN_REQUEST,plan:std.json.encode(plan) })
     assert existing_work(s,p,repo,43).contains("Pending assignment")
+}
+
+priv fn bind_semantic_fixture(mut db: bsqlite.Database,routine: u64,target: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let revision = workflow_revision(mut db,1,target)?
+    save_link(mut db,1,Management { act:"routine-bind",id:routine,text:"$target $revision" },"acme/repo")?
+}
+
+test "binding semantic evidence survives task revisions and rejects real changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/semantic-binding") ?? fail bsqlite.Error.Io
+        let db = open_store("/semantic-binding")?
+        defer bsqlite.Database.close(move db)
+        set_option(mut db,"default-mode","ask")?
+        add_project(mut db,"/code")?
+        fake_origin("/code","acme/repo")
+        assert save_member(mut db,[],Member { name:"Builder",agent:"Codex",model:"gpt-6",mode:3 })?.is_empty()
+        assert save_member(mut db,[],Member { name:"Reviewer",agent:"Codex",model:"gpt-6",mode:2 })?.is_empty()
+        let routine = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",role:"Builder",node:"Local" },"Inspect",1)?
+        let t = WorkflowTemplate { version:1,name:"Custom workflow",reviewer:"Reviewer",stages:[
+            WorkflowStage { title:"Build",instruction:"Build the change",agent:"Builder" },
+            WorkflowStage { title:"Verify",instruction:"Verify the change",agent:"Builder" }
+        ] }
+        let w = insert_workflow(mut db,1,t,"Investigate")?
+        let target = w.tasks[0]
+        let second = w.tasks[1]
+        assert bind_semantic_fixture(mut db,routine,target)?.contains("Enabled")
+        let link = handoff_link(mut db,routine)?
+        assert handoff_status(mut db,link)? == "enabled" && handoff_reason(mut db,link)?.is_empty()
+
+        // A no-op update, non-semantic telemetry, and a row reload bump task rev
+        // and change the raw workflow revision. The approved meaning is unchanged.
+        let raw = workflow_revision(mut db,1,target)?
+        let _ = run_sql(mut db,"UPDATE tasks SET title = title WHERE id = ?",[num(target)])?
+        assert workflow_revision(mut db,1,target)? != raw
+        assert handoff_status(mut db,handoff_link(mut db,routine)?)? == "enabled"
+        let _ = run_sql(mut db,"UPDATE tasks SET failure_count = 2, reported = 1 WHERE id = ?",[num(second)])?
+        let _ = run_sql(mut db,"INSERT OR REPLACE INTO tasks(id,project,title,chat,after,goal,rev,gone,base) SELECT id,project,title,chat,after,goal,rev,gone,base FROM tasks WHERE id=?",[num(second)])?
+        assert handoff_status(mut db,handoff_link(mut db,routine)?)? == "enabled"
+
+        // Real stage edits remain rejected with a specific reason and need rebind.
+        let _ = run_sql(mut db,"UPDATE tasks SET title = 'Changed build' WHERE id = ?",[num(target)])?
+        let why = handoff_reason(mut db,handoff_link(mut db,routine)?)?
+        assert why.contains("stage T-$target changed: title")
+        assert handoff_status(mut db,handoff_link(mut db,routine)?)? == "stale"
+        assert bind_semantic_fixture(mut db,routine,target)?.contains("Enabled")
+        set_after(mut db,second,[])?
+        let why2 = handoff_reason(mut db,handoff_link(mut db,routine)?)?
+        assert why2.contains("stage T-$second changed: dependencies")
+        assert bind_semantic_fixture(mut db,routine,target)?.contains("Enabled")
+        let _ = run_sql(mut db,"UPDATE tasks SET base = 'origin/main' WHERE id = ?",[num(second)])?
+        assert handoff_reason(mut db,handoff_link(mut db,routine)?)?.contains("stage T-$second changed: base")
+        assert bind_semantic_fixture(mut db,routine,target)?.contains("Enabled")
+        let _ = run_sql(mut db,"UPDATE tasks SET gone = 1 WHERE id = ?",[num(second)])?
+        assert handoff_reason(mut db,handoff_link(mut db,routine)?)?.contains("stage T-$second is archived or removed")
+        assert bind_semantic_fixture(mut db,routine,target)?.contains("Stale handoff")
+        let _ = run_sql(mut db,"UPDATE tasks SET gone = 0 WHERE id = ?",[num(second)])?
+        assert bind_semantic_fixture(mut db,routine,target)?.contains("Enabled")
+
+        // Template contents and goal are also part of the approved meaning.
+        let stored = get_workflow(mut db,target)? ?? fail bsqlite.Error.Io
+        stored.template.stages[0].instruction = "Different instructions"
+        set_option(mut db,"workflow:$target",std.json.encode(stored))?
+        assert handoff_reason(mut db,handoff_link(mut db,routine)?)? == "workflow template stage 1 instructions changed"
+        assert bind_semantic_fixture(mut db,routine,target)?.contains("Enabled")
+        let goal_changed = get_workflow(mut db,target)? ?? fail bsqlite.Error.Io
+        goal_changed.goal = "Different goal"
+        set_option(mut db,"workflow:$target",std.json.encode(goal_changed))?
+        assert handoff_reason(mut db,handoff_link(mut db,routine)?)? == "workflow goal changed"
+        assert bind_semantic_fixture(mut db,routine,target)?.contains("Enabled")
+
+        // Source configuration and role routing are part of the approved meaning.
+        let _ = run_sql(mut db,"UPDATE routines SET rule = 'every 2h', role = 'Reviewer' WHERE id = ?",[num(routine)])?
+        let source_why = handoff_reason(mut db,handoff_link(mut db,routine)?)?
+        assert source_why.contains("routine changed:") && source_why.contains("rule") && source_why.contains("role")
+        assert bind_semantic_fixture(mut db,routine,target)?.contains("Enabled")
+        assert save_member(mut db,[],Member { name:"Reviewer",agent:"Codex",model:"gpt-6",mode:3 })?.is_empty()
+        let route_why = handoff_reason(mut db,handoff_link(mut db,routine)?)?
+        assert route_why.contains("role routing changed for Reviewer")
+        assert bind_semantic_fixture(mut db,routine,target)?.contains("Enabled")
+        let _ = run_sql(mut db,"UPDATE routines SET paused = 1 WHERE id = ?",[num(routine)])?
+        assert handoff_reason(mut db,handoff_link(mut db,routine)?)? == "routine is paused"
+        let _ = run_sql(mut db,"UPDATE routines SET paused = 0 WHERE id = ?",[num(routine)])?
+        assert handoff_status(mut db,handoff_link(mut db,routine)?)? == "enabled"
+
+        // Approval and routing policy changes are rejected, not silently followed.
+        let _ = run_sql(mut db,"UPDATE projects SET mode = 3 WHERE id = 1",[])?
+        assert handoff_reason(mut db,handoff_link(mut db,routine)?)? == "project approval settings changed"
+        assert bind_semantic_fixture(mut db,routine,target)?.contains("Enabled")
+        set_option(mut db,"handoff-policy","{\"max_active_children\":2,\"verify_github_issue\":true,\"allow_prose_finding\":true}")?
+        assert handoff_reason(mut db,handoff_link(mut db,routine)?)? == "handoff policy changed"
+        assert bind_semantic_fixture(mut db,routine,target)?.contains("Enabled")
+        set_option(mut db,"role-machine:1:reviewer","mac")?
+        assert handoff_reason(mut db,handoff_link(mut db,routine)?)? == "role machine routing changed for Reviewer"
+        assert bind_semantic_fixture(mut db,routine,target)?.contains("Enabled")
+        set_option(mut db,"machine:1","office")?
+        assert handoff_reason(mut db,handoff_link(mut db,routine)?)? == "project machine routing changed"
+        assert bind_semantic_fixture(mut db,routine,target)?.contains("Enabled")
+
+        // Bindings written by the older schema lack semantic evidence and fail closed.
+        let legacy = "{\"project\":1,\"routine\":$routine,\"workflow\":$target,\"source\":\"old\",\"target\":\"old\",\"since\":0,\"repo\":\"acme/repo\"}"
+        let _ = run_sql(mut db,"UPDATE routine_links SET config = ? WHERE routine = ?",[txt(legacy),num(routine)])?
+        let old = handoff_link(mut db,routine)?
+        assert handoff_status(mut db,old)? == "stale"
+        assert handoff_reason(mut db,old)?.contains("no semantic evidence")
+        assert handoff_words(mut db,old)?.contains("Review the routine link")
+        assert bind_semantic_fixture(mut db,routine,target)?.contains("Enabled")
+        assert handoff_status(mut db,handoff_link(mut db,routine)?)? == "enabled"
+    }
+}
+
+test "stale binding explains status, prevents fake findings and stays distinct from disabled" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/visible-binding") ?? fail bsqlite.Error.Io
+        let db = open_store("/visible-binding")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        fake_origin("/code","acme/repo")
+        set_option(mut db,"default-mode","ask")?
+        let routine = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Open issue inventory",1)?
+        let w = insert_workflow(mut db,1,software_workflow(),"Investigate")?
+        let target = w.tasks[0]
+        assert bind_semantic_fixture(mut db,routine,target)?.contains("Enabled")
+        let s = State { projects:[], home:"/visible-binding", reads:Reads { known:true } }
+        let _ = run_sql(mut db,"UPDATE tasks SET title = 'Edited first stage' WHERE id = ?",[num(target)])?
+        let link = handoff_link(mut db,routine)?
+        assert handoff_status(mut db,link)? == "stale"
+        let why = handoff_reason(mut db,link)?
+        assert why == "stage T-$target changed: title"
+        let _ = sync(mut db,mut s)?
+        let context = management_context(mut db,s,s.projects[0])?
+        assert context.contains("R-$routine → W-$target: stale — $why. Review the routine link to approve a rebind, or unbind to disable.")
+        let summary = intake_summary(mut db,s,s.projects[0],target)?
+        assert summary.contains("R-$routine · automatic handoff stale — $why") && summary.contains("Review the routine link")
+        assert !summary.contains("No routine connected")
+
+        // The routine prompt carries the exact stale status and no finding form.
+        assert wake(mut db,s,s.routines[0],InventoryScan { pages:[[42u64].to_vec()],complete:true })?
+        let _ = sync(mut db,mut s)?
+        let r = s.projects[0].runs[0].clone()
+        assert r.prompt.contains("W-$target: stale — $why") && r.prompt.contains("Do not claim a workflow launch or receipt")
+        assert !r.prompt.contains(FINDING_FORM)
+        let report = InventoryReport { items:[InventoryItem { issue:42,checked:"reproduced",labels:"verified" }],review:"CI checked",issue:42,evidence:"repro https://github.com/acme/repo/issues/42" }
+        finish(mut db,r,Reply { status:DONE,output:std.json.encode(report) })?
+        let _ = sync(mut db,mut s)?
+        assert s.projects[0].runs[0].routine_result == "partial"
+        assert read_sql(mut db,"SELECT source FROM findings",[])?.is_empty()
+        assert read_sql(mut db,"SELECT id FROM runs WHERE routine=0",[])?.is_empty()
+        drain_handoff_fixture(mut db,s)?
+        assert read_sql(mut db,"SELECT source FROM findings",[])?.is_empty()
+        assert read_sql(mut db,"SELECT id FROM runs WHERE routine=0",[])?.is_empty()
+
+        // Unbinding is disabled, not stale, and still changes no work.
+        assert save_link(mut db,1,Management { act:"routine-unbind",id:routine })?.contains("Disabled")
+        let _ = sync(mut db,mut s)?
+        let off = management_context(mut db,s,s.projects[0])?
+        assert off.contains("R-$routine → no workflow: disabled")
+        assert intake_summary(mut db,s,s.projects[0],target)?.contains("No routine connected · disabled")
+        assert handoff_status(mut db,LinkConfig {})? == "disabled"
+        assert handoff_words(mut db,LinkConfig {})? == "disabled"
+
+        // A fresh routine with no eligible finding stays honest and unchanged.
+        let second_routine = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Open issue inventory",1)?
+        assert bind_semantic_fixture(mut db,second_routine,target)?.contains("Enabled")
+        let _ = run_sql(mut db,"UPDATE tasks SET title = 'Edited again' WHERE id = ?",[num(target)])?
+        let _ = sync(mut db,mut s)?
+        let r2 = find_routine(s,second_routine) ?? fail bsqlite.Error.Io
+        assert handoff_status(mut db,handoff_link(mut db,second_routine)?)? == "stale"
+        let handoff = "No eligible new unowned finding; workflow binding is stale for T-$target."
+        let clear = InventoryReport { items:[InventoryItem { issue:42,checked:"reproduced",labels:"verified" }],review:"CI checked",handoff:handoff.clone() }
+        assert wake(mut db,s,r2,InventoryScan { pages:[[42u64].to_vec()],complete:true })?
+        let _ = sync(mut db,mut s)?
+        let first = s.projects[0].runs.len() - 1
+        finish(mut db,s.projects[0].runs[first],Reply { status:DONE,output:std.json.encode(clear) })?
+        let _ = sync(mut db,mut s)?
+        assert s.projects[0].runs[first].routine_result == "meaningful" && s.projects[0].runs[first].routine_quiet == false
+        assert read_sql(mut db,"SELECT source FROM findings",[])?.is_empty()
+        let r2 = find_routine(s,second_routine) ?? fail bsqlite.Error.Io
+        assert wake(mut db,s,r2,InventoryScan { pages:[[42u64].to_vec()],complete:true })?
+        let _ = sync(mut db,mut s)?
+        let next = s.projects[0].runs.len() - 1
+        finish(mut db,s.projects[0].runs[next],Reply { status:DONE,output:std.json.encode(clear) })?
+        let _ = sync(mut db,mut s)?
+        assert s.projects[0].runs[next].routine_result == "unchanged"
+        assert read_sql(mut db,"SELECT source FROM findings",[])?.is_empty()
+        assert read_sql(mut db,"SELECT id FROM runs WHERE routine=0",[])?.is_empty()
+    }
+}
+
+test "remote repository changes make an approved binding stale without rebinding or launch" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-repo-binding-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        assert git(root,["init","--quiet"]).status == DONE
+        assert git(root,["remote","add","origin","https://github.com/acme/repo.git"]).status == DONE
+        let db = open_store("$root/board")?
+        defer bsqlite.Database.close(move db)
+        set_option(mut db,"default-mode","ask")?
+        add_project(mut db,root)?
+        let routine = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Inspect",1)?
+        let w = insert_workflow(mut db,1,software_workflow(),"Investigate")?
+        let target = w.tasks[0]
+        let revision = workflow_revision(mut db,1,target)?
+        assert save_link(mut db,1,Management { act:"routine-bind",id:routine,text:"$target $revision" },"acme/repo")?.contains("Enabled")
+        let s = State { projects:[], home:"$root/board", reads:Reads { known:true } }
+        let _ = sync(mut db,mut s)?
+        assert handoff_status(mut db,handoff_link(mut db,routine)?)? == "enabled"
+
+        // Changing the project's canonical GitHub remote after approval
+        // invalidates the binding instead of letting the UI claim it is enabled.
+        assert git(root,["remote","set-url","origin","https://github.com/acme/other.git"]).status == DONE
+        let moved = handoff_link(mut db,routine)?
+        let why = "project repository changed: expected acme/repo, current acme/other"
+        assert handoff_status(mut db,moved)? == "stale"
+        assert handoff_reason(mut db,moved)? == why
+        let _ = sync(mut db,mut s)?
+        assert management_context(mut db,s,s.projects[0])?.contains("R-$routine → W-$target: stale — $why")
+        assert intake_summary(mut db,s,s.projects[0],target)?.contains("automatic handoff stale — $why")
+        assert wake(mut db,s,s.routines[0])?
+        let _ = sync(mut db,mut s)?
+        let r = s.projects[0].runs[s.projects[0].runs.len() - 1].clone()
+        assert r.prompt.contains("stale — $why") && r.prompt.contains("Do not claim a workflow launch or receipt")
+        assert !r.prompt.contains(FINDING_FORM)
+        finish(mut db,r,Reply { status:DONE,output:std.json.encode(Finding { issue:42,evidence:"https://github.com/acme/repo/issues/42" }) })?
+        assert read_sql(mut db,"SELECT source FROM findings",[])?.is_empty()
+        assert read_sql(mut db,"SELECT id FROM runs WHERE routine=0",[])?.is_empty()
+        drain_handoff_fixture(mut db,s)?
+        assert read_sql(mut db,"SELECT id FROM runs WHERE routine=0",[])?.is_empty()
+
+        // Neither saving under the old repository nor silently enabling is allowed.
+        let same_revision = workflow_revision(mut db,1,target)?
+        assert save_link(mut db,1,Management { act:"routine-bind",id:routine,text:"$target $same_revision" },"acme/repo")?.contains("Stale handoff")
+        assert handoff_status(mut db,handoff_link(mut db,routine)?)? == "stale"
+
+        // An explicit owner-approved bind of the changed repository works.
+        let fresh = Management { act:"routine-bind",id:routine,revision:routine_revision(mut db,1,routine)?,text:"$target $same_revision" }
+        let asked = request_management(mut db,mut s,1,fresh)?
+        confirm_management(mut db,mut s,asked)?
+        assert handoff_link(mut db,routine)?.repo == "acme/other"
+        assert handoff_status(mut db,handoff_link(mut db,routine)?)? == "enabled"
+
+        // Removing the GitHub remote is also stale, with a visible reason.
+        assert git(root,["remote","remove","origin"]).status == DONE
+        assert handoff_reason(mut db,handoff_link(mut db,routine)?)? == "project repository changed: expected acme/other, current none"
+        assert handoff_status(mut db,handoff_link(mut db,routine)?)? == "stale"
+    }
 }
