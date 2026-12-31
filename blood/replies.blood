@@ -214,12 +214,14 @@ fn send_back(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, a: Answer
         if form.is_empty() { return false }
         done.output = std.json.encode(InventoryReport { blocked: "Correction requested. ${a.problem}" })
     }
-    let next = Run { task: 0, routine: if inventory { r.routine } else { 0 }, auto: true, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session, tree: r.tree.clone(), changes: reply.changes.clone(), prompt: "$SENT_BACK${a.problem} Correct it, or say what is in the way.$form", approved: mode_for(s.team, p, r.role) > 0 }
+    let next = Run { task: 0, routine: if inventory { r.routine } else { 0 }, auto: true, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session, tree: r.tree.clone(), changes: reply.changes.clone(), prompt: "$SENT_BACK${a.problem} Correct it, or say what is in the way.$form", approved: (inventory && r.auto && r.approved) || mode_for(s.team, p, r.role) > 0 }
     db.transaction_immediate { mut tx =>
         if !may_go_on(mut tx, p.tasks[r.task].id)? { return false }
         if !claim_current(mut tx, r)? { return false }
         if !refreshed.is_empty() {
             if !inventory || read_sql(mut tx,"SELECT id FROM runs WHERE id=? AND stop=0",[num(r.id)])?.is_empty() { return false }
+            if read_sql(mut tx,"$OPEN_TASK_SQL AND t.id=? AND t.project=? AND t.failure_count<3 AND t.chat!=?",[num(p.tasks[r.task].id),num(p.id),num(RECOVERY_TASK)])?.is_empty() { return false }
+            if !read_sql(mut tx,"SELECT id FROM runs WHERE task=? AND live=1 AND id!=? AND status!='$NEXT'",[num(p.tasks[r.task].id),num(r.id)])?.is_empty() { return false }
             if run_sql(mut tx,"UPDATE routines SET github=? WHERE id=? AND task=? AND project=? AND github=?",[txt(refreshed),num(r.routine),num(p.tasks[r.task].id),num(p.id),txt(prior)])? != 1 { return false }
         }
         finish(mut tx, r, done)?
