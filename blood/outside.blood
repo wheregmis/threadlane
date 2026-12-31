@@ -58,7 +58,10 @@ priv fn image_receipt(repo: str, number: u64, expected: str, raw: str) -> Option
 }
 
 /// Put the image on its own branch and show it in a comment on pull request `number`.
+const IMAGE_PUBLISHER_CHANGED: str = "Cannot confirm the approved GitHub publisher. Further image publication stopped."
+
 priv fn image_gh(tree: str, login: str,args: Vec<str>) -> Reply needs {std.sys.Process} {
+    if !login.is_empty() && args.any(|a| a=="--input" || a=="-f") && verified_publisher(tree,"gh")!=login { return Reply {status:DEED_FAILED,output:IMAGE_PUBLISHER_CHANGED} }
     let words=args.clone()
     if !login.is_empty() {words.push("--hostname");words.push("github.com")}
     gh(tree,words)
@@ -85,6 +88,7 @@ fn post_image(tree: str, repo: str, d: Deed, sha: str, number: u64, login: str =
     let made = image_gh(tree,login,["api", "$at/git/refs", "-f", "ref=refs/heads/${image_branch(sha)}", "-f", "sha=${commit.output}", "--jq", ".ref"])
     // The same image was sent before. Its branch keeps it.
     if made.status != DONE {
+        if made.output==IMAGE_PUBLISHER_CHANGED { return move made }
         let old = image_gh(tree,login,["api", "$at/git/ref/heads/${image_branch(sha)}", "--jq", ".object.sha"])
         if old.status != DONE { return move made }
         commit = move old
@@ -94,7 +98,6 @@ fn post_image(tree: str, repo: str, d: Deed, sha: str, number: u64, login: str =
     let (caption,footer)=split_footer(d.text)
     let words = headline(caption.replace("[", "(").replace("]", ")"), 200)
     let expected = "![${if words.is_empty() { "Screenshot" } else { words }}](${home.output}/blob/${commit.output}/$name?raw=true)${if footer.is_empty() { "" } else { "\n\n$footer" }}"
-    if !login.is_empty() && verified_publisher(tree,"gh")!=login { return Reply {status:DEED_FAILED,output:"Cannot confirm the approved GitHub publisher. No image comment was posted."} }
     let posted = image_gh(tree,login,["api", "$at/issues/$number/comments", "-f", "body=$expected", "--jq", "{node_id, updated_at, user: {login: .user.login}, body, html_url}"])
     if posted.status != DONE { return move posted }
     if image_receipt(repo, number, expected, posted.output) is .Some(receipt) { posted.images_sent.push(receipt) }
@@ -182,4 +185,41 @@ test "image comment provenance accepts only exact structured GitHub response" {
     assert receipt.repo == "acme/repo" && receipt.number == 72 && receipt.id == "IC_image" && receipt.body == body && receipt.author == "owner"
     assert image_receipt("acme/repo", 72, body, "{}").is_none()
     assert image_receipt("acme/repo", 72, "different", raw).is_none()
+}
+
+test "image publisher rechecked before each mutation" {
+    provide {std.sys.Host, Setenv} {
+        let tmp=std.test.TempDir.with_prefix("threadlane-image-publisher-")?
+        defer tmp.close_quiet()
+        let home=tmp.path().clone()
+        let tree="$home/code"
+        std.sys.Fs.make_dir_all("$tree/$IMAGES_DIR")?
+        assert git(tree,["init","-q"]).status==DONE
+        let raw: Vec<u8>=[137,80,78,71,13,10,26,10,0,1,2,3,255]
+        std.sys.Fs.write_atomic("$tree/$IMAGES_DIR/a.png",raw)?
+        let sha=git(tree,["hash-object","--no-filters","--","$IMAGES_DIR/a.png"]).output
+        assert save_projects("$tree/sha",sha)
+        let fake="$home/gh"
+        assert save_projects(fake,"#!/bin/sh\nset -eu\ncase \"$$*\" in\n'api --hostname github.com user --jq '*) cat login;;\n*git/blobs*) echo blob >> writes; cat sha; if test -f flip; then printf other > login; fi;;\n*git/trees*) echo tree >> writes; cat sha;;\n*git/commits*) echo commit >> writes; cat sha;;\n*git/refs*) echo ref >> writes;;\n*repos/acme/repo/issues/7/comments*) echo comment >> writes; for arg in \"$$@\"; do case \"$$arg\" in body=*) printf '%s' \"$${arg#body=}\" > image-body;; esac; done; jq -n --arg body \"$$(cat image-body)\" '{node_id:\"IC_fixture\",updated_at:\"2026-12-31T00:00:00Z\",user:{login:\"wheregmis\"},body:$$body,html_url:\"https://github.com/acme/repo/issues/7#issuecomment-1\"}';;\n*repos/acme/repo*) echo https://github.com/acme/repo;;\n*) exit 9;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status==DONE
+        let old=std.os.env("PATH")??""
+        defer set_env("PATH",old)
+        set_env("PATH","$home:/opt/homebrew/bin:/usr/bin:/bin")
+        let author=Run {task:1,status:DONE,agent:"OpenCode",model:"opencode-go/deepseek-v4.1-flash",role:"Reviewer"}
+        let deeds: Vec<Deed>=[Deed {act:"image",number:7,file:"$IMAGES_DIR/a.png",text:"Fixture caption."}]
+        attribute_deeds(mut deeds,author,"wheregmis")
+        assert save_projects("$tree/login","wheregmis") && save_projects("$tree/flip","1")
+        let stopped=post_image(tree,"acme/repo",deeds[0],sha,7,"wheregmis")
+        assert stopped.status==DEED_FAILED && stopped.output==IMAGE_PUBLISHER_CHANGED
+        assert std.sys.Fs.read_text("$tree/writes")?=="blob\n"
+        assert !(std.sys.Fs.exists("$tree/image-body")??true)
+        std.sys.Fs.remove("$tree/flip")?
+        std.sys.Fs.remove("$tree/writes")?
+        assert save_projects("$tree/login","wheregmis")
+        let posted=post_image(tree,"acme/repo",deeds[0],sha,7,"wheregmis")
+        assert posted.status==DONE && posted.images_sent.len()==1
+        assert std.sys.Fs.read_text("$tree/writes")?=="blob\ntree\ncommit\nref\ncomment\n"
+        let expected="![Fixture caption.](https://github.com/acme/repo/blob/$sha/image.png?raw=true)\n\n${agent_footer(author,"wheregmis")}"
+        assert std.sys.Fs.read_text("$tree/image-body")?==expected && posted.images_sent[0].body==expected
+    }
 }

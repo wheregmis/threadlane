@@ -493,7 +493,7 @@ priv fn public_model(agent: str,value: str) -> str {
     // OpenCode selects a known provider/model pair, not an arbitrary path.
     let fields=model.split("/")
     if agent!="OpenCode" || fields.len()!=2 || model.len()>80 || model.contains("..") || model.contains(" ") || !valid_model(model) || !draft_public_safe("Public model",model) { return "" }
-    if fields.any(|x| public_label(x).is_empty()) { return "" }
+    if !one_of(["opencode","opencode-go"],fields[0]) || fields.any(|x| public_label(x).is_empty()) { return "" }
     model
 }
 
@@ -535,6 +535,15 @@ fn stamped_login(stamp: Option<AgentAttribution>) -> str {
     let a=stamp ?? AgentAttribution {}
     if valid_publisher(a.login) { a.login.clone() } else { "" }
 }
+
+fn public_author_name(r: Run) -> str {
+    let role=public_label(r.role)
+    let provider=public_label(r.agent)
+    if role.is_empty() { return if provider.is_empty() {"Threadlane agent"} else {provider} }
+    if provider.is_empty() { role.clone() } else { "$role ($provider)" }
+}
+
+fn supplied_footer(text: str) -> bool { text.contains("🤖 [Threadlane]") || text.contains("🤖 Threadlane") || text.contains("🤖 Opened by Threadlane") }
 
 fn agent_footer(r: Run, login: str) -> str {
     let parts: Vec<str> = [AGENT_FOOTER.clone()]
@@ -628,6 +637,11 @@ test "agent GitHub attribution freezes execution details and preserves commands"
     assert footer.contains("(Reviewer) · Claude · opus acting for [shared-login](https://github.com/shared-login)")
     let unsafe_run = Run { role: "@owner", model: "/private/token", ..r.clone() }
     assert agent_footer(unsafe_run, "x](bad)") == "$AGENT_FOOTER · Claude · publisher not verified"
+    assert public_author_name(unsafe_run)=="Claude"
+    assert public_model("OpenCode","internal/customer-x").is_empty()
+    assert public_model("OpenCode","opencode/deepseek-v4.1-flash-free")=="opencode/deepseek-v4.1-flash-free"
+    let injected=Run {task:1,status:DONE,agent:"/private/token",role:"@owner",model:"/private/model"}
+    assert public_author_name(injected)=="Threadlane agent" && agent_footer(injected,"x](bad)")=="$AGENT_FOOTER · publisher not verified"
     let unchanged: Vec<Deed> = [Deed { act: "edit", number: 7, text: "Manual" }, Deed { act: "comment", number: 7, text: "@coderabbitai review" }, Deed { act: "resolve", comments: [1] }]
     let before = std.json.encode(unchanged)
     attribute_deeds(mut unchanged, r, "shared-login")
@@ -670,7 +684,7 @@ test "agent GitHub attribution freezes execution details and preserves commands"
 fn fresh_deeds_problem(deeds: Vec<Deed>) -> str {
     for d in deeds {
         if d.method == PLACEHOLDER_EDIT { return "Only a person can choose the explicit placeholder repair." }
-        if attributed_write(d) && (d.text.contains("🤖 [Threadlane]") || d.text.contains("🤖 Threadlane") || d.args.any(|arg| arg.contains("🤖 [Threadlane]") || arg.contains("🤖 Threadlane"))) {
+        if attributed_write(d) && (supplied_footer(d.text) || d.args.any(|arg| supplied_footer(arg))) {
             return "Remove the supplied Threadlane footer. The hub adds attribution before approval."
         }
     }
@@ -749,7 +763,7 @@ test "remote Go Flash attribution freezes exact native PR comment review and inl
         assert save_projects("$dir/issue","{\"title\":\"Fixture PR\",\"pull_request\":{}}")
         assert save_projects("$dir/pull","{\"state\":\"open\",\"head\":{\"ref\":\"threadlane/T-1-copy\",\"sha\":\"$head\",\"repo\":{\"full_name\":\"acme/repo\"}},\"base\":{\"ref\":\"main\",\"sha\":\"$base\"}}")
         assert save_projects("$dir/threads","PRRT_fixture\t101\tfile.blood (reviewer: finding)\n")
-        assert save_projects(fake,"#!/bin/sh\nset -eu\ncase \"$$*\" in\n'api --hostname github.com user --jq '*) cat login;;\n'repo view '*) echo acme/repo;;\n'pr create '*) while [ \"$$#\" -gt 0 ]; do if [ \"$$1\" = --body ]; then shift; printf '%s' \"$$1\" > pr-body; break; fi; shift; done; echo https://github.com/acme/repo/pull/7;;\n'pr review '*) for arg in \"$$@\"; do case \"$$arg\" in --body=*) printf '%s' \"$${arg#--body=}\" > review-body;; esac; done;;\n*addPullRequestReviewThreadReply*) for arg in \"$$@\"; do case \"$$arg\" in body=*) printf '%s' \"$${arg#body=}\" > inline-body;; esac; done; echo '{}';;\n*resolveReviewThread*) echo '{}';;\n*graphql*) cat threads;;\n*repos/acme/repo/pulls/7*) cat pull;;\n*repos/acme/repo/issues/7/comments*) for arg in \"$$@\"; do case \"$$arg\" in body=*) printf '%s' \"$${arg#body=}\" > comment-body;; esac; done; echo https://github.com/acme/repo/issues/7#issuecomment-1;;\n*repos/acme/repo/issues/7*) cat issue;;\n*) exit 9;;\nesac\n")
+        assert save_projects(fake,"#!/bin/sh\nset -eu\ncase \"$$*\" in\n'api --hostname github.com user --jq '*) cat login;;\n'repo view '*) echo acme/repo;;\n'pr create '*) while [ \"$$#\" -gt 0 ]; do if [ \"$$1\" = --body ]; then shift; printf '%s' \"$$1\" > pr-body; break; fi; shift; done; echo https://github.com/acme/repo/pull/7;;\n'pr review '*) for arg in \"$$@\"; do case \"$$arg\" in --body=*) printf '%s' \"$${arg#--body=}\" > review-body;; esac; done;;\n*addPullRequestReviewThreadReply*) for arg in \"$$@\"; do case \"$$arg\" in body=*) printf '%s' \"$${arg#body=}\" > inline-body;; esac; done; if test -f flip-after-inline; then printf other-account > login; fi; echo '{}';;\n*resolveReviewThread*) printf resolved > resolved; echo '{}';;\n*graphql*) cat threads;;\n*repos/acme/repo/pulls/7*) cat pull;;\n*repos/acme/repo/issues/7/comments*) for arg in \"$$@\"; do case \"$$arg\" in body=*) printf '%s' \"$${arg#body=}\" > comment-body;; esac; done; echo https://github.com/acme/repo/issues/7#issuecomment-1;;\n*repos/acme/repo/issues/7*) cat issue;;\n*) exit 9;;\nesac\n")
         assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status==DONE
         let old=std.os.env("PATH") ?? ""
         defer set_env("PATH",old)
@@ -799,6 +813,14 @@ test "remote Go Flash attribution freezes exact native PR comment review and inl
         assert std.sys.Fs.read_text("$dir/review-body")?=="Fixture review body.\n\n$footer"
         assert std.sys.Fs.read_text("$dir/inline-body")?=="Fixture inline reply.\n\n$footer"
         assert std.sys.Fs.read_text("$dir/comment-body")?=="Fixture ordinary comment.\n\n$footer"
+        std.sys.Fs.remove("$dir/resolved")?
+        assert save_projects("$dir/flip-after-inline","1")
+        let only_inline=Ticket {deeds:[talks.deeds[1].clone()],..talks.clone()}
+        let prepared=prepare_deeds(only_inline,copies)
+        assert prepared.problem.is_empty()
+        let stopped=perform_with_gh(home,only_inline,prepared,copies,fake)
+        assert stopped.status==DEED_FAILED && stopped.output.contains("after a reply was sent")
+        assert !(std.sys.Fs.exists("$dir/resolved")??true)
     }
 }
 
@@ -1676,6 +1698,7 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
                     let said = grant_api(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!,$$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$$id,body:$$body}){comment{id}}}", "-f", "id=$id", "-f", "body=${d.text}"], granted || pinned, program)
                     if said.status != DONE { return move said }
                 }
+                if pinned && verified_publisher(dir,program)!=t.github_login { return Reply {status:DEED_FAILED,output:"Cannot confirm the approved GitHub publisher after a reply was sent. Further thread changes stopped."} }
                 let done = grant_api(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!){resolveReviewThread(input:{threadId:$$id}){thread{id}}}", "-f", "id=$id"], granted || pinned, program)
                 if done.status != DONE { return move done }
             }

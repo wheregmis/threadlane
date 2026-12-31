@@ -94,6 +94,7 @@ fn reconcile_linked_review(mut db: bsqlite.Database, s: State, task: u64, repo: 
 }
 
 fn review_result(output: str) -> str {
+    if supplied_footer(output) { return "" }
     let lines = output.trim().split("\n")
     if lines.len() < 3 || !lines[1].starts_with("Checks: ") || lines[1].trim() == "Checks:" || output.contains("```threadlane") || output.contains("<!-- threadlane-review-") || rabbit_command(output) { return "" }
     if lines[0].trim() == "Ready" { return "Approved" }
@@ -125,13 +126,14 @@ fn propose_verdict(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, dir
     // reviewer ran on a worker. Bind the actual local publisher, never the
     // reviewer's possibly different remote GitHub account.
     let login=if dir.is_empty() {""} else {verified_publisher(p.directory,"gh")}
-    let name=if author.agent.is_empty() {"Threadlane agent"} else {run_name(author)}
+    let name=public_author_name(author)
     let title = "Reviewed by $name · T-${task.id}${if previous.is_empty() { "" } else { "\nPrevious review: $previous" }}"
     db.transaction_immediate { mut tx =>
         let current = read_sql(mut tx,"SELECT r.id FROM runs r JOIN tasks t ON r.task=t.id WHERE r.id=? AND t.id=? AND t.project=? AND t.base=? AND t.gone=0 AND r.live=1 AND r.stop=0 AND r.rev=? AND r.prompt=? AND r.agent=? AND r.role=?",[num(r.id),num(task.id),num(p.id),txt(task.base),num(r.rev),txt(r.prompt),txt(r.agent),txt(r.role)])?
         if current.is_empty() { return false }
         let trusted = if r.delegated == "review" && r.role == "Reviewer" && can_delegate(s,p,r) { trusted_id(mut tx,p.id)? } else { "" }
-        let d = Deed { act:"verdict", to:repo, number, at:head, base, title, method, text:signed_body(reply.output.trim(),agent_footer(author,login),false), args:[trusted] }
+        let footer=agent_footer(author,login)
+        let d = Deed { act:"verdict", to:repo, number, at:head, base, title, method, text:signed_body(reply.output.trim(),footer,false), tag:permission_digest(footer), args:[trusted] }
         if !claim_current(mut tx, r)? { return false }
         finish(mut tx,r,reply,true)?
         let id = enqueue(mut tx,task.id,Run {task:0,agent:r.agent.clone(),node:"Local",status:QUEUED,prompt:deed_words(d),publish:true,approved:false})?
