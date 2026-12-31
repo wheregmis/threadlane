@@ -601,6 +601,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     if !raw.is_empty() {
         let reply = std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." }
         if r.node != "Local" { temper(mut reply) }
+        if !note_use(mut db, s.home, r, reply, dir)? { return }
         if r.status == APPROVED && !r.waiting.is_empty() { let _ = run_sql(mut db, "UPDATE runs SET waiting = '' WHERE id = ? AND live = 1 AND job = ?", [num(r.id), txt(dir)])? }
         if reply.output.contains("report_threadlane_limitation") {
             if project_of(s, r.id) is .Some(i) && can_report_limitation(s, s.projects[i], r) {
@@ -608,7 +609,6 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
                 if answer.problem.is_empty() { capture_limitation(mut db, s.projects[i].id, r.id, answer.plan.report_threadlane_limitation)? }
             }
         }
-        note_use(mut db, s.home, r, reply, dir)?
         note_access(mut db, r, reply)?
         save_todo(mut db, r, reply.todo)?
         if !r.publish && r.agent == "Codex" && workspace_empty(reply) {

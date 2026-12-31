@@ -221,7 +221,7 @@ test "post-slot Claude refusal and verified Codex tickets keep independent holds
         assert wire.status == CLAUDE_REFUSED && wire.refusal.len() == 1
         let run = Run { task: 0, agent: "Claude", status: RUNNING, node: "Local" }
         note_access(mut db, run, wire)?
-        note_credits(mut db, run, wire)?
+        db.transaction_immediate { mut tx => note_credits_in(mut tx,run,wire)? }?
         let _ = load_options(mut db, mut s)?
         assert credit_notice(s).is_empty() && access_rules(s, CODEX).is_empty()
         t.access = access_rules(s, CLAUDE)
