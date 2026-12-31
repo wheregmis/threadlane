@@ -215,14 +215,17 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
 }
 
 /// The runs that wait for the person or are under way, in every project. Waiting ones come first and queued ones last.
-/// Chat messages that wait for an answer are not work of their own.
+/// Project activity covers Chat. Only its decisions need a sidebar row.
 fn going(s: State) -> Vec<u64> {
     let out: Vec<u64> = []
     for turn in 0..3u64 {
         for n in 0..s.live.len() {
-            let r = s.projects[s.live[n].project].runs[s.live[n].index]
-            if r.status == NEXT || dormant(s.projects[s.live[n].project], r) { continue }
-            let place = if !s.live[n].request.is_empty() { 0u64 } else if before_start(r.status) { 2 } else { 1 }
+            let job = s.live[n]
+            let p = s.projects[job.project]
+            let r = p.runs[job.index]
+            if r.status == NEXT || dormant(p, r) { continue }
+            if job.request.is_empty() && p.tasks[r.task].kind == CHAT { continue }
+            let place = if !job.request.is_empty() { 0u64 } else if before_start(r.status) { 2 } else { 1 }
             if place == turn { out.push(n) }
         }
     }
@@ -233,15 +236,25 @@ priv fn sidebar_title(p: Project, k: u64) -> str {
     if p.tasks[k].kind == CHAT { "Chat" } else { headline(topic(p, k), 80) }
 }
 
-test "running Lead messages keep their prompt in Chat and delegated work retains its title" {
+test "only delegated work and Chat decisions take sidebar slots" {
     let s = State {}
-    s.projects[0].tasks = [Task { kind: CHAT }, Task { text: "Review attachment" }]
-    s.projects[0].runs = [Run { task: 0, agent: "Lead", status: RUNNING, prompt: "Private message" }]
+    s.projects[0].tasks = [Task { id: 1, kind: CHAT }, Task { id: 2, text: "Review attachment" }]
+    s.projects[0].runs = [
+        Run { id: 1, task: 0, agent: "Codex", role: LEAD, status: RUNNING, prompt: "Private message",
+            images: [Paper { path: "a.png", text: "first", coded: true }] },
+        Run { id: 2, task: 1, agent: "Codex", status: RUNNING }
+    ]
     s.live = [Live { project: 0, index: 0, dir: "" }]
-    assert going(s) == [0u64]
+    assert going(s).is_empty() && sidebar_live(s).running[0]
     assert topic(s.projects[0], 0) == "Private message"
-    assert sidebar_title(s.projects[0], 0) == "Chat"
+    s.live.push(Live { project: 0, index: 1, dir: "" })
+    assert going(s) == [1u64]
     assert sidebar_title(s.projects[0], 1) == "Review attachment"
+    s.live[0].request = "ask-1"
+    assert going(s) == [0u64, 1] && sidebar_title(s.projects[0], 0) == "Chat"
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, going_action(s, 0), mut cmds)
+    assert s.view.page == .Inbox && s.view.ask == "1-r0" && !s.view.ask_ready
 }
 
 /// How long something has gone on, as short as a sidebar needs.

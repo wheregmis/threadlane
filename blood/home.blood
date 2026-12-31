@@ -375,7 +375,7 @@ test "archived chat queue stays dormant across refresh and restart" {
         assert id > 0
         assert sync(mut db, mut s)?
         assert !put_away(mut db, s, 0, 0, ARCHIVED)?.is_empty()
-        assert home_jobs(s, true).len() == 1 && going(s).len() == 1
+        assert home_jobs(s, true).len() == 1 && going(s).is_empty()
         let _ = run_sql(mut db, "UPDATE runs SET live=0, status='$DONE' WHERE id=?", [num(id)])?
         assert sync(mut db, mut s)?
         assert put_away(mut db, s, 0, 0, ARCHIVED)?.is_empty()
@@ -401,7 +401,7 @@ test "archived chat queue stays dormant across refresh and restart" {
         assert sync(mut db, mut fresh)?
         assert (take_turns(mut db, fresh) ?? false)
         assert sync(mut db, mut fresh)?
-        assert home_jobs(fresh, true).len() == 1 && going(fresh).len() == 1
+        assert home_jobs(fresh, true).len() == 1 && going(fresh).is_empty()
     }
 }
 
