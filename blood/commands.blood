@@ -124,6 +124,7 @@ priv fn follow_command(mut db: bsqlite.Database, mut s: State, verb: str, move a
             review_pull(mut db,mut s,target,url,member,.Some(notices[0].clone()))?
         } else { review_pull(mut db,mut s,i,url,name)? }
         if id == 0 { return problem(s.view.notice) }
+        if s.view.notice.starts_with(REVIEW_REUSED) { say(s.view.notice); return 0u8 }
         if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
         say("Queued as T-$id.")
         return 0u8

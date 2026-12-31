@@ -782,7 +782,7 @@ fn poll_review(mut db: bsqlite.Database, mut s: State, mut child: Option<std.sys
         persist_input(mut db, mut s, i, before)
         navigate(mut s, .Tasks)
     }
-    else { s.view.notice = "Queued a review of ${thread_name(q.url)}." }
+    else if s.view.notice.is_empty() { s.view.notice = "Queued a review of ${thread_name(q.url)}." }
     let _ = sync(mut db, mut s)?
     true
 }
@@ -1537,7 +1537,7 @@ test "desktop review waits for delayed GitHub pins without blocking input or dup
         assert s.projects[0].tasks.len() == 1
 
         let author=add_task(mut db,1,"Implement feature",TASK,[])?
-        let author_run=enqueue(mut db,author,Run {task:0,agent:"Codex",role:"Developer",node:"Local",status:"",tree:"T-2-copy"})?
+        let author_run=enqueue(mut db,author,Run {task:0,agent:"Codex",role:"Developer",node:"Local",status:"",session:"author-session",tree:"T-2-copy"})?
         let _=run_sql(mut db,"UPDATE runs SET live=0,status=? WHERE id=?",[txt(DONE),num(author_run)])?
         let notice=Pull {task:author,url:url.clone(),state:"OPEN",news:[News {key:"review-info request",text:"Independent review requested"}]}
         let _=run_sql(mut db,"INSERT INTO pulls(task,url,state,news) VALUES(?,?,?,?)",[num(author),txt(url),txt("OPEN"),txt(std.json.encode(notice.news))])?
@@ -1618,5 +1618,35 @@ test "desktop review waits for delayed GitHub pins without blocking input or dup
         let _=sync(mut db,mut s)?
         assert s.projects[1].tasks.len()==2 && s.projects[1].runs[1].role=="reviewer" && s.projects[1].tasks[1].base=="pull/7/$head/$base/acme/repo"
         assert !s.projects[1].runs[1].approved && s.projects[0].tasks.len()==3
+        let by=s.projects[1].runs[1].clone()
+        assert by.agent=="Codex" && by.session.is_empty() && by.tree=="*"
+        let completed=s.projects[1].tasks[1].id
+        let answer=Reply {status:DONE,revision:head.clone(),output:"Ready\nChecks: fixture passed\nNo findings."}
+        assert !propose_verdict(mut db,s,by,Reply {revision:base.clone(),..answer.clone()})?
+        assert propose_verdict(mut db,s,by,answer)?
+        assert queue_pinned_review(mut db,mut s,1,url,"Reviewer",got,.Some(notice.clone()))?==completed
+        assert s.view.notice.starts_with(REVIEW_REUSED)
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=? WHERE task=? AND publish=1",[txt(DONE),num(completed)])?
+        // The window still holds the old author. The write transaction must check again.
+        let _=run_sql(mut db,"UPDATE runs SET role='ReViEwEr' WHERE id=?",[num(author_run)])?
+        assert queue_pinned_review(mut db,mut s,1,url,"Reviewer",got,.Some(notice.clone()))?==0
+        let _=run_sql(mut db,"UPDATE runs SET role='Developer' WHERE id=?",[num(author_run)])?
+        assert queue_pinned_review(mut db,mut s,1,url,"Reviewer",got,.Some(notice.clone()))?==completed
+        let _=sync(mut db,mut s)?
+        assert s.projects[1].tasks.len()==2 && s.projects[1].runs.len()==3
+        let pin=s.projects[1].tasks[1].base.clone()
+        assert completed_inbox_review(mut db,s.projects[1].id,pin,Run {agent:"Claude",..by.clone()})?==0
+        assert completed_inbox_review(mut db,s.projects[1].id,pin,Run {role:"Developer",..by.clone()})?==0
+        let direct=queue_pinned_review(mut db,mut s,1,url,"Reviewer",got)?
+        assert direct>completed
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status='Failed' WHERE task=?",[num(direct)])?
+        let retry=queue_pinned_review(mut db,mut s,1,url,"Reviewer",got,.Some(notice.clone()))?
+        assert retry>direct
+        // A plausible verdict without a matching hub publication is not evidence.
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,output=? WHERE task=?",[txt(DONE),txt(answer.output),num(retry)])?
+        let recovered=queue_pinned_review(mut db,mut s,1,url,"Reviewer",got,.Some(notice.clone()))?
+        assert recovered>retry
+        let changed=Reply {status:DONE,output:refs.replace(base,std.text.repeat("3",40))}
+        assert queue_pinned_review(mut db,mut s,1,url,"Reviewer",changed,.Some(notice.clone()))?>recovered
     }
 }

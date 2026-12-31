@@ -212,6 +212,28 @@ fn queue_pinned_review(mut db: bsqlite.Database, mut s: State, i: u64, url: str,
     review(mut db, mut s, i, name, "Review ${thread_name(url)}\n$url", Run { task: 0, agent: "", status: "", prompt: "$words If the person could want your review on GitHub, end by asking to comment on #$number with it." }, "pull/$number/$head/$base/$repo", [],source,requester)?
 }
 
+// propose_verdict records the validated, clean checkout result and its
+// publication plan together. A Done row alone also admits unverified text.
+// Inspect only the latest attempt so a failed re-review can be retried.
+const REVIEW_REUSED: str = "Already reviewed these exact commits in T-"
+priv fn completed_inbox_review(mut tx: bsqlite.Database, project: u64, pin: str, reviewer: Run) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = read_sql(mut tx,
+        "SELECT t.id,r.id,r.output,r.prompt,r.role,r.agent FROM tasks t JOIN runs r ON r.task=t.id WHERE t.project=? AND t.base=? AND t.gone=0 AND r.publish=0 ORDER BY r.id DESC LIMIT 1",
+        [num(project),txt(pin)])?
+    if rows.is_empty() || !text_at(rows,0,3).ends_with(VERDICT_FORM) || text_at(rows,0,4).lower()!=reviewer.role.lower() || text_at(rows,0,5)!=reviewer.agent { return 0 }
+    let evidence = read_sql(mut tx,
+        "SELECT v.plan,v.publish,v.agent FROM runs r JOIN runs v ON v.task=r.task AND v.id>r.id WHERE r.id=? AND r.live=0 AND r.stop=0 AND r.status=? AND r.changes='' ORDER BY v.id LIMIT 1",
+        [num(num_at(rows,0,1)),txt(DONE)])?
+    if evidence.is_empty() || num_at(evidence,0,1)!=1 || text_at(evidence,0,2)!=reviewer.agent { return 0 }
+    let output = text_at(rows,0,2)
+    let result = review_result(output)
+    let plan = std.json.decode<Plan>(text_at(evidence,0,0)) ?? return 0
+    if result.is_empty() || !is_verdict(plan.github) { return 0 }
+    let d = plan.github[0]
+    if review_pin_text(d)!=pin || d.method!=result || d.text!=output.trim() { return 0 }
+    num_at(rows,0,0)
+}
+
 priv fn review(mut db: bsqlite.Database, mut s: State, i: u64, name: str, title: str, move ask: Run, base: str, after: Vec<u64>, source: Option<Pull> = .None, requester: Run = Run { task:0,agent:"",status:"" }) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let .Some(r) = cast(s.team, if name.is_empty() { reviewer(s) } else { name.clone() }, "") else { s.view.notice = "There is no agent or team member $name."; return 0 }
     if r.role.is_empty() {
@@ -281,9 +303,13 @@ priv fn review(mut db: bsqlite.Database, mut s: State, i: u64, name: str, title:
                 let done = read_sql(mut tx,"SELECT t.id FROM tasks t JOIN runs r ON r.task=t.id WHERE t.project=? AND t.base=? AND t.gone=0 AND r.role=? AND r.live=0 AND r.stop=0 AND r.status='$DONE' AND r.publish=0 ORDER BY r.id DESC LIMIT 1",[num(s.projects[i].id),txt(base),txt(name)])?
                 if !done.is_empty() { return num_at(done,0,0) }
             }
+            if source.is_some() {
+                let done = completed_inbox_review(mut tx,s.projects[i].id,base,r)?
+                if done!=0 { s.view.notice="${REVIEW_REUSED}$done."; return done }
+            }
             let pending = read_sql(mut tx, "SELECT t.id,r.role,r.agent FROM tasks t JOIN runs r ON r.task=t.id WHERE t.project=? AND t.base=? AND t.gone=0 AND r.live=1 AND r.stop=0 ORDER BY r.id LIMIT 1", [num(s.projects[i].id), txt(base)])?
             if !pending.is_empty() {
-                if source.is_some() && (text_at(pending,0,1)!=r.role || text_at(pending,0,2)!=r.agent) { s.view.notice="A review by another agent is pending. Finish or stop it before requesting the independent Reviewer."; return 0 }
+                if source.is_some() && (text_at(pending,0,1).lower()!=r.role.lower() || text_at(pending,0,2)!=r.agent) { s.view.notice="A review by another agent is pending. Finish or stop it before requesting the independent Reviewer."; return 0 }
                 s.view.notice = "A review of these exact commits is already pending."; return num_at(pending,0,0)
             }
         }
