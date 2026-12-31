@@ -140,6 +140,12 @@ priv fn permission_table_present(mut db: bsqlite.Database) -> bool needs { std.s
     !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='permission_reviews'")?.is_empty()
 }
 
+// Keep the schema-40 role lineage readable without enabling memory use.
+// #1311 owns the feature and its subsequent schema-42 migration.
+priv fn role_tables_present(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.query("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('role_memory','role_delivery')")?.len() == 2
+}
+
 fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     db.set_busy_timeout(std.time.seconds(10))
     // Every command opens the file, so an open must not take a lock once the file is set up.
@@ -147,7 +153,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
     let version = num_at(db.query("PRAGMA user_version")?, 0, 0)
     // A newer build owns this file. Do not guess at its tables.
     if version > SCHEMA_VERSION { fail bsqlite.Error.Unsupported }
-    if version == SCHEMA_VERSION && limitation_tables_present(mut db)? && permission_table_present(mut db)? { return }
+    if version == SCHEMA_VERSION && role_tables_present(mut db)? && limitation_tables_present(mut db)? && permission_table_present(mut db)? { return }
     db.transaction_immediate { mut tx =>
         // Another process may have just made or upgraded the tables.
         let found = num_at(tx.query("PRAGMA user_version")?, 0, 0)
@@ -260,6 +266,10 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
         }
         if found < 41 || !permission_table_present(mut tx)? {
             let _ = tx.exec("CREATE TABLE IF NOT EXISTS permission_reviews(run INTEGER, request TEXT, evidence TEXT NOT NULL, at INTEGER, outcome TEXT, consumed INTEGER DEFAULT 0, PRIMARY KEY(run,request))")?
+        }
+        if !role_tables_present(mut tx)? {
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS role_delivery(run INTEGER NOT NULL, memory INTEGER NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(run,memory))")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS role_memory(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, role TEXT NOT NULL COLLATE NOCASE, original TEXT NOT NULL, body TEXT NOT NULL, proof TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'Suggested', used INTEGER NOT NULL DEFAULT 0, applied INTEGER NOT NULL DEFAULT 0, history TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1, UNIQUE(project,role,original))")?
         }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?

@@ -141,12 +141,12 @@ test "permission reviewer limits updates to a single prior draft on the owning t
 // version alone cannot distinguish either 40 or prove that 41 included 40.
 test "permission reviewer repairs intermediate boards without changing owner authority or legacy rows" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        for shape in ["pre40","role40","reports40","both40","review41","role41","reports41","all41","missingAudit","missingIndex","missingGrants"] {
+        for shape in ["pre40","role40","reports40","both40","review41","role41","reports41","all41","missingAudit","missingIndex","missingGrants","missingRole","missingDelivery"] {
             let db = open_store("/$shape")?
             defer bsqlite.Database.close(move db)
-            let role = shape.starts_with("role") || shape == "both40" || shape == "all41"
+            let role = shape == "missingDelivery" || shape.starts_with("role") || shape == "both40" || shape == "all41"
             let reports = shape.starts_with("reports") || shape == "both40" || shape == "all41" || shape.starts_with("missing")
-            let reviews = shape.ends_with("41") || shape == "missingIndex" || shape == "missingGrants"
+            let reviews = shape.ends_with("41") || (shape.starts_with("missing") && shape != "missingAudit")
             let version = if shape == "pre40" { 39u64 } else if shape.ends_with("40") { 40u64 } else if shape.ends_with("41") { 41u64 } else { SCHEMA_VERSION }
             // Only the disposable fixture is stripped back to an earlier layout.
             for table in ["role_memory","role_delivery","limitation_events","limitations","limitation_grants","permission_reviews"] {
@@ -156,6 +156,10 @@ test "permission reviewer repairs intermediate boards without changing owner aut
                 let _ = db.exec("CREATE TABLE IF NOT EXISTS role_memory(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, role TEXT NOT NULL COLLATE NOCASE, original TEXT NOT NULL, body TEXT NOT NULL, proof TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'Suggested', used INTEGER NOT NULL DEFAULT 0, applied INTEGER NOT NULL DEFAULT 0, history TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1, UNIQUE(project,role,original))")?
                 let _ = db.exec("CREATE TABLE IF NOT EXISTS role_delivery(run INTEGER NOT NULL, memory INTEGER NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(run,memory))")?
                 let _ = db.exec("INSERT INTO role_memory(id,project,role,original,body,proof,state,revision) VALUES(7,1,'Engineer','lint','Run lint','T-3','Active',3)")?
+                if shape == "missingDelivery" { let _ = db.exec("DROP TABLE role_delivery")? }
+                else { let _ = db.exec("INSERT INTO role_delivery VALUES(12,7,3)")? }
+            } else if shape == "missingRole" {
+                let _ = db.exec("CREATE TABLE role_delivery(run INTEGER NOT NULL, memory INTEGER NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(run,memory))")?
                 let _ = db.exec("INSERT INTO role_delivery VALUES(12,7,3)")?
             }
             if reports {
@@ -189,8 +193,11 @@ test "permission reviewer repairs intermediate boards without changing owner aut
             }
             if role {
                 assert db.query("SELECT id FROM role_memory WHERE id=7 AND state='Active' AND body='Run lint' AND revision=3")?.len()==1
-                assert db.query("SELECT run FROM role_delivery WHERE run=12 AND memory=7 AND revision=3")?.len()==1
             }
+            assert role_tables_present(mut db)?
+            assert db.query("SELECT id FROM role_memory")?.len() == (if role { 1 } else { 0 })
+            let delivered = (role && shape != "missingDelivery") || shape == "missingRole"
+            assert db.query("SELECT run FROM role_delivery WHERE run=12 AND memory=7 AND revision=3")?.len() == (if delivered { 1 } else { 0 })
             if reports {
                 assert db.query("SELECT run FROM limitation_events WHERE run=17 AND kind='fixture'")?.len()==1
                 assert db.query("SELECT id FROM limitations WHERE detail='private' AND result='Retry' AND attempts=2 AND sending=1")?.len()==1
