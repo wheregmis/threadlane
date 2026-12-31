@@ -171,7 +171,7 @@ fn list_opens(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Cl
             for l in listed { if l.repo==repo { found=.Some(l.clone()); break } }
             if found.is_none() {
                 let cache=github_list(s.home,repo,now)
-                let about=gh(s.home,["repo","view","--repo",repo.clone(),"--json","nameWithOwner,viewerPermission,viewerDefaultMergeMethod,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"])
+                let about=gh(s.home,repo_view_args(repo))
                 let l=ListedRepo {repo:repo.clone(),cache:cache.clone(),ways:if about.status==DONE&&cache.list_problem.is_empty() { read_ways(about.output) } else { [] },problem:if !cache.list_problem.is_empty() { cache.list_problem.clone() } else if about.status!=DONE { gh_reason(about.output) } else { "" }}
                 listed.push(l.clone())
                 found=.Some(l)
@@ -248,7 +248,7 @@ fn workspace_work(mut db: bsqlite.Database,mut s: State,project: u64,url: str,he
     if fix { by.node="Local" }
     by.tree="*"
     by.approved=mode_for(s.team,s.projects[i],by.role)>0
-    by.prompt=if fix { "$words\n\nFix the relevant failures, conflicts or review feedback in this separate copy. Run relevant tests and report exactly what changed. Leave the original PR branch untouched.\n\n$feedback" } else { "$words\n\n$REVIEW_FORM\n\n$feedback" }
+    by.prompt=if fix { "$words\n\nFix the relevant failures, conflicts or review feedback in this separate copy. Run relevant tests and report exactly what changed. Leave the original PR branch untouched.\n\n$feedback" } else { "$words\n\n$REVIEW_FORM\n\n$feedback\n\n$VERDICT_FORM" }
     let title="${if fix { "Fix in copy" } else { "Review" }} $repo#$n: ${o.title}"
     let pin="pull/$n/$head/$base/$repo"
     let added = db.transaction_immediate { mut tx =>
@@ -435,7 +435,8 @@ priv fn open_row(s: State, x: OpenRepo, o: OpenPull, mut v: ui.View<Msg>) {
         for n in 0..s.projects.len() { for t in s.pulls {
             if (s.view.pr_project==0 || s.view.pr_project==s.projects[n].id) && t.url==o.url && !t.follow && spot(s.projects[n],t.task) is .Some(k) && away(s.projects[n],k)==0 {
                 row_button(mut v,"task$n-$k","Open ${tag(s.projects[n],k)} · ${project_name(s.projects[n])}","Open related task and its worktree",.Open(n,k))
-                let outcome=review_outcome_words(s,t.task,o.head)
+                let outcome=linked_review_words(s.projects[n],"pull/${o.number}/${o.head}/${o.baseOid}/${x.repo.lower()}")
+                if outcome.is_empty() { outcome=review_outcome_words(s,t.task,o.head) }
                 if !outcome.is_empty() { para(mut v,"review-outcome-$n-$k",outcome,meta(mut v)) }
             }
         } }
@@ -612,4 +613,17 @@ test "queue guidance separates draft blockers, consent and recorded outcomes" {
     assert queue_note(s,x,o,.None,false).contains("No permitted merge method")
     s.now+=PR_STALE+1
     assert queue_note(s,x,o,.None,false).contains("eligibility unknown")
+}
+
+
+fn repo_view_args(repo: str) -> Vec<str> {
+    ["repo","view",repo.clone(),"--json","nameWithOwner,viewerPermission,viewerDefaultMergeMethod,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"].to_vec()
+}
+
+test "workspace refresh selects each attached repository positionally" {
+    for repo in ["acme/app","acme/lib"] {
+        let args = repo_view_args(repo)
+        assert args.len()==5 && args[0]=="repo" && args[1]=="view" && args[2]==repo && args[3]=="--json"
+        assert args[4].contains("viewerPermission")
+    }
 }

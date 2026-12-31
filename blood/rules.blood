@@ -9,7 +9,7 @@ const MODE_WORDS: [str; 4] = [
     "Tasks and follow-ups wait in Inbox. Chat waits only with Antigravity.",
     "Tasks, follow-ups and messages start at once, because you asked for them. Claude still asks before it uses a tool.",
     "Claude also reads files and runs commands without asking. Claude and OpenCode use the worker’s file and network limits. New sites may need your approval. Use this only for projects you trust.",
-    "Includes Trust. Automatic work uses quota and can start up to 12 tasks for each goal or message to the lead. GitHub writes still ask.",
+    "Includes Trust. Automatic work uses quota and can start up to 12 tasks for each goal or message to the lead. GitHub writes ask by default.",
 ]
 // What every question about one of Claude's tools starts with. No launch or push question does.
 const TOOL_ASK: str = "Claude wants to "
@@ -50,6 +50,7 @@ fn rule_scope(question: str) -> str {
 
 /// The rule in words, for its button and the list.
 fn rule_label(text: str) -> str {
+    if text.starts_with("github:") { return text.clone() }
     if text.starts_with(NET_ASK) { return text[NET_ASK.len()..text.len() - 1].clone() }
     let at = text.find("\n") ?? return "${text.replace("${TOOL_ASK}use ", "")} on any file"
     text[at + 1..text.len()].clone()
@@ -232,7 +233,7 @@ priv fn mode_effects(m: u64, lead: bool, plans: bool, paused: bool) -> Vec<(str,
         ("Claude reads files and runs commands", if m < 2 { "It asks each time, except for what you always allow below." } else { "Within the machine's file and network limits. A new site may still ask. Use this only for projects you trust." }, m >= 2)
         ("Start work from Chat", if paused { "This project is paused." } else if m < 3 || !lead { "The lead's plans wait in Inbox." } else { "Up to 12 eligible tasks from your message to the lead. Team, machine and worker limits apply." }, eligible && lead)
         ("Start more work from a goal", if paused { "This project is paused." } else if m < 3 || !plans { "Goal plans wait in Inbox." } else { "Up to 12 eligible tasks from a new goal. Team, machine and worker limits apply." }, eligible && plans)
-        ("Change anything on GitHub", "This asks in every mode.", false)
+        ("Sensitive GitHub changes", "Merge, release, deletion and security changes always ask.", false)
     ].to_vec()
 }
 
@@ -255,10 +256,22 @@ priv fn mode_card(p: Project, m: u64, mut v: ui.View<Msg>) {
 }
 
 priv fn rule_mark(text: str) -> (str, str) {
-    if text.starts_with(NET_ASK) { ("globe", "Site") } else if text.contains("\n") { ("terminal", "Command") } else { ("doc.text", "Tool") }
+    if text.starts_with("github:") { ("lock", "GitHub") } else if text.starts_with(NET_ASK) { ("globe", "Site") } else if text.contains("\n") { ("terminal", "Command") } else { ("doc.text", "Tool") }
 }
 
-const QUEUE_GUIDE: str = "Auto starts eligible work. GitHub changes still ask. In Pull requests, choose Merge, then Approve merge queue. Threadlane rechecks the approved commits before merging. Older versions may lack the queue. GitHub native auto-merge is separate and its status isn’t shown here."
+const QUEUE_GUIDE: str = "Auto starts eligible work. GitHub writes ask unless you allow a supported action here in Start, Trust or Auto on Local. In Pull requests, choose Merge, then Approve merge queue. Threadlane rechecks the approved commits before merging. Older versions may lack the queue. GitHub native auto-merge is separate and its status isn’t shown here."
+
+const GITHUB_SCOPES: [str; 6] = ["comment", "title", "labels", "issue", "open", "update"]
+const GITHUB_NAMES: [str; 6] = ["Post comments", "Edit issue or PR titles", "Change labels", "Create issues", "Open draft pull requests", "Update an agent-owned PR branch"]
+
+fn github_setting(s: State, project: u64, repo: str, action: str) -> str {
+    let repo = repo.lower()
+    if !grantable(action) || !outside_repo(repo) { return "Ask" }
+    for r in s.rules {
+        if r.project == project && r.text == "github:$repo:$action" { return "Allow" }
+    }
+    "Ask"
+}
 
 fn approvals_page(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
@@ -270,6 +283,30 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             v.row("modes", ui.Box { gap: 8.0 }) { mut v => for m in 0..MODES.len() { mode_card(p, m, mut v) } }
             if now < p.mode { banner(mut v, "limit", "info.circle", AMBER, "This space allows at most ${MODE_LABELS[p.ceiling]}, so that is what counts here.", "Change maximum", .SettingsTab(1, true)) }
             para(mut v,"queue-guide",QUEUE_GUIDE,body(mut v))
+        }
+        group(mut v, "github", "GitHub", "Each repository requires its own owner grant.") { mut v =>
+            let shown = false
+            for target in s.view.github_targets {
+                if s.view.github_project != p.id { continue }
+                shown = true
+                let repo = target.clone()
+                v.text("repo$repo", repo, strong(mut v))
+                v.describe_heading()
+                for n in 0..3 {
+                    let scope = GITHUB_SCOPES[n]
+                    let on = github_setting(s, p.id, repo, scope) == "Allow"
+                    let answer = if on { "Allow" } else { "Ask" }
+                    if !s.view.github_remote.is_empty() {
+                        para(mut v, "read$repo$n", "${GITHUB_NAMES[n]} · $answer · Owner only", muted(mut v))
+                        continue
+                    }
+                    switch_row(mut v, "github$repo$n", "${GITHUB_NAMES[n]} · $answer", "", on, .GithubGrant(p.id, repo.clone(), scope.clone(), !on))
+                }
+            }
+            if !shown { para(mut v, "missing", "Ask for all actions. Open settings with a GitHub origin to configure permissions.", muted(mut v)) }
+            for n in 3..GITHUB_NAMES.len() { para(mut v, "ask$n", "${GITHUB_NAMES[n]} · Ask", muted(mut v)) }
+        }
+        v.col("limits", ui.Box { gap: 10.0 }) { mut v =>
             let box = framed(mut v, 4.0)
             v.col("effects", ui.Box { style: box }) { mut v =>
                 let paused = p.paused || p.gone_as > 0
@@ -291,7 +328,7 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
         group(mut v, "rules", "Always allowed", "Agents do these here without asking. Choose Always allow on a question in Inbox to add one.") { mut v =>
             let any = false
             for r in s.rules {
-                if r.project != p.id { continue }
+                if r.project != p.id || r.text.starts_with("github:") { continue }
                 if any { rule(mut v, "line${r.id}") }
                 any = true
                 let (symbol, sort) = rule_mark(r.text)

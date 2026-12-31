@@ -438,7 +438,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             // One reply box continues the newest session. Older ones resume from their own row.
             let last: Option<u64> = .None
             for j in 0..p.runs.len() { if p.runs[j].task == k && (p.runs[j].request == ASK_REQUEST || !p.runs[j].session.is_empty()) && !taken_back(p.runs[j]) { last = .Some(j) } }
-            let asked = last is .Some(j) && p.runs[j].request == ASK_REQUEST
+            let asked = last is .Some(j) && p.runs[j].request == ASK_REQUEST && !p.runs[j].lead_wait
             let waits = last is .Some(j) && waits_only(p.runs[j])
             let pending = pending_followup(s, p.tasks[k].id)
             if pending is .Some(q) {
@@ -623,7 +623,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             if !active_place(run) && run.node != "Local" && !run.node.is_empty() { v.text("where", "on ${worker_name(s, run.node)}", quiet) }
             if !run.model.is_empty() && !phone(mut v) { v.text("model", model_words(run.model), quiet) }
             push(mut v)
-            if resumable && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(run.id, run.rev)) }
+            if resumable && !run.lead_wait && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(run.id, run.rev)) }
             let when = if run.live { "" } else { ago(s.now, run.at) }
             if !when.is_empty() { v.text("when", when, quiet) }
             copy_button(s, run, mut v)
@@ -714,6 +714,11 @@ fn pill(mut v: ui.View<Msg>, label: str, selected: bool, move msg: Msg, who: str
 }
 
 fn inbox(s: State, mut v: ui.View<Msg>) {
+    if s.desktop {
+        if s.decisions.showing { decision_list(s, mut v); return }
+        button(mut v, "all-spaces", "tray", "All spaces", .Secondary, inbox_message(.AllSpaces))
+        if s.decisions.focus is .Some(row) { focused_decision(s, row, mut v); return }
+    }
     let waiting = false
     for job in s.live { if !job.request.is_empty() { waiting = true } }
     for p in s.pulls { if needs_look(p) { waiting = true } }

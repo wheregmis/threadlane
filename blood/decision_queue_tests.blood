@@ -1,0 +1,136 @@
+namespace threadlane
+
+priv fn decision_fixture(home: str, head: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_store(home)?
+    try {
+        assert save_projects("$home/hub.lock", "")
+        add_project(mut db, "/other")?
+        add_project(mut db, "/code/shop")?
+        for task in [230u64, 231, 232] {
+            let _ = run_sql(mut db, "INSERT INTO tasks(id,project,title,chat,after,rev) VALUES(?,2,'Change',0,'[]',0)", [num(task)])?
+            let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local" })?
+            let question = if task == 231 { "Update https://github.com/example/shop/pull/1298 in example/shop from fix at $head into main at ${std.text.repeat("b", 40)}." } else { "Review #12980?" }
+            let _ = run_sql(mut db, "UPDATE runs SET status = 'Waiting on you', request = '/job/ask', question = ? WHERE task = ?", [txt(question), num(task)])?
+        }
+    } catch { e => { bsqlite.Database.close(move db); fail e } }
+    move db
+}
+
+test "All spaces Inbox isolates colliding IDs and exact revisions, unavailable boards and replaced questions" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        let first = std.text.repeat("a", 40)
+        let second = std.text.repeat("c", 40)
+        let db = decision_fixture("/root", first)?
+        defer bsqlite.Database.close(move db)
+        let lock = std.sys.Fs.lock_path("/root/hub.lock") ?? fail bsqlite.Error.Io
+        defer lock.release()
+        std.sys.Fs.make_dir_all("/root/spaces") ?? fail bsqlite.Error.Io
+        let other = decision_fixture("/root/spaces/Desk", second)?
+        defer bsqlite.Database.close(move other)
+        let s = State { desktop: true, projects: [], home: "/root", space: MAIN, now: 100 }
+        let _ = sync(mut db, mut s)?
+        navigate(mut s, .Inbox)
+        assert s.live.len() == 3
+        assert hub_running("/root")
+        assert (std.sys.Fs.lstat("/root") ?? fail bsqlite.Error.Io).mode & 0o077u16 == 0
+        assert (std.sys.Fs.lstat("/root/threadlane.db") ?? fail bsqlite.Error.Io).nlink == 1
+        assert std.sys.Fs.exists("/root/hub.lock") ?? false
+        assert decision_source("/root", MAIN) == "local"
+        assert decision_rows("/root", MAIN)?.len() == 3
+        show_decisions(mut s, "/root")
+        assert s.decisions.unavailable.contains("Desk")
+        assert s.decisions.rows.len() == 3 && open_ask(s) is .None
+        let guard = std.sys.Fs.lock_path("/root/spaces/Desk/hub.lock") ?? fail bsqlite.Error.Io
+        defer guard.release()
+        show_decisions(mut s, "/root")
+        assert s.decisions.rows.len() == 6
+        let pair = s.decisions.rows.filter(|row| decision_matches(row, "T231 #1298"))
+        assert pair.len() == 2 && pair[0].run == pair[1].run && pair[0].rev == pair[1].rev && pair[0].key != pair[1].key
+        let exact = pair.filter(|row| decision_matches(row, "T-231 #1298 cccccccccc"))
+        assert exact.len() == 1 && exact[0].space == "Desk" && exact[0].head == second
+        assert decision_matches(exact[0], "PR #1298 T231 $second")
+        assert decision_label(exact[0]) == "T-231 · #1298 · cccccccccc"
+        assert !decision_matches(exact[0], "T-23") && !decision_matches(exact[0], "#129") && !decision_matches(exact[0], first)
+        assert !focus_decision(mut s, exact[0]) && s.project == 0
+        let dest = State { desktop: true, projects: [], home: "/root", space: MAIN }
+        navigate(mut dest, .Inbox)
+        show_decisions(mut dest, "/root")
+        let window = open_store("/root")?
+        defer bsqlite.Database.close(move window)
+        jump_decision(mut window, mut dest, "/root", exact[0].key)?
+        assert dest.space == "Desk" && dest.project == 1 && open_ask(dest) == .Some(1)
+        assert dest.workspace == "/code/shop"
+        assert num_at(window.query("SELECT COUNT(*) FROM decisions")?, 0, 0) == 0
+        let answer = Msg.Answer(exact[0].run, exact[0].rev, "/job/ask", true)
+        assert decision_allowed(dest, answer, "/root")
+        assert !decision_allowed(dest, .Answer(1, 1, "/job/ask", true), "/root")
+        let _ = other.exec("UPDATE runs SET question = 'A new question' WHERE task = 231")?
+        assert !decision_allowed(dest, answer, "/root")
+        let rejected = false
+        jump_decision(mut db, mut s, "/root", exact[0].key) catch { e => { if e != .Usage { fail e }; rejected = true } }
+        assert rejected && s.space == MAIN && s.decisions.showing && open_ask(s).is_none()
+        let _ = sync(mut window, mut dest)?
+        assert !focus_decision(mut dest, exact[0])
+        settle_ask(mut dest)
+        assert open_ask(dest) is .None && !dest.view.ask_ready
+        let _ = other.exec("UPDATE runs SET request = '', question = '' WHERE task = 231")?
+        let _ = sync(mut window, mut dest)?
+        assert open_ask(dest) is .None
+        navigate(mut dest, .Inbox)
+        assert open_ask(dest) == .Some(0)
+        s.desktop = false
+        navigate(mut s, .Inbox)
+        show_decisions(mut s, "/root")
+        assert !s.decisions.showing && s.decisions.rows.is_empty()
+    }
+}
+
+test "All spaces Inbox requires the same linked owner and a fresh complete mirror" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = decision_fixture("/root", std.text.repeat("a", 40))?
+        defer bsqlite.Database.close(move db)
+        let f = Far { host: "work", space: "Desk" }
+        assert save_projects("/root/far", std.json.encode(f))
+        assert decision_source("/root", MAIN).is_empty()
+        let ready: Vec<str> = ["work", "Desk", "${unix_now()}"]
+        assert save_projects("/root/mirror-ready", std.json.encode(ready))
+        assert decision_source("/root", MAIN) == std.json.encode(f)
+        assert save_projects("/root/far", std.json.encode(Far { host: "other", space: "Desk" }))
+        assert decision_source("/root", MAIN).is_empty()
+        assert save_projects("/root/far", std.json.encode(f))
+        assert save_projects("/root/trouble", "Offline")
+        assert decision_source("/root", MAIN).is_empty()
+        assert save_projects("/root/trouble", "")
+        ready[2] = "${unix_now() - 6}"
+        assert save_projects("/root/mirror-ready", std.json.encode(ready))
+        assert decision_source("/root", MAIN).is_empty()
+    }
+}
+
+test "All spaces Inbox binds PR news to its displayed batch and drops a handled head" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let head = std.text.repeat("d", 40)
+        let db = decision_fixture("/root", std.text.repeat("a", 40))?
+        defer bsqlite.Database.close(move db)
+        let lock = std.sys.Fs.lock_path("/root/hub.lock") ?? fail bsqlite.Error.Io
+        defer lock.release()
+        for n in [1298u64, 1299] {
+            let news: Vec<News> = [News { key: "checks $head", text: "Check failed" }]
+            let _ = run_sql(mut db, "INSERT INTO pulls(task,url,state,news) VALUES(231,?,'OPEN',?)", [txt("https://github.com/example/shop/pull/$n"), txt(std.json.encode(news))])?
+        }
+        let s = State { desktop: true, home: "/root", projects: [], space: MAIN }
+        navigate(mut s, .Inbox)
+        show_decisions(mut s, "/root")
+        let matches = s.decisions.rows.filter(|row| decision_matches(row, "T231 #1298 dddddddd"))
+        assert matches.len() == 1
+        jump_decision(mut db, mut s, "/root", matches[0].key)?
+        assert open_ask(s).is_none() && focused_news(s, matches[0]) == .Some(0)
+        assert decision_allowed(s, .FixPull(231, [s.pulls[0].clone()]), "/root")
+        assert !decision_allowed(s, pull_fix_click(s, 231), "/root")
+        assert !decision_allowed(s, .SkipNews(dismiss_key(s.pulls[1])), "/root")
+        let _ = db.exec("UPDATE pulls SET news = '[]' WHERE url LIKE '%/1298'")?
+        assert !decision_allowed(s, .SkipNews(dismiss_key(s.pulls[0])), "/root")
+        let _ = sync(mut db, mut s)?
+        assert !decision_present(s, matches[0]) && open_ask(s).is_none()
+    }
+}

@@ -33,10 +33,12 @@ fn wants_labels(goal: str) -> bool {
 
 // gh emits one compact JSON array per page. Decode every page, including empty
 // pages after filtering pull requests. A truncated capture is never a census.
-priv fn label_pages(dir: str, repo: str, issues: bool) -> Reply needs { std.sys.Process } {
+priv fn label_pages(dir: str, repo: str, issues: bool, program: str = "") -> Reply needs { std.sys.Process } {
     let path = if issues { "issues?state=open&per_page=100" } else { "labels?per_page=100" }
     let filter = if issues { "map(select(.pull_request == null) | {number,title,author:(.user.login // \"\"),updated:.updated_at,labels: [.labels[].name]}) | @json" } else { "map(.name) | @json" }
-    gh(dir, ["api", "repos/$repo/$path", "--paginate", "--jq", filter])
+    let args: Vec<str> = ["api", "repos/$repo/$path", "--paginate", "--jq", filter]
+    if program.is_empty() { return gh(dir,args) }
+    execute(gh_command(dir,args,.None,program))
 }
 
 priv fn catalog(raw: str) -> Option<Vec<str>> {
@@ -64,10 +66,10 @@ priv fn inventory_of(repo: str, labels: Reply, issues: Reply) -> LabelInventory 
     move all
 }
 
-fn survey_labels(dir: str) -> LabelInventory needs { std.sys.Process } {
-    let repo = github_repo(dir)
+fn survey_labels(dir: str, program: str = "") -> LabelInventory needs { std.sys.Process } {
+    let repo = if program.is_empty() { github_repo(dir) } else { execute(gh_command(dir,["repo"],.None,program)).output.trim() }
     if repo.is_empty() { return LabelInventory { problem: "Cannot identify the GitHub repository. Label proposals are blocked." } }
-    inventory_of(repo, label_pages(dir, repo, false), label_pages(dir, repo, true))
+    inventory_of(repo, label_pages(dir, repo, false,program), label_pages(dir, repo, true,program))
 }
 
 fn label_note(raw: str) -> str {
@@ -372,5 +374,56 @@ test "label proposals isolate pending approval references across repository chan
         assert queue_labels(mut db,next,r,[d.clone()])?.is_empty()
         assert queue_labels(mut db,retry,r,[d.clone()])?.contains("#42")
         assert read_sql(mut db,"SELECT id FROM runs WHERE live=1 AND publish=1 AND approved=0",[])?.len() == 2
+    }
+}
+
+test "resumed inventory correction uses persisted pages and waits for one owner approval" {
+    provide { std.sys.Host } {
+        for outcome in ["correct","drift","omit"] {
+            let tmp = std.test.TempDir.with_prefix("inventory-session-")?
+            defer tmp.close_quiet()
+            let dir = tmp.path().clone()
+            let fake = "$dir/fixture"
+            assert save_projects(fake,"#!/bin/sh\ncase \"$$1\" in\nrepo) printf a/b;;\napi) case \"$$2\" in\nrepos/a/b/labels*) cat names;;\nrepos/a/b/issues\\?*) cat pages;;\n*) exit 1;; esac;;\n*) touch mutation; exit 1;; esac\n")
+            assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status == DONE
+            assert save_projects("$dir/names","[\"bug\",\"feature\"]")
+            assert save_projects("$dir/pages","[{\"number\":42,\"title\":\"Bug\",\"labels\":[]}]\n[{\"number\":8,\"title\":\"Export\",\"labels\":[]}]")
+            let db = open_store(dir)?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db,dir)?
+            let _ = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Open issue inventory and propose labels",1)?
+            let s = State { projects:[],home:dir.clone(),reads:Reads { known:true } }
+            let _ = sync(mut db,mut s)?
+            let scan = InventoryScan { pages:[[42u64].to_vec(),[8u64].to_vec()],unlabelled:[42,8],complete:true }
+            assert wake(mut db,s,s.routines[0],scan)?
+            let _ = sync(mut db,mut s)?
+            let report = InventoryReport { items:[InventoryItem { issue:42,checked:"repro",labels:"pending" },InventoryItem { issue:8,checked:"export",labels:"pending" }],review:"CI checked",handoff:"owned" }
+            let input = LabelInput { labelProposals:[LabelProposal { number:42,labels:["bug"],reason:"repro" }] }
+            let first = "${std.json.encode(report)}\n```threadlane\n${std.json.encode(input)}\n```"
+            settle_lead(mut db,s,s.projects[0].runs[0],"$dir/job",Reply { status:DONE,session:"session-1",output:first },fake)?
+            let _ = sync(mut db,mut s)?
+            assert s.projects[0].runs.len() == 2
+            let retry = s.projects[0].runs[1].clone()
+            let prompt = wake_prompt(retry)
+            assert retry.session == "session-1" && prompt.starts_with(SENT_BACK) && prompt.contains("#8")
+            let cmd = turn(Ticket { node:"Local",agent:CODEX,session:retry.session.clone(),prompt:prompt.clone() },"",dir)
+            assert cmd.args.contains("resume") && cmd.args.contains("session-1") && cmd.args[cmd.args.len()-1] == prompt
+            assert prompt.contains(label_note(s.routines[0].github)) && prompt.ends_with("$SCAN_MARK${std.json.encode(scan)}")
+            assert prompt.contains("a/b") && prompt.contains("bug") && prompt.contains("feature")
+            assert read_sql(mut db,"SELECT id FROM runs WHERE publish=1 OR question!=''",[])?.is_empty()
+            if outcome == "drift" { assert save_projects("$dir/names","[\"bug\"]") }
+            if outcome != "omit" { input.labelProposals.push(LabelProposal { number:8,labels:["feature"],reason:"export" }) }
+            settle_lead(mut db,s,retry,"$dir/retry",Reply { status:DONE,session:"session-1",output:"${std.json.encode(report)}\n```threadlane\n${std.json.encode(input)}\n```" },fake)?
+            let _ = sync(mut db,mut s)?
+            let runs = s.projects[0].runs
+            assert !(std.sys.Fs.exists("$dir/mutation") ?? true)
+            let .Some(record) = inventory_record(runs[1].output) else { assert false; return }
+            if outcome == "correct" {
+                assert runs.len() == 3 && runs[2].publish && !runs[2].approved && deeds_of(runs[2]).len() == 2
+                assert record.report.items.all(|item| item.proposal == runs[2].id)
+            } else {
+                assert runs.len() == 2 && runs[1].routine_result == "partial" && !record.report.blocked.is_empty()
+            }
+        }
     }
 }

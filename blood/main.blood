@@ -23,6 +23,7 @@ pub fn main() -> u8 {
         if args.len() == 2 && args[0] == "--relay-stdio" { return relay_stdio(args[1]) }
         if args.len() == 4 && args[0] == "--relay-job" { return work(args[1], args[2], args[3]) }
         if args.len() == 2 && args[0] == "--serve" { return serve(args[1]) }
+        if args.len() == 1 && args[0] == "--limitations" { return poll_limitations() }
         if args.len() == 1 && args[0] == "--hub" { return hub() }
         if args.len() == 1 && args[0] == "--backup" { if from_agent() { return 2u8 }; return if backup_now(base_dir()).is_empty() { 0u8 } else { 2u8 } }
         if args.len() == 2 && args[0] == "--copies" { return sweep_now(args[1]) }
@@ -215,18 +216,46 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
 }
 
 /// The runs that wait for the person or are under way, in every project. Waiting ones come first and queued ones last.
-/// Chat messages that wait for an answer are not work of their own.
+/// Project activity covers Chat. Only its decisions need a sidebar row.
 fn going(s: State) -> Vec<u64> {
     let out: Vec<u64> = []
     for turn in 0..3u64 {
         for n in 0..s.live.len() {
-            let r = s.projects[s.live[n].project].runs[s.live[n].index]
-            if r.status == NEXT || dormant(s.projects[s.live[n].project], r) { continue }
-            let place = if !s.live[n].request.is_empty() { 0u64 } else if before_start(r.status) { 2 } else { 1 }
+            let job = s.live[n]
+            let p = s.projects[job.project]
+            let r = p.runs[job.index]
+            if r.status == NEXT || dormant(p, r) { continue }
+            if job.request.is_empty() && p.tasks[r.task].kind == CHAT { continue }
+            let place = if !job.request.is_empty() { 0u64 } else if before_start(r.status) { 2 } else { 1 }
             if place == turn { out.push(n) }
         }
     }
     move out
+}
+
+priv fn sidebar_title(p: Project, k: u64) -> str {
+    if p.tasks[k].kind == CHAT { "Chat" } else { headline(topic(p, k), 80) }
+}
+
+test "only delegated work and Chat decisions take sidebar slots" {
+    let s = State {}
+    s.projects[0].tasks = [Task { id: 1, kind: CHAT }, Task { id: 2, text: "Review attachment" }]
+    s.projects[0].runs = [
+        Run { id: 1, task: 0, agent: "Codex", role: LEAD, status: RUNNING, prompt: "Private message",
+            images: [Paper { path: "a.png", text: "first", coded: true }] },
+        Run { id: 2, task: 1, agent: "Codex", status: RUNNING }
+    ]
+    s.live = [Live { project: 0, index: 0, dir: "" }]
+    assert going(s).is_empty() && sidebar_live(s).running[0]
+    assert topic(s.projects[0], 0) == "Private message"
+    s.live.push(Live { project: 0, index: 1, dir: "" })
+    assert going(s) == [1u64]
+    assert sidebar_title(s.projects[0], 1) == "Review attachment"
+    s.live[0].request = "ask-1"
+    assert going(s) == [0u64, 1] && sidebar_title(s.projects[0], 0) == "Chat"
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, going_action(s, 0), mut cmds)
+    assert s.view.page == .Inbox && s.view.ask == "1-r0" && !s.view.ask_ready
 }
 
 /// How long something has gone on, as short as a sidebar needs.
@@ -261,7 +290,7 @@ priv fn going_list(s: State, mut v: ui.View<Msg>) {
         let here = if !job.request.is_empty() { s.view.page == .Inbox && s.view.ask == ask_id(s, job) } else { s.project == job.project && (if p.tasks[r.task].kind == CHAT { s.view.page == .Chat } else { s.view.page == .Tasks && s.task == .Some(r.task) }) }
         let st = ui.Style { bg: .Some(if here { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, RAISED)), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0) }
         let when = lasted(s.now, r.since)
-        let name = headline(topic(p, r.task), 80)
+        let name = sidebar_title(p, r.task)
         press(mut v, "going${r.id}-${all[at]}", "${project_name(p)}, $name, ${r.status}${if when.is_empty() { "" } else { ", $when" }}", 0u8, ui.Box { h: .Fixed(30.0), align: .Center, gap: 9.0 }, st, going_action(s, all[at])) { mut v =>
             v.row("mark", ui.Box { w: .Fixed(17.0), justify: .Center }) { mut v =>
                 let (symbol, color) = tone(r.status)

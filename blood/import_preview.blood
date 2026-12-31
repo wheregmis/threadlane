@@ -53,10 +53,6 @@ priv fn import_marks(mut db: bsqlite.Database) -> Map<str, ImportMark> needs { s
     move marks
 }
 
-fn import_digest(text: str) -> str {
-    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text).view_of()))
-}
-
 priv fn import_roles(mut db: bsqlite.Database, mut old: bsqlite.Database, space: str, choices: ImportChoices,
     marks: Map<str, ImportMark>, mut said: Vec<str>) -> Map<u64, Member> needs { std.sys.Fs } fails { bsqlite.Error } {
     let team = load_team(mut db)?
@@ -106,7 +102,7 @@ priv fn import_roles(mut db: bsqlite.Database, mut old: bsqlite.Database, space:
                 said.push("$key ambiguous name. Kept your $target. Choose $key=keep, $key=rename:NEW or $key=map:EXISTING.")
                 continue
             }
-            if !mapped && mark.snapshot != import_digest(std.json.encode(m)) {
+            if !mapped && mark.snapshot != memory_key(std.json.encode(m)) {
                 said.push("$key local edit. Confirm $key=map:$target before using this route.")
                 continue
             }
@@ -130,7 +126,7 @@ priv fn import_roles(mut db: bsqlite.Database, mut old: bsqlite.Database, space:
             added += 1
         }
         if choices.apply && (mark.role.is_empty() || !action.is_empty()) {
-            remember_import(mut db, source, ImportMark { role: member.name.clone(), snapshot: import_digest(std.json.encode(member)) })?
+            remember_import(mut db, source, ImportMark { role: member.name.clone(), snapshot: memory_key(std.json.encode(member)) })?
         }
         if raw.trim() == "Lead" { roles.insert(0, member.clone()) }
         roles.insert(id, move member)
@@ -155,7 +151,7 @@ priv fn imported_state(mut db: bsqlite.Database, project: u64, id: u64, routine:
         for j in 1..8 { fields.push(text_at(rows, i, j)) }
         if routine { fields.push("${num_at(rows, i, 7)}") }
     }
-    import_digest(std.json.encode(fields))
+    memory_key(std.json.encode(fields))
 }
 
 priv struct ImportDecision { creation: str = "", existing: u64 = 0 }
@@ -211,6 +207,7 @@ priv fn import_work(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u
         if !known.contains(num_at(local, i, 0)) { let _ = titles.insert(text_at(local, i, 1)) }
     }
     let tasks = read_sql(mut old, "SELECT id,title,goal,status,result,agent_id,archived_at IS NOT NULL OR status='cancelled' FROM tasks WHERE project_id=? ORDER BY id", [num(from)])?
+    let history = recovery_history(mut old, from)?
     let links = old.query("SELECT task_id, depends_on FROM task_dependencies")?
     let ids = Map.new<u64, u64>()
     let fresh: Vec<(u64, u64)> = []
@@ -225,11 +222,10 @@ priv fn import_work(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u
         let status = text_at(tasks, i, 3)
         let ended = status == "done" || status == "failed"
         let archived = num_at(tasks, i, 6) == 1
-        let last = old_result(text_at(tasks, i, 4))
-        if !ended && !archived {
-            said.push("Rust task $source ($status) · $title — Starting creates a fresh session. Checkout and dirty edits are unavailable here. Inspect the original task history and each repository read-only before starting. Last result: ${if last.is_empty() { "unavailable" } else { last }}")
-        }
         let decision = import_decision(mut db, to, scope, key, text, choices, marks, titles.contains(text), mut said)?
+        if !ended && !archived && (decision.existing > 0 || (!choices.apply && !decision.creation.is_empty())) {
+            said.push(task_recovery(source, decision.existing, status, title, text_at(tasks, i, 4), history))
+        }
         if decision.existing > 0 {
             kept += 1
             if num_at(read_sql(mut db, "SELECT gone FROM tasks WHERE id=?", [num(decision.existing)])?, 0, 0) == 0 { ids.insert(source, decision.existing) }
@@ -244,6 +240,7 @@ priv fn import_work(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u
         said.push(decision.creation.clone())
         if !choices.apply { continue }
         let id = add_task(mut db, to, text, TASK, [])?
+        if !ended && !archived { said.push(task_recovery(source, id, status, title, text_at(tasks, i, 4), history)) }
         fresh.push((source, id))
         if archived {
             shelved.push(id)
@@ -251,7 +248,7 @@ priv fn import_work(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u
         } else { ids.insert(source, id) }
         if ended && who is .Some(m) {
             let _ = run_sql(mut db, "INSERT INTO runs(task, agent, role, model, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev) SELECT ?, ?, ?, ?, ?, 'Local', '', '', '', '', '', 0, ?, '', '', '', 0, 0",
-                [num(id), txt(m.agent), txt(m.name), txt(m.model), txt(if status == "done" { DONE } else { "Failed" }), txt(last)])?
+                [num(id), txt(m.agent), txt(m.name), txt(m.model), txt(if status == "done" { DONE } else { "Failed" }), txt(old_result(text_at(tasks, i, 4)))])?
         }
     }
     for pair in fresh {
@@ -268,34 +265,42 @@ priv fn import_work(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u
     if choices.apply {
         said.push("Tasks: ${fresh.len()} added${if kept > 0 { ", $kept already here" } else { "" }}${if shelved.is_empty() { "" } else { ". ${shelved.len()} of them are in the archive" }}.")
     }
-    let timers = read_sql(mut old, "SELECT id,instruction,recurrence,agent_id,status FROM timers WHERE project_id=? AND category='schedule' AND status IN ('active','paused') ORDER BY id", [num(from)])?
+    let timers = rust_schedules(mut old, from)?
     for i in 0..timers.len() {
-        let key = "routine-${num_at(timers, i, 0)}"
-        let text = text_at(timers, i, 1).trim()
-        let when = text_at(timers, i, 2)
-        let rule = old_rule(when)
-        let agent = num_at(timers, i, 3)
-        let state = text_at(timers, i, 4)
-        let prior = read_sql(mut db, "SELECT r.id FROM routines r JOIN tasks t ON t.id=r.task WHERE r.project=? AND t.title=? AND r.rule=?", [num(to), txt(text), txt(rule)])?
+        let key = "routine-${num_at(timers, i, 4)}"
+        let text = text_at(timers, i, 0).trim()
+        let rule = old_rule(text_at(timers, i, 1))
+        let agent = num_at(timers, i, 9)
+        let member = roles.lookup(agent)
+        let route = if member is .Some(m) { Run { task: 0, agent: m.agent.clone(), role: m.name.clone(), status: "" } }
+            else { Run { task: 0, agent: "unmapped", status: "" } }
+        let notice = rust_schedule_notice(timers, i, rule, route)
+        said.push(notice.clone())
+        let prior = read_sql(mut db, "SELECT r.id FROM routines r JOIN tasks t ON t.id=r.task WHERE r.project=? AND t.title=? AND r.rule=?", [num(to), txt(text), txt(tidy_rule(rule))])?
         let ambiguous = false
         for j in 0..prior.len() { if !scheduled.contains(num_at(prior, j, 0)) { ambiguous = true } }
         let decision = import_decision(mut db, to, scope, key, text, choices, marks, ambiguous, mut said)?
+        if decision.existing > 0 {
+            let id = decision.existing
+            let prior_notice = read_sql(mut db, "SELECT o.value FROM routines r JOIN options o ON o.name='rust-schedule:' || r.project || ':' || r.task WHERE r.project=? AND r.id=?", [num(to), num(id)])?
+            if text_at(prior_notice, 0, 0) != notice {
+                said.push("Ambiguous routine match or changed Rust conditions. Skipped this schedule. Check the original before resuming.")
+            } else { said.push("Routine already here: R-$id  $rule") }
+            continue
+        }
         if decision.creation.is_empty() { continue }
-        if agent == 0 { said.push("$key has no Rust agent. Using the source Lead mapping.") }
-        let .Some(who) = roles.lookup(agent) else { said.push("$key blocked. Resolve role-$agent before importing."); continue }
-        said.push("Rust $state · $when → $rule · ${who.name} (${who.agent}). Review before resume. PR watches, missed-run grace and tool permissions are not carried over.")
+        let .Some(who) = member else { said.push("$key blocked. Resolve the source role before importing."); continue }
         if rule.is_empty() || text.is_empty() { said.push("$key unsupported schedule or missing instruction"); continue }
         let first = first_due(rule)
         let .Ok(due) = first else { said.push("$key left out: ${problem_of(first)}"); continue }
         said.push(decision.creation.clone())
         if !choices.apply { continue }
         let r = Routine { project: to, rule: rule.clone(), agent: who.agent.clone(), role: who.name.clone(), model: "", node: "Local" }
-        let id = insert_routine(mut db, r, text, due)?
-        let _ = run_sql(mut db, "UPDATE routines SET paused=1 WHERE id=?", [num(id)])?
+        let id = import_paused(mut db, r, text, due, notice)?
         let _ = scheduled.insert(id)
         let snapshot = imported_state(mut db, to, id, true)?
         remember_import(mut db, "$scope/$key", ImportMark { id: id, snapshot: snapshot })?
-        said.push("Routine added, paused: $rule  ${headline(text, 80)}")
+        said.push("Routine added, paused: $rule  R-$id. Review with threadlane routine preview R-$id before explicit resume.")
     }
     move said
 }
