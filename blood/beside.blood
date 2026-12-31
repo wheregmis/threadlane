@@ -408,6 +408,19 @@ test "remote linked mapping is all or none and preserves worktrees across discon
         let _ = sync(mut db,mut actual)?
         let resumed = read_ticket(actual.projects[index].runs[later].job) ?? fail bsqlite.Error.Io
         assert resumed.session == "existing" && resumed.tree == launched.tree && mapped_binding(resumed.mapped) == option_of(actual,bind)
+        // A pre-upgrade sessionless retry with an old remote tree has no
+        // verified binding and may not silently adopt the newly linked repo.
+        let legacy_task = add_task(mut db,1,"Old remote attempt",TASK,[])?
+        let legacy = enqueue(mut db,legacy_task,Run {task:0,agent:"Codex",node:"office",status:"",tree:"T-legacy",prompt:"retry"})?
+        let _ = run_sql(mut db,"UPDATE runs SET tries=1 WHERE id=?",[num(legacy)])?
+        let _ = sync(mut db,mut actual)?
+        let legacy_at = run_in(actual.projects[index],legacy) ?? fail bsqlite.Error.Io
+        dispatch(mut db,actual,index,legacy_at)?
+        let _ = sync(mut db,mut actual)?
+        assert actual.projects[index].runs[legacy_at].job.is_empty() && actual.projects[index].runs[legacy_at].waiting.contains("no verified original multi-repository mapping")
+        let unauthorized = Ticket {publish:true,deeds:[Deed {act:"pull_request",title:"Linked work",text:"Two repositories."}],github_receipt:.Some(GithubReceipt {project:1,run:9,node:"office",agent:"Codex",role:"Developer",tree:t.tree.clone(),repo:"fixture/app",repos:["fixture/app"],scopes:["open"],digest:"test",nonce:"test",expires:9999}),..t.clone()}
+        assert receipt_ticket_problem(unauthorized).contains("ordinary approval")
+        assert worker_sync(Exchange {node:"office",id:".job-grant",ticket:std.json.encode(unauthorized)},cfg,root,["Codex"]).is_none()
         let resolved = resolve_mapped(t,cfg,target)
         assert resolved.problem.is_empty() && resolved.also.len() == 1 && resolved.also[0].dir == linked
         t.also = resolved.also.clone()
