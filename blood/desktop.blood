@@ -1144,6 +1144,9 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
         },
         |_id, state, mut v| draw(state, mut v),
         |mut state, move msg, mut cmds| {
+            // A focus-only shortcut is not a board action or a read receipt.
+            // Skip the ordinary click pipeline, including draft persistence.
+            if msg is .FocusComposer(_) { on(mut state,move msg,mut cmds); return }
             let late = false
             // Taken up like a click here, once no other computer is busy with an earlier one.
             if msg is .Tick && state.asked is .None {

@@ -93,6 +93,11 @@ fn shared_page(page: Page) -> bool { for p in PLACES { if p == page { return tru
 /// How many rows the open list has.
 fn menu_rows(s: State) -> u64 { if s.view.menu.kind == PALETTE { acts(s).len() } else { offered(s).len() } }
 
+// Only a live desktop project with no modal or editor may take the plain slash.
+fn composer_shortcut_context(s: State) -> bool {
+    s.project < s.projects.len() && s.projects[s.project].gone_as == 0 && !s.projects[s.project].paused && s.asked.is_none() && s.view.menu.kind == 0 && !s.view.adding && !s.view.managing && !s.view.creating && !s.view.review.open && s.view.rewrite.is_empty() && !s.view.member_open && !s.view.routine_open && !s.view.join_open && s.relay.step != .Code && s.relay.step != .Linked
+}
+
 /// Shortcuts that work on every page. A field being typed in keeps its own keys.
 fn shortcuts(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 107 }, CMD, .Palette)
@@ -101,6 +106,10 @@ fn shortcuts(s: State, mut v: ui.View<Msg>) {
     // Pressed again, it would drop what the dialog holds.
     if !s.view.adding { v.key(.Char { ch: 111 }, CMD, .AddFolder) }
     for n in 0..PLACES.len() { v.key(.Char { ch: if PLACES[n] == .Settings { 44u32 } else { 49 + n.to_u32() } }, CMD, .Go(PLACES[n])) }
+    // On the Tasks list, the old shortcut opened the active project Chat.
+    if composer_shortcut_context(s) && s.view.page == .Tasks && s.task.is_none() && s.view.follow.is_empty() && !talkers(s).is_empty() {
+        v.key(.Char { ch: 47 }, ui.Mods {}, .FocusComposer(0))
+    }
     // A dialog has its own Escape.
     if s.view.menu.kind != 0 || s.view.adding || s.view.managing { return }
     // The plain letter belongs to the focused text field/IME, not the page.
