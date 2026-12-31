@@ -529,9 +529,11 @@ priv fn copies_command(mut s: State, move args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let n = args.len()
     let usage = usage_of("copies")
-    if n > 2 || (n == 2 && args[1] != "clean") { return problem(usage) }
-    if sweep_now(if n == 2 { "idle" } else { "look" }) != 0u8 { return problem("Cannot look at the copies.") }
+    if n > 2 || (n == 2 && args[1] != "clean" && args[1] != "preview") { return problem(usage) }
+    let preview = n == 2 && args[1] == "preview"
+    if sweep_now(if preview { "preview" } else if n == 2 { "idle" } else { "look" }) != 0u8 { return problem("Cannot look at the copies.") }
     say(copies_words(stored_copies(s.home)))
+    if preview { say(std.sys.Fs.read_text("${s.home}/reclaim.json") ?? return problem("Missing inspection report.")) }
     0u8
 }
 
@@ -1006,7 +1008,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     }
     s.project = at.project
     s.task = .Some(k)
-    if n != (if verb == "queue" || verb == "withdraw" || verb == "run" || verb == "reply" || verb == "edit" || verb == "assign" || ((verb == "decline" || verb == "review") && n == 3) { 3 } else { 2 }) { return problem(usage) }
+    if n != (if verb == "publish" && n == 4 { 4 } else if verb == "queue" || verb == "withdraw" || verb == "run" || verb == "reply" || verb == "edit" || verb == "assign" || ((verb == "decline" || verb == "review") && n == 3) { 3 } else { 2 }) { return problem(usage) }
     let task = p.tasks[k].id
     if verb == "queue" {
         let j = last ?? return problem("No run to follow.")
@@ -1037,7 +1039,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         for x in pulls_of(s, p.tasks[k].id) { say(if x.url.is_empty() { UNSENT } else { "${x.url}  ${x.words}" }) }
         for r in p.runs {
             if r.task != k { continue }
-            say("\n${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}  ${r.status}${run_place(s, p.id, r)}${if use_words(r.used).is_empty() { "" } else { "  ${use_words(r.used)}" }}")
+            say("\n${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}  ${inventory_status(r)}${run_place(s, p.id, r)}${if use_words(r.used).is_empty() { "" } else { "  ${use_words(r.used)}" }}")
             if !r.prompt.is_empty() && r.prompt != p.tasks[k].text { say("> ${if r.auto { headline(r.prompt, 160) } else { r.prompt }}") }
             if r.lead_wait { say(inventory_status(r)); continue }
             if !r.question.is_empty() { say(r.question) }
@@ -1080,6 +1082,13 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     }
     // Whose limit decides whether the new run starts at once.
     let role = if last_work(p, k) is .Some(j) { p.runs[j].role.clone() } else { "" }
+    if verb == "continue" {
+        let wrong = continue_task(mut db, s, at.project, k, "CLI")?
+        if !wrong.is_empty() { return problem(wrong) }
+        let _ = ensure_hub(s.home)
+        say("Continues T-${p.tasks[k].id}.")
+        return 0u8
+    }
     if verb == "review" {
         let id = review_task(mut db, mut s, at.project, k, if n == 3 { args[2].clone() } else { "" })?
         if id == 0 { return problem(s.view.notice) }
@@ -1194,10 +1203,56 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
                 say(if p.tasks[k].kind == RECOVERY_TASK { "Decision recorded." } else { "Answered. T-${p.tasks[k].id} continues." })
                 return if ensure_hub(s.home) { 0u8 } else { problem("The hub could not start.") }
             }
-        } else { publish_run(mut db, mut s, at.project, x)? }
+        } else {
+            let wording = if n == 4 { Deed { act: "pull_request", title: args[2].trim(), text: args[3].trim() } } else { Deed {} }
+            if !cli_publish_input(mut s, at.project, x, wording) { return problem(s.view.notice) }
+            publish_run(mut db, mut s, at.project, x)?
+        }
     }
     if !s.view.notice.is_empty() { return problem(s.view.notice) }
     if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
     say(if mode_for(s.team, p, role) > 0 && verb != "publish" { "Queued." } else { "Queued. Nothing starts until you approve it: threadlane inbox" })
     0u8
+}
+
+fn cli_publish_input(mut s: State, project: u64, index: u64, words: Deed) -> bool {
+    let r = s.projects[project].runs[index]
+    let task = s.projects[project].tasks[r.task].id
+    if words.act.is_empty() && !wording_needed(s,s.projects[project],r) { s.view.follow=""; return true }
+    if !draft_wording(words.title, words.text) {
+        s.view.notice = "Supply public wording with threadlane publish T-$task \"TITLE\" \"SUMMARY\". Mark unfinished work clearly."
+        return false
+    }
+    s.view.follow = "PR T-$task\n${words.title}\n${words.text}"
+    true
+}
+
+test "dogfood a prior merged draft can be supplied new explicit public wording" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let task=add_task(mut db,1,"Fix export",TASK,[])?
+        let old=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Local",status:"",tree:"T-1-copy",publish:true})?
+        let url="https://github.com/acme/repo/pull/7"
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,output=? WHERE id=?",[txt(DONE),txt("$PULL_LINE$url"),num(old)])?
+        let _=run_sql(mut db,"INSERT INTO pulls(task,url,state) VALUES(?,?,'MERGED')",[num(task),txt(url)])?
+        let next=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Local",status:"",tree:"T-1-copy"})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,changes=? WHERE id=?",[txt(DONE),txt("diff"),num(next)])?
+        let s=State {home:"/board",projects:[]}
+        let _=sync(mut db,mut s)?
+        let i=run_in(s.projects[0],next) ?? fail bsqlite.Error.Io
+        let words=Deed {act:"pull_request",title:"Fix remaining export work",text:"Public summary of follow-up."}
+        assert !cli_publish_input(mut s,0,i,Deed {})
+        publish_run(mut db,mut s,0,i)?
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].runs.len()==2 && s.view.notice.contains("PR T-")
+        assert !cli_publish_input(mut s,0,i,Deed {act:"pull_request",title:"T-1",text:"Unhelpful title."})
+        assert cli_publish_input(mut s,0,i,words)
+        publish_run(mut db,mut s,0,i)?
+        let _=sync(mut db,mut s)?
+        let sent=s.projects[0].runs[s.projects[0].runs.len()-1]
+        assert sent.publish && deeds_of(sent).len()==1 && deeds_of(sent)[0].title==words.title && deeds_of(sent)[0].text==words.text
+    }
 }

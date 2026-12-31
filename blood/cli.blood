@@ -1,7 +1,7 @@
 namespace threadlane
 
 // Every command. A test keeps this list and the help text the same.
-const COMMANDS: [str; 61] = ["recovery","queue", "withdraw", "benchmark", "workflow", "flags", "judge", "saved", "space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+const COMMANDS: [str; 62] = ["recovery","queue", "withdraw", "benchmark", "workflow", "flags", "judge", "saved", "space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "continue", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
 
 const HELP: str = "Threadlane
 
@@ -25,8 +25,9 @@ const HELP: str = "Threadlane
   threadlane base [BRANCH | latest | current]
                                              Show or set what this folder's tasks start from: a branch, the latest main or this commit
   threadlane benchmark SECONDS -- COMMAND [ARGS...]  Drain owned worker agents and measure one command, up to 120 seconds
-  threadlane copies [clean]                  Show agents' copies of projects here, or remove those not in use
+  threadlane copies [clean|preview]                  Show agents' copies of projects here, or remove those not in use
   threadlane run T-1 --team [--on MACHINE]   Run a copy for each enabled member
+  threadlane continue T-1                     Continue the explicit remaining objectives on the same task
   threadlane run T-1 AGENT [--on MACHINE]    Queue a task. The hub picks a machine without --on
     [--image FILE]                           Also for chat and reply: an image that goes with it
   threadlane show T-1                        Show a task's runs, results and changes
@@ -34,7 +35,8 @@ const HELP: str = "Threadlane
   threadlane withdraw T-1 ID                 Withdraw that follow-up by the number in show
   threadlane reply T-1 --decision ID MESSAGE Answer the question shown by inbox
   threadlane reply T-1 MESSAGE               Send a follow-up to the last session
-  threadlane publish T-1                     Ask to push the task's branch and open a draft pull request
+  threadlane publish T-1 \"TITLE\" \"SUMMARY\"   Supply public wording for a new draft pull request
+  threadlane publish T-1                     Update an existing pull request
   threadlane follow LINK [T-1] | unfollow LINK   Hear about a pull request or issue on GitHub, in a task of its own or in T-1
   threadlane review T-1 | LINK [AGENT]       Let an agent review finished work, or a pull request of this project
   threadlane fix T-1 | dismiss T-1           Send GitHub's news about its pull request to its agent, or set it aside.
