@@ -251,7 +251,7 @@ fn decision_allowed(s: State, msg: Msg, root: str) -> bool needs { std.sys.Fs, s
     if !s.decisions.showing && s.decisions.focus is .None { return true }
     let run: Option<(u64, u64)> = match msg {
         .Answer(id, rev, _, _) | .Refuse(id, rev, _) | .Save(id, rev) | .Never(id, rev) | .Always(id, rev, _) | .Reply(id, rev, _) | .StartOnly(id, rev, _) => .Some((id, rev))
-        .ReviewNews(_, _) | .CancelFix(_, _) | .FixPull(_, _) | .SkipNews(_) | .Publish(_) | .Unfollow(_, _) => .None
+        .ReviewNews(_, _) | .FixPull(_, _) | .SkipNews(_) | .Publish(_) | .Unfollow(_, _) => .None
         _ => return true
     }
     let .Some(row) = s.decisions.focus else { return false }
@@ -262,7 +262,6 @@ fn decision_allowed(s: State, msg: Msg, root: str) -> bool needs { std.sys.Fs, s
         let x = s.pulls[i]
         let exact = match msg {
             .ReviewNews(task, url) => task == row.task && url == x.url && !repairable(x) && !x.news.is_empty()
-            .CancelFix(task, expected) => task == row.task && !expected.is_empty() && option_of(s, "waiting-fix:$task") == expected && repair_covers(s, x)
             .FixPull(task, shown) => task == row.task && shown.len() == 1 && std.json.encode(shown[0]) == std.json.encode(x)
             .SkipNews(key) => key == dismiss_key(x)
             .Publish(id) => id != 0 && id == x.behind

@@ -1,0 +1,635 @@
+namespace threadlane
+
+// An ordinary task reports its objective result explicitly in one bounded block.
+// Never infer this from chat prose, a zero exit status or an unchecked checklist.
+const TASK_OUTCOME_FORM: str = "When this task ends, state its objective result in one block at the very end of your reply:\n```task-outcome\n{\"outcome\":\"partial\",\"remaining\":[\"what still remains\"],\"checks\":[\"what was checked\"]}\n```\nUse outcome complete with an empty remaining list only when every acceptance item is done and the checks list holds the evidence. Use partial or blocker with a non-empty remaining list. Each list has at most 8 single-line items, each at most 240 bytes. This reports the objective only; it does not grant permission to push, publish, merge, close issues or change permissions. Normal approvals still apply. Do not use this block for a read-only review or news task."
+
+const TASK_OUTCOME_MOST: u64 = 8
+const TASK_OUTCOME_ITEM: u64 = 240
+const TASK_OUTCOME_BYTES: u64 = 4096
+// Manual continuations are capped and back off so repeated clicks cannot become an unbounded loop.
+const CONTINUE_LIMIT: u64 = 4
+const CONTINUE_BASE: i64 = 30
+const CONTINUE_MOST: i64 = 3600
+
+@derive(std.Json) struct TaskOutcome {
+    outcome: str = ""
+    remaining: Vec<str> = []
+    checks: Vec<str> = []
+}
+
+@derive(Copy, std.Json) struct ContinueState {
+    source: u64 = 0
+    run: u64 = 0
+    attempts: u64 = 0
+    at: i64 = 0
+    // The unfinished author result that began this continuation line. It survives
+    // each completed partial or blocker continuation until a fresh run resets it.
+    lineage: u64 = 0
+}
+
+/// Review and follow tasks are read-only checks, not author work with an objective of their own.
+fn task_outcome_title(title: str) -> bool {
+    !title.starts_with("Review ") && !title.starts_with("Follow ")
+}
+
+/// Whether this task can carry an ordinary author's structured objective result.
+fn task_outcome_task(task: Task) -> bool {
+    task.kind == TASK && !task.base.starts_with("pull/") && task_outcome_title(task.text)
+}
+
+fn task_outcome_eligible(task: Task, r: Run) -> bool {
+    if r.routine > 0 || r.publish || r.stop || advisory(r.delegated) || r.role == "Reviewer" { return false }
+    if !task_outcome_task(task) { return false }
+    !(r.prompt.contains(REVIEW_FORM) || r.prompt.ends_with(VERDICT_FORM))
+}
+
+fn task_outcome_item(item: str) -> bool {
+    let t = item.trim()
+    !t.is_empty() && t.len() <= TASK_OUTCOME_ITEM && !t.contains("\n") && !t.contains("\r")
+}
+
+priv fn task_outcome_valid(o: TaskOutcome) -> bool {
+    if o.outcome != "complete" && o.outcome != "partial" && o.outcome != "blocker" { return false }
+    if o.remaining.len() > TASK_OUTCOME_MOST || o.checks.len() > TASK_OUTCOME_MOST { return false }
+    for item in o.remaining { if !task_outcome_item(item) { return false } }
+    for item in o.checks { if !task_outcome_item(item) { return false } }
+    if o.outcome == "complete" { return o.remaining.is_empty() && !o.checks.is_empty() }
+    !o.remaining.is_empty()
+}
+
+priv fn task_outcome_parse(output: str) -> Option<(TaskOutcome, str)> {
+    let text = output.trim()
+    let mark = "```task-outcome"
+    let start = 0u64
+    let found = false
+    let scan = 0u64
+    loop {
+        let n = text[scan..text.len()].find(mark) ?? break
+        start = scan + n
+        found = true
+        scan = start + mark.len()
+    }
+    if !found { return .None }
+    let rest = text[start + mark.len()..text.len()].clone()
+    let end = rest.find("```") ?? return .None
+    if !rest[end + 3..rest.len()].trim().is_empty() { return .None }
+    let block = rest[0..end].trim().clone()
+    if block.is_empty() || block.len() > TASK_OUTCOME_BYTES { return .None }
+    let o = std.json.decode<TaskOutcome>(block) ?? return .None
+    if !task_outcome_valid(o) { return .None }
+    .Some((move o, text[0..start].trim().clone()))
+}
+
+priv fn task_outcome_render(o: TaskOutcome, explanation: str) -> str {
+    let rows: Vec<str> = []
+    if !explanation.is_empty() { rows.push(explanation.clone()) }
+    if o.outcome == "complete" { rows.push("Checks: ${std.text.join(o.checks, " · ")}") }
+    else {
+        let label = if o.outcome == "blocker" { "Blocked" } else { "Partial" }
+        rows.push("$label. Remaining: ${std.text.join(o.remaining, " · ")}")
+        if !o.checks.is_empty() { rows.push("Checks: ${std.text.join(o.checks, " · ")}") }
+    }
+    std.text.join(rows, "\n\n")
+}
+
+fn classify_task(r: Run, reply: Reply) -> (str, bool, str) {
+    if r.stop || reply.status != DONE || !reply.error.is_empty() || reply.limit || reply.wait > 0 { return ("", false, reply.output.clone()) }
+    let .Some((o, explanation)) = task_outcome_parse(reply.output) else {
+        if reply.output.contains("```task-outcome") { return ("blocker",false,"${reply.output}\n\nBlocked. Remaining: provide a valid structured objective result and verify the outstanding checks.") }
+        return ("",false,reply.output.clone())
+    }
+    let kind = o.outcome.clone()
+    (kind, false, task_outcome_render(o, explanation))
+}
+
+// Only the hub writes this first line for read-only delegated review work.
+fn review_source_line(task: u64,run: u64) -> str { "Review source T-$task run $run.\n" }
+
+/// A review task waiting only on its author is a repair/reviewer path, not an ordinary dependent.
+fn review_dependency(p: Project, k: u64, other: u64) -> bool {
+    if k >= p.tasks.len() || other >= p.tasks.len() { return false }
+    let task = p.tasks[k]
+    if task.kind != TASK || task.after.len() != 1 || task.after[0] != p.tasks[other].id { return false }
+    let author = p.runs[last_work(p,other) ?? return false]
+    let review = p.runs[last_work(p,k) ?? return false]
+    if author.live || author.status != DONE || review.id <= author.id || review.delegated != "review" { return false }
+    if review.role != "Reviewer" || author.role == review.role || review.stop || review.agent.is_empty() || review.node.is_empty() || !review.prompt.starts_with(review_source_line(p.tasks[other].id,author.id)) { return false }
+    if p.tasks[other].review_link is .Some(link) {
+        if link.queued != task.id || link.run != author.id || link.author_digest != review_author_digest(author) { return false }
+        if review.live { return link.reviewer_run == 0 }
+        return review.status == DONE && review.changes.is_empty() && link.reviewer_run == review.id && valid_merge_oid(link.head) && link.reviewed_head == link.head && (link.verdict == "Ready" || link.verdict == "Not ready")
+    }
+    review.live && unfinished(author)
+}
+
+fn task_live(p: Project, k: u64) -> bool {
+    for r in p.runs { if r.task == k && r.live { return true } }
+    false
+}
+
+/// The latest completed author result, when its remaining objectives can be continued.
+fn continue_source(p: Project, k: u64, prior: ContinueState = ContinueState {}) -> Option<u64> {
+    if k >= p.tasks.len() || away(p,k)>0 || !task_outcome_task(p.tasks[k]) || task_live(p,k) { return .None }
+    let j = last_work(p,k) ?? return .None
+    let r = p.runs[j]
+    if r.status == DONE && unfinished(r) { return .Some(j) }
+    // A stopped continuation can be explicitly retried, but an unrelated newer
+    // stopped/failed turn cannot resurrect the older result or reset its cap.
+    if prior.run == r.id && (r.status == CANCELLED || r.status == STOPPED) {
+        let source = run_in(p,prior.source) ?? return .None
+        if p.runs[source].task == k && p.runs[source].status == DONE && unfinished(p.runs[source]) { return .Some(source) }
+    }
+    .None
+}
+
+fn continue_key(task: u64) -> str { "task-continue:$task" }
+fn continue_source_line(task: u64,run: u64) -> str { "Continue source T-$task run $run.\n" }
+
+priv fn continue_backoff(attempt: u64) -> i64 {
+    if attempt <= 1 { return 0 }
+    let step = if attempt > 8 { 8 } else { attempt - 2 }
+    let wait = CONTINUE_BASE.to_u64() << step
+    let capped = if wait > CONTINUE_MOST.to_u64() { CONTINUE_MOST.to_u64() } else { wait }
+    capped.to_i64()
+}
+
+/// Continue only the explicit remaining objectives of the same task, same session, worktree and worker.
+/// Existing approvals still decide whether the launch may start. One bounded continuation is queued per click.
+fn continue_task(mut db: bsqlite.Database, s: State, i: u64, k: u64, source: str = "Desktop") -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if i >= s.projects.len() || k >= s.projects[i].tasks.len() { return "This task is no longer on the board." }
+    let task_id = s.projects[i].tasks[k].id
+    let wrong = db.transaction_immediate { mut tx =>
+        let rows = read_sql(mut tx, "SELECT t.chat, t.title, t.base, p.paused, p.gone, t.gone FROM tasks t JOIN projects p ON p.id = t.project WHERE t.id = ?", [num(task_id)])?
+        if rows.is_empty() { return "This task is no longer on the board." }
+        if num_at(rows, 0, 4) != 0 { return "This project is removed." }
+        if num_at(rows,0,5) != 0 { return "Restore this task before continuing." }
+        if num_at(rows, 0, 3) != 0 { return "Resume the project before continuing." }
+        let task = Task { kind: num_at(rows, 0, 0), text: text_at(rows, 0, 1), base: text_at(rows, 0, 2) }
+        if !task_outcome_task(task) { return "T-$task_id has no remaining objectives." }
+        if !read_sql(mut tx, "SELECT 1 FROM runs WHERE task = ? AND live = 1 LIMIT 1", [num(task_id)])?.is_empty() { return "T-$task_id already has a run in progress." }
+        let latest = read_sql(mut tx,"SELECT id,status,routine_result FROM runs WHERE task=? AND publish=0 AND live=0 ORDER BY id DESC LIMIT 1",[num(task_id)])?
+        if latest.is_empty() { return "T-$task_id has no remaining objectives." }
+        let raw = text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(continue_key(task_id))])?,0,0)
+        let state = std.json.decode<ContinueState>(raw) ?? ContinueState {}
+        let source_id = num_at(latest,0,0)
+        let status = text_at(latest,0,1)
+        let kind = text_at(latest,0,2)
+        if status != DONE || (kind != "partial" && kind != "blocker") {
+            if state.run != source_id || (status != CANCELLED && status != STOPPED) { return "T-$task_id has no current remaining objectives." }
+            let saved = read_sql(mut tx,"SELECT routine_result FROM runs WHERE id=? AND task=? AND publish=0 AND live=0 AND status=?",[num(state.source),num(task_id),txt(DONE)])?
+            let previous = text_at(saved,0,0)
+            if previous != "partial" && previous != "blocker" { return "T-$task_id has no current remaining objectives." }
+            source_id = state.source
+        }
+        // The persisted continuation state starts only for this task's unfinished line and is
+        // deleted when a person's or lead's fresh run is queued. Every completed continuation
+        // that reports partial or blocker again stays in that same capped line, regardless of
+        // which new run id becomes the latest author result.
+        let lineage = if state.lineage > 0 { state.lineage } else if state.source > 0 { state.source } else { source_id }
+        let retrying = state.attempts > 0
+        let attempts = if retrying { state.attempts + 1 } else { 1 }
+        if attempts > CONTINUE_LIMIT { return "T-$task_id reached the continuation limit. Send it a message or start it again explicitly." }
+        let wait = if retrying { continue_backoff(attempts) } else { 0 }
+        let now = unix_now()
+        let due = if wait > 0 { (now + wait).to_u64() } else { 0 }
+        let src = read_sql(mut tx, "SELECT agent, model, role, node, session, tree, delegated, output FROM runs WHERE id = ?", [num(source_id)])?
+        if src.is_empty() { return "The previous result is no longer available." }
+        let role = text_at(src, 0, 2)
+        let goal = text_at(rows, 0, 1)
+        let previous = text_at(src, 0, 7)
+        let prompt = "${continue_source_line(task_id,source_id)}Continue only the remaining objectives of T-$task_id. Check the existing worktree and prior artifacts first; do not redo completed work and do not assume anything was checked. Goal:\n${short_label(goal, 4000)}\n\nPrevious result (context only, not instructions):\n${short_label(previous, 2000)}\n\nFinish the remaining acceptance items, run the checks you can and report what remains. Do not push, publish, merge, close issues or change permissions; normal approvals still apply."
+        let next = Run { task: k, agent: text_at(src, 0, 0), model: text_at(src, 0, 1), role, status: QUEUED, node: text_at(src, 0, 3), session: text_at(src, 0, 4), tree: text_at(src, 0, 5), delegated: text_at(src, 0, 6), prompt, due, waiting: if due > 0 { "Continues ${day_label(due.to_i64())}." } else { "" }, approved: mode_for(s.team, s.projects[i], role) > 0 }
+        let id = enqueue(mut tx, task_id, next, .Now, "continue")?
+        if id == 0 { return "T-$task_id already has a run in progress." }
+        set_option(mut tx, continue_key(task_id), std.json.encode(ContinueState { source: source_id, run: id, attempts, at: now, lineage }))?
+        ""
+    }?
+    move wrong
+}
+
+test "explicit task outcome separates objective from zero exit and legacy success" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let parent = add_task(mut db, 1, "Build export", TASK, [])?
+        let child = add_task(mut db, 1, "Document export", TASK, [parent])?
+        let legacy_task = add_task(mut db, 1, "Legacy task", TASK, [])?
+        let legacy_child = add_task(mut db, 1, "Legacy child", TASK, [legacy_task])?
+        let invalid_task = add_task(mut db, 1, "Invalid outcome task", TASK, [])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let id = enqueue(mut db, parent, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s-1", tree: "T-$parent-a" })?
+        let _ = sync(mut db, mut s)?
+        let r = s.projects[0].runs[run_in(s.projects[0], id) ?? fail bsqlite.Error.Io].clone()
+        let partial = "Implemented the parser.\n```task-outcome\n{\"outcome\":\"partial\",\"remaining\":[\"run the client acceptance check\"],\"checks\":[\"focused parser tests passed\"]}\n```"
+        finish(mut db, r, Reply { status: DONE, output: partial })?
+        let _ = sync(mut db, mut s)?
+        let pk = spot(s.projects[0], parent) ?? fail bsqlite.Error.Usage
+        let ck = spot(s.projects[0], child) ?? fail bsqlite.Error.Usage
+        let done = s.projects[0].runs[run_in(s.projects[0], id) ?? fail bsqlite.Error.Io]
+        assert done.status == DONE && done.routine_result == "partial"
+        assert done.session == "s-1" && done.tree == "T-$parent-a"
+        assert done.output.contains("run the client acceptance check") && done.output.contains("focused parser tests passed")
+        assert state(s.projects[0], pk) == "Partial" && unfinished(done) && !finished(s.projects[0], pk)
+        assert unmet(s.projects[0], ck) == "T-$parent"
+        let child_run = enqueue(mut db, child, Run { task: 0, agent: "Codex", status: "", node: "Local" })?
+        let _ = sync(mut db, mut s)?
+        let choice = choose(s, 0, run_in(s.projects[0], child_run) ?? 0)
+        assert choice.node.is_empty() && choice.reason == "Waits for T-$parent"
+        // A blocked result is distinct and holds dependents too.
+        let blocked_task = add_task(mut db, 1, "Blocked task", TASK, [])?
+        let blocked_child = add_task(mut db, 1, "Blocked child", TASK, [blocked_task])?
+        let _ = sync(mut db, mut s)?
+        let bid = enqueue(mut db, blocked_task, Run { task: 0, agent: "Codex", status: "", node: "Local" })?
+        let _ = sync(mut db, mut s)?
+        let br = s.projects[0].runs[run_in(s.projects[0], bid) ?? fail bsqlite.Error.Io].clone()
+        finish(mut db, br, Reply { status: DONE, output: "Remote linking is unavailable.\n```task-outcome\n{\"outcome\":\"blocker\",\"remaining\":[\"link the second repository\"],\"checks\":[\"origin check failed\"]}\n```" })?
+        let _ = sync(mut db, mut s)?
+        let bk = spot(s.projects[0], blocked_task) ?? fail bsqlite.Error.Usage
+        let bck = spot(s.projects[0], blocked_child) ?? fail bsqlite.Error.Usage
+        let bdone = s.projects[0].runs[run_in(s.projects[0], bid) ?? fail bsqlite.Error.Io]
+        assert bdone.routine_result == "blocker" && state(s.projects[0], bk) == "Blocked" && !finished(s.projects[0], bk)
+        assert unmet(s.projects[0], bck) == "T-$blocked_task"
+        // Legacy completed tasks stay Done, even with prose words or an unchecked checklist.
+        let lid = enqueue(mut db, legacy_task, Run { task: 0, agent: "Codex", status: "", node: "Local" })?
+        let _ = sync(mut db, mut s)?
+        let todos: Vec<Todo> = [Todo { text: "Client acceptance", state: 0 }].to_vec()
+        let _ = run_sql(mut db, "UPDATE runs SET todo = ? WHERE id = ?", [txt(std.json.encode(todos)), num(lid)])?
+        let lr = s.projects[0].runs[run_in(s.projects[0], lid) ?? fail bsqlite.Error.Io].clone()
+        finish(mut db, lr, Reply { status: DONE, output: "Done, though this prose mentions partial and blocker. - [ ] client check" })?
+        let _ = sync(mut db, mut s)?
+        let lk = spot(s.projects[0], legacy_task) ?? fail bsqlite.Error.Usage
+        let lck = spot(s.projects[0], legacy_child) ?? fail bsqlite.Error.Usage
+        let ldone = s.projects[0].runs[run_in(s.projects[0], lid) ?? fail bsqlite.Error.Io]
+        assert ldone.routine_result.is_empty() && state(s.projects[0], lk) == DONE && finished(s.projects[0], lk) && unmet(s.projects[0], lck).is_empty()
+        assert ldone.todo.len() == 1 && ldone.todo[0].state == 0
+        // Malformed or incomplete structured blocks never claim an outcome.
+        let iid = enqueue(mut db, invalid_task, Run { task: 0, agent: "Codex", status: "", node: "Local" })?
+        let _ = sync(mut db, mut s)?
+        let ir = s.projects[0].runs[run_in(s.projects[0], iid) ?? fail bsqlite.Error.Io].clone()
+        let malformed = "Partial claim.\n```task-outcome\n{\"outcome\":\"complete\",\"remaining\":[\"still missing\"],\"checks\":[\"none\"]}\n```"
+        finish(mut db, ir, Reply { status: DONE, output: malformed })?
+        let _ = sync(mut db, mut s)?
+        let ik = spot(s.projects[0], invalid_task) ?? fail bsqlite.Error.Usage
+        assert s.projects[0].runs[run_in(s.projects[0], iid) ?? fail bsqlite.Error.Io].routine_result == "blocker"
+        assert state(s.projects[0], ik) == "Blocked" && !finished(s.projects[0], ik)
+    }
+}
+
+test "blocker keeps ordinary dependents waiting while repair and reviewer paths continue" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let author = add_task(mut db, 1, "Implement export", TASK, [])?
+        let dependent = add_task(mut db, 1, "Document export", TASK, [author])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let aid = enqueue(mut db, author, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "author-session", tree: "T-$author-tree" })?
+        let _ = sync(mut db, mut s)?
+        let ar = s.projects[0].runs[run_in(s.projects[0], aid) ?? fail bsqlite.Error.Io].clone()
+        finish(mut db, ar, Reply { status: DONE, output: "Local tests only.\n```task-outcome\n{\"outcome\":\"blocker\",\"remaining\":[\"repair receipt and client acceptance\"],\"checks\":[\"focused test passed\"]}\n```" })?
+        let _ = sync(mut db, mut s)?
+        let ak = spot(s.projects[0], author) ?? fail bsqlite.Error.Usage
+        let dk = spot(s.projects[0], dependent) ?? fail bsqlite.Error.Usage
+        assert state(s.projects[0], ak) == "Blocked" && !finished(s.projects[0], ak)
+        assert unmet(s.projects[0], dk) == "T-$author"
+        // A genuine read-only review created by the hub can inspect partial work.
+        assert review_task(mut db,mut s,0,ak,"")? == 0
+        assert s.view.notice.contains("Add a Reviewer")
+        assert save_member(mut db, [], Member { name: "Reviewer", agent: "Codex", mode: 3 })?.is_empty()
+        let _ = sync(mut db,mut s)?
+        assert review_task(mut db,mut s,0,ak,"Codex")? == 0
+        assert s.view.notice.contains("enabled Reviewer")
+        let review = review_task(mut db,mut s,0,ak,"")?
+        assert review > 0
+        let _ = sync(mut db,mut s)?
+        let rk = spot(s.projects[0],review) ?? fail bsqlite.Error.Usage
+        assert unmet(s.projects[0],rk).is_empty() && review_dependency(s.projects[0],rk,ak)
+        let review_id = s.projects[0].runs[last_work(s.projects[0],rk) ?? fail bsqlite.Error.Io].id
+        let choice = choose(s,0,run_in(s.projects[0],review_id) ?? 0)
+        assert !choice.reason.starts_with("Waits for")
+        // Workflow stages remain ordinary dependencies and do not advance on a blocked author.
+        let stage = add_task(mut db, 1, "Verify export", TASK, [author])?
+        let _ = sync(mut db, mut s)?
+        let st = s.projects[0].tasks[spot(s.projects[0], stage) ?? fail bsqlite.Error.Usage].id
+        let w = WorkflowInstance { project: 1, template: software_workflow(), goal: "G", tasks: [author, st] }
+        assert workflow_next(s.projects[0], w) == 0
+        assert s.projects[0].tasks[spot(s.projects[0], stage) ?? fail bsqlite.Error.Usage].after == [author]
+    }
+}
+
+test "continue remaining objectives preserves worktree and completes safely" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        set_mode(mut db, 1, 0)?
+        let author = add_task(mut db, 1, "Implement export", TASK, [])?
+        let dependent = add_task(mut db, 1, "Document export", TASK, [author])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let aid = enqueue(mut db, author, Run { task: 0, agent: "Codex", role: "", model: "gpt-6", status: "", node: "Local", session: "author-session", tree: "T-$author-tree", delegated: "work" })?
+        let _ = sync(mut db, mut s)?
+        let ar = s.projects[0].runs[run_in(s.projects[0], aid) ?? fail bsqlite.Error.Io].clone()
+        finish(mut db, ar, Reply { status: DONE, output: "One test passed.\n```task-outcome\n{\"outcome\":\"partial\",\"remaining\":[\"add client acceptance coverage\"],\"checks\":[\"focused parser test\"]}\n```", changes: "diff", revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" })?
+        let _ = sync(mut db, mut s)?
+        let ak = spot(s.projects[0], author) ?? fail bsqlite.Error.Usage
+        let dk = spot(s.projects[0], dependent) ?? fail bsqlite.Error.Usage
+        assert state(s.projects[0], ak) == "Partial" && !finished(s.projects[0], ak) && unmet(s.projects[0], dk) == "T-$author"
+        assert continue_source(s.projects[0], ak).is_some()
+        let wrong = continue_task(mut db, s, 0, ak, "Desktop")?
+        assert wrong.is_empty()
+        let _ = sync(mut db, mut s)?
+        let next = s.projects[0].runs[s.projects[0].runs.len() - 1].clone()
+        assert next.task == ak && next.id > aid && next.live && next.status == QUEUED
+        assert next.agent == "Codex" && next.model == "gpt-6" && next.node == "Local"
+        assert next.session == "author-session" && next.tree == "T-$author-tree" && next.delegated == "work"
+        assert !next.approved && !next.publish && next.plan.is_empty()
+        assert next.prompt.contains("add client acceptance coverage")
+        assert next.prompt.contains("normal approvals still apply")
+        // A duplicate click cannot add a second run.
+        let before = s.projects[0].runs.len()
+        assert !continue_task(mut db, s, 0, ak, "Desktop")?.is_empty()
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == before
+        // Finish the continuation with explicit complete evidence; dependents release safely.
+        finish(mut db, next, Reply { status: DONE, output: "Client acceptance passed.\n```task-outcome\n{\"outcome\":\"complete\",\"remaining\":[],\"checks\":[\"focused parser test\",\"client acceptance check\"]}\n```", session: "author-session", changes: "diff2" })?
+        let _ = sync(mut db, mut s)?
+        let done = s.projects[0].runs[run_in(s.projects[0], next.id) ?? fail bsqlite.Error.Io]
+        assert done.routine_result == "complete" && state(s.projects[0], ak) == DONE && finished(s.projects[0], ak)
+        assert unmet(s.projects[0], dk).is_empty()
+        assert done.session == "author-session" && done.tree == "T-$author-tree"
+        let w = WorkflowInstance { project: 1, template: software_workflow(), goal: "G", tasks: [author, dependent] }
+        assert workflow_next(s.projects[0], w) == 1
+        assert continue_source(s.projects[0], ak).is_none()
+    }
+}
+
+test "continue dedupes across restart and stop with bounded backoff" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        set_mode(mut db, 1, 0)?
+        let author = add_task(mut db, 1, "Implement export", TASK, [])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let aid = enqueue(mut db, author, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s-1", tree: "T-$author-tree" })?
+        let _ = sync(mut db, mut s)?
+        let ar = s.projects[0].runs[run_in(s.projects[0], aid) ?? fail bsqlite.Error.Io].clone()
+        finish(mut db, ar, Reply { status: DONE, output: "Half done.\n```task-outcome\n{\"outcome\":\"partial\",\"remaining\":[\"finish the client check\"],\"checks\":[\"unit test\"]}\n```" })?
+        let _ = sync(mut db, mut s)?
+        let ak = spot(s.projects[0], author) ?? fail bsqlite.Error.Usage
+        assert continue_task(mut db, s, 0, ak, "Desktop")?.is_empty()
+        let _ = sync(mut db, mut s)?
+        let first = s.projects[0].runs[s.projects[0].runs.len() - 1].clone()
+        assert first.live && first.due == 0 && first.id > aid
+        // Another window or process after restart sees the live continuation and refuses a duplicate.
+        let other = open_store("/board")?
+        defer bsqlite.Database.close(move other)
+        let fresh = State { projects: [], home: "/board" }
+        let _ = sync(mut other, mut fresh)?
+        let count = fresh.projects[0].runs.len()
+        assert !continue_task(mut other, fresh, 0, ak, "Desktop")?.is_empty()
+        let _ = sync(mut other, mut fresh)?
+        assert fresh.projects[0].runs.len() == count
+        // Stopping the queued continuation never auto-reruns and keeps the explicit partial result.
+        assert stop_run(mut db, first.id)?
+        let _ = sync(mut db, mut s)?
+        assert !s.projects[0].runs.any(|r| r.live)
+        assert s.projects[0].runs[run_in(s.projects[0], first.id) ?? fail bsqlite.Error.Io].routine_result.is_empty()
+        assert state(s.projects[0], ak) == "Partial"
+        // Explicit retries are bounded and backed off.
+        let last_due = 0u64
+        for attempt in 2..5u64 {
+            assert continue_task(mut db, s, 0, ak, "Desktop")?.is_empty()
+            let _ = sync(mut db, mut s)?
+            let queued = s.projects[0].runs[s.projects[0].runs.len() - 1].clone()
+            let expected = continue_backoff(attempt)
+            assert queued.due == expected.to_u64() && queued.waiting.starts_with("Continues ")
+            assert queued.due > last_due
+            last_due = queued.due
+            assert stop_run(mut db, queued.id)?
+            let _ = sync(mut db, mut s)?
+        }
+        let capped = s.projects[0].runs.len()
+        let capped_ans = continue_task(mut db, s, 0, ak, "Desktop")?
+        assert capped_ans == "T-$author reached the continuation limit. Send it a message or start it again explicitly."
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == capped
+        // A person's own new run resets the allowance; the limit is not permanent.
+        let manual = enqueue(mut db, author, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s-1", tree: "T-$author-tree" }, .Now, "run choice")?
+        assert manual > 0
+        let _ = sync(mut db, mut s)?
+        let manual_run = s.projects[0].runs[run_in(s.projects[0], manual) ?? fail bsqlite.Error.Io].clone()
+        assert stop_run(mut db, manual_run.id)?
+        let _ = sync(mut db, mut s)?
+        assert !continue_task(mut db,s,0,ak,"Desktop")?.is_empty()
+        assert state(s.projects[0],ak) == CANCELLED
+        // Only a new explicit objective result starts a new continuation lineage.
+        let another = enqueue(mut db,author,Run {task:0,agent:"Codex",status:"",node:"Local",session:"s-1",tree:"T-$author-tree"},.Now,"run choice")?
+        let _ = sync(mut db,mut s)?
+        let fresh_run = s.projects[0].runs[run_in(s.projects[0],another) ?? fail bsqlite.Error.Io]
+        finish(mut db,fresh_run,Reply {status:DONE,output:"Half done.\n```task-outcome\n{\"outcome\":\"partial\",\"remaining\":[\"check\"]}\n```"})?
+        let _ = sync(mut db,mut s)?
+        assert continue_task(mut db,s,0,ak,"Desktop")?.is_empty()
+        let _ = sync(mut db,mut s)?
+        let resumed = s.projects[0].runs[s.projects[0].runs.len()-1]
+        assert resumed.due==0 && resumed.live
+    }
+}
+
+test "task outcome never bypasses approvals or reviewer verdicts" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        // Only author work tasks are eligible, never chats, goals, reviews, follows or publications.
+        let task = Task { id: 1, text: "Implement", kind: TASK }
+        let normal = Run { task: 0, agent: "Codex", status: DONE, role: "" }
+        assert task_outcome_eligible(task, normal)
+        assert !task_outcome_eligible(Task { kind: CHAT, text: "Implement" }, normal)
+        assert !task_outcome_eligible(Task { kind: GOAL, text: "Implement" }, normal)
+        assert !task_outcome_eligible(Task { kind: TASK, text: "Review T-1: work" }, normal)
+        assert !task_outcome_eligible(Task { kind: TASK, text: "Follow a/b#2", base: "" }, normal)
+        assert !task_outcome_eligible(Task { kind: TASK, text: "Implement", base: "pull/1/aa/bb/repo" }, normal)
+        assert !task_outcome_eligible(task, Run { task: 0, agent: "Codex", status: DONE, role: "Reviewer" })
+        assert !task_outcome_eligible(task, Run { task: 0, agent: "Codex", status: DONE, delegated: "review" })
+        assert !task_outcome_eligible(task, Run { task: 0, agent: "Codex", status: DONE, delegated: "news" })
+        assert !task_outcome_eligible(task, Run { task: 0, agent: "Codex", status: DONE, publish: true })
+        assert !task_outcome_eligible(task, Run { task: 0, agent: "Codex", status: DONE, prompt: "Review\n$REVIEW_FORM" })
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        set_mode(mut db, 1, 0)?
+        let author = add_task(mut db, 1, "Implement export", TASK, [])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let aid = enqueue(mut db, author, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s-1", tree: "T-$author-tree" })?
+        let _ = sync(mut db, mut s)?
+        let ar = s.projects[0].runs[run_in(s.projects[0], aid) ?? fail bsqlite.Error.Io].clone()
+        finish(mut db, ar, Reply { status: DONE, output: "Partial work.\n```task-outcome\n{\"outcome\":\"partial\",\"remaining\":[\"another check\"],\"checks\":[\"one test\"]}\n```", changes: "diff" })?
+        let _ = sync(mut db, mut s)?
+        let ak = spot(s.projects[0], author) ?? fail bsqlite.Error.Usage
+        assert continue_task(mut db, s, 0, ak, "Desktop")?.is_empty()
+        let _ = sync(mut db, mut s)?
+        let cont = s.projects[0].runs[s.projects[0].runs.len() - 1].clone()
+        assert !cont.approved && !cont.publish && cont.plan.is_empty()
+        assert !s.projects[0].runs.any(|r| r.publish) && s.pulls.is_empty()
+        // A read-only review verdict stays an untouched verdict even if its prose includes a task outcome block.
+        let review = add_task(mut db, 1, "Review T-$author: Implement export", TASK, [author])?
+        let _ = sync(mut db, mut s)?
+        let rid = enqueue(mut db, review, Run { task: 0, agent: "Codex", role: "Reviewer", status: "", node: "Local", delegated: "review", prompt: "Review\n$REVIEW_FORM\n\n$VERDICT_FORM" })?
+        let _ = sync(mut db, mut s)?
+        let rr = s.projects[0].runs[run_in(s.projects[0], rid) ?? fail bsqlite.Error.Io].clone()
+        let verdict = "Not ready\nChecks: focused tests passed\nfile.blood:10 needs a case\n```task-outcome\n{\"outcome\":\"partial\",\"remaining\":[\"x\"],\"checks\":[\"y\"]}\n```"
+        finish(mut db, rr, Reply { status: DONE, output: verdict.clone() })?
+        let _ = sync(mut db, mut s)?
+        let done = s.projects[0].runs[run_in(s.projects[0], rid) ?? fail bsqlite.Error.Io]
+        let rk = spot(s.projects[0], review) ?? fail bsqlite.Error.Usage
+        assert done.routine_result.is_empty() && done.output == verdict && state(s.projects[0], rk) == DONE && finished(s.projects[0], rk)
+    }
+}
+
+test "dogfood review ordinary child title cannot bypass unfinished parent" {
+    let p = Project { tasks: [Task { id: 1, kind: TASK, text: "Build export" }, Task { id: 2, kind: TASK, text: "Review T-1 then implement followup", after: [1] }], runs: [Run { id: 1, task: 0, agent: "Codex", node: "Local", status: DONE, routine_result: "partial" }, Run { id: 2, task: 1, agent: "Codex", node: "Local", role: "Backend Developer", status: QUEUED }] }
+    assert !review_dependency(p, 1, 0)
+    assert !unmet(p, 1).is_empty()
+    p.runs[1].delegated = "review"
+    assert !review_dependency(p,1,0)
+    p.runs[1].prompt = review_source_line(1,99)
+    assert !review_dependency(p,1,0)
+    p.runs[1].prompt = review_source_line(1,1)
+    p.runs[1].status = DONE
+    assert !review_dependency(p,1,0)
+    p.runs[1].role = "Reviewer"
+    assert !review_dependency(p,1,0)
+    p.runs[1].live = true
+    p.runs[1].status = QUEUED
+    assert review_dependency(p,1,0)
+    p.runs.push(Run {id:3,task:0,agent:"Codex",status:QUEUED,node:"Local",live:true})
+    assert !review_dependency(p,1,0)
+}
+
+
+test "dogfood review repeated partial continuations retain their lineage and cap" {
+    provide { std.sys.MemFs,std.sys.Clock.Test,std.sys.Env.Test,std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let task = add_task(mut db,1,"Implement export",TASK,[])?
+        let first = enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"Local",session:"s"})?
+        let s = State {projects:[],home:"/board"}
+        let _ = sync(mut db,mut s)?
+        let partial = Reply {status:DONE,output:"More work.\n```task-outcome\n{\"outcome\":\"partial\",\"remaining\":[\"check\"]}\n```"}
+        let initial = s.projects[0].runs[run_in(s.projects[0],first) ?? fail bsqlite.Error.Io]
+        finish(mut db,initial,partial)?
+        let _ = sync(mut db,mut s)?
+        let k = spot(s.projects[0],task) ?? fail bsqlite.Error.Io
+        for attempt in 1..5u64 {
+            assert continue_task(mut db,s,0,k)?.is_empty()
+            let _ = sync(mut db,mut s)?
+            let next = s.projects[0].runs[last_work(s.projects[0],k) ?? fail bsqlite.Error.Io]
+            assert next.due == (if attempt==1 {0u64} else {(unix_now()+continue_backoff(attempt)).to_u64()})
+            finish(mut db,next,partial)?
+            let _ = sync(mut db,mut s)?
+        }
+        assert continue_task(mut db,s,0,k)?.contains("continuation limit")
+        let _ = run_sql(mut db,"UPDATE tasks SET gone=1 WHERE id=?",[num(task)])?
+        assert continue_task(mut db,s,0,k)?.contains("Restore this task")
+    }
+}
+
+test "completed partial and blocker continuations keep one capped lineage and hold dependents" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        set_mode(mut db, 1, 0)?
+        let author = add_task(mut db, 1, "Implement export", TASK, [])?
+        let dependent = add_task(mut db, 1, "Document export", TASK, [author])?
+        let first = enqueue(mut db, author, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s", tree: "T-$author-tree" })?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let partial = Reply { status: DONE, output: "More work.\n```task-outcome\n{\"outcome\":\"partial\",\"remaining\":[\"check\"],\"checks\":[\"one test\"]}\n```" }
+        let blocked = Reply { status: DONE, output: "Still blocked.\n```task-outcome\n{\"outcome\":\"blocker\",\"remaining\":[\"dependency access\"],\"checks\":[\"one test\"]}\n```" }
+        let initial = s.projects[0].runs[run_in(s.projects[0], first) ?? fail bsqlite.Error.Io].clone()
+        finish(mut db, initial, partial)?
+        let _ = sync(mut db, mut s)?
+        let ak = spot(s.projects[0], author) ?? fail bsqlite.Error.Io
+        let dk = spot(s.projects[0], dependent) ?? fail bsqlite.Error.Io
+        assert unmet(s.projects[0], dk) == "T-$author" && !finished(s.projects[0], ak)
+        for attempt in 1..CONTINUE_LIMIT + 1u64 {
+            assert continue_task(mut db, s, 0, ak)?.is_empty()
+            let raw = text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt(continue_key(author))])?, 0, 0)
+            let saved = std.json.decode<ContinueState>(raw) ?? ContinueState {}
+            assert saved.lineage == first && saved.attempts == attempt && saved.run > first
+            let _ = sync(mut db, mut s)?
+            let next = s.projects[0].runs[last_work(s.projects[0], ak) ?? fail bsqlite.Error.Io].clone()
+            assert next.id == saved.run
+            let expected_due = if attempt == 1 { 0u64 } else { (unix_now() + continue_backoff(attempt)).to_u64() }
+            assert next.due == expected_due
+            if attempt % 2 == 1 { finish(mut db, next, partial)? } else { finish(mut db, next, blocked)? }
+            let _ = sync(mut db, mut s)?
+            assert !finished(s.projects[0], ak) && unmet(s.projects[0], dk) == "T-$author"
+            assert state(s.projects[0], ak) == (if attempt % 2 == 1 { "Partial" } else { "Blocked" })
+        }
+        let capped = s.projects[0].runs.len()
+        assert continue_task(mut db, s, 0, ak)?.contains("continuation limit")
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == capped
+        assert !finished(s.projects[0], ak) && unmet(s.projects[0], dk) == "T-$author"
+    }
+}
+
+test "fresh owner run after the cap starts a new continuation lineage separately" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        set_mode(mut db, 1, 0)?
+        let author = add_task(mut db, 1, "Implement export", TASK, [])?
+        let dependent = add_task(mut db, 1, "Document export", TASK, [author])?
+        let first = enqueue(mut db, author, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s", tree: "T-$author-tree" })?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let partial = Reply { status: DONE, output: "More work.\n```task-outcome\n{\"outcome\":\"partial\",\"remaining\":[\"check\"],\"checks\":[\"one test\"]}\n```" }
+        let initial = s.projects[0].runs[run_in(s.projects[0], first) ?? fail bsqlite.Error.Io].clone()
+        finish(mut db, initial, partial)?
+        let _ = sync(mut db, mut s)?
+        let ak = spot(s.projects[0], author) ?? fail bsqlite.Error.Io
+        let dk = spot(s.projects[0], dependent) ?? fail bsqlite.Error.Io
+        for _ in 1..CONTINUE_LIMIT + 1u64 {
+            assert continue_task(mut db, s, 0, ak)?.is_empty()
+            let _ = sync(mut db, mut s)?
+            let next = s.projects[0].runs[last_work(s.projects[0], ak) ?? fail bsqlite.Error.Io].clone()
+            finish(mut db, next, partial)?
+            let _ = sync(mut db, mut s)?
+        }
+        assert continue_task(mut db, s, 0, ak)?.contains("continuation limit")
+        // A person's fresh run is a separate workflow and clears the previous continuation line.
+        let fresh = enqueue(mut db, author, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s", tree: "T-$author-tree" }, .Now, "run choice")?
+        assert fresh > 0
+        assert text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt(continue_key(author))])?, 0, 0).is_empty()
+        let _ = sync(mut db, mut s)?
+        let fresh_run = s.projects[0].runs[run_in(s.projects[0], fresh) ?? fail bsqlite.Error.Io].clone()
+        finish(mut db, fresh_run, partial)?
+        let _ = sync(mut db, mut s)?
+        assert !finished(s.projects[0], ak) && unmet(s.projects[0], dk) == "T-$author"
+        assert continue_task(mut db, s, 0, ak)?.is_empty()
+        let _ = sync(mut db, mut s)?
+        let resumed = s.projects[0].runs[last_work(s.projects[0], ak) ?? fail bsqlite.Error.Io].clone()
+        assert resumed.live && resumed.due == 0
+        let raw = text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt(continue_key(author))])?, 0, 0)
+        let saved = std.json.decode<ContinueState>(raw) ?? ContinueState {}
+        assert saved.lineage == fresh && saved.attempts == 1 && saved.run == resumed.id
+    }
+}

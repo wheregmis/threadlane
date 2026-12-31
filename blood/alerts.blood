@@ -37,7 +37,7 @@ const REMIND: i64 = 600
 fn waiting(s: State) -> u64 {
     let count = 0u64
     for job in s.live { if !job.request.is_empty() { count += 1 } }
-    for p in s.pulls { if p.behind > 0 || (repairable(p) && !repair_covers(s,p)) { count += 1 } }
+    for p in s.pulls { if needs_look(p) || visible_repair(s, p) is .Some(_) { count += 1 } }
     count
 }
 
@@ -98,7 +98,7 @@ fn announce(mut s: State, now: i64) -> (Vec<Alert>, Vec<str>) {
         open.push(ask_alert(p, r, job))
     }
     for x in s.pulls {
-        if !repairable(x) || repair_covers(s,x) { continue }
+        if !repairable(x) { continue }
         for p in s.projects {
             let .Some(k) = spot(p, x.task) else { continue }
             open.push(Alert { id: "pull-${x.url}-${x.news.len()}", title: "${project_name(p)}: news from GitHub", body: "${task_name(p, k)}\n${short_label(x.words, 300)}" })

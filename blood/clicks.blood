@@ -642,18 +642,17 @@ test "project approval switches persist independently and the space maximum limi
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
         add_project(mut db, "/code")?
-        let h = Hand { s: State { projects: [], home: "/board" }, high: 1650.0 }
+        let h = Hand { s: State { projects: [], home: "/board" }, high: 1400.0 }
         let _ = sync(mut db, mut h.s)?
         h.s.view.page = .Approvals
         let sh = ui.Window.open(1000.0, h.high, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 1000.0, h.high)
         for i in 0..AUTO_FEATURES.len() {
-            let before = auto_enabled(h.s, 1, AUTO_FEATURES[i])
-            assert before == (AUTO_FEATURES[i] != "repairs")
+            assert auto_enabled(h.s, 1, AUTO_FEATURES[i])
             assert tap(mut h, mut db, mut scene, mut sh, AUTO_LABELS[i])
             let _ = sync(mut db, mut h.s)?
-            assert auto_enabled(h.s, 1, AUTO_FEATURES[i]) != before
+            assert !auto_enabled(h.s, 1, AUTO_FEATURES[i])
         }
         h.s.view.page = .Settings
         assert tap(mut h, mut db, mut scene, mut sh, "Agents") && tap(mut h, mut db, mut scene, mut sh, "Start")
@@ -1210,7 +1209,7 @@ test "remote routine and standalone issue facts cross the worker ticket, Inbox a
     }
 }
 
-test "desktop Inbox offers review for draft notices and cancellation for waiting repairs" {
+test "desktop Inbox offers review for draft notices and Fix for a failed check" {
     provide { ui.WindowHost } {
         let g = sample()
         g.live = []
@@ -1224,7 +1223,7 @@ test "desktop Inbox offers review for draft notices and cancellation for waiting
         let h = Hand { s: g.clone(), high: 620.0 }
         look(h, mut scene, mut sh)
         let actions = ui.key("window").child("middle").child("project").child("requests").child("pull1-${p.url}").child("act")
-        assert scene.control(actions.child("fix").child("action")).is_none()
+        assert waiting(g) == 0 && scene.control(actions.child("fix").child("action")).is_none()
         let (x,y) = find_label(scene, "Review", h.high) ?? { assert false; return }
         send(mut h,mut scene,.Down { x,y })
         send(mut h,mut scene,.Up { x,y })
@@ -1235,9 +1234,5 @@ test "desktop Inbox offers review for draft notices and cancellation for waiting
         h.s = g.clone()
         look(h,mut scene,mut sh)
         assert find_label(scene,"Ask the agent to fix this",h.high).is_some()
-        g.options.push(Choose { name: "waiting-fix:1", value: std.json.encode(["1", "build-1", "session", "tree", std.json.encode(g.pulls)].to_vec()) })
-        h.s = move g
-        look(h, mut scene, mut sh)
-        assert find_label(scene, "Cancel fix", h.high).is_some()
     }
 }

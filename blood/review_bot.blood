@@ -83,7 +83,7 @@ fn quota_notice(body: str) -> bool {
 fn rabbit_kind(login: str, body: str, state: str) -> str {
     if login != "coderabbitai" && login != "coderabbitai[bot]" { return "" }
     let b = body.lower()
-    if state == "CHANGES_REQUESTED" || (b.contains("actionable comments posted:") && !b.contains("actionable comments posted: 0")) { return "actionable findings" }
+    if state == "CHANGES_REQUESTED" || b.contains("outside diff range comments") || (b.contains("actionable comments posted:") && !b.contains("actionable comments posted: 0")) { return "actionable findings" }
     if state.is_empty() && quota_notice(body) { return "quota" }
     if b.contains("draft") && (b.contains("skip") || b.contains("not review")) { return "draft skipped" }
     if state == "APPROVED" || state == "COMMENTED" || b.contains("review completed") || b.contains("no actionable comments") { return "review completed" }

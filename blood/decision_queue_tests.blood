@@ -128,7 +128,6 @@ test "All spaces Inbox binds PR news to its displayed batch and drops a handled 
         assert decision_allowed(s, .FixPull(231, [s.pulls[0].clone()]), "/root")
         assert !decision_allowed(s, pull_fix_click(s, 231), "/root")
         assert !decision_allowed(s, .ReviewNews(231, s.pulls[1].url.clone()), "/root")
-        assert !decision_allowed(s, .CancelFix(231, "stale request"), "/root")
         assert !decision_allowed(s, .SkipNews(dismiss_key(s.pulls[1])), "/root")
         let _ = db.exec("UPDATE pulls SET news = '[]' WHERE url LIKE '%/1298'")?
         assert !decision_allowed(s, .SkipNews(dismiss_key(s.pulls[0])), "/root")

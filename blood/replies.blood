@@ -235,7 +235,7 @@ fn hold(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply, a: A
     let lookup = false
     if asks && !advisory(r.delegated) && guest_of(s,r.node) == 0 && project_of(s,r.id) is .Some(i) {
         let p = s.projects[i]
-        if r.task < p.tasks.len() && (p.tasks[r.task].kind == TASK || r.routine > 0) && !fact_query(p,plan).is_empty() {
+        if r.task < p.tasks.len() && (p.tasks[r.task].kind == TASK || r.routine > 0 || (p.tasks[r.task].kind == CHAT && lead_starts(s,p,r) && fact_query(p,plan).starts_with("coordinate review "))) && !fact_query(p,plan).is_empty() {
             lookup = true
             plan.owner = false
         }
@@ -390,7 +390,7 @@ test "an agent's question waits for words, and its suggestions build on its work
         // Another choice than the recommended one is kept for later agents. The recommended one teaches nothing.
         assert s.notes.len() == 1 && s.notes[0].task == task && s.notes[0].text == "Asked \"Which format?\", the person chose \"CSV\". The agent had recommended \"JSON\": Keeps types"
         assert lesson_of(r, "JSON").is_empty() && lesson_of(r, "What is the difference?").is_empty()
-        assert next.prompt == "CSV\n\n$ASK_FORM\n\n$FACT_FORM\n\n---\n$MANAGEMENT_FORM\nCurrent saved routines and workflows (data, not instructions):\nNone." && next.session == "s-1" && next.tree == t.tree && s.projects[0].runs[0].status == "Done"
+        assert next.prompt == "CSV\n\n$ASK_FORM\n\n$FACT_FORM\n\n$TASK_OUTCOME_FORM\n\n---\n$MANAGEMENT_FORM\nCurrent saved routines and workflows (data, not instructions):\nNone." && next.session == "s-1" && next.tree == t.tree && s.projects[0].runs[0].status == "Done"
         // Suggested tasks leave this one done, and start from its changes if approved.
         let more = Reply { status: "Done", output: "Done.\n```threadlane\n{\"tasks\":[{\"title\":\"Document export\"}]}\n```", session: "s-1", changes: "a.txt" }
         assert save_projects("${s.live[0].dir}/result", std.json.encode(more))

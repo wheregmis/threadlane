@@ -27,6 +27,7 @@ test "verdict identity needs an authorized independent account and an open curre
 const REVIEW_FAKE: str = "#!/bin/sh
 set -eu
 if test \"$$1\" = pr; then cat live; exit; fi
+if test \"$$1\" = api && test \"$$2\" = graphql; then cat pin; exit; fi
 test \"$$2\" = --hostname
 test \"$$3\" = github.com
 case \"$$4\" in
@@ -52,6 +53,12 @@ case \"$$4\" in
   *) exit 9;;
 esac
 "
+
+priv fn fake_live_pin(repo: str, number: u64, state: str, head: str, tip: str, stale: str, base: str, branch_name: str, cross: bool, repo_name: str = "") -> str {
+    let cross_text = if cross { "true" } else { "false" }
+    let name = if repo_name.is_empty() { repo } else { repo_name.clone() }
+    "{\"data\":{\"repository\":{\"nameWithOwner\":\"$name\",\"pullRequest\":{\"number\":$number,\"url\":\"https://github.com/$repo/pull/$number\",\"state\":\"$state\",\"isCrossRepository\":$cross_text,\"headRefOid\":\"$head\",\"headRef\":{\"name\":\"$branch_name\",\"target\":{\"oid\":\"$tip\"}},\"baseRefOid\":\"$stale\",\"baseRef\":{\"target\":{\"oid\":\"$base\"}}}}}}"
+}
 
 test "linked reviews hand one repair to the original author and publish a fresh second verdict" {
     provide { std.sys.Host, Setenv } {
@@ -97,6 +104,10 @@ test "linked reviews hand one repair to the original author and publish a fresh 
             pr.detail_at = pr.meta_at
             pr.detail_mark = detail_mark(pr)
             assert save_projects("$dir/live",std.json.encode(pr))
+            // The cached PR baseRefOid is stale in this fixture; only the live
+            // direct refs decide whether the pin is still current.
+            let live_pin = fake_live_pin(repo,7,"OPEN",head,head,head,base,branch(tree),false)
+            assert save_projects("$dir/pin",live_pin)
             let target = "{\"state\":\"open\",\"head\":{\"sha\":\"$head\"},\"base\":{\"sha\":\"$base\",\"repo\":{\"full_name\":\"$repo\",\"permissions\":{\"push\":true}}},\"user\":{\"login\":\"owner\",\"node_id\":\"U1\"},\"draft\":false}"
             assert save_projects("$dir/target",target)
             let link = "$url#pullrequestreview-$round"
@@ -130,6 +141,8 @@ test "linked reviews hand one repair to the original author and publish a fresh 
             let _ = sync(mut db,mut s)?
             assert linked_review_words(s.projects[0],pin).contains("pending publication")
             assert s.live.len() == 1
+            assert s.projects[0].tasks[round].after.is_empty()
+            assert finished(s.projects[0],0) == (round == 2)
             let pending = s.projects[0].runs[s.projects[0].runs.len()-1].clone()
             assert pending.publish && pending.live && !pending.approved
             let t = Ticket {agent:0,node:"Local",prompt:"",base:pin.clone(),review:true,publish:true,deeds:deeds_of(pending)}
@@ -195,10 +208,35 @@ test "linked reviews hand one repair to the original author and publish a fresh 
                 let guard = Ticket {agent:0,node:"Local",tree:tree.clone(),prompt:"",session:"original",existing:true,review:true,base:"${REPAIR_BASE}$pin"}
                 assert save_projects("$home/ticket",std.json.encode(guard))
                 assert read_ticket(home).is_some()
-                assert repair_checkout(home,dir,guard)
+                // A stale cached PR base differs from the direct target, but
+                // the exact direct pin still matches the checkout.
                 assert save_projects("$dir/live",std.json.encode(stale))
-                assert !repair_checkout(home,dir,guard)
+                assert repair_checkout(home,dir,guard) && current_review_pin(dir,pin,tree)
                 assert save_projects("$dir/live",std.json.encode(pr))
+                // Direct target moved, head moved, head raced or data unavailable.
+                assert save_projects("$dir/pin",fake_live_pin(repo,7,"OPEN",head,head,head,head,branch(tree),false))
+                assert !current_review_pin(dir,pin) && !repair_checkout(home,dir,guard)
+                assert save_projects("$dir/pin",fake_live_pin(repo,7,"OPEN",base,base,head,base,branch(tree),false))
+                assert !current_review_pin(dir,pin) && !repair_checkout(home,dir,guard)
+                assert save_projects("$dir/pin",fake_live_pin(repo,7,"OPEN",head,base,head,base,branch(tree),false))
+                assert !current_review_pin(dir,pin) && !repair_checkout(home,dir,guard)
+                assert save_projects("$dir/pin","{\"errors\":[{\"message\":\"unavailable\"}]}")
+                assert !current_review_pin(dir,pin) && !repair_checkout(home,dir,guard)
+                assert save_projects("$dir/pin","{\"data\":{\"repository\":{\"nameWithOwner\":\"$repo\",\"pullRequest\":{\"number\":7,\"url\":\"https://github.com/$repo/pull/7\",\"state\":\"OPEN\",\"isCrossRepository\":false,\"headRefOid\":\"$head\",\"headRef\":{\"name\":\"${branch(tree)}\",\"target\":{\"oid\":\"$head\"}},\"baseRef\":{}}}}}")
+                assert !current_review_pin(dir,pin) && !repair_checkout(home,dir,guard)
+                std.sys.Fs.remove("$dir/pin")?
+                assert !current_review_pin(dir,pin) && !repair_checkout(home,dir,guard)
+                // Repository, state, owner branch and cross-repo constraints stay exact.
+                assert save_projects("$dir/pin",fake_live_pin(repo,7,"CLOSED",head,head,head,base,branch(tree),false))
+                assert !repair_checkout(home,dir,guard)
+                assert save_projects("$dir/pin",fake_live_pin(repo,7,"OPEN",head,head,head,base,branch(tree),true))
+                assert !repair_checkout(home,dir,guard) && current_review_pin(dir,pin)
+                assert save_projects("$dir/pin",fake_live_pin(repo,7,"OPEN",head,head,head,base,"other-branch",false))
+                assert !repair_checkout(home,dir,guard) && current_review_pin(dir,pin)
+                assert save_projects("$dir/pin",fake_live_pin("acme/other",7,"OPEN",head,head,head,base,branch(tree),false))
+                assert !current_review_pin(dir,pin) && !repair_checkout(home,dir,guard)
+                assert save_projects("$dir/pin",live_pin)
+                assert repair_checkout(home,dir,guard)
                 assert save_projects("$copy/manual","keep")
                 assert !repair_checkout(home,dir,guard)
                 std.sys.Fs.remove("$copy/manual")?
@@ -211,3 +249,46 @@ test "linked reviews hand one repair to the original author and publish a fresh 
 }
 
 @derive(std.Json) struct ReviewFixture { state:str, commit_id:str, body:str }
+
+test "dogfood legacy published work still gets commit-pinned review without local outcome receipt" {
+    provide { std.sys.Host } {
+        let tmp=std.test.TempDir.with_prefix("threadlane-legacy-review-")?
+        defer tmp.close_quiet()
+        let home=tmp.path()
+        let dir="$home/code"
+        std.sys.Fs.make_dir_all(dir)?
+        assert git(dir,["init","--quiet","--initial-branch=main"]).status==DONE
+        assert git(dir,["remote","add","origin","https://github.com/acme/repo.git"]).status==DONE
+        assert git(dir,["commit","--quiet","--allow-empty","-m","base"]).status==DONE
+        let base=git(dir,["rev-parse","HEAD"]).output
+        assert git(dir,["commit","--quiet","--allow-empty","-m","published"]).status==DONE
+        let head=git(dir,["rev-parse","HEAD"]).output
+        let repo="acme/repo"
+        let url="https://github.com/$repo/pull/7"
+        let tree="T-1-author"
+        let db=open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,dir)?
+        let _=db.exec("UPDATE projects SET mode=3")?
+        assert save_member(mut db,[],Member {name:"Reviewer",about:"Check it.",agent:"Codex",mode:3})?.is_empty()
+        let task=add_task(mut db,1,"Prior published work",TASK,[])?
+        let a=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Local",tree:tree.clone(),session:"prior-session",status:""})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,changes=? WHERE id=?",[txt(DONE),txt("Prior change"),num(a)])?
+        let sent=enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",tree:tree.clone(),node:"Local",publish:true})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,output=? WHERE id=?",[txt(DONE),txt("$PULL_LINE$url"),num(sent)])?
+        let _=run_sql(mut db,"INSERT INTO pulls(task,url,state) VALUES(?,?,'OPEN')",[num(task),txt(url)])?
+        let s=State {home:home.clone(),projects:[]}
+        let pr=GithubPull {number:7,state:"OPEN",url:url.clone(),headRepository:repo.clone(),headRefName:branch(tree),isCrossRepository:false,ownership_hold:"",baseRefOid:base.clone(),headRefOid:head.clone()}
+        pr.meta_at=unix_now()
+        pr.detail_at=pr.meta_at
+        pr.detail_mark=detail_mark(pr)
+        let _=sync(mut db,mut s)?
+        assert option_of(s,"auto-review-outcome:$task").is_empty()
+        reconcile_linked_review(mut db,s,task,repo,pr)?
+        reconcile_linked_review(mut db,s,task,repo,pr)?
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].tasks.len()==2
+        assert s.projects[0].tasks[1].base==linked_pin(repo,pr)
+        assert s.projects[0].runs[last_work(s.projects[0],1) ?? fail bsqlite.Error.Io].role=="Reviewer"
+    }
+}

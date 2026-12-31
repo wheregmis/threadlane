@@ -6,6 +6,7 @@ root=$(mktemp -d)
 first=''
 slot_owner=''
 trap 'if [[ -n "$first" ]]; then kill "$first" 2>/dev/null || true; fi; if [[ -n "$slot_owner" ]]; then kill "$slot_owner" 2>/dev/null || true; fi; rm -rf "$root"' EXIT
+trap 'exit 1' HUP INT TERM
 export THREADLANE_BLOOD_HOME="$root/board" THREADLANE_SPACES="$root/board"
 unset THREADLANE_RELAY_HOME
 app="$PWD/threadlane"
@@ -45,17 +46,30 @@ wait "$slot_owner"; slot_owner=''
 grep '"status":"Done"' "$THREADLANE_BLOOD_HOME/jobs/.job-fixture/result"
 wait "$first"; first=''
 grep drained "$root/drain"
-./threadlane benchmark 5 -- /bin/sh -c 'sleep 2; echo measured' > "$root/first" & first=$!
-for _ in {1..100}; do
-  [[ $(cat "$THREADLANE_BLOOD_HOME/jobs/measurement-state" 2>/dev/null || true) == measuring ]] && break
+# The first measurement left its state file behind; stale text is ignored, so wait for
+# this process to actually start and hold the lease before testing contention.
+rm -f "$THREADLANE_BLOOD_HOME/jobs/measurement-state"
+release="$root/release"
+measuring="$root/measuring"
+./threadlane benchmark 20 -- /bin/sh -c ': > "$1"; echo measured; while [ ! -f "$2" ]; do sleep .05; done' sh "$measuring" "$release" > "$root/first" & first=$!
+for _ in {1..400}; do
+  [[ -f "$measuring" ]] && break
   kill -0 "$first"
   sleep .02
 done
+[[ -f "$measuring" ]]
 [[ $(cat "$THREADLANE_BLOOD_HOME/jobs/measurement-state") == measuring ]]
-if ./threadlane benchmark 2 -- /bin/echo overlaps > "$root/second" 2>&1; then echo 'Overlapping lease accepted' >&2; exit 1; fi
+set +e
+./threadlane benchmark 2 -- /bin/echo overlaps > "$root/second" 2>&1
+overlap_status=$?
+set -e
+if [[ $overlap_status -eq 0 ]]; then echo 'Overlapping lease accepted' >&2; exit 1; fi
+if [[ $overlap_status -ne 2 ]]; then echo "Overlapping lease exited $overlap_status, expected 2" >&2; exit 1; fi
 grep 'Another measurement has already reserved' "$root/second"
+touch "$release"
 wait "$first"; first=''
 grep 'measured' "$root/first"
+grep 'Measurement Done' "$root/first"
 # Expired measurement releases the lock, and explicit literal argv is preserved.
 if ./threadlane benchmark 1 -- /bin/sleep 3 > "$root/timeout"; then echo 'Timeout unexpectedly succeeded' >&2; exit 1; fi
 cat "$root/timeout"

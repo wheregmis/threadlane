@@ -1,0 +1,373 @@
+namespace threadlane
+
+priv fn repair_fixture_meta(head: str, state: str, conclusion: str) -> str {
+    "{\"data\":{\"repository\":{\"p7\":{\"number\":7,\"title\":\"Fix it\",\"url\":\"https://github.com/acme/repo/pull/7\",\"state\":\"$state\",\"isDraft\":false,\"headRefOid\":\"$head\",\"baseRefOid\":\"$REPAIR_BASE_SHA\",\"baseRefName\":\"main\",\"headRefName\":\"threadlane-blood/T-1-a\",\"isCrossRepository\":false,\"headRepository\":{\"nameWithOwner\":\"acme/repo\"},\"mergeable\":\"MERGEABLE\",\"reviewDecision\":\"CHANGES_REQUESTED\",\"updatedAt\":\"2026-12-30T12:00:00Z\",\"author\":{\"login\":\"dev\"},\"closingIssuesReferences\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[]},\"comments\":{\"totalCount\":0},\"reviews\":{\"totalCount\":0},\"reviewThreads\":{\"totalCount\":0},\"commits\":{\"nodes\":[{\"commit\":{\"oid\":\"$head\",\"statusCheckRollup\":{\"contexts\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[{\"name\":\"CI\",\"status\":\"COMPLETED\",\"conclusion\":\"$conclusion\",\"detailsUrl\":\"https://x/1\"}]}}}}]}}}}}"
+}
+
+const REPAIR_BASE_SHA: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv fn repair_fixture_detail(head: str) -> str {
+    "{\"data\":{\"repository\":{\"p7\":{\"number\":7,\"headRefOid\":\"$head\",\"updatedAt\":\"2026-12-30T12:00:00Z\",\"reviews\":{\"totalCount\":0,\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[]},\"comments\":{\"totalCount\":0,\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[]},\"reviewThreads\":{\"totalCount\":0,\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[]}}}}}"
+}
+
+test "expired unchanged PR evidence refreshes on demand and resumes one owner repair" {
+    provide { std.sys.Host, Setenv } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-repair-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let old_path = std.os.env("PATH") ?? ""
+        let old_home = std.os.env("THREADLANE_BLOOD_HOME") ?? ""
+        defer set_env("PATH", old_path)
+        defer set_env("THREADLANE_BLOOD_HOME", old_home)
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        std.sys.Fs.make_dir_all("$home/code") ?? fail bsqlite.Error.Io
+        assert save_projects("$home/gh", "#!/bin/sh\nprintf '%s\\n' \"$$*\" >> '$home/calls'\ncase \"$$*\" in\n*'reviewThreads(first:100)'*) cat '$home/detail';;\n*) if [ -f '$home/fail' ]; then echo 'network offline' >&2; exit 1; fi; cat '$home/meta';;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", "$home/gh"])).status == DONE
+        set_env("PATH", "$home:/usr/bin:/bin")
+        set_env("THREADLANE_BLOOD_HOME", home.clone())
+        assert save_projects("$home/meta", repair_fixture_meta(head.clone(), "OPEN", "FAILURE"))
+        assert save_projects("$home/detail", repair_fixture_detail(head.clone()))
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "$home/code")?
+        set_mode(mut db, 1, 0)?
+        let task = add_task(mut db, 1, "Fix export", TASK, [])?
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", node: "Local", tree: "T-1-a", session: "s-1", status: "" })?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE' WHERE task = ?", [num(task)])?
+        let url = "https://github.com/acme/repo/pull/7"
+        let _ = run_sql(mut db, "INSERT INTO pulls(task,url,state) VALUES(?,?,'OPEN')", [num(task), txt(url)])?
+        let sample_now = unix_now() - 200
+        let cache = github_refresh(home, "acme/repo", [7], true, sample_now)
+        let cached = cached_pr(cache, 7) ?? fail bsqlite.Error.Io
+        assert cached.headRefOid == head
+        let shown = read_pull(std.json.encode(cached), std.json.encode(cached.inline))
+        shown.task = task
+        shown.url = url.clone()
+        store_pull(mut db, shown, head.clone())?
+        let stale_row = cached.clone()
+        stale_row.meta_at = unix_now() - 116
+        stale_row.meta_attempt = stale_row.meta_at
+        stale_row.detail_at = stale_row.meta_at
+        assert save_projects(cache_path(home, "acme/repo"), std.json.encode(GithubCache { repo: "acme/repo", rows: [stale_row] }))
+        let s = State { home: home.clone(), projects: [] }
+        let _ = sync(mut db, mut s)?
+        assert s.pulls.len() == 1 && s.pulls[0].news.len() == 1 && s.pulls[0].news[0].key == "checks $head"
+        fix_shown_news(mut db, mut s, task, pulls_of(s, task), true)?
+        let opt = read_repair_intent(mut db, task)?
+        let .Some(first) = opt else { assert false; return }
+        assert first.state == REPAIR_REFRESH && first.run == 1 && first.session == "s-1" && first.node == "Local" && first.tree == "T-1-a"
+        assert first.evidence.len() == 1 && first.evidence[0].repo == "acme/repo" && first.evidence[0].head == head && first.evidence[0].news[0].key == "checks $head"
+        // Repeated click keeps one intent and does not touch a run.
+        fix_shown_news(mut db, mut s, task, pulls_of(s, task), true)?
+        let again = read_repair_intent(mut db, task)?
+        let .Some(second) = again else { assert false; return }
+        assert second.requested == first.requested && second.checked == first.checked && s.projects[0].runs.len() == 1
+        // On-demand targeted refresh runs outside the claim transaction, then resumes once.
+        assert poll_repair_refresh(task) == 0u8
+        let _ = sync(mut db, mut s)?
+        assert read_repair_intent(mut db, task)?.is_none()
+        assert s.projects[0].runs.len() == 2
+        let repair = s.projects[0].runs[1]
+        assert repair.live && repair.session == "s-1" && repair.tree == "T-1-a" && repair.prompt.contains("Failed checks")
+        // Restart/reconcile/dismiss cannot add a second run.
+        let restart = State { home: home.clone(), projects: [] }
+        let _ = sync(mut db, mut restart)?
+        reconcile_repair_intents(mut db, mut restart, unix_now())?
+        assert poll_repair_refresh(task) == 0u8
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 2
+    }
+}
+
+test "changed head, resolved feedback, closed PR and failed reads preserve evidence and require reconfirmation" {
+    provide { std.sys.Host, Setenv } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-repair-change-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let old_path = std.os.env("PATH") ?? ""
+        let old_home = std.os.env("THREADLANE_BLOOD_HOME") ?? ""
+        defer set_env("PATH", old_path)
+        defer set_env("THREADLANE_BLOOD_HOME", old_home)
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let next_head = "dddddddddddddddddddddddddddddddddddddddd"
+        std.sys.Fs.make_dir_all("$home/code") ?? fail bsqlite.Error.Io
+        assert save_projects("$home/gh", "#!/bin/sh\ncase \"$$*\" in\n*'reviewThreads(first:100)'*) cat '$home/detail';;\n*) if [ -f '$home/fail' ]; then echo 'offline' >&2; exit 1; fi; cat '$home/meta';;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", "$home/gh"])).status == DONE
+        set_env("PATH", "$home:/usr/bin:/bin")
+        set_env("THREADLANE_BLOOD_HOME", home.clone())
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "$home/code")?
+        set_mode(mut db, 1, 0)?
+        let task = add_task(mut db, 1, "Fix export", TASK, [])?
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", node: "Local", tree: "T-1-a", session: "s-1", status: "" })?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE' WHERE task = ?", [num(task)])?
+        let url = "https://github.com/acme/repo/pull/7"
+        let _ = run_sql(mut db, "INSERT INTO pulls(task,url,state) VALUES(?,?,'OPEN')", [num(task), txt(url)])?
+        let seed = unix_now() - 200
+        assert save_projects("$home/meta", repair_fixture_meta(head.clone(), "OPEN", "FAILURE"))
+        assert save_projects("$home/detail", repair_fixture_detail(head.clone()))
+        let cache = github_refresh(home, "acme/repo", [7], true, seed)
+        let cached = cached_pr(cache, 7) ?? fail bsqlite.Error.Io
+        let shown = read_pull(std.json.encode(cached), std.json.encode(cached.inline))
+        shown.task = task; shown.url = url.clone()
+        store_pull(mut db, shown, head.clone())?
+        let stale = cached.clone()
+        stale.meta_at = unix_now() - 116; stale.meta_attempt = stale.meta_at; stale.detail_at = stale.meta_at
+        assert save_projects(cache_path(home, "acme/repo"), std.json.encode(GithubCache { repo: "acme/repo", rows: [stale.clone()] }))
+        let s = State { home: home.clone(), projects: [] }
+        let _ = sync(mut db, mut s)?
+        // 1. Failed/offline read keeps the evidence, records a clear state, and retries on reconfirmation.
+        assert save_projects("$home/fail", "1")
+        fix_shown_news(mut db, mut s, task, pulls_of(s, task), true)?
+        assert poll_repair_refresh(task) == 0u8
+        let failed = read_repair_intent(mut db, task)? ?? fail bsqlite.Error.Io
+        assert failed.state == REPAIR_FAILED && failed.evidence[0].head == head && failed.evidence[0].news.len() == 1
+        assert repair_intent_words(failed).contains("Could not refresh GitHub")
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 1 && s.pulls[0].news.len() == 1 && s.pulls[0].words.contains("Cannot read GitHub")
+        std.sys.Fs.remove("$home/fail")?
+        fix_shown_news(mut db, mut s, task, pulls_of(s, task), true)?
+        let retry = read_repair_intent(mut db, task)? ?? fail bsqlite.Error.Io
+        assert retry.state == REPAIR_REFRESH && retry.checked == 0 && retry.requested >= failed.requested
+        // 2. Changed head is not run against the old request.
+        assert save_projects("$home/meta", repair_fixture_meta(next_head.clone(), "OPEN", "FAILURE"))
+        assert save_projects("$home/detail", repair_fixture_detail(next_head.clone()))
+        assert poll_repair_refresh(task) == 0u8
+        let changed = read_repair_intent(mut db, task)? ?? fail bsqlite.Error.Io
+        assert changed.state == REPAIR_CHANGED && changed.reason.contains("head changed") && changed.evidence[0].head == head
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 1 && s.pulls[0].news.len() == 1 && s.pulls[0].news[0].key == "checks $next_head"
+        assert repair_intent_words(changed).contains("Nothing was started")
+        let old_news = s.pulls[0].news[0].clone()
+        // Reconfirming the new exact evidence starts one repair for the new head.
+        fix_shown_news(mut db, mut s, task, pulls_of(s, task), true)?
+        let _ = sync(mut db, mut s)?
+        assert read_repair_intent(mut db, task)?.is_none()
+        assert s.projects[0].runs.len() == 2
+        let repair = s.projects[0].runs[1]
+        assert repair.prompt.contains("checks $next_head") || repair.prompt.contains("Failed checks")
+        // Finish that run, then test resolved checks on the same fresh head.
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE' WHERE id = ?", [num(repair.id)])?
+        let _ = sync(mut db, mut s)?
+        assert save_projects("$home/meta", repair_fixture_meta(next_head.clone(), "OPEN", "SUCCESS"))
+        let resolved = github_refresh(home, "acme/repo", [7], true, unix_now(), true)
+        let rp = cached_pr(resolved, 7) ?? fail bsqlite.Error.Io
+        // Seed a fresh failed news row like the UI had before GitHub changed.
+        let _ = run_sql(mut db, "UPDATE pulls SET seen = '[]' WHERE task = ?", [num(task)])?
+        let shown_resolved = Pull { task: task, url: url.clone(), state: "OPEN", news: [old_news.clone()] }
+        store_pull(mut db, shown_resolved, next_head.clone())?
+        let stale2 = rp.clone()
+        stale2.meta_at = unix_now() - 116; stale2.meta_attempt = stale2.meta_at; stale2.detail_at = stale2.meta_at
+        assert save_projects(cache_path(home, "acme/repo"), std.json.encode(GithubCache { repo: "acme/repo", rows: [stale2] }))
+        let _ = sync(mut db, mut s)?
+        fix_shown_news(mut db, mut s, task, pulls_of(s, task), true)?
+        assert poll_repair_refresh(task) == 0u8
+        let resolved_intent = read_repair_intent(mut db, task)? ?? fail bsqlite.Error.Io
+        assert resolved_intent.state == REPAIR_CHANGED && resolved_intent.reason.contains("resolved") && resolved_intent.evidence[0].news[0].key == old_news.key
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 2 && s.pulls[0].news.is_empty()
+        // 3. Closed PR is never started and keeps the state visible.
+        settle_news(mut db, s.pulls[0].clone())?
+        let _ = run_sql(mut db, "UPDATE pulls SET seen = '[]' WHERE task = ?", [num(task)])?
+        assert save_projects("$home/meta", repair_fixture_meta(next_head.clone(), "OPEN", "FAILURE"))
+        let before_close = github_refresh(home, "acme/repo", [7], true, unix_now(), true)
+        let bc = cached_pr(before_close, 7) ?? fail bsqlite.Error.Io
+        let shown_close = read_pull(std.json.encode(bc), std.json.encode(bc.inline))
+        shown_close.task = task; shown_close.url = url.clone()
+        store_pull(mut db, shown_close, next_head.clone())?
+        let stale3 = bc.clone(); stale3.meta_at = unix_now() - 116; stale3.meta_attempt = stale3.meta_at; stale3.detail_at = stale3.meta_at
+        assert save_projects(cache_path(home, "acme/repo"), std.json.encode(GithubCache { repo: "acme/repo", rows: [stale3] }))
+        let _ = sync(mut db, mut s)?
+        fix_shown_news(mut db, mut s, task, pulls_of(s, task), true)?
+        assert save_projects("$home/meta", repair_fixture_meta(next_head.clone(), "CLOSED", "FAILURE"))
+        assert poll_repair_refresh(task) == 0u8
+        let closed = read_repair_intent(mut db, task)? ?? fail bsqlite.Error.Io
+        assert closed.state == REPAIR_CLOSED && closed.reason.contains("closed") && closed.evidence[0].head == next_head
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 2 && s.pulls[0].news.is_empty()
+        assert repair_intent_for_pull(s, s.pulls[0]) is .Some(_)
+    }
+}
+
+test "capacity wait persists one cancellable intent and resumes after restart" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-repair-capacity-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$home/code") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("$home/github-cache") ?? fail bsqlite.Error.Io
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "$home/code")?
+        set_mode(mut db, 1, 0)?
+        let task = add_task(mut db, 1, "Fix export", TASK, [])?
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", node: "Local", tree: "T-1-a", session: "s-1", status: "" })?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE' WHERE task = ?", [num(task)])?
+        let url = "https://github.com/acme/repo/pull/7"
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let _ = run_sql(mut db, "INSERT INTO pulls(task,url,state) VALUES(?,?,'OPEN')", [num(task), txt(url)])?
+        let pr = GithubPull { number: 7, url: url.clone(), state: "OPEN", headRefOid: head.clone(), baseRefOid: REPAIR_BASE_SHA.clone(), headRefName: "threadlane-blood/T-1-a", headRepository: "acme/repo", isCrossRepository: false, ownership_hold: "", meta_at: unix_now(), detail_at: unix_now(), statusCheckRollup: [GhCheck { name: "CI", status: "COMPLETED", conclusion: "FAILURE" }] }
+        pr.detail_mark = detail_mark(pr)
+        assert save_projects(cache_path(home, "acme/repo"), std.json.encode(GithubCache { repo: "acme/repo", rows: [pr.clone()] }))
+        let p = read_pull(std.json.encode(pr), "[]")
+        p.task = task; p.url = url.clone()
+        assert p.news.len() == 1 && p.news[0].key == "checks $head"
+        store_pull(mut db, p, head.clone())?
+        std.sys.Fs.make_dir_all("$home/jobs") ?? fail bsqlite.Error.Io
+        assert save_projects("$home/jobs/resources-Local.json", std.json.encode(Capacity { slots: 0, sampled: unix_now(), reason: "busy" }))
+        let s = State { home: home.clone(), projects: [] }
+        let _ = sync(mut db, mut s)?
+        assert s.pulls[0].news[0].text == read_pull(std.json.encode(pr), "[]").news[0].text
+        assert news_head_current(home, s.pulls[0].clone(), unix_now(), false)
+        fix_shown_news(mut db, mut s, task, pulls_of(s, task), true)?
+        let waiting = read_repair_intent(mut db, task)? ?? fail bsqlite.Error.Io
+        assert waiting.state == REPAIR_WAITING && waiting.session == "s-1" && waiting.node == "Local"
+        assert s.projects[0].runs.len() == 1
+        // Capacity returns after a restart; the persisted exact intent resumes once.
+        assert save_projects("$home/jobs/resources-Local.json", std.json.encode(Capacity { slots: 1, sampled: unix_now(), reason: "available" }))
+        let restart = State { home: home.clone(), projects: [] }
+        let _ = sync(mut db, mut restart)?
+        reconcile_repair_intents(mut db, mut restart, unix_now())?
+        reconcile_repair_intents(mut db, mut restart, unix_now())?
+        let _ = sync(mut db, mut restart)?
+        assert read_repair_intent(mut db, task)?.is_none()
+        assert restart.projects[0].runs.len() == 2 && restart.projects[0].runs[1].session == "s-1"
+        // Cancel via dismissal removes a pending intent before any handoff.
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE' WHERE task = ?", [num(task)])?
+        let _ = run_sql(mut db, "UPDATE pulls SET seen = '[]' WHERE task = ?", [num(task)])?
+        let p2 = read_pull(std.json.encode(pr), "[]")
+        p2.task = task; p2.url = url.clone()
+        store_pull(mut db, p2, head.clone())?
+        assert save_projects(cache_path(home, "acme/repo"), std.json.encode(GithubCache { repo: "acme/repo", rows: [GithubPull { meta_at: 1, detail_at: 1, ..pr.clone() }] }))
+        let s2 = State { home: home.clone(), projects: [] }
+        let _ = sync(mut db, mut s2)?
+        fix_shown_news(mut db, mut s2, task, pulls_of(s2, task), true)?
+        assert read_repair_intent(mut db, task)?.is_some()
+        settle_displayed_news(mut db, pulls_of(s2, task)[0].clone())?
+        assert read_repair_intent(mut db, task)?.is_none()
+        let _ = sync(mut db, mut s2)?
+        assert s2.projects[0].runs.len() == 2
+    }
+}
+
+test "Inbox keeps a persisted repair state and original evidence visible after resolution" {
+    let w = ui.Scene.open<Msg>(2048, 1240.0, 760.0)
+    let sh = ui.Window.headless(.Dark)
+    let s = State { desktop: true }
+    let url = "https://github.com/a/b/pull/7"
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    s.projects[0].tasks.push(Task { id: 23, text: "Fix export" })
+    s.pulls.push(Pull { task: 23, url: url.clone(), state: "CLOSED", words: "Closed", news: [] })
+    let intent = RepairIntent { task: 23, run: 1, state: REPAIR_CLOSED, reason: "The pull request is closed.",
+        evidence: [RepairEvidence { task: 23, url: url.clone(), repo: "a/b", number: 7, head: head.clone(), base: REPAIR_BASE_SHA.clone(), news: [News { key: "checks $head", text: "Failed checks:\n- CI" }] }] }
+    s.options.push(Choose { name: repair_key(23), value: std.json.encode(intent) })
+    navigate(mut s, .Inbox)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let page = ui.key("window").child("middle").child("project")
+    let rows = page.child("requests")
+    let card = rows.child("pull23-$url")
+    assert w.rect_of(card).is_some()
+    assert w.rect_of(card.child("repair")).is_some() && w.rect_of(card.child("preserved")).is_some()
+    assert w.control(card.child("act").child("skip").child("action")).is_some()
+    assert w.control(card.child("act").child("fix").child("action")).is_none()
+}
+
+test "repair refuses legacy missing base and moved base with unchanged head and news" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-repair-base-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$home/code") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("$home/github-cache") ?? fail bsqlite.Error.Io
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "$home/code")?
+        set_mode(mut db, 1, 0)?
+        let task = add_task(mut db, 1, "Fix export", TASK, [])?
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", node: "Local", tree: "T-1-a", session: "s-1", status: "" })?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE' WHERE task = ?", [num(task)])?
+        let url = "https://github.com/acme/repo/pull/7"
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let old_base = REPAIR_BASE_SHA.clone()
+        let new_base = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        let _ = run_sql(mut db, "INSERT INTO pulls(task,url,state) VALUES(?,?,'OPEN')", [num(task), txt(url)])?
+        let pr = GithubPull { number: 7, url: url.clone(), state: "OPEN", headRefOid: head.clone(), baseRefOid: old_base.clone(), headRefName: "threadlane-blood/T-1-a", headRepository: "acme/repo", isCrossRepository: false, ownership_hold: "", meta_at: unix_now(), detail_at: unix_now(), statusCheckRollup: [GhCheck { name: "CI", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://x/1" }] }
+        pr.detail_mark = detail_mark(pr)
+        assert save_projects(cache_path(home, "acme/repo"), std.json.encode(GithubCache { repo: "acme/repo", rows: [pr.clone()] }))
+        let shown = read_pull(std.json.encode(pr), "[]")
+        assert shown.news.len() == 1 && shown.news[0].key == "checks $head"
+        store_pull(mut db, Pull { task: task, url: url.clone(), state: "OPEN", news: shown.news.clone() }, head.clone())?
+        let legacy = RepairIntent { task: task, project: 1, run: 1, agent: "Codex", node: "Local", session: "s-1", tree: "T-1-a", evidence: [RepairEvidence { task: task, url: url.clone(), repo: "acme/repo", number: 7, head: head.clone(), news: shown.news.clone() }], state: REPAIR_REFRESH, requested: unix_now() }
+        save_repair_intent(mut db, legacy.clone())?
+        let s = State { home: home.clone(), projects: [] }
+        let _ = sync(mut db, mut s)?
+        reconcile_repair_intents(mut db, mut s, unix_now())?
+        let refused_legacy = read_repair_intent(mut db, task)? ?? fail bsqlite.Error.Io
+        assert refused_legacy.state == REPAIR_CHANGED && refused_legacy.reason.contains("base") && refused_legacy.evidence[0].base.is_empty()
+        assert s.projects[0].runs.len() == 1
+        let moved_ev = RepairEvidence { base: old_base.clone(), ..legacy.evidence[0].clone() }
+        save_repair_intent(mut db, RepairIntent { state: REPAIR_REFRESH, reason: "", checked: 0, requested: unix_now(), evidence: [moved_ev], ..legacy.clone() })?
+        let pr2 = pr.clone()
+        pr2.baseRefOid = new_base
+        assert save_projects(cache_path(home, "acme/repo"), std.json.encode(GithubCache { repo: "acme/repo", rows: [pr2] }))
+        reconcile_repair_intents(mut db, mut s, unix_now())?
+        let refused_base = read_repair_intent(mut db, task)? ?? fail bsqlite.Error.Io
+        assert refused_base.state == REPAIR_CHANGED && refused_base.reason.contains("base changed") && refused_base.evidence[0].base == old_base
+        assert s.projects[0].runs.len() == 1
+        // A fresh request binds the observed new base and resumes once.
+        let _ = sync(mut db, mut s)?
+        fix_shown_news(mut db, mut s, task, [Pull { task: task, url: url.clone(), state: "OPEN", news: shown.news.clone() }], true)?
+        let _ = sync(mut db, mut s)?
+        assert read_repair_intent(mut db, task)?.is_none()
+        assert s.projects[0].runs.len() == 2
+    }
+}
+
+test "integrated hub finished retains partial blocker and failure dependency gating" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let parent = add_task(mut db, 1, "Implement export", TASK, [])?
+        let child = add_task(mut db, 1, "Document export", TASK, [parent])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let id = enqueue(mut db, parent, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s-1", tree: "T-$parent-a" })?
+        let _ = sync(mut db, mut s)?
+        let r = s.projects[0].runs[run_in(s.projects[0], id) ?? fail bsqlite.Error.Io].clone()
+        finish(mut db, r, Reply { status: DONE, output: "Implemented.\n```task-outcome\n{\"outcome\":\"partial\",\"remaining\":[\"run client acceptance\"],\"checks\":[\"focused tests passed\"]}\n```" })?
+        let _ = sync(mut db, mut s)?
+        let pk = spot(s.projects[0], parent) ?? fail bsqlite.Error.Usage
+        let ck = spot(s.projects[0], child) ?? fail bsqlite.Error.Usage
+        let done = s.projects[0].runs[run_in(s.projects[0], id) ?? fail bsqlite.Error.Io]
+        assert done.status == DONE && done.routine_result == "partial" && unfinished(done) && !finished(s.projects[0], pk)
+        assert unmet(s.projects[0], ck) == "T-$parent"
+        let _ = run_sql(mut db, "UPDATE runs SET routine_result = 'failure' WHERE id = ?", [num(id)])?
+        let _ = sync(mut db, mut s)?
+        let failed = s.projects[0].runs[run_in(s.projects[0], id) ?? fail bsqlite.Error.Io]
+        assert unfinished(failed) && !finished(s.projects[0], pk) && unmet(s.projects[0], ck) == "T-$parent"
+        let blocked = add_task(mut db, 1, "Blocked export", TASK, [])?
+        let blocked_child = add_task(mut db, 1, "Blocked document", TASK, [blocked])?
+        let _ = sync(mut db, mut s)?
+        let bid = enqueue(mut db, blocked, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s-2", tree: "T-$blocked-a" })?
+        let _ = sync(mut db, mut s)?
+        let br = s.projects[0].runs[run_in(s.projects[0], bid) ?? fail bsqlite.Error.Io].clone()
+        finish(mut db, br, Reply { status: DONE, output: "Blocked.\n```task-outcome\n{\"outcome\":\"blocker\",\"remaining\":[\"link the client repository\"],\"checks\":[\"origin check failed\"]}\n```" })?
+        let _ = sync(mut db, mut s)?
+        let bk = spot(s.projects[0], blocked) ?? fail bsqlite.Error.Usage
+        let bck = spot(s.projects[0], blocked_child) ?? fail bsqlite.Error.Usage
+        let bdone = s.projects[0].runs[run_in(s.projects[0], bid) ?? fail bsqlite.Error.Io]
+        assert bdone.routine_result == "blocker" && unfinished(bdone) && !finished(s.projects[0], bk)
+        assert unmet(s.projects[0], bck) == "T-$blocked"
+        let cid = enqueue(mut db, blocked_child, Run { task: 0, agent: "Codex", status: "", node: "Local" })?
+        let _ = sync(mut db, mut s)?
+        let choice = choose(s, 0, run_in(s.projects[0], cid) ?? 0)
+        assert choice.node.is_empty() && choice.reason == "Waits for T-$blocked"
+        reconcile_repair_intents(mut db, mut s, unix_now())?
+        let _ = sync(mut db, mut s)?
+        assert !finished(s.projects[0], bk) && unmet(s.projects[0], bck) == "T-$blocked"
+    }
+}

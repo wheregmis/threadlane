@@ -430,12 +430,12 @@ fn for_board(msg: Msg) -> bool {
         .WorkflowNew(_) | .WorkflowField(_, _, _) | .WorkflowStep(_, _) | .WorkflowCancel | .PrStatus(_) | .HomeNews(_) => false
         .SettingsTab(_, fresh) => fresh
         .Go(page) => page == .Machines || page == .Settings || page == .Usage || page == .Pulls || page == .Approvals || page == .History
-        .AddMachine(_) | .DetachProject(_, _) | .Join(_) | .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Switch(_) | .Unlink(_) | .UpdateMachine(_) | .RunTeam | .Auto
+        .AddMachine(_) | .DetachProject(_, _) | .Join(_) | .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .ContinueTask(_) | .Switch(_) | .Unlink(_) | .UpdateMachine(_) | .RunTeam | .Auto
             | .Resume(_, _) | .QueueFollowup(_) | .WithdrawFollowup(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(_) | .HoldAll(_) | .Run
             | .ChatReply(_, _) | .Submit | .AddRepos(_) | .MainRepo(_) | .MakeProject | .After(_) | .Plan | .Stop(_) | .StopAll(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .RoutineNotify(_, _) | .SaveProject | .PutProject(_)
             | .UpdateCli(_) | .SaveCli | .Option(_, _) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _, _) | .Mode(_) | .Always(_, _, _) | .Merge | .MergeRule(_, _) | .CancelMerge(_) | .CloseFlag(_, _)
             | .Limitation(_, _, _, _) | .GithubGrant(_, _, _, _) | .Forget(_) | .Login | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .AddNote
-            | .RevertPage(_, _) | .SaveDraft | .KeepNote(_, _) | .ReviewNews(_, _) | .CancelFix(_, _) | .FixPull(_, _) | .SkipNews(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep
+            | .RevertPage(_, _) | .SaveDraft | .KeepNote(_, _) | .ReviewNews(_, _) | .FixPull(_, _) | .SkipNews(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep
             | .SyncModels | .Period(_) | .SaveBase => true
         .MachineHost(_) | .MachineName(_) | .WorkerLabel(_) | .WorkerArtifacts(_) | .MachineFolder(_) | .Asked | .SpaceHost(_) | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .SureDelete(_) | .Scan
             | .Target(_) | .AddPics | .ChatChange(_, _, _, _, _) | .ChatLine(_) | .ChatBreak | .ChatPaste | .PastePic | .DropPic(_) | .Follow(_) | .Why(_) | .WhyText(_) | .Include(_) | .Refresh | .ReadAll | .Tick | .Agent(_) | .Task(_)
@@ -576,7 +576,7 @@ test "a linked Fix click claims only the news displayed before delivery" {
         let stale = std.json.encode(wish_of(client,.FixPull(task,[notice])))
         let _ = do_wish(mut there,mut host,stale)?
         let _ = sync(mut there,mut host)?
-        assert host.projects[0].runs.len() == 1 && !repairable(host.pulls[0]) && option_of(host,"waiting-fix:$task").is_empty()
+        assert host.projects[0].runs.len() == 1 && !repairable(host.pulls[0]) && repair_intent_of(host,task).is_none()
         // The host refreshes before handling the serialized click.
         for key in ["b", "a"] {
             let replacement = if key == "b" { "Original" } else { "Replacement" }

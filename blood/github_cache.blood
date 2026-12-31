@@ -349,7 +349,7 @@ priv fn inherit_details(mut p: GithubPull,old: GithubPull) {
     p.detail_problem=old.detail_problem.clone()
 }
 
-fn github_refresh(home: str,name: str,numbers: Vec<u64>,details: bool,now: i64) -> GithubCache needs { std.sys.Fs,std.sys.Process } {
+fn github_refresh(home: str,name: str,numbers: Vec<u64>,details: bool,now: i64,force: bool = false) -> GithubCache needs { std.sys.Fs,std.sys.Process } {
     let repo=name.lower()
     let c=github_cached(home,repo)
     if !outside_repo(repo) { return move c }
@@ -361,7 +361,7 @@ fn github_refresh(home: str,name: str,numbers: Vec<u64>,details: bool,now: i64) 
     let wanted: Vec<u64>=[]
     for n in numbers { if n>0 && !wanted.contains(n) { wanted.push(n) } }
     let pending: Vec<u64>=[]
-    for n in wanted { if cached_pr(c,n) is .Some(p) && (gh_fresh(p,now) || recently(p.meta_attempt,now)) { continue }; pending.push(n) }
+    for n in wanted { if !force && cached_pr(c,n) is .Some(p) && (gh_fresh(p,now) || recently(p.meta_attempt,now)) { continue }; pending.push(n) }
     let at=0u64
     while at<pending.len() {
         let batch: Vec<u64>=[]
@@ -382,7 +382,7 @@ fn github_refresh(home: str,name: str,numbers: Vec<u64>,details: bool,now: i64) 
     }
     if details {
         let need: Vec<u64>=[]
-        for n in wanted { if cached_pr(c,n) is .Some(p) && gh_fresh(p,now) && need_details(p,now) { need.push(n) } }
+        for n in wanted { if cached_pr(c,n) is .Some(p) && gh_fresh(p,now) && (force || need_details(p,now)) { need.push(n) } }
         let at=0u64
         while at<need.len() {
             let batch: Vec<u64>=[]
@@ -689,97 +689,5 @@ test "review solicitation from GitHub routes to independent review in desktop an
         assert waiting(h.s) == 1 && find_label(scene,"Ask the agent to fix this",h.high).is_some()
         assert pull_actions(h.s,h.s.pulls[0]).contains("threadlane fix")
         assert obey(mut db,mut h.s,["inbox"],home)? == 0
-    }
-}
-
-test "failed check routes once to the owner after restart and desktop can cancel" {
-    provide { std.sys.Host, Setenv, ui.WindowHost } {
-        let tmp = std.test.TempDir.with_prefix("threadlane-ci-inbox-")?
-        defer tmp.close_quiet()
-        let home = tmp.path()
-        let path = std.os.env("PATH") ?? ""
-        defer set_env("PATH",path)
-        assert save_projects("$home/gh","#!/bin/sh\ncase \"$$*\" in\n*'reviewThreads(first:100)'*) cat '$home/detail';;\n*) cat '$home/meta';;\nesac\n")
-        assert execute(std.sys.argv_command(["/bin/chmod","700","$home/gh"])).status == DONE
-        set_env("PATH","$home:/usr/bin:/bin")
-        let db = open_store(home)?
-        defer bsqlite.Database.close(move db)
-        add_project(mut db, home)?
-        let task = add_task(mut db,1,"Preserve draft metadata",TASK,[])?
-        let id = enqueue(mut db,task,Run { task: 0, agent: "Codex", status: "", node: "Local", session: "owner", tree: "T-1-owner" })?
-        let _ = db.exec("UPDATE runs SET live=0,status='$DONE'")?
-        let url = "https://github.com/acme/repo/pull/1306"
-        let _ = run_sql(mut db,"INSERT INTO pulls(task,url) VALUES(?,?)",[num(task),txt(url)])?
-        let head = "f548d57eac6e41fb2d9ee549512374859bae6248"
-        let meta = fixture_meta(1306,head,0,false).replace("branch-1306",branch("T-1-owner")).replace("SUCCESS","FAILURE").replace("CHANGES_REQUESTED","").replace("\"build\"","\"Build, test and lint on linux-x86_64\"").replace("\"title\":","\"closingIssuesReferences\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[]},\"title\":")
-        assert save_projects("$home/meta",fixture_graph([meta]))
-        assert save_projects("$home/detail",fixture_graph([fixture_detail(1306,head,0)]).replace("CHANGES_REQUESTED","APPROVED"))
-        refresh_pulls(mut db,home)?
-        let s = State { projects: [], home: home.clone() }
-        let _ = sync(mut db,mut s)?
-        assert repair_head(s.pulls[0]) == head
-        route_repairs(mut db,mut s)?
-        assert db.query("SELECT id FROM runs")?.len() == 1
-        std.sys.Fs.make_dir_all("$home/jobs")?
-        let slots = capacity_path("$home/jobs","Local")
-        assert save_projects(slots,std.json.encode(Capacity {slots:0}))
-        assert obey(mut db,mut s,["approvals","repairs","on"],home)? == 0
-        route_repairs(mut db,mut s)?
-        let restarted = State { projects: [], home: home.clone() }
-        let _ = sync(mut db,mut restarted)?
-        assert !option_of(restarted,"waiting-fix:$task").is_empty() && waiting(restarted) == 0
-        assert obey(mut db,mut restarted,["inbox"],home)? == 0
-        assert save_projects(slots,std.json.encode(Capacity {slots:1}))
-        retry_waiting_fixes(mut db,mut restarted)?
-        retry_waiting_fixes(mut db,mut restarted)?
-        let _ = sync(mut db,mut restarted)?
-        route_repairs(mut db,mut restarted)?
-        let run = active_repair(restarted,restarted.pulls[0]) ?? fail bsqlite.Error.Io
-        assert waiting(restarted) == 0 && run.id != id && run.auto && run.session == "owner" && run.tree == "T-1-owner" && run.node == "Local"
-        assert db.query("SELECT id FROM runs")?.len() == 2 && claim_auto_repair(mut db,restarted,run)?
-        // Keep the dispatch snapshot stale while another turn takes the owner's session.
-        let _ = db.exec("SAVEPOINT competing_turn")?
-        let next = enqueue(mut db,task,Run { task: 0, agent: "Codex", status: "", node: "Local", session: "owner", tree: "T-1-owner" },.Next)?
-        assert next > run.id
-        let _ = db.exec("UPDATE runs SET status='$RUNNING' WHERE id=$next")?
-        assert !claim_auto_repair(mut db,restarted,run)?
-        let _ = db.exec("UPDATE runs SET status='$DONE',live=0 WHERE id=$next")?
-        assert !claim_auto_repair(mut db,restarted,run)?
-        assert cancel(mut db,run.id)?
-        let after = State { projects: [], home: home.clone() }
-        let _ = sync(mut db,mut after,true)?
-        route_repairs(mut db,mut after)?
-        assert db.query("SELECT id FROM runs")?.len() == 3 && repair_head(after.pulls[0]) == head && waiting(after) == 1
-        let _ = db.exec("ROLLBACK TO competing_turn")?
-        let other = add_task(mut db,1,"Continue another task",TASK,[])?
-        let competing = enqueue(mut db,other,Run { task: 1, agent: "Codex", status: "", node: "Local", session: "owner", tree: "T-2-other" })?
-        assert competing > run.id && !claim_auto_repair(mut db,restarted,run)?
-        let _ = db.exec("UPDATE runs SET session='unrelated' WHERE id=$competing")?
-        assert claim_auto_repair(mut db,restarted,run)?
-        let _ = db.exec("ROLLBACK TO competing_turn")?
-        let _ = db.exec("RELEASE competing_turn")?
-        assert claim_auto_repair(mut db,restarted,run)?
-        assert obey(mut db,mut restarted,["inbox"],home)? == 0
-        set_option(mut db,"auto-repairs:1","0")?
-        assert !claim_auto_repair(mut db,restarted,run)?
-        set_option(mut db,"auto-repairs:1","1")?
-        let cache = github_cached(home,"acme/repo")
-        cache.rows[0].headRefOid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-        assert save_projects(cache_path(home,"acme/repo"),std.json.encode(cache))
-        assert !claim_auto_repair(mut db,restarted,run)?
-        navigate(mut restarted,.Inbox)
-        let sh = ui.Window.open(1100.0,760.0,"Inbox",.Dark,.Headless)
-        defer sh.close()
-        let scene = ui.Scene.open<Msg>(4096,1100.0,760.0)
-        let h = Hand { s: restarted.clone(), high: 760.0 }
-        h.s.projects[0].runs[1].status = RUNNING
-        look(h,mut scene,mut sh)
-        assert find_label(scene,"Stop repair",h.high).is_some()
-        assert pull_actions(h.s,h.s.pulls[0]).contains("Repair running")
-        h.s = move restarted
-        assert tap(mut h,mut db,mut scene,mut sh,"Cancel fix")
-        let _ = sync(mut db,mut h.s)?
-        route_repairs(mut db,mut h.s)?
-        assert h.s.live.is_empty() && repairable(h.s.pulls[0]) && db.query("SELECT id FROM runs")?.len() == 2
     }
 }
