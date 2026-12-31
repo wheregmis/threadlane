@@ -103,7 +103,7 @@ fn review_task(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, name: str
     let r = p.runs[j].clone()
     if r.status != DONE { s.view.notice = "${tag(p, k)} has no finished work to review."; return 0 }
     let diff_hint = if r.tree.is_empty() { "Inspect the workspace files and task output directly." } else { "See its changes with `$REVIEW_DIFF`, which also shows work that it built on." }
-    review(mut db, mut s, i, name, "Review ${tag(p, k)}: ${short_label(subject(p.tasks[k].text), 90)}", Run { task: 0, agent: "", status: "", node: r.node, prompt: "The work of ${tag(p, k)} is in this folder. $diff_hint This was the task:\n\n${p.tasks[k].text.trim()}" }, "", [id])?
+    review(mut db, mut s, i, name, "Review ${tag(p, k)}: ${short_label(subject(p.tasks[k].text), 90)}", Run { task: 0, agent: "", status: "", node: r.node, prompt: "${review_source_line(id,r.id)}The work of ${tag(p, k)} is in this folder. $diff_hint This was the task:\n\n${p.tasks[k].text.trim()}" }, "", [id])?
 }
 
 /// Queue a review of a pull request of this project's repository.
@@ -175,6 +175,7 @@ priv fn review(mut db: bsqlite.Database, mut s: State, i: u64, name: str, title:
     r.node = ask.node.clone()
     r.tree = "*"
     r.prompt = "${ask.prompt}\n\n$REVIEW_FORM"
+    if base.is_empty() && after.len()==1 { r.delegated = "review"; r.node = review_worker(s,s.projects[i].id,r.role,ask.node) }
     if review_pin(base) is .Some(pin) {
         // The pinned review uses the owner-approved verdict path exclusively.
         let legacy = " If the person could want your review on GitHub, end by asking to comment on #${pin.1} with it."

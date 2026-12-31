@@ -609,6 +609,10 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             navigate(mut s, .Tasks)
         }
         .ReviewWork(id) => { if review_task(mut db, mut s, i, spot(s.projects[i], id) ?? return, "")? != 0 { navigate(mut s, .Tasks) } }
+        .ContinueTask(id) => {
+            let wrong = continue_task(mut db, s, i, spot(s.projects[i], id) ?? return, source)?
+            s.view.notice = if wrong.is_empty() { "Continues T-$id." } else { wrong }
+        }
         .SendReview(id) => {
             let k = spot(s.projects[i], id) ?? return
             if send_review(mut db, mut s, i, k)? { s.task = .Some(spot(s.projects[i], s.projects[i].tasks[k].after[0]) ?? k) }
@@ -1144,7 +1148,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 else if state.view.notice.is_empty() { state.view.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
             }
             if msg is .Tick { show_badge(mut state); alert(mut db, mut state, state.space, unix_now(), true) }
-            let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) | .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_, _) | .QueueFollowup(_) | .WithdrawFollowup(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(false) | .HoldAll(false) | .ChatReply(_, _) | .Submit => true, _ => false }
+            let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) | .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .ContinueTask(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_, _) | .QueueFollowup(_) | .WithdrawFollowup(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(false) | .HoldAll(false) | .ChatReply(_, _) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             // A window can stay open for weeks, and a CLI's new models should not wait for the next start: every six hours.

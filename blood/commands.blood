@@ -1039,7 +1039,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         for x in pulls_of(s, p.tasks[k].id) { say(if x.url.is_empty() { UNSENT } else { "${x.url}  ${x.words}" }) }
         for r in p.runs {
             if r.task != k { continue }
-            say("\n${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}  ${r.status}${run_place(s, p.id, r)}${if use_words(r.used).is_empty() { "" } else { "  ${use_words(r.used)}" }}")
+            say("\n${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}  ${inventory_status(r)}${run_place(s, p.id, r)}${if use_words(r.used).is_empty() { "" } else { "  ${use_words(r.used)}" }}")
             if !r.prompt.is_empty() && r.prompt != p.tasks[k].text { say("> ${if r.auto { headline(r.prompt, 160) } else { r.prompt }}") }
             if r.lead_wait { say(inventory_status(r)); continue }
             if !r.question.is_empty() { say(r.question) }
@@ -1082,6 +1082,13 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     }
     // Whose limit decides whether the new run starts at once.
     let role = if last_work(p, k) is .Some(j) { p.runs[j].role.clone() } else { "" }
+    if verb == "continue" {
+        let wrong = continue_task(mut db, s, at.project, k, "CLI")?
+        if !wrong.is_empty() { return problem(wrong) }
+        let _ = ensure_hub(s.home)
+        say("Continues T-${p.tasks[k].id}.")
+        return 0u8
+    }
     if verb == "review" {
         let id = review_task(mut db, mut s, at.project, k, if n == 3 { args[2].clone() } else { "" })?
         if id == 0 { return problem(s.view.notice) }
