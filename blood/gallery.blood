@@ -752,3 +752,29 @@ test "task machines wrap between title and agent in both layouts" {
         }
     }
 }
+
+
+// A small, reproducible README gallery. All data comes from the fictional
+// sample() / talked() fixtures; no live board, remote provider or login is used.
+test "gallery renders README screenshots" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.os.env("THREADLANE_GALLERY") ?? return
+        let cmds = ui.Cmds.new<Msg>()
+        let s = sample()
+        navigate(mut s, .Tasks)
+        shot_as(s, dir, "readme-tasks", 1440.0, 900.0)
+        on(mut s, .Task(0), mut cmds)
+        on(mut s, .Review(1, 0), mut cmds)
+        shot_as(s, dir, "readme-review", 1440.0, 900.0)
+        let conversation = talked()
+        conversation.team = [Member { name: "Engineer", agent: "Codex" }, Member { name: "Reviewer", agent: "Claude" }]
+        navigate(mut conversation, .Chat)
+        shot_as(conversation, dir, "readme-chat", 1440.0, 900.0)
+        let workflow = sample()
+        workflow.projects[0].id = 1
+        navigate(mut workflow, .Workflows)
+        open_workflow_editor(mut workflow, 0)
+        edit_workflow_field(mut workflow, "goal", 0, "Add an audit log CSV export with tests.")
+        shot_as(workflow, dir, "readme-workflow", 1440.0, 900.0)
+    }
+}
