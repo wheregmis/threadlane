@@ -414,8 +414,8 @@ test "messages sent during an answer go in together after it, in the same sessio
         assert s.projects[0].tasks.len() == 1 && s.projects[0].runs.len() == 2
         let next = s.projects[0].runs[1].clone()
         assert next.status == NEXT && next.prompt == "As CSV\n\nAnd test it" && unread(next)
-        // Everywhere else it is part of the answer under way, not work of its own.
-        assert going(s).len() == 1 && topic(s.projects[0], 0) == "Add export" && latest(s.projects[0], 0) == RUNNING
+        assert going(s).is_empty() && sidebar_live(s).running[0]
+        assert topic(s.projects[0], 0) == "Add export" && latest(s.projects[0], 0) == RUNNING
         // It waits, also while the agent goes on by itself.
         assert !take_turns(mut db, s)?
         finish(mut db, first, Reply { status: DONE, output: "Reading", session: "s-1" })?
