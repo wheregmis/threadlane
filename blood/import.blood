@@ -149,11 +149,9 @@ fn old_projects(mut old: bsqlite.Database) -> Vec<(u64, str)> needs { std.sys.Fs
 
 /// Summarize Rust permissions without granting them.
 fn compare_rules(mut old: bsqlite.Database, from: u64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = read_sql(mut old, "SELECT printf('Rust project #%d rule #%d agent %s %s target %s (%s)', project_id, id, CASE WHEN agent_id IS NULL THEN 'project' ELSE printf('#%d',agent_id) END, CASE WHEN tool IN ('shell','github','git') THEN tool ELSE 'unsupported' END, CASE WHEN pattern = '{}' THEN 'empty' ELSE 'restricted or unknown' END, CASE WHEN revoked_at IS NULL THEN 'active' ELSE 'revoked' END) FROM standing_rules WHERE project_id = ? ORDER BY id", [num(from)])?
     let lines: Vec<str> = []
-    for i in 0..rows.len() {
-        let scope = text_at(rows, i, 0)
-        lines.push("$scope. Disabled. Blood project rules cover all agents. Review each action separately. GitHub gates apply.")
+    for x in rust_rules(mut old,from)? {
+        lines.push("${rust_rule_summary(x,from)}. Disabled. Blood project rules cover all agents. Review individual equivalent scope in --preview-rules. GitHub gates apply.")
     }
     move lines
 }

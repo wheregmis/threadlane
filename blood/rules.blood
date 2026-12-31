@@ -50,6 +50,7 @@ fn rule_scope(question: str) -> str {
 
 /// The rule in words, for its button and the list.
 fn rule_label(text: str) -> str {
+    if text.starts_with(IMPORT_COMMENT) { return imported_rule_label(text) }
     if text.starts_with("github:") { return text.clone() }
     if text.starts_with(NET_ASK) { return text[NET_ASK.len()..text.len() - 1].clone() }
     let at = text.find("\n") ?? return "${text.replace("${TOOL_ASK}use ", "")} on any file"
@@ -98,7 +99,16 @@ fn add_rule(mut db: bsqlite.Database, project: u64, question: str) needs { std.s
 }
 
 fn drop_rule(mut db: bsqlite.Database, project: u64, id: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    run_sql(mut db, "DELETE FROM rules WHERE id = ? AND project = ?", [num(id), num(project)])? == 1
+    db.transaction_immediate { mut tx =>
+        let rows = read_sql(mut tx,"SELECT text FROM rules WHERE id=? AND project=?",[num(id),num(project)])?
+        if rows.is_empty() { return false }
+        let text = text_at(rows,0,0)
+        if text.starts_with(IMPORT_COMMENT) {
+            forget_imported_comment(mut tx,project,id,text)?
+            return true
+        }
+        run_sql(mut tx, "DELETE FROM rules WHERE id = ? AND project = ?", [num(id),num(project)])? == 1
+    }?
 }
 
 fn set_mode(mut db: bsqlite.Database, project: u64, mode: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -256,7 +266,7 @@ priv fn mode_card(p: Project, m: u64, mut v: ui.View<Msg>) {
 }
 
 priv fn rule_mark(text: str) -> (str, str) {
-    if text.starts_with("github:") { ("lock", "GitHub") } else if text.starts_with(NET_ASK) { ("globe", "Site") } else if text.contains("\n") { ("terminal", "Command") } else { ("doc.text", "Tool") }
+    if text.starts_with("github:") || text.starts_with(IMPORT_COMMENT) { ("lock", "GitHub") } else if text.starts_with(NET_ASK) { ("globe", "Site") } else if text.contains("\n") { ("terminal", "Command") } else { ("doc.text", "Tool") }
 }
 
 const QUEUE_GUIDE: str = "Auto starts eligible work. GitHub writes ask by default and stay Ask for every unsupported action. A repository grant covers only the named actions in that repository, not shell commands, network access or other repositories. In Pull requests, choose Merge, then Approve merge queue. Threadlane rechecks current policy, worker, branch and head before each external effect, and merge also requires current exact-head checks, independent review and protected branch rules. Older versions may lack the queue. GitHub native auto-merge is separate and its status isn’t shown here."
@@ -312,7 +322,7 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             para(mut v,"queue-guide",QUEUE_GUIDE,body(mut v))
         }
         permission_card(s,mut v)
-        group(mut v, "github", "GitHub", "Each repository requires its own owner grant. Default is Ask. Grants cover only the named repository actions below, never shell commands, network access, other repositories or unlisted changes. Revoke any action or the preset at any time.") { mut v =>
+        group(mut v, "github", "GitHub", "Each repository requires its own owner grant. These switches are project-wide; role-only imported comment rules appear under Always allowed. Grants never cover shell commands, network access, other repositories or unlisted changes. Revoke any action or the preset at any time.") { mut v =>
             let shown = false
             for target in s.view.github_targets {
                 if s.view.github_project != p.id { continue }

@@ -1,0 +1,425 @@
+namespace threadlane
+
+// Rust's grants are evidence, not automatic Blood authority. Only the smallest
+// equivalent forge operation is supported: ordinary, numbered comments in one
+// registered repo by the exact previously mapped Team member, on task work.
+const IMPORT_COMMENT: str = "rust-comment:"
+
+@derive(std.Json) struct RustRule {
+    id: u64 = 0
+    agent: u64 = 0
+    tool: str = ""
+    pattern: str = ""
+    tier: str = ""
+    revoked: bool = false
+}
+@derive(std.Json) struct RustRepositoryPattern { repository: str = "" }
+
+@derive(std.Json) struct ImportedRuleCandidate {
+    id: u64 = 0
+    summary: str = ""
+    reason: str = ""
+    source_mode: str = ""
+    destination_mode: str = ""
+    repo: str = ""
+    role: str = ""
+    key: str = ""
+    token: str = ""
+}
+
+fn rust_rules(mut old: bsqlite.Database, from: u64) -> Vec<RustRule> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if old.query("SELECT name FROM sqlite_master WHERE type='table' AND name='standing_rules'")?.is_empty() { return [] }
+    let columns = old.query("PRAGMA table_info(standing_rules)")?
+    let tier = "''"
+    for n in 0..columns.len() { if text_at(columns,n,1) == "tier" { tier = "CAST(tier AS TEXT)" } }
+    let rows = read_sql(mut old,"SELECT id,agent_id,tool,pattern,$tier,CASE WHEN revoked_at IS NULL THEN 0 ELSE 1 END FROM standing_rules WHERE project_id=? ORDER BY id",[num(from)])?
+    let out: Vec<RustRule> = []
+    for n in 0..rows.len() {
+        out.push(RustRule {id:num_at(rows,n,0),agent:num_at(rows,n,1),tool:text_at(rows,n,2),pattern:text_at(rows,n,3),tier:text_at(rows,n,4),revoked:num_at(rows,n,5)!=0})
+    }
+    move out
+}
+
+priv fn safe_rust_tool(tool: str) -> str {
+    if one_of(["shell","github","git","comment","label_issue","create_issue","publish_branch","open_pull_request","fast_forward_pull_request","edit_pull_request","mark_ready","resolve_review_thread","request_review","merge","close_pull_request","retarget_pull_request","create_tag","github_cli","assign_issue","attach_image"],tool) { tool.clone() } else { "unsupported" }
+}
+
+fn rust_rule_summary(x: RustRule, from: u64) -> str {
+    let decoded=std.json.decode<RustRepositoryPattern>(x.pattern) ?? RustRepositoryPattern {}
+    let target = if x.pattern=="{}" { "empty" } else if !decoded.repository.is_empty() && std.json.encode(decoded)==x.pattern.trim() { "repository only" } else { "restricted or unknown" }
+    let tier = if one_of(["0","1","2","3","4"],x.tier) { x.tier.clone() } else { "unknown" }
+    "Rust project #$from rule #${x.id} agent ${if x.agent==0 { "project or unknown" } else { "#${x.agent}" }} ${safe_rust_tool(x.tool)} target $target (${if x.revoked { "revoked" } else { "active" }}) · tier $tier"
+}
+
+// A role name is not a durable identity. Bind the rule to the exact member
+// configuration, including its provider; remove these grants on role edits
+// and drops so reverting or recreating a role cannot silently restore one.
+fn imported_comment_key(repo: str, m: Member) -> str {
+    "$IMPORT_COMMENT$repo:${m.name}:${memory_key(std.json.encode(m))}"
+}
+
+priv fn imported_comment_parts(text: str) -> Option<(str,str)> {
+    let bits = text.split(":")
+    if bits.len()!=4 || bits[0]!="rust-comment" || !outside_repo(bits[1]) || !valid_label(bits[2].replace(" ","-")) || bits[3].len()!=64 { return .None }
+    .Some((bits[1].clone(),bits[2].clone()))
+}
+
+fn imported_rule_label(text: str) -> str {
+    let .Some((repo,role)) = imported_comment_parts(text) else { return "Unsupported imported rule (inactive)" }
+    "Rust import · ordinary task comments · $repo · role $role only"
+}
+
+fn imported_comment_allowed(mut db: bsqlite.Database, p: Project, r: Run, repo: str, scope: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if scope!="comment" || r.role.is_empty() || r.task>=p.tasks.len() || p.tasks[r.task].kind!=TASK || r.tree.is_empty() || r.tree=="*" || !r.delegated.is_empty() { return false }
+    let team = load_team(mut db)?
+    if team.filter(|m| m.name.lower()==r.role.lower()).len()!=1 { return false }
+    let m = find_member(team,r.role) ?? return false
+    if m.name!=r.role || m.agent!=r.agent { return false }
+    let rows = read_sql(mut db,"SELECT id FROM rules WHERE project=? AND text=?",[num(p.id),txt(imported_comment_key(repo,m))])?
+    rows.len()==1
+}
+
+// Removing an imported grant revokes durable receipts too, before a later
+// re-confirmation can revive the former request. Reuse the current receipt path.
+fn forget_imported_comment(mut db: bsqlite.Database, project: u64, id: u64, text: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = run_sql(mut db,"DELETE FROM rules WHERE project=? AND id=? AND text=?",[num(project),num(id),txt(text)])?
+    if imported_comment_parts(text) is .Some((repo,_)) { drop_receipts_for_repo(mut db,project,repo)? }
+}
+
+fn forget_imported_comments(mut db: bsqlite.Database, project: u64, repo: str, role: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT project,id,text FROM rules WHERE text LIKE 'rust-comment:%'")?
+    for i in 0..rows.len() {
+        let p = num_at(rows,i,0)
+        let raw = text_at(rows,i,2)
+        let .Some((target,member)) = imported_comment_parts(raw) else { continue }
+        if (project==0 || project==p) && (repo.is_empty() || repo==target) && (role.is_empty() || role==member) {
+            forget_imported_comment(mut db,p,num_at(rows,i,1),raw)?
+        }
+    }
+}
+
+priv fn rust_mode(mode: str) -> u64 {
+    match mode { "off" => 0, "on_request" => 1, "assisted" => 2, "autonomous" => 3, _ => 4 }
+}
+priv fn rust_mode_word(mode: u64) -> str {
+    match mode { 0 => "off", 1 => "on request", 2 => "assisted", 3 => "autonomous", _ => "unknown" }
+}
+
+priv fn source_gate(mut old: bsqlite.Database, from: u64, agent: u64) -> (str,str,str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Refuse to transfer any nonempty tier overrides: the original authorization
+    // may be stricter than it looks. No source instructions, paths or raw
+    // overrides are ever included in the preview.
+    let rows = read_sql(mut old,"SELECT s.mode_ceiling,p.mode_ceiling,b.mode,b.overrides,a.backends,p.mode_ceiling IS NULL,b.mode IS NULL FROM bindings b JOIN projects p ON p.id=b.project_id JOIN agents a ON a.id=b.agent_id JOIN space s ON s.id=1 WHERE b.project_id=? AND b.agent_id=? AND p.archived_at IS NULL AND a.deleted_at IS NULL",[num(from),num(agent)])?
+    if rows.len()!=1 { return ("unknown","","") }
+    let space = rust_mode(text_at(rows,0,0))
+    // The Rust 0033 migration uses SQL NULL for inherited binding mode.
+    // Inheritance is not a valid literal mode; malformed explicit values do
+    // not acquire authority by looking like a sentinel.
+    let project_inherits=num_at(rows,0,5)==1
+    let binding_inherits=num_at(rows,0,6)==1
+    let project = if project_inherits { space } else { rust_mode(text_at(rows,0,1)) }
+    let cap = if space<project { space } else { project }
+    let binding = if binding_inherits { cap } else { rust_mode(text_at(rows,0,2)) }
+    let effective = if binding<cap { binding } else { cap }
+    let label = "space ${rust_mode_word(space)}, project ${if project_inherits { "inherits" } else { rust_mode_word(project) }}, binding ${if binding_inherits { "inherits" } else { rust_mode_word(binding) }}, effective ${rust_mode_word(effective)}"
+    // Blood's imported receipt cannot establish the Rust run's requested or
+    // tainted origin. Keep On request (and Off) disabled rather than widening
+    // the source's conditional launch/approval authority.
+    if space==4 || project==4 || binding==4 || effective<2 || text_at(rows,0,3)!="{}" { return (label,"","") }
+    let backends=std.json.decode<Vec<str>>(text_at(rows,0,4)) ?? []
+    if backends.is_empty() || agent_index(backends[0])>=AGENTS.len() { return (label,"","") }
+    let fields: Vec<str>=[text_at(rows,0,0),text_at(rows,0,1),text_at(rows,0,2),text_at(rows,0,3),text_at(rows,0,4),"$project_inherits","$binding_inherits"]
+    (label,memory_key(std.json.encode(fields)),full_name(backends[0]))
+}
+
+// Load only the facts required for comparison. Unlike open_board/sync this
+// does not migrate the database, register machines, write a setting or
+// touch task/routine state.
+fn import_rule_state(mut db: bsqlite.Database) -> State needs { std.sys.Fs } fails { bsqlite.Error } {
+    let s = State { projects:[], team:load_team(mut db)? }
+    let _ = load_options(mut db,mut s)?
+    let rows = db.query("SELECT id,directory,title,mode,base,paused,gone,others,off FROM projects WHERE gone=0 ORDER BY id")?
+    for i in 0..rows.len() {
+        s.projects.push(Project {id:num_at(rows,i,0),directory:text_at(rows,i,1),title:text_at(rows,i,2),mode:num_at(rows,i,3),base:text_at(rows,i,4),paused:num_at(rows,i,5)!=0,gone_as:num_at(rows,i,6),others:std.json.decode<Vec<str>>(text_at(rows,i,7))??[],off:std.json.decode<Vec<str>>(text_at(rows,i,8))??[],ceiling:approval_ceiling(s)})
+    }
+    move s
+}
+
+priv fn import_rule_state_key(s: State) -> str {
+    memory_key("${std.json.encode(s.projects)}\n${std.json.encode(s.team)}\n${std.json.encode(s.options)}")
+}
+
+fn import_rule_candidate(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, space: str, s: State, p: Project, x: RustRule) -> ImportedRuleCandidate needs { std.sys.Fs,std.sys.Process } fails { bsqlite.Error } {
+    let out = ImportedRuleCandidate {id:x.id,summary:rust_rule_summary(x,from),reason:"Unsupported or wider than the available scoped import."}
+    let (words,gate,primary) = source_gate(mut old,from,x.agent) catch { _ => ("unknown","","") }
+    out.source_mode=words
+    // Show the mapped destination mode even for rules that cannot transfer.
+    if p.id>0 {
+        out.destination_mode="space ${MODES[p.ceiling]}, project ${if p.mode<MODES.len() {MODES[p.mode].clone()} else {"unknown"}}; role not mapped"
+    }
+    if !db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='rust_imports'")?.is_empty() {
+        let mapping=read_sql(mut db,"SELECT role FROM rust_imports WHERE source=? AND skipped=0",[txt("$space/role-${x.agent}")])?
+        if mapping.len()==1 && find_member(s.team,text_at(mapping,0,0)) is .Some(member) && member.mode<MODES.len() && p.mode<MODES.len() {
+            let effective=mode_for(s.team,p,member.name)
+            out.destination_mode="space ${MODES[p.ceiling]}, project ${MODES[p.mode]}, role ${MODES[member.mode]}, effective ${MODES[effective]}"
+        }
+    }
+    if x.revoked { out.reason = "Revoked; stays inactive."; return move out }
+    if x.agent==0 || x.tool!="comment" || x.tier!="2" { return move out }
+    let pattern = std.json.decode<RustRepositoryPattern>(x.pattern) ?? return move out
+    // Legacy serde_json stored compact canonical objects. Never discard an
+    // extra target (or duplicate JSON key) by decoding into a struct alone.
+    if pattern.repository.is_empty() || std.json.encode(pattern)!=x.pattern.trim() { return move out }
+    if gate.is_empty() { out.reason="Source agent, ceiling or overrides unavailable or blocked; only Assisted or Autonomous source rules are eligible."; return move out }
+    let repos = read_sql(mut old,"SELECT remote_url FROM repositories WHERE project_id=? AND name=?",[num(from),txt(pattern.repository)])?
+    if repos.len()!=1 { out.reason="Source repository cannot be identified."; return move out }
+    let source_url = text_at(repos,0,0)
+    let repo = github_id(source_url).lower()
+    if !outside_repo(repo) || !grant_targets(s,p).contains(repo) { out.reason="Source repository is not an attached GitHub repository here."; return move out }
+    if db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='rust_imports'")?.is_empty() { out.reason="Import and explicitly map the source agent first."; return move out }
+    let mapping = read_sql(mut db,"SELECT role,snapshot FROM rust_imports WHERE source=? AND skipped=0",[txt("$space/role-${x.agent}")])?
+    if mapping.len()!=1 { out.reason="No unambiguous imported role mapping."; return move out }
+    let mapped = text_at(mapping,0,0)
+    if s.team.filter(|m| m.name.lower()==mapped.lower()).len()!=1 { out.reason="Ambiguous mapped role.";return move out }
+    let m = find_member(s.team,mapped) ?? return move out
+    if text_at(mapping,0,1)!=memory_key(std.json.encode(m)) || m.agent!=primary || !valid_label(m.name.replace(" ","-")) { out.reason="Mapped role or primary provider changed; explicitly remap it before review."; return move out }
+    out.repo=repo.clone()
+    out.role=m.name.clone()
+    if p.ceiling>=MODES.len() || p.mode>=MODES.len() || m.mode>=MODES.len() {out.reason="Invalid destination mode.";return move out}
+    let effective = mode_for(s.team,p,m.name)
+    out.destination_mode="space ${MODES[p.ceiling]}, project ${MODES[p.mode]}, role ${MODES[m.mode]}, effective ${MODES[effective]}"
+    if p.id==0 || p.paused || p.gone_as!=0 || effective==0 || mode_for_with(s,p,m.name)==0 || !switched_off(p,m.agent,m.name).is_empty() || !github_write_allowed(s,p.id,m.name) {
+        out.reason="Current Blood worker/role/project/space policy is stricter; stays inactive."
+        return move out
+    }
+    out.key=imported_comment_key(repo,m)
+    // An explicit owner confirmation binds this exact source row, source
+    // identity, destination and grant, including effective policy. No secret
+    // pattern, path, remote URL or raw policy appears in the preview.
+    let fields: Vec<str>=[space.clone(),"$from",std.json.encode(x),gate,memory_key(source_url),"${p.id}",memory_key(p.directory),out.key.clone(),out.destination_mode.clone(),option_of(s,"policy"),option_of(s,"policy:${p.id}"),option_of(s,"policy-member:${m.name.lower()}")]
+    out.token=memory_key(std.json.encode(fields))
+    out.reason="Equivalent or narrower candidate: ordinary comments only, on task work by this exact role and its primary provider; no other role, scope, repo, raw gh or PR gate."
+    move out
+}
+
+fn imported_rule_words(c: ImportedRuleCandidate) -> str {
+    let line = "${c.summary}. ${c.reason}"
+    if !c.source_mode.is_empty() { line.push(" · Rust ${c.source_mode}") }
+    if !c.destination_mode.is_empty() { line.push(" · Blood ${c.destination_mode}") }
+    if !c.key.is_empty() { line.push(" · ${imported_rule_label(c.key)} · Confirm individually: --confirm-rule ${c.id} ${c.token}") }
+    else { line.push(" · Disabled") }
+    move line
+}
+
+fn confirm_import_rule(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, space: str, cwd: str, id: u64, token: str) -> bool needs { std.sys.Fs,std.sys.Process } fails { bsqlite.Error } {
+    if id==0 || token.len()!=64 { return false }
+    let rows = rust_rules(mut old,from)?
+    db.transaction_immediate { mut tx =>
+        let s = import_rule_state(mut tx)?
+        if !enter(mut s,cwd) { return false }
+        let p = s.projects[s.project]
+        for x in rows {
+            if x.id!=id { continue }
+            let c = import_rule_candidate(mut tx,mut old,from,space,s,p,x)?
+            if c.token.is_empty() || c.token!=token || c.key.is_empty() { return false }
+            let _ = run_sql(mut tx,"INSERT OR IGNORE INTO rules(project,text) VALUES(?,?)",[num(p.id),txt(c.key)])?
+            return true
+        }
+        false
+    }?
+}
+
+// CLI command enters here before open_board. It is local-owner only (the
+// command entry point already rejects agent invocations), never a background
+// import, and never applies a set of rules or changes a ceiling.
+fn import_rules_command(args: Vec<str>, cwd: str, home: str) -> u8 needs { std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process,std.sys.Stdio } fails { bsqlite.Error } {
+    let confirm = args.len()==6 && args[3]=="--confirm-rule"
+    if !confirm && !(args.len()==4 && args[3]=="--preview-rules") { return problem("Use threadlane import SPACE PROJECT --preview-rules, then --confirm-rule ID TOKEN for one eligible rule.") }
+    if home.is_empty() || (std.sys.Fs.exists("$home/far")??false) { return problem("Review imported permissions on the owning local hub.") }
+    let from_path = if args[1].starts_with("/") { args[1].clone() } else { "${old_spaces()}/${args[1]}" }
+    let temp = std.test.TempDir.with_prefix("threadlane-rules-preview-") ?? return problem("Cannot prepare a private Rust snapshot.")
+    defer temp.close_quiet()
+    let wrong = copy_space(from_path,temp.path().clone())
+    if !wrong.is_empty() { return problem("Cannot read a consistent Rust snapshot.") }
+    let old = bsqlite.Database.open_rw_trusted("${temp.path()}/hub.db")?
+    defer bsqlite.Database.close(move old)
+    let from = 0u64
+    for p in old_projects(mut old)? { if p.1.lower()==args[2].trim().lower() { from=p.0 } }
+    if from==0 { return problem("No matching active Rust project.") }
+    let space=memory_key(real_path(from_path))
+    let path="$home/threadlane.db"
+    if !(std.sys.Fs.exists(path)??false) {
+        if confirm { return problem("Import and map the project and role first.") }
+        for x in rust_rules(mut old,from)? { say("${rust_rule_summary(x,from)}. Disabled; no Blood project or role has been mapped.") }
+        return 0u8
+    }
+    let db = if confirm { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
+    defer bsqlite.Database.close(move db)
+    if confirm {
+        let id=std.json.decode<u64>(args[4])??0
+        if !confirm_import_rule(mut db,mut old,from,space,cwd,id,args[5])? { return problem("Rule no longer matches this exact reviewed snapshot or cannot be imported. Preview again; nothing was changed.") }
+        say("Confirmed one scoped role-only comment rule. Other actions and current GitHub gates are unchanged.")
+        return 0u8
+    }
+    let s=import_rule_state(mut db)?
+    if !enter(mut s,cwd) {
+        for x in rust_rules(mut old,from)? { say("${rust_rule_summary(x,from)}. Disabled; this folder is not a mapped Blood project.") }
+        return 0u8
+    }
+    for x in rust_rules(mut old,from)? {
+        let candidate=import_rule_candidate(mut db,mut old,from,space,s,s.projects[s.project],x)?
+        say(imported_rule_words(candidate))
+    }
+    say("Preview only. Nothing changed. Confirm only an eligible ID and token; saved rules can be removed in Approvals. The Rust snapshot is not a live authority.")
+    0u8
+}
+
+test "Rust standing rule preview and individual confirmation cannot widen a role or omit current gates" {
+    provide { std.sys.Host } {
+        let tmp=std.test.TempDir.with_prefix("threadlane-rule-import-fixture-")?
+        defer tmp.close_quiet()
+        let home=tmp.path().clone()
+        let dir="$home/code"
+        assert execute(std.sys.argv_command(["git","init","-q",dir.clone()])).status==DONE
+        assert git(dir,["remote","add","origin","https://github.com/acme/repo.git"]).status==DONE
+        let db=open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,dir)?
+        set_mode(mut db,1,2)?
+        let member=Member {name:"Engineer",agent:"Codex",mode:2}
+        assert save_member(mut db,[],member)?.is_empty()
+        assert save_member(mut db,[member.clone()],Member {name:"Reviewer",agent:"Codex",mode:2})?.is_empty()
+        let _=db.exec("CREATE TABLE rust_imports(source TEXT PRIMARY KEY,destination INTEGER,role TEXT,snapshot TEXT,skipped INTEGER)")?
+        let _=run_sql(mut db,"INSERT INTO rust_imports VALUES('source/role-2',0,?,?,0)",[txt(member.name),txt(memory_key(std.json.encode(member)))])?
+        let _=add_task(mut db,1,"Do work",TASK,[])?
+        let old=bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move old)
+        for sql in [
+            "CREATE TABLE space(id INTEGER PRIMARY KEY,mode_ceiling TEXT NOT NULL)",
+            "CREATE TABLE projects(id INTEGER PRIMARY KEY,mode_ceiling TEXT,archived_at INTEGER)",
+            "CREATE TABLE agents(id INTEGER PRIMARY KEY,backends TEXT,deleted_at INTEGER)",
+            "CREATE TABLE bindings(project_id INTEGER,agent_id INTEGER,mode TEXT,overrides TEXT)",
+            "CREATE TABLE repositories(project_id INTEGER,name TEXT,remote_url TEXT)",
+            "CREATE TABLE standing_rules(id INTEGER PRIMARY KEY,project_id INTEGER,agent_id INTEGER NOT NULL,tool TEXT,pattern TEXT,tier INTEGER NOT NULL,revoked_at INTEGER)",
+            "INSERT INTO space VALUES(1,'autonomous')",
+            "INSERT INTO projects VALUES(1,'assisted',NULL),(2,'assisted',NULL)",
+            "INSERT INTO agents VALUES(2,'[\"codex\"]',NULL),(3,'[\"claude\"]',NULL)",
+            "INSERT INTO bindings VALUES(1,2,'assisted','{}'),(1,3,'off','{}')",
+            "INSERT INTO repositories VALUES(1,'app','https://github.com/acme/repo.git'),(1,'other','https://github.com/acme/other.git')",
+            "INSERT INTO standing_rules VALUES(1,1,2,'comment','{\"repository\":\"app\"}',2,NULL),(2,1,2,'comment','{\"repository\":\"app\"}',2,5),(3,1,2,'comment','{\"repository\":\"app\",\"path\":\"private-secret\"}',2,NULL),(4,1,2,'label_issue','{\"repository\":\"app\"}',2,NULL),(5,1,2,'comment','{\"repository\":\"other\"}',2,NULL),(6,1,2,'comment','{\"repository\":\"app\"}',4,NULL),(7,2,2,'comment','{\"repository\":\"app\"}',2,NULL),(8,1,3,'comment','{\"repository\":\"app\"}',2,NULL),(9,1,2,'private-tool','{\"path\":\"private-secret\"}',2,NULL)"
+        ] { let _=old.exec(sql)? }
+        let snapshot=import_rule_state(mut db)?
+        let p=snapshot.projects[0]
+        let before=import_rule_state_key(snapshot)
+        let preview: Vec<ImportedRuleCandidate> = []
+        for x in rust_rules(mut old,1)? {preview.push(import_rule_candidate(mut db,mut old,1,"source",snapshot,p,x)?)}
+        assert preview.len()==8 && !preview[0].token.is_empty()
+        for n in 1..preview.len() { assert preview[n].token.is_empty() && !imported_rule_words(preview[n]).contains("private-secret") && !imported_rule_words(preview[n]).contains("private-tool") }
+        assert imported_rule_words(preview[0]).contains("role Engineer only") && imported_rule_words(preview[0]).contains("effective assisted")
+        assert db.query("SELECT id FROM rules")?.is_empty() && import_rule_state_key(import_rule_state(mut db)?)==before
+        // The exact source and destination must still match at confirmation.
+        assert !confirm_import_rule(mut db,mut old,1,"source",dir,2,preview[0].token)?
+        assert !confirm_import_rule(mut db,mut old,1,"source",dir,1,"stale")?
+        // On request source rules are inactive even if the Blood destination
+        // is trusted. No requested/untainted provenance is available to this
+        // import; refuse both direct preview and a stale previously eligible token.
+        let _=old.exec("UPDATE bindings SET mode='on_request' WHERE project_id=1 AND agent_id=2")?
+        let source_rule=rust_rules(mut old,1)?[0].clone()
+        let limited=import_rule_candidate(mut db,mut old,1,"source",snapshot,p,source_rule)?
+        assert limited.token.is_empty() && limited.source_mode.contains("effective on request")
+        assert !confirm_import_rule(mut db,mut old,1,"source",dir,1,preview[0].token)?
+        assert db.query("SELECT id FROM rules")?.is_empty()
+        let _=old.exec("UPDATE bindings SET mode='assisted' WHERE project_id=1 AND agent_id=2")?
+        let _=old.exec("UPDATE space SET mode_ceiling='on_request' WHERE id=1")?
+        assert !confirm_import_rule(mut db,mut old,1,"source",dir,1,preview[0].token)?
+        let _=old.exec("UPDATE space SET mode_ceiling='autonomous' WHERE id=1")?
+        let _=old.exec("UPDATE bindings SET mode=NULL WHERE project_id=1 AND agent_id=2")?
+        let inherited=import_rule_candidate(mut db,mut old,1,"source",snapshot,p,source_rule)?
+        assert !inherited.token.is_empty() && inherited.source_mode.contains("binding inherits, effective assisted")
+        let _=old.exec("UPDATE projects SET mode_ceiling=NULL WHERE id=1")?
+        let both=import_rule_candidate(mut db,mut old,1,"source",snapshot,p,source_rule)?
+        assert !both.token.is_empty() && both.source_mode.contains("project inherits, binding inherits, effective autonomous")
+        assert !confirm_import_rule(mut db,mut old,1,"source",dir,1,inherited.token)?
+        assert confirm_import_rule(mut db,mut old,1,"source",dir,1,both.token)?
+        let scoped_id=num_at(db.query("SELECT id FROM rules")?,0,0)
+        assert drop_rule(mut db,1,scoped_id)?
+        let _=old.exec("UPDATE bindings SET mode='inherit' WHERE project_id=1 AND agent_id=2")?
+        let bad_binding=import_rule_candidate(mut db,mut old,1,"source",snapshot,p,source_rule)?
+        assert bad_binding.token.is_empty()
+        let _=old.exec("UPDATE bindings SET mode=NULL WHERE project_id=1 AND agent_id=2")?
+        let _=old.exec("UPDATE projects SET mode_ceiling='inherit' WHERE id=1")?
+        let bad_project=import_rule_candidate(mut db,mut old,1,"source",snapshot,p,source_rule)?
+        assert bad_project.token.is_empty()
+        assert !confirm_import_rule(mut db,mut old,1,"source",dir,1,both.token)?
+        let _=old.exec("UPDATE projects SET mode_ceiling='assisted' WHERE id=1")?
+        let _=old.exec("UPDATE bindings SET mode='assisted' WHERE project_id=1 AND agent_id=2")?
+        let _=old.exec("UPDATE standing_rules SET revoked_at=5 WHERE id=1")?
+        assert !confirm_import_rule(mut db,mut old,1,"source",dir,1,preview[0].token)?
+        let _=old.exec("UPDATE standing_rules SET revoked_at=NULL WHERE id=1")?
+        set_option(mut db,"policy:1","{\"github_writes\":\"Deny\"}")?
+        assert !confirm_import_rule(mut db,mut old,1,"source",dir,1,preview[0].token)?
+        set_option(mut db,"policy:1","")?
+        assert confirm_import_rule(mut db,mut old,1,"source",dir,1,preview[0].token)?
+        assert confirm_import_rule(mut db,mut old,1,"source",dir,1,preview[0].token)?
+        assert db.query("SELECT id FROM rules")?.len()==1
+        let s=State {home:home.clone(),projects:[]}
+        let _=sync(mut db,mut s)?
+        let project=s.projects[0]
+        let author=Run {task:0,agent:"Codex",node:"Local",role:"Engineer",tree:"T-1-owned",status:DONE}
+        let deed=Deed {act:"comment",number:4,text:"A verified comment."}
+        let .Some(receipt)=build_receipt(mut db,s,project,author,[deed.clone()],99)? else { assert false;return }
+        assert receipt.scopes==["comment"] && receipt.repos==["acme/repo"] && receipt.role=="Engineer"
+        assert (build_receipt(mut db,s,project,Run {role:"Reviewer",..author.clone()},[deed.clone()],100)?) is .None
+        assert (build_receipt(mut db,s,project,Run {role:"",..author.clone()},[deed.clone()],100)?) is .None
+        assert (build_receipt(mut db,s,project,Run {agent:"Claude",..author.clone()},[deed.clone()],100)?) is .None
+        assert (build_receipt(mut db,s,project,author,[Deed {act:"comment",number:4,text:"@coderabbitai review"}],100)?) is .None
+        assert (build_receipt(mut db,s,project,author,[Deed {act:"merge",number:4}],100)?) is .None
+        assert (build_receipt(mut db,s,project,author,[Deed {act:"label",number:4,labels:["bug"]}],100)?) is .None
+        assert batch_permission(mut db,s,project,author,[deed.clone()])?.is_empty()
+        assert github_setting(s,1,"acme/repo","comment")=="Ask"
+        assert !imported_comment_allowed(mut db,project,author,"acme/other","comment")?
+        save_receipt(mut db,receipt)?
+        let id=num_at(db.query("SELECT id FROM rules")?,0,0)
+        assert drop_rule(mut db,1,id)?
+        assert db.query("SELECT id FROM rules")?.is_empty() && (load_receipt(mut db,99)?) is .None
+        assert confirm_import_rule(mut db,mut old,1,"source",dir,1,preview[0].token)?
+        assert drop_member(mut db,"Engineer")?
+        assert db.query("SELECT id FROM rules")?.is_empty()
+        assert save_member(mut db,[],member)?.is_empty()
+        assert !imported_comment_allowed(mut db,project,author,"acme/repo","comment")?
+    }
+}
+
+test "Rust rules preview reads an old-version fixture board without migration or registration" {
+    provide { std.sys.Host } {
+        let tmp=std.test.TempDir.with_prefix("threadlane-rules-preview-fixture-")?
+        defer tmp.close_quiet()
+        let temp=tmp.path().clone()
+        let source="$temp/rust"
+        std.sys.Fs.make_dir_all(source)?
+        {
+        let old=bsqlite.Database.open_rw("$source/hub.db")?
+        defer bsqlite.Database.close(move old)
+        let _=old.exec("CREATE TABLE projects(id INTEGER PRIMARY KEY,name TEXT,archived_at INTEGER)")?
+        let _=old.exec("INSERT INTO projects VALUES(1,'shop',NULL)")?
+        let _=old.exec("CREATE TABLE standing_rules(id INTEGER PRIMARY KEY,project_id INTEGER,agent_id INTEGER,tool TEXT,pattern TEXT,tier INTEGER,revoked_at INTEGER)")?
+        let _=old.exec("INSERT INTO standing_rules VALUES(1,1,2,'shell','{\"command\":\"private-secret\"}',2,NULL)")?
+        }
+        let absent="$temp/no-board"
+        let args: Vec<str>=["import",source.clone(),"shop","--preview-rules"]
+        assert import_rules_command(args,"/fixture",absent)?==0 && !(std.sys.Fs.exists(absent)??true)
+        let home="$temp/board"
+        let before={
+            let db=open_store(home)?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db,"/fixture")?
+            let _=db.exec("PRAGMA user_version=1")?
+            import_rule_state_key(import_rule_state(mut db)?)
+        }
+        assert import_rules_command(args,"/fixture",home)?==0
+        let read=bsqlite.Database.open("$home/threadlane.db")?
+        defer bsqlite.Database.close(move read)
+        assert num_at(read.query("PRAGMA user_version")?,0,0)==1
+        assert import_rule_state_key(import_rule_state(mut read)?)==before && read.query("SELECT id FROM rules")?.is_empty() && read.query("SELECT * FROM machines")?.is_empty()
+    }
+}

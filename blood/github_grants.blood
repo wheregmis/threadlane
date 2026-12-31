@@ -55,11 +55,11 @@ fn deed_repo_dir(s: State, p: Project, d: Deed) -> str {
     move dir
 }
 
-fn receipt_scope_allowed(mut db: bsqlite.Database, s: State, p: Project, role: str, repo: str, scope: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
-    if !grantable(scope) || !outside_repo(repo) || !github_write_allowed(s, p.id, role) { return false }
+fn receipt_scope_allowed(mut db: bsqlite.Database, s: State, p: Project, r: Run, repo: str, scope: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
+    if !grantable(scope) || !outside_repo(repo) || !github_write_allowed(s, p.id, r.role) { return false }
     if !grant_targets(s, p).contains(repo) { return false }
     let rows = read_sql(mut db, "SELECT id FROM rules WHERE project = ? AND text = ?", [num(p.id), txt("github:$repo:$scope")])?
-    rows.len() == 1
+    rows.len() == 1 || imported_comment_allowed(mut db,p,r,repo,scope)?
 }
 
 fn receipt_need(s: State, p: Project, r: Run, d: Deed) -> (str, str) needs { std.sys.Process } {
@@ -80,7 +80,7 @@ fn build_receipt(mut db: bsqlite.Database, s: State, p: Project, r: Run, deeds: 
     for d in deeds {
         let (repo, scope) = receipt_need(s, p, r, d)
         if !outside_repo(repo) || !grantable(scope) { return .None }
-        if !receipt_scope_allowed(mut db, s, p, r.role, repo, scope)? { return .None }
+        if !receipt_scope_allowed(mut db, s, p, r, repo, scope)? { return .None }
         if !repos.contains(repo) { repos.push(repo.clone()) }
         if !scopes.contains(scope) { scopes.push(scope.clone()) }
     }
@@ -105,7 +105,7 @@ fn receipt_current(mut db: bsqlite.Database, s: State, p: Project, r: Run, rc: G
         let (repo, scope) = receipt_need(s, p, r, d)
         if !outside_repo(repo) || !grantable(scope) { return false }
         if !rc.repos.contains(repo) || !rc.scopes.contains(scope) { return false }
-        if !receipt_scope_allowed(mut db, s, p, r.role, repo, scope)? { return false }
+        if !receipt_scope_allowed(mut db, s, p, r, repo, scope)? { return false }
         if !repos.contains(repo) { repos.push(repo.clone()) }
         if !scopes.contains(scope) { scopes.push(scope.clone()) }
     }
@@ -121,7 +121,7 @@ fn receipt_effect_ok(mut db: bsqlite.Database, s: State, p: Project, r: Run, ind
     let (repo, scope) = receipt_need(s, p, r, deeds[index])
     if !outside_repo(repo) || !grantable(scope) { return false }
     if !rc.repos.contains(repo) || !rc.scopes.contains(scope) { return false }
-    receipt_scope_allowed(mut db, s, p, r.role, repo, scope)?
+    receipt_scope_allowed(mut db, s, p, r, repo, scope)?
 }
 
 /// A receipt run may only auto-answer the exact publish batch question or a
@@ -284,7 +284,7 @@ fn visible_targets(s: State, p: Project) -> Vec<str> needs { std.sys.Process } {
 
 /// Revoking a repository rule also revokes every durable receipt for that
 // project and repository. Re-granting later cannot revive an older request.
-priv fn drop_receipts_for_repo(mut db: bsqlite.Database, project: u64, repo: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn drop_receipts_for_repo(mut db: bsqlite.Database, project: u64, repo: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = read_sql(mut db, "SELECT name, value FROM options WHERE name LIKE ?", [txt("${RECEIPT_SOURCE}%")])?
     for i in 0..rows.len() {
         let rc = std.json.decode<GithubReceipt>(text_at(rows, i, 1)) ?? continue
@@ -300,7 +300,10 @@ fn change_github(mut db: bsqlite.Database, s: State, p: Project, repo: str, scop
     db.transaction_immediate { mut tx =>
         let sql = if allow { "INSERT OR IGNORE INTO rules(project, text) VALUES(?, ?)" } else { "DELETE FROM rules WHERE project = ? AND text = ?" }
         let _ = run_sql(mut tx, sql, [num(p.id), txt("github:$clean:$scope")])?
-        if !allow { drop_receipts_for_repo(mut tx, p.id, clean)? }
+        if !allow {
+            if scope=="comment" { forget_imported_comments(mut tx,p.id,clean,"")? }
+            drop_receipts_for_repo(mut tx, p.id, clean)?
+        }
     }?
     true
 }
@@ -315,7 +318,7 @@ fn change_github_preset(mut db: bsqlite.Database, s: State, p: Project, repo: st
             if allow { let _ = run_sql(mut tx, "INSERT OR IGNORE INTO rules(project, text) VALUES(?, ?)", [num(p.id), txt("github:$clean:$scope")])? }
             else { let _ = run_sql(mut tx, "DELETE FROM rules WHERE project = ? AND text = ?", [num(p.id), txt("github:$clean:$scope")])? }
         }
-        if !allow { drop_receipts_for_repo(mut tx, p.id, clean)? }
+        if !allow { forget_imported_comments(mut tx,p.id,clean,"")?; drop_receipts_for_repo(mut tx, p.id, clean)? }
     }?
     true
 }
@@ -331,7 +334,7 @@ fn change_github_routine_preset(mut db: bsqlite.Database, s: State, p: Project, 
             if allow { let _ = run_sql(mut tx, "INSERT OR IGNORE INTO rules(project, text) VALUES(?, ?)", [num(p.id), txt("github:$clean:$scope")])? }
             else { let _ = run_sql(mut tx, "DELETE FROM rules WHERE project = ? AND text = ?", [num(p.id), txt("github:$clean:$scope")])? }
         }
-        if !allow { drop_receipts_for_repo(mut tx, p.id, clean)? }
+        if !allow { forget_imported_comments(mut tx,p.id,clean,"")?; drop_receipts_for_repo(mut tx, p.id, clean)? }
     }?
     true
 }
