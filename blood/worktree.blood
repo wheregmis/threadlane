@@ -670,6 +670,15 @@ test "workspace review checkout refuses a moved approved head or base" {
         let old=std.os.env("PATH") ?? ""
         defer set_env("PATH",old)
         set_env("PATH","$home:/usr/bin:/bin")
+        // Fail only the lookup after a successful fetch, with both refs present.
+        for part in ["head", "base"] {
+            let refname = if part == "head" { "refs/threadlane/pull/7" } else { "refs/remotes/origin/main" }
+            assert save_projects("$home/git", "#!/bin/sh\ncase \" $$* \" in\n *' rev-parse --verify $refname '*) exit 1 ;;\nesac\nexec /usr/bin/git \"$$@\"\n")
+            assert execute(std.sys.argv_command(["/bin/chmod","700","$home/git"])).status==DONE
+            let failed = prepare(home, checkout, "T-lookup-$part", [], "pull/7/$head/$base")
+            assert failed.status != DONE && failed.output.contains("Cannot resolve fetched $part for #7")
+        }
+        std.sys.Fs.remove("$home/git")?
         let pin="pull/7/$head/$base"
         let made=prepare(home,checkout,"T-1-review",[],pin)
         assert made.status==DONE && git(made.output,["rev-parse","HEAD"]).output==head
