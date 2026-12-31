@@ -315,6 +315,7 @@ test "mixed deeds require every exact scope and receipts bind project repo worke
         assert built.project == 1 && built.run == 55 && built.node == author.node && built.agent == author.agent && built.role == author.role && built.tree == author.tree
         assert built.repos == ["acme/repo"] && built.repo == "acme/repo" && built.expires > 0 && !built.nonce.is_empty()
         for scope in ["issue", "title", "labels", "open", "ready", "merge", "release"] { assert built.scopes.contains(scope) }
+        assert batch_permission(mut db, s, s.projects[0], author, [Deed { act: "pull_request", title: "feat: wip", text: "WIP summary", wip: true }])?.is_empty()
         assert !built.scopes.contains("update") && !built.scopes.contains("comment")
         // Policy hierarchy can stop an otherwise granted batch.
         set_option(mut db, "policy:1", "{\"github_writes\":\"Ask\"}")?
@@ -334,6 +335,51 @@ test "mixed deeds require every exact scope and receipts bind project repo worke
         let update_deed: Vec<Deed> = [Deed { act: "pull_request", title: "feat: update", text: "Body" }]
         let .Some(updated) = build_receipt(mut db, s, s.projects[0], next_author, update_deed, 56)? else { assert false; return }
         assert updated.scopes == ["update"] && !updated.scopes.contains("open")
+    }
+}
+
+// The hub must construct an ungranted publication ticket even when the
+// project allows every routine scope. A forged grant remains fail-closed.
+test "explicit WIP handover stays an owner decision in a fully granted project" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-wip-receipt-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let dir = "$home/code"
+        let job = "$home/jobs/wip"
+        std.sys.Fs.make_dir_all(job)?
+        assert execute(std.sys.argv_command(["git", "init", "-q", dir.clone()])).status == DONE
+        assert git(dir, ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, dir)?
+        set_mode(mut db, 1, 2)?
+        let s = State { projects: [], home: home.clone() }
+        let _ = sync(mut db, mut s)?
+        for scope in GITHUB_SCOPES { assert change_github(mut db, s, s.projects[0], "acme/repo", scope, true)? }
+        let _ = load_rules(mut db, mut s)?
+        let task = add_task(mut db, 1, "WIP", TASK, [])?
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "T-1-copy", prompt: "go" })?
+        let _ = sync(mut db, mut s)?
+        let author = s.projects[0].runs[0].clone()
+        let ordinary: Vec<Deed> = [Deed { act: "pull_request", title: "feat: ordinary", text: "Summary" }]
+        let .Some(old) = build_receipt(mut db, s, s.projects[0], author, ordinary, 99)? else { assert false; return }
+        let wip: Vec<Deed> = [Deed { act: "pull_request", title: "feat: wip", text: "WIP summary", wip: true }]
+        assert (build_receipt(mut db, s, s.projects[0], author, wip, 99)?) is .None
+        // Ignore any receipt or bound repo carried by the incoming plan.
+        hand_over(mut db, s, author, "$home/old", Reply { status: DONE, output: "" }, Answer { message: "", plan: Plan { github: wip.clone(), github_bound: old.repo.clone(), github_receipt: .Some(old) } })?
+        let _ = run_sql(mut db, "UPDATE runs SET job = ? WHERE publish = 1 AND live = 1", [txt(job)])?
+        let _ = sync(mut db, mut s)?
+        let pending = s.projects[0].runs[1].clone()
+        assert pending.publish && !pending.approved && bound_repo(pending).is_empty()
+        assert bound_receipt(pending) is .None && (load_receipt(mut db, pending.id)?) is .None
+        assert deeds_of(pending)[0].wip
+        let question = "Do this on GitHub in acme/repo from Local?\nPublish intentionally conflicting WIP draft?"
+        assert !publish_question_allowed(mut db, s, pending, question)?
+        std.sys.Fs.make_dir_all("$job/.ask-1")?
+        assert save_projects("$job/ticket", "test") && save_projects("$job/.ask-1/question", question)
+        watch(mut db, s, pending, false)?
+        assert !(std.sys.Fs.exists("$job/.ask-1/answer") ?? true)
     }
 }
 
@@ -410,27 +456,43 @@ test "merge gate requires exact-head checks independent review protection and no
 }
 
 test "PR ready review and release tag recheck their exact branch head and checked commit" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Setenv } {
         let tmp = std.test.TempDir.with_prefix("threadlane-readytag-")?
         defer tmp.close_quiet()
         let home = tmp.path().clone()
         let dir = "$home/code"
         let fake = "$home/gh"
-        std.sys.Fs.make_dir_all(dir.clone())?
-        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        let other = "cccccccccccccccccccccccccccccccccccccccc"
+        let origin = "$home/origin.git"
         let branch = "threadlane-blood/T-1-copy"
+        assert execute(std.sys.argv_command(["git", "init", "-q", "-b", "main", dir.clone()])).status == DONE
+        assert git(dir.clone(), ["config", "user.name", "Fixture"]).status == DONE
+        assert git(dir.clone(), ["config", "user.email", "fixture@example.test"]).status == DONE
+        assert git(dir.clone(), ["commit", "-q", "--allow-empty", "-m", "base"]).status == DONE
+        let base_sha = git(dir.clone(), ["rev-parse", "HEAD"]).output.clone()
+        assert git(dir.clone(), ["switch", "-q", "-c", branch.clone()]).status == DONE
+        assert git(dir.clone(), ["commit", "-q", "--allow-empty", "-m", "head"]).status == DONE
+        let head = git(dir.clone(), ["rev-parse", "HEAD"]).output.clone()
+        assert execute(std.sys.argv_command(["git", "init", "-q", "--bare", origin.clone()])).status == DONE
+        assert git(dir.clone(), ["push", "-q", origin.clone(), "main", branch.clone()]).status == DONE
+        assert git(dir.clone(), ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
+        let other = "cccccccccccccccccccccccccccccccccccccccc"
         assert save_projects("$home/issues", "{\"title\":\"feat: ready\",\"pull_request\":{}}")
         assert save_projects("$home/prhead", "$branch $head")
         assert save_projects("$home/commit", head)
         assert save_projects("$home/compare", "identical")
-        assert save_projects(fake, "#!/bin/sh\nset -eu\necho \"$$*\" >> \"$home/calls\"\ncase \"$$*\" in\n  *\"repos/acme/repo/issues/\"*) cat \"$home/issues\";;\n  *\"repos/acme/repo/pulls/\"*\"--jq\"*) cat \"$home/prhead\";;\n  *\"pr ready 8\"*) echo ready >> \"$home/writes\"; echo ready;;\n  *\"pr edit 8\"*) echo review >> \"$home/writes\"; echo edited;;\n  *\"repos/acme/repo/commits/\"*) cat \"$home/commit\";;\n  *\"repos/acme/repo --jq .default_branch\"*) echo main;;\n  *\"repos/acme/repo/compare/\"*) cat \"$home/compare\";;\n  *\"repos/acme/repo/git/refs\"*) echo tag >> \"$home/writes\"; echo refs/tags/v1.2.3;;\n  *) exit 9;;\nesac\n")
-        assert execute(std.sys.argv_command(["/bin/chmod", "700", fake.clone()])).status == DONE
+        assert save_projects(fake, "#!/bin/sh\nset -eu\necho \"$$*\" >> \"$home/calls\"\ncase \"$$*\" in\n  *\"repos/acme/repo/issues/\"*) cat \"$home/issues\";;\n  *\"repos/acme/repo/pulls/\"*\"base.ref\"*) echo main;;\n  *\"repos/acme/repo/pulls/\"*\"--jq\"*) cat \"$home/prhead\";;\n  *\"pr ready 8\"*) echo ready >> \"$home/writes\"; echo ready;;\n  *\"pr edit 8\"*) echo review >> \"$home/writes\"; echo edited;;\n  *\"repos/acme/repo/commits/\"*) cat \"$home/commit\";;\n  *\"repos/acme/repo --jq .default_branch\"*) echo main;;\n  *\"repos/acme/repo/compare/\"*) cat \"$home/compare\";;\n  *\"repos/acme/repo/git/refs\"*) echo tag >> \"$home/writes\"; echo refs/tags/v1.2.3;;\n  *) exit 9;;\nesac\n")
+        assert save_projects("$home/git", "#!/bin/sh\ncase \" $$* \" in\n *' ls-remote '*) exec /usr/bin/git -c 'url.$origin.insteadOf=https://github.com/acme/repo.git' \"$$@\" ;;\n *' fetch '*) exec /usr/bin/git -c 'url.$origin.insteadOf=https://github.com/acme/repo.git' \"$$@\" ;;\n *) exec /usr/bin/git \"$$@\" ;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", fake.clone(), "$home/git"])).status == DONE
+        let old_path = std.os.env("PATH") ?? ""
+        defer set_env("PATH", old_path)
+        set_env("PATH", "$home:$old_path")
         let ready = Deed { act: "ready", number: 8 }
         let seen = see(dir, "acme/repo", ready, ["feat"], true, fake)
+        assert seen.problem == ""
+        assert seen.base == "main" && seen.base_sha == base_sha
         seen.dir = dir.clone()
         seen.repo = "acme/repo"
-        assert seen.problem.is_empty() && seen.branch == branch && seen.sha == head
+        assert seen.branch == branch && seen.sha == head
         let q = Request { seen: [seen.clone()] }
         let t = Ticket { node: "Local", agent: 0, prompt: "", deeds: [ready.clone()] }
         assert save_projects("$home/prhead", "$branch $other")

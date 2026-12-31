@@ -36,6 +36,8 @@ const MERGES: [str; 3] = ["merge", "squash", "rebase"]
     @std.Json(omit_empty) to: str = ""
     // The person wants the report to name this project.
     keep: bool = false
+    // An intentionally conflicting WIP draft, shown as its own owner decision.
+    wip: bool = false
 }
 
 // Shape only. Repository attachment, branch ownership, current head and
@@ -89,6 +91,8 @@ priv fn plain_github_text(text: str) -> bool {
 
 fn github_action(d: Deed, repo: str, updating: bool = false) -> GithubAction {
     if d.repo != repo || !deeds_problem([d.clone()]).is_empty() { return GithubAction.Ask }
+    // A conflicting WIP draft always needs its own explicit owner decision, never a routine repo scope.
+    if d.act == "pull_request" && d.wip { return GithubAction.Ask }
     if (d.act == "comment" || d.act == "resolve") && !plain_github_text(d.text) { return GithubAction.Ask }
     if d.act == "label" {
         for group in [d.labels.clone(), d.remove.clone()] {
@@ -181,6 +185,18 @@ test "GitHub grants reject extra fields and other repository selectors" {
     }
 }
 
+test "intentionally conflicting WIP drafts are explicit pull requests only" {
+    let wip = Deed { act: "pull_request", title: "feat: draft", text: "WIP preview.", wip: true }
+    assert deeds_problem([wip.clone()]).is_empty()
+    assert github_action(wip, "") is .Ask && github_action(Deed { act: "pull_request", title: "feat: draft", text: "WIP preview.", wip: true }, "", true) is .Ask
+    assert github_action(Deed { act: "pull_request", title: "feat: draft", text: "Ready." }, "") is .OpenPull
+    assert deed_words(Deed { act: "pull_request", title: "feat: draft", text: "WIP preview.", wip: true }).starts_with("Publish the task branch as an intentionally conflicting WIP draft:")
+    assert deed_words(Deed { act: "pull_request", title: "feat: draft", text: "Ready." }).starts_with("Publish the task branch:")
+    assert !deeds_problem([Deed { act: "issue", title: "x", text: "y", wip: true }]).is_empty()
+    let ordinary = std.json.decode<Deed>("{\"act\":\"pull_request\",\"title\":\"feat: old\",\"text\":\"Old ticket.\"}") ?? Deed {}
+    assert !ordinary.wip
+}
+
 fn github_scope(d: Deed, repo: str, updating: bool = false) -> str {
     action_scope(github_action(d, repo, updating))
 }
@@ -206,7 +222,7 @@ const DEED_FORM: str = "If the work needs a change on GitHub, do not make it you
 {\"github\":[{\"act\":\"comment\",\"number\":7,\"text\":\"Markdown\"}]}
 ```
 For a workflow job that ended before execution, read gh run view RUN --json attempt,headSha,jobs for the exact job databaseId, attempt and SHA, then use {\"act\":\"retry_job\",\"number\":123,\"at\":\"FULL_COMMIT_SHA\",\"args\":[\"JOB_ID\",\"RUN_ATTEMPT\"]} by itself. GitHub may also run downstream jobs, including publication; disclose that in your request. The other acts are {\"act\":\"issue\",\"title\":\"\",\"text\":\"\"}, {\"act\":\"label\",\"number\":7,\"labels\":[],\"remove\":[]}, {\"act\":\"ready\",\"number\":7}, {\"act\":\"merge\",\"number\":7,\"method\":\"squash\"}, {\"act\":\"close\",\"number\":7}, {\"act\":\"reopen\",\"number\":7}, {\"act\":\"edit\",\"number\":7,\"title\":\"\",\"text\":\"\",\"base\":\"\"} with only what changes, {\"act\":\"assign\",\"number\":7,\"people\":[],\"remove\":[]}, {\"act\":\"review\",\"number\":7,\"people\":[]}, {\"act\":\"resolve\",\"number\":7,\"comments\":[],\"text\":\"What you did\"} for review comments by number, {\"act\":\"tag\",\"tag\":\"v1.0\",\"at\":\"main\"} {\"act\":\"report\",\"to\":\"owner/name\",\"title\":\"\",\"text\":\"\"} for an issue in a repository that is not this project's, such as a dependency with a bug, written for people who know nothing of this project, and, for anything else, {\"act\":\"gh\",\"args\":[\"issue\",\"lock\",\"7\"]}. $GH_ONLY A block with only gh requests that read, such as [\"pr\",\"list\"], [\"pr\",\"checks\",\"7\"] or [\"issue\",\"view\",\"7\",\"--comments\"], is done at once and you can go on. Leave out --search, which asks the person first, and --jq, which is refused. You hear what happened at the start of your next message. Add \"resume\":true beside \"github\" only if you have more to do as soon as it is done. A block holds a question, tasks or GitHub requests, never two of them."
-const PULL_FORM: str = " Your changes are committed for you when you end your reply, so leave them uncommitted. To push your branch and open its draft pull request, or update the one it has, use {\"act\":\"pull_request\",\"title\":\"\",\"text\":\"\"}. To choose a different published base for a new draft in this repository, include \"base\" and explain the change in the request. If the original draft cannot be fast-forwarded, only request a separate replacement by including \"replace\" with its PR number and explaining why it should stay open. To show an image such as a screenshot on a pull request, save it under $IMAGES_DIR/ in your folder, which is never committed, and use {\"act\":\"image\",\"number\":7,\"file\":\"$IMAGES_DIR/a.png\",\"text\":\"What it shows\"}. After a pull_request act in the same block, leave out the number to show it there."
+const PULL_FORM: str = " Your changes are committed for you when you end your reply, so leave them uncommitted. To push your branch and open its draft pull request, or update the one it has, use {\"act\":\"pull_request\",\"title\":\"\",\"text\":\"\"}. Routine publication stops before asking if the branch conflicts with the base; repair it and request again. Only for an intentionally conflicting WIP draft, add \"wip\":true, which shows a separate explicit owner decision with the conflict paths. To choose a different published base for a new draft in this repository, include \"base\" and explain the change in the request. If the original draft cannot be fast-forwarded, only request a separate replacement by including \"replace\" with its PR number and explaining why it should stay open. To show an image such as a screenshot on a pull request, save it under $IMAGES_DIR/ in your folder, which is never committed, and use {\"act\":\"image\",\"number\":7,\"file\":\"$IMAGES_DIR/a.png\",\"text\":\"What it shows\"}. After a pull_request act in the same block, leave out the number to show it there."
 
 /// Why a request cannot be used, or empty. Workers check again, because a ticket is only a file.
 fn deeds_problem(deeds: Vec<Deed>) -> str {
@@ -228,6 +244,7 @@ fn deeds_problem(deeds: Vec<Deed>) -> str {
             if opens || !d.repo.is_empty() { return "Use one pull_request request for the task and its linked repositories." }
             opens = true
         }
+        if d.wip && d.act != "pull_request" { return "Only a pull_request request can ask for an intentionally conflicting WIP draft." }
         if d.act == "image" && (!safe_path(d.file) || !d.file.starts_with("$IMAGES_DIR/") || !d.repo.is_empty()) { return "An image request needs a file under $IMAGES_DIR/." }
         if d.act == "report" && !outside_repo(d.to) { return "A report request needs the repository it goes to, as owner/name." }
         if numbered && d.number == 0 && !(d.act == "image" && opens) { return "A ${d.act} request has no number." }
@@ -392,7 +409,7 @@ fn deed_words(d: Deed, about: str = "") -> str {
     if !d.repo.is_empty() && d.act != "pull_request" { return "In ${d.repo}: ${deed_words(Deed { repo: "", ..d.clone() }, about)}" }
     let on = if about.is_empty() { "#${d.number}" } else { "#${d.number} $about" }
     let line = match d.act {
-        "pull_request" => if d.replace > 0 { "Open a replacement draft and leave #${d.replace} open: ${d.title}" } else { "Publish the task branch: ${d.title}" }
+        "pull_request" => if d.replace > 0 { "Open a replacement draft and leave #${d.replace} open: ${d.title}" } else if d.wip { "Publish the task branch as an intentionally conflicting WIP draft: ${d.title}" } else { "Publish the task branch: ${d.title}" }
         "verdict" => "Submit agent review for ${d.to}$on at ${d.at} against ${d.base}:\n${d.text}"
         "comment" => "Comment on $on:"
         "issue" => "Open an issue: ${d.title}"
@@ -1017,6 +1034,38 @@ priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = [], granted: bool =
         let title = if d.act == "edit" { d.title.trim() } else { value(row, "title") }
         if from.starts_with(branch("")) && !title_fits(titles, title) { return Seen { problem: wrong_title(title, titles) } }
     }
+    if d.act == "ready" {
+        let base_info = grant_api(dir, ["api", "repos/$repo/pulls/${d.number}", "--jq", ".base.ref"], granted, program)
+        let base_ref = base_info.output.trim()
+        if base_info.status != DONE || !valid_ref(base_ref) { return Seen { problem: "Cannot verify the pull request base for #${d.number}. Nothing was changed." } }
+        let origin = git(dir, ["remote", "get-url", "origin"])
+        let push = git(dir, ["remote", "get-url", "--push", "--all", "origin"])
+        if origin.status != DONE || push.status != DONE || github_id(origin.output).lower() != repo.lower() || github_id(push.output).lower() != repo.lower() {
+            return Seen { problem: "Cannot verify the GitHub repository for #${d.number}. Nothing was changed." }
+        }
+        let live_head = git(dir, ["ls-remote", "--exit-code", "--refs", "origin", "refs/heads/${s.branch}"])
+        if live_head.status != DONE || live_head.output != "${s.sha}\trefs/heads/${s.branch}" {
+            return Seen { problem: "Pull request #${d.number} metadata does not match live branch ${s.branch}. Refresh and retry. Nothing was changed." }
+        }
+        let live_base = git(dir, ["ls-remote", "--exit-code", "--refs", "origin", "refs/heads/$base_ref"])
+        let base_fields = live_base.output.split("\t")
+        if live_base.status != DONE || base_fields.len() != 2 || base_fields[1] != "refs/heads/$base_ref" || !hex_commit(base_fields[0]) {
+            return Seen { problem: "Cannot read base $base_ref for #${d.number}. Nothing was changed." }
+        }
+        let base_sha = base_fields[0].clone()
+        if !fetch_exact_commit(dir, push.output, "refs/heads/${s.branch}", s.sha) || !fetch_exact_commit(dir, push.output, "refs/heads/$base_ref", base_sha) {
+            return Seen { problem: "Cannot verify #${d.number} merges into $base_ref at $base_sha: exact commits are not local. Nothing was changed. Retry when Git has both exact commits." }
+        }
+        let check = draft_merge_preflight(dir, push.output, base_ref, base_sha, s.sha)
+        if check.conflicted {
+            return Seen { problem: "Cannot mark #${d.number} ready: conflicts with $base_ref at $base_sha in ${check.paths}. Merge locally and retry. Nothing was changed." }
+        }
+        if !check.problem.is_empty() {
+            return Seen { problem: "Cannot verify #${d.number} merges into $base_ref at $base_sha. ${check.problem} Nothing was changed." }
+        }
+        s.base = base_ref
+        s.base_sha = base_sha
+    }
     if d.act == "resolve" {
         let meta = grant_api(dir, ["api", "repos/$repo/pulls/${d.number}"], granted, program)
         if meta.status != DONE || meta.output.trim().is_empty() { return Seen { problem: "Cannot verify the pull request head, base and source: ${gh_reason(meta.output)}" } }
@@ -1320,13 +1369,14 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
     let at = "repos/${q.seen[i].repo}"
     let granted = granted_ticket(t)
     match d.act {
-        "pull_request" => if !t.drafts.is_empty() { send_update(home, t, d.title, d.text, copies, q.update, job, q.question) } else { publish(home, t, d.title, d.text, copies, d.base, q.draft) }
+        "pull_request" => if !t.drafts.is_empty() { send_update(home, t, d.title, d.text, copies, q.update, d.wip, job, q.question) } else { publish(home, t, d.title, d.text, copies, d.base, q.draft, d.wip) }
         "comment" => if rabbit_request(d) { post_rabbit(home, q.seen[i], d, program) } else { post_comment(dir, at, d, program, granted) }
         "image" => post_image(copies[0].path, q.seen[i].repo, d, q.seen[i].sha, if d.number == 0 { opened } else { d.number })
         "issue" | "report" => grant_api(dir, ["api", "$at/issues", "-f", "title=${d.title}", "-f", "body=${d.text}", "--jq", ".html_url"], granted, program)
         "ready" => {
             let current = see(dir, q.seen[i].repo, d, t.titles, granted, program)
-            if !current.problem.is_empty() || current.sha != q.seen[i].sha || current.branch != q.seen[i].branch { return Reply { status: DEED_FAILED, output: "The pull request changed after you were asked, so it was not marked ready." } }
+            if !current.problem.is_empty() { return Reply { status: DEED_FAILED, output: current.problem.clone() } }
+            if current.sha != q.seen[i].sha || current.branch != q.seen[i].branch { return Reply { status: DEED_FAILED, output: "The pull request changed after you were asked, so it was not marked ready." } }
             let args: Vec<str> = ["pr", "ready", "${d.number}", "--repo", if granted { "github.com/${q.seen[i].repo}" } else { q.seen[i].repo.clone() }]
             execute(gh_command(dir, args, if program == "gh" { .None } else { .Some(["GH_HOST=other.invalid"]) }, program))
         }
