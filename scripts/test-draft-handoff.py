@@ -240,21 +240,16 @@ class Publication(unittest.TestCase):
                         state="MERGED", baseRefName="main", isCrossRepository=False)
         self.record()
 
-    def test_merged_prior_opens_a_new_draft_after_approval(self):
+    def test_merged_prior_requires_public_wording_before_approval(self):
         self.merged_prior()
-        self.assertEqual(self.attempt(answer="deny")["status"], "Declined")
+        result = self.attempt()
+        self.assertEqual(result["status"], "Publish failed")
+        self.assertIn("descriptive title and public summary", result["output"])
         self.assert_unchanged()
-        result = self.attempt(answer="allow")
-        self.assertEqual(result["status"], "Done")
-        self.assertIn("Open a new draft", self.question)
-        self.assertIn(f"{PULL} was merged", self.question)
-        self.assertEqual(result["output"].splitlines(), [
-            "https://github.com/fixture/repo/pull/1174",
-            f"{SUPERSEDES_LINE}{PULL}",
-        ])
-        self.assertEqual(self.remote_ref(MAC), self.head)
-        self.assertEqual(self.remote_ref(LINUX), self.linux_sha)
-        self.assertEqual(len(self.writes()), 1)
+        self.assertEqual(self.attempt(typed=True, answer="deny")["status"], "Declined")
+        self.assertIn("Fix: fixture", self.question)
+        self.assertIn("Fixture", self.question)
+        self.assert_unchanged()
 
     def test_merged_prior_typed_request_opens_a_new_draft(self):
         self.merged_prior()
@@ -262,12 +257,17 @@ class Publication(unittest.TestCase):
         self.assertEqual(result["status"], "Done")
         self.assertIn("Open a new draft", self.question)
         self.assertIn("Do this on GitHub", self.question)
+        self.assertIn("Fix: fixture", self.question)
+        self.assertIn("Fixture", self.question)
         self.assertEqual(result["output"].splitlines(), [
             f"Draft pull request: https://github.com/fixture/repo/pull/1174",
             f"{SUPERSEDES_LINE}{PULL}",
         ])
         self.assertEqual(self.remote_ref(MAC), self.head)
         self.assertEqual(len(self.writes()), 1)
+        args = self.writes()[0]
+        self.assertEqual(args[args.index("--title") + 1], "Fix: fixture")
+        self.assertEqual(args[args.index("--body") + 1], "Fixture")
 
     def test_remote_moves_during_approval(self):
         def move():

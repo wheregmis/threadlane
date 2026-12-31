@@ -78,15 +78,24 @@ fn publish_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { s
     let r = s.projects[i].runs[j].clone()
     if r.tree.is_empty() || r.changes.is_empty() { return }
     let run = Run { task: r.task, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), tree: r.tree.clone(), publish: true }
-    if prior_drafts(s.projects[i].runs, run).is_empty() {
-        let words = manual_draft(s.view.follow, s.projects[i].tasks[r.task].id)
-        if !draft_wording(words.title, words.text) {
-            s.view.notice = "In the follow-up box enter PR T-${s.projects[i].tasks[r.task].id} on its own line, then your title, then a public summary on the next line. Mark unfinished work clearly. Click Open draft pull request again."
+    let words=manual_draft(s.view.follow,s.projects[i].tasks[r.task].id)
+    let lines=std.text.lines(s.view.follow.trim())
+    let explicit=if lines.is_empty() { "" } else { lines[0].clone() }
+    if wording_needed(s,s.projects[i],run) || explicit=="PR T-${s.projects[i].tasks[r.task].id}" {
+        if !draft_wording(words.title,words.text) {
+            s.view.notice="In the follow-up box enter PR T-${s.projects[i].tasks[r.task].id} on its own line, then your title, then a public summary on the next line. Mark unfinished work clearly. Click the draft publication button again."
             return
         }
-        run.plan = std.json.encode(Plan { github: [words] })
+        run.plan=std.json.encode(Plan {github:[words]})
     }
     if queue(mut db, mut s, i, r.task, run)? && !run.plan.is_empty() { s.view.follow = "" }
+}
+
+// Cached state only decides whether to prompt now; the worker rechecks GitHub and the exact commit.
+fn wording_needed(s: State,p: Project,r: Run) -> bool {
+    let prior=prior_drafts(p.runs,Run {id:0,..r.clone()})
+    if prior.is_empty() { return true }
+    prior.len()==1 && !prior[0].url.is_empty() && s.pulls.any(|x| x.task==p.tasks[r.task].id && x.url==prior[0].url && x.state=="MERGED")
 }
 
 fn manual_draft(input: str, task: u64) -> Deed {

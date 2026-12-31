@@ -242,6 +242,59 @@ class Publication(unittest.TestCase):
         self.assertEqual(self.remote_ref(CHILD), "")
         self.assertEqual(self.writes(), [])
 
+    def test_base_advances_without_changing_reviewed_comparison(self):
+        self.git("push", "-q", "origin", PARENT)
+
+        def advance_base():
+            self.git("switch", "-q", PARENT)
+            self.git("commit", "-qm", "unrelated base advance", "--allow-empty")
+            self.git("push", "-q", "origin", PARENT)
+
+        self.assert_published(self.attempt(answer="allow", while_waiting=advance_base))
+        self.assertEqual(self.remote_ref(CHILD), self.head)
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_base_advances_and_changes_reviewed_comparison(self):
+        self.git("push", "-q", "origin", PARENT)
+        first = self.head
+        self.git("commit", "-qm", "second child commit", "--allow-empty", cwd=self.child)
+        self.head = self.git("rev-parse", "HEAD", cwd=self.child)
+        result = self.attempt(answer="allow", while_waiting=lambda: self.git(
+            "push", "-q", "origin", f"{first}:refs/heads/{PARENT}", cwd=self.child,
+        ))
+        self.assertIn("changed while waiting for approval", result["output"])
+        self.assertEqual(self.remote_ref(CHILD), "")
+        self.assertEqual(self.writes(), [])
+
+    def test_base_rewrite_with_same_merge_base_requires_review(self):
+        self.git("switch", "-q", PARENT)
+        self.git("commit", "-qm", "previous base advance", "--allow-empty")
+        self.git("push", "-q", "origin", PARENT)
+        old_base = self.git("rev-parse", "HEAD")
+        self.git("switch", "-qc", "rewritten", self.parent_sha)
+        self.git("commit", "-qm", "rewritten base advance", "--allow-empty")
+        rewritten = self.git("rev-parse", "HEAD")
+        result = self.attempt(answer="allow", while_waiting=lambda: self.git(
+            "push", "-q", f"--force-with-lease=refs/heads/{PARENT}:{old_base}", "origin", f"{rewritten}:refs/heads/{PARENT}",
+        ))
+        self.assertIn("changed while waiting for approval", result["output"])
+        self.assertEqual(self.remote_ref(CHILD), "")
+        self.assertEqual(self.writes(), [])
+
+    def test_ambiguous_merge_base_stops_before_approval(self):
+        tree = self.git("rev-parse", f"{self.parent_sha}^{{tree}}")
+        left = self.git("commit-tree", tree, "-p", self.parent_sha, "-m", "left")
+        right = self.git("commit-tree", tree, "-p", self.parent_sha, "-m", "right")
+        target = self.git("commit-tree", tree, "-p", left, "-p", right, "-m", "target")
+        self.head = self.git("commit-tree", tree, "-p", right, "-p", left, "-m", "head")
+        self.git("reset", "--hard", self.head, cwd=self.child)
+        self.git("push", "-q", "origin", f"{target}:refs/heads/{PARENT}")
+        self.assertEqual(len(self.git("merge-base", "--all", target, self.head).splitlines()), 2)
+        result = self.attempt()
+        self.assertIn("unambiguous shared comparison", result["output"])
+        self.assertEqual(self.remote_ref(CHILD), "")
+        self.assertEqual(self.writes(), [])
+
     def test_head_moves_while_review_waits(self):
         self.git("push", "-q", "origin", PARENT)
 
