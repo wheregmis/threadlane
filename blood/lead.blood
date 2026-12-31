@@ -258,8 +258,9 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
                         let routine = s.routines[slot]
                         if routine.task != project.tasks[r.task].id { continue }
                         if r.routine == 0 && r.prompt != project.tasks[r.task].text && !r.prompt.starts_with(SENT_BACK) { continue }
-                        let correcting = r.prompt.starts_with(SENT_BACK) && r.prompt.contains(INVENTORY_FORM)
-                        if !routine.github.starts_with(LABEL_HEADER) || r.prompt.starts_with(SENT_BACK) {
+                        let resumed = r.prompt.contains("\nInventory receipt ")
+                        let correcting = (resumed || r.prompt.starts_with(SENT_BACK)) && r.prompt.contains(INVENTORY_FORM)
+                        if !routine.github.starts_with(LABEL_HEADER) || correcting || r.prompt.starts_with(SENT_BACK) {
                             let inventory = survey_labels(project.directory,survey_program)
                             if !inventory.problem.is_empty() {
                                 if correcting {
@@ -291,9 +292,25 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
                             }
                             current.routines[slot].github = snapshot
                         }
+                        if r.routine != 0 && r.prompt.contains(INVENTORY_FORM) && !matches_scan(r.prompt,current.routines[slot].github) {
+                            reply.output = interrupted_inventory(a.message,"The issue scan and label inventory are missing or inconsistent. No labels requested. Refresh both on the next survey.")
+                            settle(mut db,r,dir,reply)?
+                            return
+                        }
                         break
                     }
                 }
+            }
+            if r.routine > 0 && r.prompt.contains(INVENTORY_FORM) && reads_github(a.plan.github) && a.plan.resume {
+                if r.prompt.starts_with(SENT_BACK) || r.prompt.contains("\nInventory receipt ") || !a.plan.ask.is_empty() || !a.plan.tasks.is_empty() || !a.proposals.is_empty() {
+                    reply.output = interrupted_inventory("", "Invalid or repeated inventory read.")
+                    settle(mut db,r,dir,reply)?
+                    return
+                }
+                reply.session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
+                a.message = std.json.encode(InventoryReport { blocked:"Waiting for GitHub evidence." })
+                hand_over(mut db,current,r,dir,move reply,a)?
+                return
             }
             if !just_asks(a.plan) { check_label_answer(current, r, mut a, mut reply) }
             if !a.problem.is_empty() {

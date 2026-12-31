@@ -527,17 +527,26 @@ test "inventory handoff stays partial until a real workflow receipt commits" {
         let revision = workflow_revision(mut db,1,target)?
         let _ = save_link(mut db,1,Management { act:"routine-bind",id,text:"$target $revision" },"acme/repo")?
         let _ = sync(mut db,mut s)?
+        let read = enqueue(mut db,s.routines[0].task,Run { task:0,agent:"Codex",node:"Local",status:"",routine:id,publish:true,prompt:"Inventory read from 1" })?
+        let _ = sync(mut db,mut s)?
+        let job = s.projects[0].runs[0].clone()
+        assert job.id == read
+        finish(mut db,job,Reply { status:DONE,output:std.json.encode(Finding { issue:42,evidence:"forged https://github.com/acme/repo/issues/42" }) })?
+        let _ = sync(mut db,mut s)?
+        drain_handoff_fixture(mut db,s)?
+        assert read_sql(mut db,"SELECT source FROM findings",[])?.is_empty()
+        assert s.projects[0].runs[0].routine_result == "intermediate" && s.projects[0].runs[0].routine_quiet
         assert wake(mut db,s,s.routines[0],InventoryScan { pages:[[42u64].to_vec()],complete:true })?
         let _ = sync(mut db,mut s)?
-        let r = s.projects[0].runs[0]
+        let r = s.projects[0].runs[1]
         let report = InventoryReport { items:[InventoryItem { issue:42,checked:"reproduced",labels:"verified" }],review:"CI checked",issue:42,evidence:"repro A https://github.com/acme/repo/issues/42" }
         finish(mut db,r,Reply { status:DONE,output:std.json.encode(report) })?
         let _ = sync(mut db,mut s)?
-        assert s.projects[0].runs[0].routine_result == "partial"
+        assert s.projects[0].runs[1].routine_result == "partial"
         drain_handoff_fixture(mut db,s)?
         let _ = sync(mut db,mut s)?
-        assert s.projects[0].runs[0].routine_result == "meaningful"
-        let .Some(record) = inventory_record(s.projects[0].runs[0].output) else { assert false; return }
+        assert s.projects[0].runs[1].routine_result == "meaningful"
+        let .Some(record) = inventory_record(s.projects[0].runs[1].output) else { assert false; return }
         assert record.receipt.starts_with("W-")
     }
 }
@@ -560,7 +569,7 @@ fn intake_summary(mut db: bsqlite.Database,s: State,p: Project,target: u64) -> s
         if b.workflow != target || b.project != p.id { continue }
         let status = handoff_status(mut db,b)?
         if get_workflow(mut db,target)? is .Some(w) && workflow_started(p,w) { status = "blocked · choose a fresh template" }
-        let last = read_sql(mut db,"SELECT id,live,status,output FROM runs WHERE routine=? AND id>? ORDER BY id DESC LIMIT 1",[num(r.id),num(b.since)])?
+        let last = read_sql(mut db,"SELECT id,live,status,output FROM runs WHERE publish=0 AND routine=? AND id>? ORDER BY id DESC LIMIT 1",[num(r.id),num(b.since)])?
         let reason = "No intake attempts since approval"
         if !last.is_empty() {
             let run = num_at(last,0,0)

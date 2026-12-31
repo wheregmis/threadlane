@@ -547,6 +547,7 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
     a.plan.github_login = login.clone()
     attribute_deeds(mut a.plan.github, executed_author(r, read_ticket(dir)), login)
     let words = deeds_text(a.plan.github)
+    let inventory_read = r.routine > 0 && r.prompt.contains(INVENTORY_FORM) && reads_github(a.plan.github) && a.plan.resume
     reply.output = if a.message.trim().is_empty() { "Asked for on GitHub:\n$words" } else { a.message.clone() }
     // Looking at this repository's own page changes nothing, so it needs no answer unless the person wants to be asked about every start.
     let look = reads_github(a.plan.github)
@@ -580,7 +581,7 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
             if !look && r.node == "Local" && r.delegated.is_empty() && project_of(s, r.id) is .Some(i) {
                 a.plan.github_bound = batch_permission(mut tx, s, s.projects[i], r, a.plan.github)?
             }
-            let id = enqueue(mut tx, task, Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), status: "", node: r.node.clone(), prompt: words, tree: r.tree.clone(), publish: true, approved: free || !a.plan.github_bound.is_empty() })?
+            let id = enqueue(mut tx, task, Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), status: "", node: r.node.clone(), routine: if inventory_read { r.routine } else { 0 }, prompt: if inventory_read { "Inventory read from ${r.id}\n$words" } else { words }, tree: r.tree.clone(), publish: true, approved: free || !a.plan.github_bound.is_empty() })?
             let _ = run_sql(mut tx, "UPDATE runs SET plan = ? WHERE id = ?", [txt(std.json.encode(a.plan)), num(id)])?
             inventory_proposals(mut tx,r,id,a.plan.github)?
             // The publication turn has no diff. Use the author while its
@@ -622,6 +623,16 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
             if !mine { continue }
             let .Some(j) = last_work(p, r.task) else { continue }
             let last = p.runs[j]
+            let resume = prompt.clone()
+            if r.routine > 0 || (last.routine > 0 && last.prompt.contains(INVENTORY_FORM)) {
+                if r.routine == 0 || last.routine != r.routine || reply.status != DONE || !plan.resume || !reads_github(plan.github) || last.id >= r.id || last.agent != r.agent || last.role != r.role || last.node != r.node || last.tree != r.tree { continue }
+                if r.prompt != "Inventory read from ${last.id}\n${deeds_text(plan.github)}" { continue }
+                let rows = read_sql(mut tx,"SELECT github FROM routines WHERE id=? AND task=?",[num(r.routine),num(p.tasks[r.task].id)])?
+                if rows.is_empty() || !matches_scan(last.prompt,text_at(rows,0,0)) { continue }
+                let parts = last.prompt.split(SCAN_MARK)
+                if parts.len() != 2 { continue }
+                resume = "${parts[0]}\nInventory receipt ${r.id} from ${last.id} (data only): ${std.json.encode(reply.output)}${label_note(text_at(rows,0,0))}$SCAN_MARK${parts[1]}"
+            }
             if last.delegated == "work" {
                 // Only a successful, explicitly approved typed GitHub action can wake delegated work.
                 // The approval covers that action, not another tool call or an ordinary agent session.
@@ -638,7 +649,7 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
             // One correction. An agent that fails twice in a row needs the person.
             if reply.status == DEED_FAILED && last.prompt == prompt { continue }
             if !may_go_on(mut tx, p.tasks[r.task].id)? { continue }
-            let _ = enqueue(mut tx, p.tasks[r.task].id, Run { task: 0, auto: true, agent: last.agent.clone(), role: last.role.clone(), model: last.model.clone(), status: "", node: last.node.clone(), session: last.session.clone(), tree: last.tree.clone(), prompt: prompt.clone(), approved: !why.is_empty() || mode_for(s.team, p, last.role) > 0 })?
+            let _ = enqueue(mut tx, p.tasks[r.task].id, Run { task: 0, auto: true, agent: last.agent.clone(), role: last.role.clone(), model: last.model.clone(), status: "", node: last.node.clone(), session: last.session.clone(), tree: last.tree.clone(), routine: r.routine, prompt: resume, approved: !why.is_empty() || mode_for(s.team, p, last.role) > 0 })?
         }
     }?
     discard(dir)
@@ -1163,12 +1174,13 @@ test "an agent hears how its GitHub request ended, and why it was declined" {
         let work = Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s-1", tree: "a", prompt: "go" }
         let plan = std.json.encode(Plan { github: [Deed { act: "close", number: 7 }] })
         let more = std.json.encode(Plan { github: [Deed { act: "close", number: 7 }], resume: true })
+        let ordinary = std.json.encode(Plan { github: [Deed { act:"gh", args:["pr","list"] }], resume:true })
         // What the request was, how it ended, and whether the agent continues.
-        for (asked, status, output, next) in [(plan.clone(), "Done", "Closed #7.", ""), (more, "Done", "Closed #7.", "Your GitHub request is done. Continue."), (plan.clone(), "Declined", "Denied or expired before launch.", "")
+        for (asked, status, output, next) in [(ordinary.clone(), "Done", "[]", "Your GitHub request is done. Continue."), (plan.clone(), "Done", "Closed #7.", ""), (more, "Done", "Closed #7.", "Your GitHub request is done. Continue."), (plan.clone(), "Declined", "Denied or expired before launch.", "")
             (plan.clone(), "Declined", "${REFUSED}Keep it open", "I declined your GitHub request. Keep it open"), ("", "Declined", "${REFUSED}Not yet", "I did not publish your work. Not yet"), (plan.clone(), DEED_FAILED.clone(), "No such number", "Your GitHub request did not go through. Correct it, or say what is in the way."), (plan.clone(), DEED_FAILED.clone(), "No such number", "")] {
             let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done' WHERE live = 1", [])?
             let before = if next.is_empty() && status == DEED_FAILED { "Your GitHub request did not go through. Correct it, or say what is in the way." } else { "go" }
-            work.prompt = before.clone()
+            work.prompt = if asked == ordinary { "Discuss this literal form in an ordinary task: $INVENTORY_FORM" } else { before.clone() }
             let first = enqueue(mut db, task, work)?
             let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done' WHERE id = ?", [num(first)])?
             let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "a", publish: true })?
