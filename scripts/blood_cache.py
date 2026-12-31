@@ -847,6 +847,20 @@ def _reap_scratch(root: Path) -> None:
                 os.close(fd)
 
 
+def _discard_scratch_setup(path: Path, expected) -> None:
+    """On setup failure, remove only the verified empty run and setup files."""
+    if _identity(_owned_dir(path, "scratch run", private_bits=0o077)) != expected:
+        return
+    entries = list(path.iterdir())
+    for entry in entries:
+        st = _lstat(entry)
+        if entry.name not in {SCRATCH_MARKER, ".lease"} or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return
+    for entry in entries:
+        entry.unlink()
+    path.rmdir()
+
+
 @contextmanager
 def scratch_database(root: Path):
     scratch = root / "scratch"
@@ -855,9 +869,19 @@ def scratch_database(root: Path):
         _reap_scratch(root)
         path = Path(tempfile.mkdtemp(prefix="run-", dir=scratch))
         expected = _identity(_lstat(path))
-        (path / SCRATCH_MARKER).write_text(SCRATCH_TEXT, encoding="utf-8")
-        fd = os.open(path / ".lease", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fd = None
+        try:
+            (path / SCRATCH_MARKER).write_text(SCRATCH_TEXT, encoding="utf-8")
+            fd = os.open(path / ".lease", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+            try:
+                _discard_scratch_setup(path, expected)
+            except (OSError, CacheError) as err:
+                print(f"blood_cache: partial scratch cleanup skipped: {err}", file=sys.stderr)
+            raise
     try:
         yield path / "db"
     finally:
