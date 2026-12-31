@@ -366,7 +366,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             s.view.notice = confirm_reviewed_batch(mut db,batch,s.now.to_u64())?
             let _ = own_process("--merge-queue","")
         }
-        .MergeRule(project,mode) => { s.view.notice = save_merge_rule(mut db,project,mode)? }
+        .MergeRule(project,mode) => { s.view.notice = save_merge_choice(mut db,project,mode)? }
         .CancelMerge(id) => { s.view.notice = cancel_queued_merge(mut db,id)? }
         .PrWork(project,url,head,base,fix) => workspace_work(mut db,mut s,project,url,head,base,fix)?
         .CloseFlag(id, noise) => { let _ = close_flag(mut db, id, noise)? }

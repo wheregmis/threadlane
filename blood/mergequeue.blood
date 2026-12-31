@@ -33,6 +33,8 @@ const MERGE_UNVERIFIED: str = "Check GitHub"
     // If another open PR supplies the approved base branch, never silently
     // merge into its abandoned branch after it has merged or closed.
     parent: str = ""
+    @std.Json(omit_empty) evidenceMode: str = ""
+    @std.Json(omit_empty) evidence: str = ""
 }
 
 fn merge_active(q: MergeIntent) -> bool { one_of([MERGE_QUEUED, MERGE_WAITING, MERGE_SENDING], q.status) }
@@ -120,11 +122,12 @@ fn enqueue_merge(mut db: bsqlite.Database, m: Merging, now: u64) -> str needs { 
 priv fn insert_card(mut db: bsqlite.Database,m: Merging,now: u64,reviewer: str,expected: str,owner_batch: bool = false,expiry: u64 = 0) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     if owner_batch && (reviewer.is_empty() || expiry <= now || expiry > now + REVIEW_BATCH_LIFE) { return "The reviewed batch approval expired or is incomplete." }
     if m.way == "squash" && m.title.is_empty() { return "Refresh the pull request and approve its squash subject." }
-    if m.checkKeys.is_empty() { return "No named checks reported. Refresh after CI starts." }
     let wrong = merge_target_problem(m)
     if !wrong.is_empty() { return wrong }
     db.transaction_immediate { mut tx =>
         if !merge_project_present(mut tx,m)? { return "This project is no longer active." }
+        let evidence_mode = merge_evidence_mode(mut tx,m.project)?
+        if m.checkKeys.is_empty() && evidence_mode != EVIDENCE_LOCAL { return "No named checks reported. Refresh after CI starts." }
         if owner_batch && num_at(read_sql(mut tx,"SELECT paused FROM projects WHERE id=?",[num(m.project)])?,0,0)>0 { return "Project is paused." }
         let rows = read_sql(mut tx,"SELECT data FROM open_pulls WHERE project=? AND dir=?",[num(m.project),txt(m.dir)])?
         let x = std.json.decode<OpenRepo>(text_at(rows,0,0)) ?? return "That repository is no longer in the list."
@@ -143,7 +146,12 @@ priv fn insert_card(mut db: bsqlite.Database,m: Merging,now: u64,reviewer: str,e
         let stamp = consent_stamp(mut tx,m.project)?
         if stamp.is_empty() { return "Manual policy requires a direct merge decision." }
         if !reviewer.is_empty() && (!reviewed_enabled(mut tx,m.project)? || stamp!=expected || trusted_id(mut tx,m.project)?!=reviewer) { return "Consent changed" }
-        let q = MergeIntent { reviewerId:reviewer.clone(),ownerBatch:owner_batch,approved:m.clone(),policy:stamp,at:now,deadline:if owner_batch { expiry } else { now+MERGE_QUEUE_LIFE },next:now,parent,reason:if owner_batch { "Explicit owner batch approval; exact evidence will be checked again." } else { "Approved; waiting for GitHub readiness." } }
+        let local: Option<LocalMergeEvidence> = if evidence_mode == EVIDENCE_LOCAL { merge_local_evidence(mut tx,m)? } else { .None }
+        let evidence = if evidence_mode == EVIDENCE_LOCAL { if local is .Some(ev) { local_evidence_summary(ev.clone()) } else { "Local evidence required for the exact approved head and base." } } else { "" }
+        let reason = if evidence_mode == EVIDENCE_LOCAL {
+            if owner_batch { "Explicit owner batch approval; pinned local evidence and GitHub gates will be checked again." } else { "Approved; waiting for pinned local evidence and GitHub readiness." }
+        } else if owner_batch { "Explicit owner batch approval; exact evidence will be checked again." } else { "Approved; waiting for GitHub readiness." }
+        let q = MergeIntent { reviewerId:reviewer.clone(),ownerBatch:owner_batch,approved:m.clone(),policy:stamp,at:now,deadline:if owner_batch { expiry } else { now+MERGE_QUEUE_LIFE },next:now,parent,evidenceMode:if evidence_mode == EVIDENCE_LOCAL { evidence_mode } else { "" },evidence:evidence,reason:reason }
         let _ = run_sql(mut tx,"INSERT INTO merge_queue(url,data) VALUES(?,?)",[txt(m.url),txt(std.json.encode(q))])?
         q.id = tx.last_insert_rowid().to_u64()
         let _ = run_sql(mut tx,"UPDATE merge_queue SET data=? WHERE id=?",[txt(std.json.encode(q)),num(q.id)])?
@@ -192,7 +200,12 @@ priv fn merge_error(q: MergeIntent, result: Reply, now: u64, why: str) -> MergeI
 
 // Fetch this data for every attempt, not from the read-only PR cache. Even a
 // clean status in the cache cannot authorize a GitHub mutation.
-const MERGE_FIELDS: str = "url,title,number,state,headRefOid,headRefName,baseRefName,baseRefOid,headRepository,headRepositoryOwner,isCrossRepository,isDraft,mergeable,mergeStateStatus,statusCheckRollup,reviewDecision"
+const MERGE_FIELDS: str = "url,title,number,state,headRefOid,headRefName,baseRefName,baseRefOid,headRepository,headRepositoryOwner,isCrossRepository,isDraft,mergeable,mergeStateStatus,statusCheckRollup,reviewDecision,author"
+
+fn merge_author(raw: str) -> str {
+    let login = who(raw,"author")
+    if login == "Someone" { "" } else { move login }
+}
 
 priv fn merge_head_repo(row: str) -> str {
     let bytes = std.bytes.of_str(row)
@@ -208,7 +221,11 @@ priv fn merge_head_repo(row: str) -> str {
 
 /// A terminal or waiting answer, or None only when all current GitHub gates
 /// allow the exact authorized target. GitHub still enforces branch rules.
-priv fn merge_preflight(q: MergeIntent, raw: str, now: u64) -> Option<MergeIntent> {
+/// In the explicit per-project local-evidence mode a PR with no hosted checks
+/// may proceed only with durable exact pinned local check/lint/test evidence
+/// and an independent named reviewer verdict. Hosted failures, running checks,
+/// missing pinned checks, reviews, conflicts and blocked rules still stop it.
+priv fn merge_preflight(q: MergeIntent, raw: str, now: u64, evidence_mode: str = EVIDENCE_HOSTED, local: Option<LocalMergeEvidence> = .None) -> Option<MergeIntent> {
     let m = q.approved
     let path = pull_path(read(raw,"url"))
     if path.is_empty() || path.lower() != pull_path(m.url).lower() { return .Some(retry_merge(q,"GitHub returned an invalid or different pull request.",now)) }
@@ -238,17 +255,23 @@ priv fn merge_preflight(q: MergeIntent, raw: str, now: u64) -> Option<MergeInten
     let mergeable = read(raw,"mergeable")
     let state_status = read(raw,"mergeStateStatus")
     if mergeable == "CONFLICTING" || state_status == "DIRTY" { return .Some(MergeIntent {status:MERGE_FAILED,reason:"GitHub reports a merge conflict. Fix it separately, then approve the new target.",..q.clone()}) }
+    let local_mode = evidence_mode == EVIDENCE_LOCAL
     let keys = merge_check_keys(raw)
-    if keys.is_empty() { return .Some(MergeIntent {status:MERGE_STALE,reason:"No named checks reported. Green checks are required. Refresh and approve again after CI passes.",..q.clone()}) }
+    if keys.is_empty() && !local_mode { return .Some(MergeIntent {status:MERGE_STALE,reason:"No named checks reported. Green checks are required. Refresh and approve again after CI passes.",..q.clone()}) }
     for key in m.checkKeys { if !keys.contains(key) { return .Some(retry_merge(q,"An approved check is no longer reported: $key. Waiting for it or fresh approval.",now)) } }
     let n = count_checks(root)
     if n.failed.len() > 0 { return .Some(retry_merge(q,"Failed checks: ${std.text.join(n.failed,", ")}.${cancelled_text(n,head)}",now)) }
     if n.busy > 0 { return .Some(retry_merge(q,"${check_words(n)}.${cancelled_text(n,head)}",now)) }
-    // A cancelled status remains a distinct no-result condition, reported below.
-    // Reviewed candidates require explicit SUCCESS on every named result.
-    // Owner-confirmed queues permit only nonblocking skipped/neutral checks
-    // alongside at least one actual SUCCESS, and still require GitHub CLEAN.
-    if n.cancelled.is_empty() {
+    if n.unknown.len() > 0 { return .Some(retry_merge(q,"Unknown or unsupported check status is not safe to merge.${unknown_text(n,head)}",now)) }
+    if local_mode && !n.cancelledOther.is_empty() { return .Some(retry_merge(q,"Cancelled checks outside the known routine CI need a fresh result: ${std.text.join(n.cancelledOther,", ")}.${cancelled_text(n,head)}",now)) }
+    if local_mode {
+        let why = if local is .Some(ev) { validate_local_evidence(ev,m,merge_author(raw),now) } else { "Local evidence required for this project's explicit local-evidence policy: no exact pinned head/base check, lint and relevant test record with an independent named Reviewer run verdict exists." }
+        if !why.is_empty() { return .Some(retry_merge(q,"${why}${cancelled_text(n,head)}",now)) }
+    } else if n.cancelled.is_empty() {
+        // A cancelled status remains a distinct no-result condition, reported below.
+        // Reviewed candidates require explicit SUCCESS on every named result.
+        // Owner-confirmed queues permit only nonblocking skipped/neutral checks
+        // alongside at least one actual SUCCESS, and still require GitHub CLEAN.
         let success = false
         for check in rows_of(root,"statusCheckRollup") {
             let name = read(check,"name")
@@ -264,11 +287,18 @@ priv fn merge_preflight(q: MergeIntent, raw: str, now: u64) -> Option<MergeInten
     let review = read(raw,"reviewDecision")
     if review == "CHANGES_REQUESTED" || review == "REVIEW_REQUIRED" || m.requiredReview && review != "APPROVED" { return .Some(retry_merge(q,if review == "CHANGES_REQUESTED" { "Changes requested by a reviewer." } else { "Waiting for required reviews." },now)) }
     // Refuse even if a write-capable token could bypass a repository's rules.
-    // Only GitHub's explicitly clean/mergeable state is attempted.
+    // Only GitHub's explicitly clean/mergeable state is attempted. A project
+    // using local evidence may proceed past explicitly cancelled non-required
+    // checks (shown separately, never as local validation), but a BLOCKED
+    // required check/review or any other repository gate still waits.
+    if local_mode {
+        if mergeable != "MERGEABLE" { return .Some(retry_merge(q,"GitHub merge state: mergeable is ${if mergeable.is_empty() {"unknown"} else {mergeable}}; waiting for repository requirements.${cancelled_text(n,head)}",now)) }
+        if state_status == "CLEAN" || (state_status == "UNSTABLE" && !n.cancelledRoutine.is_empty() && n.cancelledOther.is_empty()) { return .None }
+        return .Some(retry_merge(q,"GitHub merge state: ${if state_status.is_empty() {"unknown"} else {state_status}}; waiting for repository requirements.${cancelled_text(n,head)}",now))
+    }
     if mergeable != "MERGEABLE" || state_status != "CLEAN" || !n.cancelled.is_empty() { return .Some(retry_merge(q,"GitHub merge state: ${if state_status.is_empty() {"unknown"} else {state_status}}; waiting for repository requirements.${cancelled_text(n,head)}",now)) }
     .None
 }
-
 // The API requires the conventional endCursor variable for --paginate.
 const MERGE_THREADS: str = "query($$owner:String!,$$name:String!,$$number:Int!,$$endCursor:String){repository(owner:$$owner,name:$$name){pullRequest(number:$$number){headRefOid reviewThreads(first:100,after:$$endCursor){nodes{isResolved} pageInfo{hasNextPage endCursor}}}}}"
 
@@ -354,6 +384,15 @@ priv fn q_policy_changed(mut db: bsqlite.Database,q: MergeIntent) -> bool needs 
     q.policy.is_empty() || q.policy != consent_stamp(mut db,q.approved.project)?
 }
 
+priv fn merge_send_reason(mode: str, raw: str) -> str {
+    if mode != EVIDENCE_LOCAL { return "Sending the approved merge; awaiting GitHub verification."; }
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let n = count_checks(root)
+    if n.cancelled.is_empty() { return "Local evidence verified; sending the approved merge; awaiting GitHub verification."; }
+    "Local evidence verified; sending the approved merge. Known routine hosted checks are cancelled (no result): ${std.text.join(n.cancelled,", ")}. Cancelled checks are not local validation. Awaiting GitHub verification."
+}
+
 priv fn advance_merge(mut db: bsqlite.Database, home: str, old: MergeIntent, now: u64, fake: str) needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { bsqlite.Error } {
     let m = old.approved
     if !merge_active(old) || (old.next > now && old.deadline > now) { return }
@@ -367,7 +406,11 @@ priv fn advance_merge(mut db: bsqlite.Database, home: str, old: MergeIntent, now
         }
         return
     }
-    let q = MergeIntent {status:MERGE_WAITING,attempts:old.attempts+1,reason:"Checking the approved pull request on GitHub.",..old.clone()}
+    let (check_mode, check_ev) = merge_evidence_state(mut db,m)?
+    let check_evidence = if check_mode == EVIDENCE_LOCAL {
+        if check_ev is .Some(ev) { local_evidence_summary(ev.clone()) } else { "Local evidence required for the exact approved head and base; no pinned evidence is recorded yet." }
+    } else { "" }
+    let q = MergeIntent {status:MERGE_WAITING,attempts:old.attempts+1,reason:"Checking the approved pull request on GitHub.",evidenceMode:if check_mode == EVIDENCE_LOCAL { check_mode.clone() } else { "" },evidence:check_evidence,..old.clone()}
     // Preserve an ambiguous in-flight state until the GET verifies it, so a
     // restarted hub cannot cancel a write that may already have happened.
     if old.status == MERGE_SENDING { q.status = MERGE_SENDING }
@@ -377,7 +420,7 @@ priv fn advance_merge(mut db: bsqlite.Database, home: str, old: MergeIntent, now
         let _ = replace_merge(mut db,q,merge_error(q,first,now,"Cannot read GitHub"))?
         return
     }
-    if merge_preflight(q,first.output,now) is .Some(result) {
+    if merge_preflight(q,first.output,now,check_mode,check_ev.clone()) is .Some(result) {
         let _ = replace_merge(mut db,q,result)?
         return
     }
@@ -419,30 +462,49 @@ priv fn advance_merge(mut db: bsqlite.Database, home: str, old: MergeIntent, now
         return
     }
     let write_now = unix_now().to_u64()
-    if merge_preflight(q,final.output,write_now) is .Some(result) {
-        let _ = replace_merge(mut db,q,result)?
+    let (final_mode, final_ev) = merge_evidence_state(mut db,m)?
+    let final_evidence = if final_mode == EVIDENCE_LOCAL {
+        if final_ev is .Some(ev) { local_evidence_summary(ev.clone()) } else { "Local evidence required for the exact approved head and base; no pinned evidence is recorded yet." }
+    } else { "" }
+    let final_q = MergeIntent {evidenceMode:if final_mode == EVIDENCE_LOCAL { final_mode.clone() } else { "" },evidence:final_evidence,..q.clone()}
+    if !replace_merge(mut db,q,final_q)? { return }
+    if merge_preflight(final_q,final.output,write_now,final_mode,final_ev) is .Some(result) {
+        let _ = replace_merge(mut db,final_q,result)?
         return
     }
-    if !q.reviewerId.is_empty() {
-        let denial = routine_evidence(m,[q.reviewerId.clone()],q.policy,fake)
-        record_review(mut db,m,q.policy,q.reviewerId,if denial.is_empty() {"Revalidated"} else { denial.clone() })?
+    if final_mode==EVIDENCE_LOCAL {
+        let mapping=local_evidence_mapping_problem(mut db,m)?
+        if !mapping.is_empty() {
+            let _=replace_merge(mut db,final_q,retry_merge(final_q,mapping,write_now))?
+            return
+        }
+    }
+    if !final_q.reviewerId.is_empty() {
+        let denial = routine_evidence(m,[final_q.reviewerId.clone()],final_q.policy,fake)
+        record_review(mut db,m,final_q.policy,final_q.reviewerId,if denial.is_empty() {"Revalidated"} else { denial.clone() })?
         if !denial.is_empty() {
-            let _ = replace_merge(mut db,q,MergeIntent {status:MERGE_STALE,reason:denial,..q.clone()})?
+            let _ = replace_merge(mut db,final_q,MergeIntent {status:MERGE_STALE,reason:denial,..final_q.clone()})?
             return
         }
     }
     // The inspection itself can take longer than the remaining approval.
     // Re-read the clock after all external reads, not before them.
     let send_now = unix_now().to_u64()
-    if q.ownerBatch && q.deadline <= send_now {
-        let _ = replace_merge(mut db,q,retry_merge(q,"The reviewed batch expired during verification; no merge was sent.",send_now))?
+    if final_q.ownerBatch && final_q.deadline <= send_now {
+        let _ = replace_merge(mut db,final_q,retry_merge(final_q,"The reviewed batch expired during verification; no merge was sent.",send_now))?
         return
     }
-    let send = MergeIntent {status:MERGE_SENDING,reason:"Sending the approved merge; awaiting GitHub verification.",..q.clone()}
+    let send = MergeIntent {status:MERGE_SENDING,reason:merge_send_reason(final_mode,final.output),..final_q.clone()}
     let claimed = db.transaction_immediate { mut tx =>
-        if q_policy_changed(mut tx,q)? || !merge_project_present(mut tx,m)? || (q.ownerBatch && q.deadline <= unix_now().to_u64()) { return false }
-        if !q.reviewerId.is_empty() && trusted_id(mut tx,m.project)?!=q.reviewerId { return false }
-        replace_merge(mut tx,q,send)?
+        if q_policy_changed(mut tx,final_q)? || !merge_project_present(mut tx,m)? || (final_q.ownerBatch && final_q.deadline <= unix_now().to_u64()) { return false }
+        if !final_q.reviewerId.is_empty() && trusted_id(mut tx,m.project)?!=final_q.reviewerId { return false }
+        if final_q.evidenceMode == EVIDENCE_LOCAL {
+            let mode_now = merge_evidence_mode(mut tx,m.project)?
+            let ev_now = merge_local_evidence(mut tx,m)?
+            let problem = if ev_now is .Some(ev) { validate_local_evidence(ev,m,merge_author(final.output),unix_now().to_u64()) } else { "Local evidence missing." }
+            if mode_now != EVIDENCE_LOCAL || !problem.is_empty() || !local_evidence_mapping_problem(mut tx,m)?.is_empty() { return false }
+        }
+        replace_merge(mut tx,final_q,send)?
     }?
     if !claimed { return }
     // GitHub's PUT only pins the head; neither configuration nor an
@@ -461,7 +523,8 @@ priv fn advance_merge(mut db: bsqlite.Database, home: str, old: MergeIntent, now
     let result = merge_call(home,merge_args(["api","--hostname","github.com","-X","PUT","repos/${pull_path(m.url)}/merge"],m.head,m.way,m.title),fake)
     // The response itself cannot prove that this PR is merged; read it again.
     let checked = fresh_merge(home,m,fake)
-    if checked.status == DONE && merge_preflight(send,checked.output,0) is .Some(observed) && one_of([MERGED,MERGE_STALE,MERGE_FAILED],observed.status) {
+    let (verify_mode, verify_ev) = merge_evidence_state(mut db,m)?
+    if checked.status == DONE && merge_preflight(send,checked.output,write_now,verify_mode,verify_ev) is .Some(observed) && one_of([MERGED,MERGE_STALE,MERGE_FAILED],observed.status) {
         let _ = replace_merge(mut db,send,observed)?
         return
     }
@@ -520,6 +583,14 @@ fn merge_queue_panel(s: State, mut v: ui.View<Msg>) {
                     if merge_active(q) && q.status != MERGE_SENDING { button(mut v,"cancel","","Cancel queue",.Quiet,.CancelMerge(q.id)) }
                 }
                 para(mut v,"commits","${q.approved.way} · head ${short_label(q.approved.head,12)} → ${q.approved.base} ${short_label(q.approved.baseOid,12)}",meta(mut v))
+                if q.evidenceMode == EVIDENCE_LOCAL {
+                    let found_evidence = local_evidence_for_state(s,q.approved.project,q.approved.url,q.approved.head,q.approved.base,q.approved.baseOid)
+                    let evidence_words = if found_evidence is .Some(current) {
+                        let why = local_evidence_state_problem(s,current.clone())
+                        if why.is_empty() { local_evidence_summary(current) } else { "NOT VALID: $why · ${local_evidence_summary(current)}" }
+                    } else { "No current exact local evidence is recorded for this target." }
+                    para(mut v,"evidence","Local evidence mode · $evidence_words",meta(mut v))
+                }
                 if !q.reason.is_empty() { para(mut v,"reason",q.reason,meta(mut v)) }
                 if merge_active(q) && s.now > 0 { para(mut v,"retry","Approval expires in ${time_words(if q.deadline.to_i64() > s.now { q.deadline.to_i64()-s.now } else { 0 })}; next check in ${time_words(if q.next.to_i64() > s.now { q.next.to_i64()-s.now } else { 0 })}.",meta(mut v)) }
             }
@@ -532,7 +603,7 @@ priv fn fixture_merge(home: str) -> Merging {
 }
 
 priv fn fixture_pr(m: Merging,state: str,merge_state: str,review: str,checks: str) -> str {
-    "{\"url\":${std.json.encode(m.url)},\"number\":7,\"title\":${std.json.encode(m.title)},\"state\":\"$state\",\"headRefOid\":${std.json.encode(m.head)},\"baseRefName\":${std.json.encode(m.base)},\"baseRefOid\":${std.json.encode(m.baseOid)},\"headRefName\":${std.json.encode(m.headBranch)},\"headRepository\":{\"nameWithOwner\":${std.json.encode(m.headRepository)}},\"isDraft\":false,\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"$merge_state\",\"reviewDecision\":\"$review\",\"statusCheckRollup\":$checks}"
+    "{\"url\":${std.json.encode(m.url)},\"number\":7,\"title\":${std.json.encode(m.title)},\"state\":\"$state\",\"headRefOid\":${std.json.encode(m.head)},\"baseRefName\":${std.json.encode(m.base)},\"baseRefOid\":${std.json.encode(m.baseOid)},\"headRefName\":${std.json.encode(m.headBranch)},\"headRepository\":{\"nameWithOwner\":${std.json.encode(m.headRepository)}},\"author\":{\"login\":\"author\"},\"isDraft\":false,\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"$merge_state\",\"reviewDecision\":\"$review\",\"statusCheckRollup\":$checks}"
 }
 
 priv fn fixture_threads(head: str, resolved: bool, more: bool) -> str {
@@ -889,14 +960,19 @@ priv fn reviewed_card(mut db: bsqlite.Database,m:Merging,now:u64,fake:str) -> st
     excluded: Vec<str> = []
 }
 
-priv fn batch_problem(home: str, c: BatchCandidate, now: u64, fake: str) -> str needs { std.sys.Process } {
+priv fn batch_problem(mut db: bsqlite.Database, home: str, c: BatchCandidate, now: u64, fake: str) -> str needs { std.sys.Fs,std.sys.Process } fails { bsqlite.Error } {
     let m = c.target
     let denial = routine_evidence(m,[c.reviewer.clone()],c.policy,fake)
     if !denial.is_empty() { return denial }
     let fresh = fresh_merge(home,m,fake)
     if fresh.status != DONE { return "Cannot read the current GitHub checks." }
-    let q = MergeIntent {approved:m.clone(),reviewerId:c.reviewer.clone(),policy:c.policy.clone(),at:now,deadline:now+REVIEW_BATCH_LIFE}
-    if merge_preflight(q,fresh.output,now) is .Some(result) { return result.reason.clone() }
+    let (mode, local) = merge_evidence_state(mut db,m)?
+    if mode==EVIDENCE_LOCAL {
+        let mapping=local_evidence_mapping_problem(mut db,m)?
+        if !mapping.is_empty() {return mapping}
+    }
+    let q = MergeIntent {approved:m.clone(),reviewerId:c.reviewer.clone(),policy:c.policy.clone(),at:now,deadline:now+REVIEW_BATCH_LIFE,evidenceMode:if mode == EVIDENCE_LOCAL { mode.clone() } else { "" }}
+    if merge_preflight(q,fresh.output,now,mode,local) is .Some(result) { return result.reason.clone() }
     let names = m.repo.split("/")
     let number = pull_path(m.url).split("/")[3].clone()
     let threads = merge_call(home,["api","graphql","--hostname","github.com","--paginate","--slurp","-f","query=$MERGE_THREADS","-f","owner=${names[0]}","-f","name=${names[1]}","-F","number=$number"],fake)
@@ -907,6 +983,7 @@ priv fn batch_problem(home: str, c: BatchCandidate, now: u64, fake: str) -> str 
 fn prepare_reviewed_batch(mut db: bsqlite.Database,s: State,project: u64,now: u64,fake: str = "") -> ReviewedBatch needs { std.sys.Fs,std.sys.Process } fails { bsqlite.Error } {
     let out = ReviewedBatch {project,expires:now+REVIEW_BATCH_LIFE}
     if !reviewed_enabled(mut db,project)? { out.excluded.push("Both the project and Space must explicitly select Reviewed evidence."); return out }
+    let local_policy = merge_evidence_mode(mut db,project)? == EVIDENCE_LOCAL
     let policy = consent_stamp(mut db,project)?
     let reviewer = trusted_id(mut db,project)?
     if reviewer.is_empty() { out.excluded.push("Configure a trusted independent reviewer first."); return out }
@@ -917,14 +994,14 @@ fn prepare_reviewed_batch(mut db: bsqlite.Database,s: State,project: u64,now: u6
         for o in x.rows {
             if o.state != "OPEN" || out.candidates.any(|c| c.target.url == o.url) { continue }
             let reason = ""
-            if workspace_stale(s,x) || o.draft || o.conflict || o.review != "APPROVED" || o.failed > 0 || o.busy > 0 || o.checkKeys.is_empty() || !o.detailKnown || o.unresolved > 0 { reason = "Draft, stale, waiting, conflicted or lacks verified review/checks." }
+            if workspace_stale(s,x) || o.draft || o.conflict || o.review != "APPROVED" || o.failed > 0 || o.unknown > 0 || o.busy > 0 || (o.checkKeys.is_empty() && !local_policy) || !o.detailKnown || o.unresolved > 0 { reason = "Draft, stale, waiting, conflicted, unknown checks or lacks verified review/checks." }
             else if attempted >= REVIEW_BATCH_LIMIT { reason = "Deferred: bounded preview limit." }
             else {
                 attempted += 1
                 let m = merge_snapshot(x,o)
                 let c = BatchCandidate {target:m,reviewer:reviewer.clone(),policy:policy.clone()}
                 if !merge_target_problem(c.target).is_empty() { reason = "Incomplete pinned target." }
-                else { reason = batch_problem(s.home,c,now,fake) }
+                else { reason = batch_problem(mut db,s.home,c,now,fake)? }
                 if reason.is_empty() { out.candidates.push(c) }
             }
             if !reason.is_empty() && out.excluded.len() < 24 { out.excluded.push("${o.url}: $reason") }

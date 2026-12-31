@@ -190,7 +190,7 @@ priv fn push_key(run: u64) -> str { "push $run" }
 
 const PULL_WAIT: i64 = 120
 // Comments from people without write access could be anyone's words, so agents never get them.
-const BROKEN: [str; 5] = ["FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"]
+const BROKEN: [str; 6] = ["FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "STALE"]
 const TRUSTED: [str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"]
 
 fn rows_of(c: std.json.Cursor, key: str) -> Vec<str> {
@@ -240,41 +240,84 @@ fn list_words(pulls: bool, rows: Vec<str>) -> str {
     "${std.text.join(lines, "\n")}\n"
 }
 
-struct Checks { failingNames: Vec<str> = [], runningNames: Vec<str> = [], cancelledNames: Vec<str> = [], failed: Vec<str> = [], cancelled: Vec<str> = [], busy: u64 = 0, total: u64 = 0 }
+struct Checks { failingNames: Vec<str> = [], runningNames: Vec<str> = [], cancelledNames: Vec<str> = [], unknownNames: Vec<str> = [], failed: Vec<str> = [], cancelled: Vec<str> = [], unknown: Vec<str> = [], cancelledRoutine: Vec<str> = [], cancelledOther: Vec<str> = [], busy: u64 = 0, total: u64 = 0 }
+
+// Only the known routine Blood CI jobs may be treated as cancelled routine
+// checks. Any other name, conclusion or status stays fail closed.
+fn known_routine_check(name: str) -> bool {
+    one_of(["Build, test and lint on linux-x86_64", "Build, test and lint on linux-arm64", "Build, test and lint on macos-arm64", "Test on linux-x86_64", "Test on linux-arm64", "Test on macos-arm64"],name.trim())
+}
+
+priv fn unknown_check(mut n: Checks, names: bool, label: str, detail: str) {
+    let shown = if detail.is_empty() { if label.is_empty() { "unknown check" } else { label.clone() } } else { detail.clone() }
+    if names { n.unknownNames.push(if label.is_empty() { "unknown check" } else { label.clone() }) }
+    n.unknown.push(move shown)
+}
 
 priv fn count_checks(whole: std.json.Cursor, names: bool = false) -> Checks {
     let n = Checks {}
     for c in rows_of(whole, "statusCheckRollup") {
         n.total += 1
-        // A check has a conclusion once it is complete. An older kind of status has only a state.
-        let check = !read(c, "name").is_empty()
-        let end = if check { read(c, "conclusion") } else { read(c, "state") }
-        if (check && read(c, "status") != "COMPLETED") || end == "PENDING" || end == "EXPECTED" {
-            n.busy += 1
-            if names { n.runningNames.push(read(c,if check { "name" } else { "context" })) }
-        }
-        else if one_of(BROKEN, end) {
-            if names { n.failingNames.push(read(c,if check { "name" } else { "context" })) }
-            n.failed.push(if check { "${read(c, "name")} ${read(c, "detailsUrl")}".trim() } else { "${read(c, "context")} ${read(c, "targetUrl")}".trim() })
-        }
-        // It has no result: nothing failed, and nothing passed either.
-        else if check && end == "CANCELLED" {
-            if names { n.cancelledNames.push(read(c, "name")) }
-            n.cancelled.push("${read(c, "name")} ${read(c, "detailsUrl")}".trim())
+        let name = read(c, "name")
+        let context = read(c, "context")
+        let check = !name.is_empty() && context.is_empty()
+        let label = if !name.is_empty() { name.clone() } else { context.clone() }
+        let detail = if !name.is_empty() { "${name} ${read(c, "detailsUrl")}".trim() } else if !context.is_empty() { "${context} ${read(c, "targetUrl")}".trim() } else { "" }
+        if check {
+            let status = read(c, "status")
+            if one_of(["QUEUED","IN_PROGRESS","WAITING","PENDING","REQUESTED"],status) {
+                n.busy += 1
+                if names { n.runningNames.push(name.clone()) }
+            } else if status != "COMPLETED" {
+                unknown_check(mut n,names,label,detail)
+            } else {
+                let end = read(c, "conclusion")
+                if one_of(BROKEN, end) {
+                    if names { n.failingNames.push(name.clone()) }
+                    n.failed.push(move detail)
+                } else if end == "CANCELLED" {
+                    // It has no result: nothing failed, and nothing passed either.
+                    if names { n.cancelledNames.push(name.clone()) }
+                    n.cancelled.push(move detail)
+                    if known_routine_check(name) { n.cancelledRoutine.push(name.clone()) } else { n.cancelledOther.push(name.clone()) }
+                } else if !one_of(["SUCCESS","NEUTRAL","SKIPPED"], end) {
+                    unknown_check(mut n,names,label,detail)
+                }
+            }
+        } else if !context.is_empty() {
+            let state = read(c, "state")
+            if state == "PENDING" || state == "EXPECTED" {
+                n.busy += 1
+                if names { n.runningNames.push(context.clone()) }
+            } else if one_of(BROKEN, state) {
+                if names { n.failingNames.push(context.clone()) }
+                n.failed.push(move detail)
+            } else if state != "SUCCESS" {
+                unknown_check(mut n,names,label,detail)
+            }
+        } else {
+            // Malformed or ambiguous entries are never silently treated as passed.
+            unknown_check(mut n,names,label,detail)
         }
     }
     move n
 }
 
 priv fn check_words(n: Checks) -> str {
-    if n.total == 0 { "no checks" } else if n.busy > 0 { "${n.busy} of ${n.total} checks running" } else if n.failed.is_empty() && n.cancelled.is_empty() { "checks passed" }
-    else if n.failed.is_empty() { "${n.cancelled.len()} of ${n.total} checks cancelled" }
-    else { "${n.failed.len()} of ${n.total} checks failed${if n.cancelled.is_empty() { "" } else { ", ${n.cancelled.len()} cancelled" }}" }
+    if n.total == 0 { "no checks" } else if n.busy > 0 { "${n.busy} of ${n.total} checks running" } else if n.failed.is_empty() && n.cancelled.is_empty() && n.unknown.is_empty() { "checks passed" }
+    else if n.failed.is_empty() && n.unknown.is_empty() { "${n.cancelled.len()} of ${n.total} checks cancelled" }
+    else if n.failed.is_empty() && n.cancelled.is_empty() { "${n.unknown.len()} of ${n.total} checks have unknown status" }
+    else if n.unknown.is_empty() { "${n.failed.len()} of ${n.total} checks failed${if n.cancelled.is_empty() { "" } else { ", ${n.cancelled.len()} cancelled" }}" }
+    else { "${n.failed.len()} of ${n.total} checks failed${if n.cancelled.is_empty() { "" } else { ", ${n.cancelled.len()} cancelled" }}, ${n.unknown.len()} unknown" }
 }
 
 /// Which checks have no result, and for which commit. Empty when none was cancelled.
 priv fn cancelled_text(n: Checks, head: str) -> str {
     if n.cancelled.is_empty() { "" } else { "\n\nCancelled, so without a result${if head.is_empty() { "" } else { " for commit $head" }}. These are not failed tests:\n- ${std.text.join(n.cancelled, "\n- ")}" }
+}
+
+priv fn unknown_text(n: Checks, head: str) -> str {
+    if n.unknown.is_empty() { "" } else { "\n\nUnknown or unsupported check status${if head.is_empty() { "" } else { " for commit $head" }}; waiting for a definite result:\n- ${std.text.join(n.unknown, "\n- ")}" }
 }
 
 /// Read GitHub's answers for one pull request. `notes` are the comments on its lines.

@@ -1,0 +1,1120 @@
+namespace threadlane
+
+// Local-first merge validation is an explicit, per-project owner choice. It
+// never fabricates GitHub checks: GitHub checks, reviews, merge state and
+// branch rules stay authoritative whenever they exist. The local record only
+// supplies the evidence for a project whose owner opted out of waiting for
+// hosted PR checks.
+const EVIDENCE_HOSTED: str = "hosted"
+const EVIDENCE_LOCAL: str = "local"
+const LOCAL_EVIDENCE_LIFE: u64 = 86400
+const LOCAL_VERDICT_SOURCE: str = "reviewer-run-verdict-v1"
+
+@derive(std.Json) struct MergeEvidencePolicyRow {
+    project: u64 = 0
+    mode: str = ""
+    revision: u64 = 0
+}
+
+@derive(std.Json) struct LocalCommandSpec {
+    kind: str = ""
+    command: str = ""
+    cwd: str = ""
+}
+
+@derive(std.Json) struct LocalCheckResult {
+    kind: str = ""
+    command: str = ""
+    cwd: str = ""
+    ok: bool = false
+    exit: i64 = -1
+    outputHash: str = ""
+    at: u64 = 0
+}
+
+@derive(std.Json) struct LocalEvidenceRecord {
+    dir: str = ""
+    tree: str = ""
+    clean: bool = false
+    baseIncluded: bool = false
+    at: u64 = 0
+    author: str = ""
+    checks: Vec<LocalCheckResult> = []
+}
+
+@derive(std.Json) struct LocalVerdictRecord {
+    source: str = ""
+    reviewer: str = ""
+    reviewerRole: str = ""
+    reviewerId: str = ""
+    reviewerRun: u64 = 0
+    reviewerAgent: str = ""
+    reviewerNode: str = ""
+    promptHash: str = ""
+    reviewedHead: str = ""
+    verdict: str = ""
+    at: u64 = 0
+    note: str = ""
+}
+
+@derive(std.Json) struct LocalMergeEvidence {
+    id: u64 = 0
+    project: u64 = 0
+    repo: str = ""
+    url: str = ""
+    head: str = ""
+    base: str = ""
+    baseOid: str = ""
+    dir: str = ""
+    tree: str = ""
+    clean: bool = false
+    baseIncluded: bool = false
+    author: str = ""
+    at: u64 = 0
+    checks: Vec<LocalCheckResult> = []
+    verdictId: u64 = 0
+    verdictEvidence: u64 = 0
+    verdictSource: str = ""
+    reviewer: str = ""
+    reviewerRole: str = ""
+    reviewerId: str = ""
+    verdict: str = ""
+    verdictAt: u64 = 0
+    verdictNote: str = ""
+    verdictProblem: str = ""
+    reviewerRun: u64 = 0
+    reviewerAgent: str = ""
+    reviewerNode: str = ""
+    promptHash: str = ""
+    reviewedHead: str = ""
+}
+
+fn merge_evidence_label(mode: str) -> str {
+    if mode == EVIDENCE_LOCAL { "Local evidence" } else { "Hosted checks" }
+}
+
+fn valid_local_digest(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for c in text.chars() { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
+    true
+}
+
+fn stored_merge_evidence_policies(mut db: bsqlite.Database) -> Vec<MergeEvidencePolicyRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<MergeEvidencePolicyRow> = []
+    if num_at(db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='merge_evidence_policy'")?,0,0)==0 { return move out }
+    let rows = db.query("SELECT project,mode,revision FROM merge_evidence_policy ORDER BY project")?
+    for i in 0..rows.len() {
+        out.push(MergeEvidencePolicyRow { project: num_at(rows,i,0), mode: text_at(rows,i,1), revision: num_at(rows,i,2) })
+    }
+    move out
+}
+
+fn merge_evidence_mode(mut db: bsqlite.Database, project: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if project == 0 || num_at(db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='merge_evidence_policy'")?,0,0)==0 { return EVIDENCE_HOSTED }
+    let rows = read_sql(mut db,"SELECT mode FROM merge_evidence_policy WHERE project=?",[num(project)])?
+    if rows.is_empty() { return EVIDENCE_HOSTED }
+    let mode = text_at(rows,0,0)
+    if mode == EVIDENCE_LOCAL { move mode } else { EVIDENCE_HOSTED }
+}
+
+fn merge_evidence_revision(mut db: bsqlite.Database, project: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if project == 0 || num_at(db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='merge_evidence_policy'")?,0,0)==0 { return 0u64 }
+    let rows = read_sql(mut db,"SELECT revision FROM merge_evidence_policy WHERE project=?",[num(project)])?
+    if rows.is_empty() { 0u64 } else { num_at(rows,0,0) }
+}
+
+fn save_merge_evidence_policy(mut db: bsqlite.Database, project: u64, mode: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if project == 0 || !(mode == EVIDENCE_HOSTED || mode == EVIDENCE_LOCAL) { return "Choose hosted checks or local evidence for one project." }
+    db.transaction_immediate { mut tx =>
+        if num_at(read_sql(mut tx,"SELECT COUNT(*) FROM projects WHERE id=? AND gone=0",[num(project)])?,0,0)!=1 { return "Unknown project" }
+        let _ = run_sql(mut tx,"INSERT INTO merge_evidence_policy VALUES(?,?,1) ON CONFLICT(project) DO UPDATE SET mode=excluded.mode,revision=revision+1 WHERE mode<>excluded.mode",[num(project),txt(mode)])?
+        ""
+    }?
+}
+
+fn merge_evidence_mode_for_state(s: State, project: u64) -> str {
+    for row in s.merge_evidence_policies { if row.project == project { return if row.mode == EVIDENCE_LOCAL { EVIDENCE_LOCAL } else { EVIDENCE_HOSTED } } }
+    EVIDENCE_HOSTED
+}
+
+fn local_evidence_summary(ev: LocalMergeEvidence) -> str {
+    let checks = ""
+    for c in ev.checks {
+        if !checks.is_empty() { checks = "$checks, " }
+        checks = "${checks}${c.kind} `${short_label(c.command,36)}` [${short_label(c.outputHash,12)}]${if c.ok && c.exit==0 {""} else {" FAILED"}}"
+    }
+    "Local evidence #${ev.id} · ${checks} · pinned head ${short_label(ev.head,12)} / base ${short_label(ev.baseOid,12)} / tree ${short_label(ev.tree,12)} · author ${ev.author} · independent Reviewer run ${ev.reviewerRun} (${short_label(ev.reviewerId,34)}) verdict ${if ev.verdict.is_empty() {"pending"} else {ev.verdict.clone()}}"
+}
+
+fn local_evidence_for_state(s: State, project: u64, url: str, head: str, base: str, baseOid: str) -> Option<LocalMergeEvidence> {
+    for ev in s.local_evidence {
+        if ev.project == project && ev.url.lower() == url.lower() && ev.head == head && ev.base == base && ev.baseOid == baseOid { return .Some(ev.clone()) }
+    }
+    .None
+}
+
+fn local_evidence_state_problem(s: State, ev: LocalMergeEvidence) -> str {
+    let now = if s.now > 0 { s.now.to_u64() } else { 0u64 }
+    for x in s.opens {
+        if x.project != ev.project || x.repo.lower() != ev.repo.lower() { continue }
+        for o in x.rows {
+            if o.url.lower() != ev.url.lower() { continue }
+            if o.state != "OPEN" { return "The pull request is not open." }
+            return validate_local_evidence(ev,merge_snapshot(x,o),o.author,now)
+        }
+    }
+    "No current open pull request matches this evidence target."
+}
+
+fn local_evidence_db_problem(mut db: bsqlite.Database, ev: LocalMergeEvidence, now: u64) -> str needs { std.sys.Fs,std.sys.Process } fails { bsqlite.Error } {
+    let rows = read_sql(mut db,"SELECT data FROM open_pulls WHERE project=?",[num(ev.project)])?
+    for i in 0..rows.len() {
+        let x = std.json.decode<OpenRepo>(text_at(rows,i,0)) ?? continue
+        if x.repo.lower() != ev.repo.lower() { continue }
+        for o in x.rows {
+            if o.url.lower() != ev.url.lower() { continue }
+            if o.state != "OPEN" { return "The pull request is not open." }
+            let m=merge_snapshot(x,o)
+            let problem=validate_local_evidence(ev,m,o.author,now)
+            if !problem.is_empty() {return problem}
+            if !owned_local_reviewer(mut db,ev.reviewerNode)? {return "The independent Reviewer worker is a guest or is no longer owned by this space."}
+            return local_evidence_mapping_problem(mut db,m)?
+        }
+    }
+    "No current open pull request matches this evidence target."
+}
+
+fn evidence_rule_title(s: State, project: u64, label: str) -> str {
+    if project == 0 { return "Merge evidence · Hosted checks default for every project · Local evidence is an explicit per-project choice." }
+    let mode = merge_evidence_mode_for_state(s, project)
+    if mode == EVIDENCE_LOCAL {
+        "$label merge evidence · Local evidence (explicit owner choice) · Exact pinned local check, lint and relevant tests plus an independent named reviewer verdict are required for the approved head and base. Hosted checks, required reviews and branch rules are still enforced; cancelled hosted checks are shown separately and never treated as local validation."
+    } else {
+        "$label merge evidence · Hosted checks (default) · At least one named successful GitHub check is required unless this project explicitly selects local evidence."
+    }
+}
+
+fn local_checks_problem(checks: Vec<LocalCheckResult>, evidence_at: u64, now: u64) -> str {
+    let has_check = false
+    let has_lint = false
+    let has_test = false
+    for c in checks {
+        if c.kind == "check" { has_check = true } else if c.kind == "lint" { has_lint = true } else if c.kind == "test" || c.kind == "tests" { has_test = true } else { return "Local evidence contains an unknown check category." }
+        if c.command.trim().is_empty() || c.at == 0 || c.at > evidence_at || c.at > now || !valid_local_digest(c.outputHash) { return "Local evidence has an incomplete or invalid command record." }
+        if !c.ok || c.exit != 0 { return "Local ${c.kind} check did not pass." }
+    }
+    if !has_check || !has_lint || !has_test { return "Local evidence is missing actual pinned check, lint or relevant test results." }
+    ""
+}
+
+fn local_evidence_core_problem(ev: LocalMergeEvidence, now: u64) -> str {
+    if ev.id == 0 { return "Local evidence required for this project's explicit local-evidence policy. No pinned local evidence exists for the approved head and base." }
+    if !ev.clean || ev.dir.is_empty() || !valid_merge_oid(ev.tree) { return "Local evidence was not captured from a clean pinned checkout of the exact head." }
+    if !ev.baseIncluded { return "Local evidence must test the exact head with the approved base already included." }
+    if ev.at == 0 || now < ev.at || now - ev.at > LOCAL_EVIDENCE_LIFE { return "Local evidence is stale or has an invalid timestamp; rerun the pinned local check, lint and relevant tests." }
+    local_checks_problem(ev.checks,ev.at,now)
+}
+
+/// Pure validation used both when recording and immediately before sending.
+/// Empty means the evidence is complete and still exact.
+fn validate_local_evidence(ev: LocalMergeEvidence, m: Merging, author: str, now: u64) -> str {
+    if ev.id == 0 { return "Local evidence required: no durable pinned local evidence exists for the approved head and base of this project." }
+    if ev.project != m.project || ev.repo.lower() != m.repo.lower() || ev.url.lower() != m.url.lower() || ev.head != m.head || ev.base != m.base || ev.baseOid != m.baseOid || ev.dir != m.dir { return "Local evidence is stale or was recorded for a different project, repository, checkout, pull request, head or base." }
+    if ev.author.is_empty() || author.is_empty() || ev.author.lower() != author.lower() { return "Local evidence does not match this pull request's author." }
+    let core = local_evidence_core_problem(ev,now)
+    if !core.is_empty() { return move core }
+    if ev.verdictId == 0 { return "Local evidence is missing an independent named Reviewer run verdict." }
+    if !ev.verdictProblem.is_empty() { return ev.verdictProblem.clone() }
+    if ev.verdictSource != LOCAL_VERDICT_SOURCE || ev.verdict != "Approved" { return "The durable Reviewer verdict is not an approved independent run verdict." }
+    if ev.reviewer != "Reviewer" || ev.reviewerRole != "Reviewer" || ev.reviewerId.trim().is_empty() || ev.reviewerRun == 0 || ev.reviewerAgent.trim().is_empty() || ev.reviewerNode.trim().is_empty() || !valid_local_digest(ev.promptHash) || ev.reviewedHead != ev.head { return "Local evidence needs an authenticated independent named Reviewer run verdict." }
+    if ev.reviewer.lower() == author.lower() || ev.reviewer.lower() == ev.author.lower() || ev.reviewerId.lower() == author.lower() { return "The pull request author cannot provide the independent reviewer verdict." }
+    if ev.verdictAt == 0 || ev.verdictAt > now || now - ev.verdictAt > LOCAL_EVIDENCE_LIFE { return "The independent reviewer verdict is stale or timed incorrectly." }
+    ""
+}
+
+priv fn evidence_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    num_at(read_sql(mut db,"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",[txt(name)])?,0,0)==1
+}
+
+fn local_text_digest(text: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text).view_of()))
+}
+
+fn local_reviewer_identity(run: u64, agent: str, node: str) -> str {
+    "reviewer-run:$run:${agent}@${node}"
+}
+
+priv fn owned_local_reviewer(mut db: bsqlite.Database, node: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if node.is_empty() || !read_sql(mut db,"SELECT 1 FROM options WHERE name=? AND value<> '0'",[txt("guest:$node")])?.is_empty() { return false }
+    node=="Local" || !read_sql(mut db,"SELECT 1 FROM machines WHERE node=?",[txt(node)])?.is_empty()
+}
+
+priv fn local_verdict_run_problem(mut db: bsqlite.Database, ev: LocalMergeEvidence, verdict: LocalVerdictRecord) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if verdict.reviewerRun == 0 { return "The independent Reviewer run identity is missing." }
+    let rows = read_sql(mut db,"SELECT r.role,r.agent,r.node,r.status,r.live,r.stop,r.publish,r.changes,r.prompt,r.output,t.base,t.gone,t.project,p.gone FROM runs r JOIN tasks t ON t.id=r.task JOIN projects p ON p.id=t.project WHERE r.id=?",[num(verdict.reviewerRun)])?
+    if rows.len()!=1 { return "The independent Reviewer run no longer exists." }
+    if text_at(rows,0,0)!="Reviewer" || text_at(rows,0,1)!=verdict.reviewerAgent || text_at(rows,0,2)!=verdict.reviewerNode || text_at(rows,0,3)!=DONE || num_at(rows,0,4)!=0 || num_at(rows,0,5)!=0 || num_at(rows,0,6)!=0 || !text_at(rows,0,7).is_empty() { return "The independent Reviewer run ended with a different identity or state." }
+    if !owned_local_reviewer(mut db,verdict.reviewerNode)? { return "The independent Reviewer worker is now a guest or is no longer owned by this space." }
+    if num_at(rows,0,11)!=0 || num_at(rows,0,12)!=ev.project || num_at(rows,0,13)!=0 { return "The independent Reviewer run belongs to a different or removed task or project." }
+    let member = read_sql(mut db,"SELECT agent FROM team WHERE name='Reviewer'",[])?
+    if member.len()!=1 || text_at(member,0,0)!=verdict.reviewerAgent { return "The authenticated named Reviewer team member no longer matches this run." }
+    let pin = review_pin(text_at(rows,0,10)) ?? return "The independent Reviewer run is not pinned to a pull request head and base."
+    let (repo,number,head,base_oid) = pin
+    if repo.lower()!=ev.repo.lower() || head!=ev.head || base_oid!=ev.baseOid || pull_path(ev.url).lower()!="${repo.lower()}/pulls/$number" { return "The independent Reviewer run reviewed a different pull request target." }
+    let prompt = text_at(rows,0,8)
+    if !prompt.ends_with(VERDICT_FORM) || local_text_digest(prompt)!=verdict.promptHash { return "The independent Reviewer run prompt changed after its verdict." }
+    if verdict.verdict != "Approved" && verdict.verdict != "Changes requested" { return "The independent Reviewer run has no approved or changes-requested verdict." }
+    if review_result(text_at(rows,0,9))!=verdict.verdict { return "The independent Reviewer run output no longer supports its recorded verdict." }
+    if verdict.reviewer!="Reviewer" || verdict.reviewerRole!="Reviewer" || verdict.reviewerId!=local_reviewer_identity(verdict.reviewerRun,verdict.reviewerAgent,verdict.reviewerNode) { return "The Reviewer identity does not match the authenticated run." }
+    if verdict.reviewedHead!=ev.head || verdict.reviewer.lower()==ev.author.lower() || verdict.reviewerId.lower()==ev.author.lower() { return "The Reviewer run is not independent of the pull request author or was recorded for another head." }
+    ""
+}
+
+priv fn fill_local_verdict(mut db: bsqlite.Database, ev: LocalMergeEvidence) -> LocalMergeEvidence needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = ev.clone()
+    if !evidence_table_exists(mut db,"merge_local_verdicts")? || out.id == 0 { return move out }
+    let rows = read_sql(mut db,"SELECT id,evidence,project,repo,url,head,base,base_oid,data FROM merge_local_verdicts WHERE project=? AND repo=? AND url=? AND head=? AND base_oid=? ORDER BY id DESC LIMIT 1",[num(out.project),txt(out.repo.lower()),txt(out.url.lower()),txt(out.head),txt(out.baseOid)])?
+    if rows.is_empty() { return move out }
+    if num_at(rows,0,2)!=out.project || text_at(rows,0,3).lower()!=out.repo.lower() || text_at(rows,0,4).lower()!=out.url.lower() || text_at(rows,0,5)!=out.head || text_at(rows,0,7)!=out.baseOid { return move out }
+    let verdict = std.json.decode<LocalVerdictRecord>(text_at(rows,0,8)) ?? return move out
+    out.verdictId = num_at(rows,0,0)
+    out.verdictEvidence = num_at(rows,0,1)
+    out.verdictSource = verdict.source.clone()
+    out.reviewer = verdict.reviewer.clone()
+    out.reviewerRole = verdict.reviewerRole.clone()
+    out.reviewerId = verdict.reviewerId.clone()
+    out.reviewerRun = verdict.reviewerRun
+    out.reviewerAgent = verdict.reviewerAgent.clone()
+    out.reviewerNode = verdict.reviewerNode.clone()
+    out.promptHash = verdict.promptHash.clone()
+    out.reviewedHead = verdict.reviewedHead.clone()
+    out.verdict = verdict.verdict.clone()
+    out.verdictAt = verdict.at
+    out.verdictNote = verdict.note.clone()
+    let branch = text_at(rows,0,6)
+    if !branch.is_empty() && branch != out.base {
+        out.verdictProblem = "The Reviewer run verdict was recorded for a different base branch."
+        return move out
+    }
+    out.verdictProblem = local_verdict_run_problem(mut db,out.clone(),verdict.clone())?
+    move out
+}
+
+priv fn decode_local_evidence_row(row: bsqlite.RowSet, i: u64) -> Option<LocalMergeEvidence> {
+    let data = std.json.decode<LocalEvidenceRecord>(text_at(row,i,7)) ?? return .None
+    .Some(LocalMergeEvidence {
+        id: num_at(row,i,0), project: num_at(row,i,1), repo: text_at(row,i,2), url: text_at(row,i,3), head: text_at(row,i,4), base: text_at(row,i,5), baseOid: text_at(row,i,6),
+        dir: data.dir, tree: data.tree, clean: data.clean, baseIncluded:data.baseIncluded, author: data.author, at: data.at, checks: data.checks
+    })
+}
+
+fn merge_local_evidence(mut db: bsqlite.Database, m: Merging) -> Option<LocalMergeEvidence> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !evidence_table_exists(mut db,"merge_local_evidence")? { return .None }
+    let rows = read_sql(mut db,"SELECT id,project,repo,url,head,base,base_oid,data FROM merge_local_evidence WHERE project=? AND repo=? AND url=? AND head=? AND base=? AND base_oid=? ORDER BY id DESC LIMIT 1",[num(m.project),txt(m.repo.lower()),txt(m.url.lower()),txt(m.head),txt(m.base),txt(m.baseOid)])?
+    if rows.is_empty() { return .None }
+    let ev = decode_local_evidence_row(rows,0) ?? return .None
+    .Some(fill_local_verdict(mut db,ev)?)
+}
+
+fn recent_local_evidence(mut db: bsqlite.Database, most: u64) -> Vec<LocalMergeEvidence> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<LocalMergeEvidence> = []
+    if !evidence_table_exists(mut db,"merge_local_evidence")? { return move out }
+    let rows = db.query("SELECT id,project,repo,url,head,base,base_oid,data FROM merge_local_evidence ORDER BY id DESC LIMIT $most")?
+    for i in 0..rows.len() {
+        let ev = decode_local_evidence_row(rows,i) ?? continue
+        out.push(fill_local_verdict(mut db,ev)?)
+    }
+    move out
+}
+
+fn load_merge_evidence(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let policies = stored_merge_evidence_policies(mut db)?
+    let policies_changed = std.json.encode(policies) != std.json.encode(s.merge_evidence_policies)
+    if policies_changed { s.merge_evidence_policies = move policies }
+    let local = recent_local_evidence(mut db,100)?
+    let local_changed = std.json.encode(local) != std.json.encode(s.local_evidence)
+    if local_changed { s.local_evidence = move local }
+    policies_changed || local_changed
+}
+
+fn merge_evidence_state(mut db: bsqlite.Database, m: Merging) -> (str, Option<LocalMergeEvidence>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let mode = merge_evidence_mode(mut db,m.project)?
+    let ev = merge_local_evidence(mut db,m)?
+    (mode, ev)
+}
+
+priv fn local_cwd(dir: str, sub: str) -> Result<str, str> {
+    if sub.is_empty() { return .Ok(dir.clone()) }
+    if sub.starts_with("/") || sub == ".." || sub.starts_with("../") || sub.contains("/../") || sub.ends_with("/..") || sub.contains("\\") { return .Err("Local evidence command folder must stay inside the pinned project checkout.") }
+    .Ok("$dir/$sub")
+}
+
+// The local object ID is insufficient: another checkout or a fork can contain
+// the same commit. Bind the approved attached directory to its live origin.
+fn local_evidence_mapping_problem(mut db: bsqlite.Database, m: Merging) -> str needs { std.sys.Fs,std.sys.Process } fails { bsqlite.Error } {
+    if !merge_project_present(mut db,m)? { return "The exact local project checkout is no longer attached." }
+    if github_repo(m.dir).lower()!=m.repo.lower() { return "The attached checkout's live GitHub origin no longer matches this pull request repository." }
+    ""
+}
+
+priv fn checkout_pin(dir: str, m: Merging, strict_untracked: bool = true) -> Result<str, str> needs { std.sys.Fs,std.sys.Process } {
+    if !(std.sys.Fs.exists(dir) ?? false) { return .Err("The local project checkout does not exist.") }
+    if github_repo(dir).lower()!=m.repo.lower() { return .Err("The local checkout's GitHub origin does not match this pull request repository.") }
+    let head = git(dir,["rev-parse","HEAD"])
+    if head.status != DONE || head.output != m.head { return .Err("The local checkout is not at the exact approved head ${short_label(m.head,12)}.") }
+    let base = git(dir,["cat-file","-e","${m.baseOid}^{commit}"])
+    if base.status != DONE { return .Err("The exact approved base commit ${short_label(m.baseOid,12)} is not present in the local checkout.") }
+    let common = git(dir,["merge-base",m.head.clone(),m.baseOid.clone()])
+    if common.status != DONE || !valid_merge_oid(common.output) { return .Err("The approved head and base have no common local Git ancestor.") }
+    if common.output != m.baseOid { return .Err("The exact approved base is not included in the local head. Update and reapprove the pinned head/base before capturing local evidence.") }
+    let tree = git(dir,["rev-parse","HEAD^{tree}"])
+    if tree.status != DONE || !valid_merge_oid(tree.output) { return .Err("Cannot resolve the pinned local checkout tree.") }
+    let flags = if strict_untracked { ["status","--porcelain","--untracked-files=all"] } else { ["status","--porcelain","--untracked-files=no"] }
+    let status = git(dir,flags.to_vec())
+    if status.status != DONE || !status.output.is_empty() { return .Err("The local checkout has uncommitted or untracked changes, so it is not pinned to the exact head.") }
+    .Ok(tree.output.clone())
+}
+
+priv fn run_local_check(dir: str, spec: LocalCommandSpec, now: u64) -> LocalCheckResult needs { std.sys.Process } {
+    let cwd = match local_cwd(dir,spec.cwd.clone()) {
+        .Ok(path) => path,
+        .Err(_) => return LocalCheckResult { kind: spec.kind.clone(), command: spec.command.clone(), cwd: spec.cwd.clone(), ok: false, exit: -1, outputHash: "", at: now }
+    }
+    let cmd = std.sys.argv_command(["/bin/sh","-c",spec.command.clone()])
+    std.sys.in_dir(mut cmd,cwd)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 600000000000)
+    let result = std.sys.run_bytes(cmd, CAPTURE) ?? return LocalCheckResult { kind: spec.kind.clone(), command: spec.command.clone(), cwd: spec.cwd.clone(), ok: false, exit: -1, outputHash: "", at: now }
+    let code = match result.status { .Code { code: n } => n.to_i64(), _ => -1 }
+    let combined = "${std.text.from_utf8_lossy(result.stdout.view_of())}\n${std.text.from_utf8_lossy(result.stderr.view_of())}"
+    let hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(combined).view_of()))
+    LocalCheckResult { kind: spec.kind.clone(), command: spec.command.clone(), cwd: spec.cwd.clone(), ok: !result.timed_out && code == 0, exit: code, outputHash: hash, at: now }
+}
+
+/// Run the owner-supplied check, lint and relevant test commands in a clean
+/// local checkout pinned to the PR's exact current head and base. Output is
+/// stored with the command record and the checkout is rechecked after every
+/// command; any drift refuses to record evidence.
+fn collect_local_evidence(mut db: bsqlite.Database, home: str, project: u64, url: str, dir_choice: str, check_cmd: str, lint_cmd: str, test_cmd: str, cwd: str, now: u64, fake: str) -> Result<u64, str> needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { bsqlite.Error } {
+    let rows = read_sql(mut db,"SELECT directory,others FROM projects WHERE id=? AND gone=0",[num(project)])?
+    if rows.is_empty() { return .Err("Unknown project") }
+    let dir = if dir_choice.is_empty() { text_at(rows,0,0) } else { dir_choice.clone() }
+    if dir != text_at(rows,0,0) && !(std.json.decode<Vec<str>>(text_at(rows,0,1)) ?? []).contains(dir.clone()) { return .Err("The local checkout must be the project's mapped folder or one of its registered folders.") }
+    let path = pull_path(url)
+    if path.is_empty() { return .Err("Use an exact GitHub pull request URL.") }
+    let bits = path.split("/")
+    let repo = "${bits[0]}/${bits[1]}"
+    let probe = Merging { url: url.clone(), repo: repo.clone(), project, dir: dir.clone(), way: "squash" }
+    let mapping = local_evidence_mapping_problem(mut db,probe)?
+    if !mapping.is_empty() { return .Err(mapping) }
+    let fresh = fresh_merge(home,probe,fake)
+    if fresh.status != DONE { return .Err("Cannot read the current pull request from GitHub.") }
+    let raw = fresh.output
+    if pull_path(read(raw,"url")).lower() != path.lower() { return .Err("GitHub returned a different pull request.") }
+    let m = Merging { title: squash_subject(read(raw,"title")), url: url.clone(), head: read(raw,"headRefOid"), base: read(raw,"baseRefName"), way: "squash", baseOid: read(raw,"baseRefOid"), headBranch: read(raw,"headRefName"), headRepository: merge_head_repo(raw), repo: repo.clone(), project, dir: dir.clone(), checkKeys: merge_check_keys(raw), requiredReview: merge_review_required(read(raw,"reviewDecision")) }
+    if read(raw,"state") != "OPEN" || !merge_target_problem(m).is_empty() { return .Err("The current pull request is not an open mergeable local target.") }
+    let author = merge_author(raw)
+    if author.is_empty() { return .Err("GitHub did not report the pull request author.") }
+    if check_cmd.trim().is_empty() || lint_cmd.trim().is_empty() || test_cmd.trim().is_empty() { return .Err("Local evidence needs actual check, lint and relevant test commands.") }
+    if local_cwd(dir.clone(),cwd.clone()) is .Err(e) { return .Err(e.clone()) }
+    // Verify the project checkout still names the exact commit, then isolate
+    // the actual commands in a fresh detached worktree of that commit. Ignored
+    // or generated files in the working checkout can never influence a run.
+    let _ = match checkout_pin(dir,m) {
+        .Ok(value) => value,
+        .Err(why) => return .Err(why)
+    }
+    let worktree = "$home/.threadlane-local-evidence-${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}"
+    let added = git(dir,["worktree","add","--detach",worktree.clone(),m.head.clone()])
+    if added.status != DONE { return .Err("Cannot create a clean local worktree pinned to the approved head: ${headline(added.output,180)}") }
+    defer {
+        let _ = git(dir,["worktree","remove","--force",worktree.clone()])
+        if (std.sys.Fs.exists(worktree.clone()) ?? false) { let _ = std.sys.Fs.remove_tree(worktree.clone()) ?? {} }
+        let _ = git(dir,["worktree","prune"])
+    }
+    let tree = match checkout_pin(worktree.clone(),m) {
+        .Ok(value) => value,
+        .Err(why) => return .Err(why)
+    }
+    let specs: Vec<LocalCommandSpec> = [
+        LocalCommandSpec { kind: "check", command: check_cmd.clone(), cwd: cwd.clone() },
+        LocalCommandSpec { kind: "lint", command: lint_cmd.clone(), cwd: cwd.clone() },
+        LocalCommandSpec { kind: "test", command: test_cmd.clone(), cwd: cwd.clone() }
+    ]
+    let results: Vec<LocalCheckResult> = []
+    let failed = ""
+    for spec in specs {
+        results.push(run_local_check(worktree,spec,now))
+        let again = match checkout_pin(worktree,m,false) {
+            .Ok(value) => value,
+            .Err(why) => return .Err("The pinned local checkout changed while checks ran: $why")
+        }
+        if again != tree { return .Err("The pinned local checkout tree changed while checks ran.") }
+    }
+    for r in results { if !r.ok { failed = r.kind.clone(); break } }
+    let record = LocalEvidenceRecord { dir: dir.clone(), tree: tree.clone(), clean: true, baseIncluded:true, at: now, author: author, checks: results }
+    // Recheck mapping at the durable write, in case another owner window
+    // changed the attachment or an owner command changed shared Git config.
+    let id = db.transaction_immediate { mut tx =>
+        if !local_evidence_mapping_problem(mut tx,m)?.is_empty() { return 0u64 }
+        let _ = run_sql(mut tx,"INSERT INTO merge_local_evidence(project,repo,url,head,base,base_oid,data) VALUES(?,?,?,?,?,?,?)",[num(project),txt(repo.lower()),txt(url.lower()),txt(m.head),txt(m.base),txt(m.baseOid),txt(std.json.encode(record))])?
+        tx.last_insert_rowid().to_u64()
+    }?
+    if id==0 { return .Err("The exact attached GitHub checkout mapping changed during local capture; no evidence was recorded.") }
+    if !failed.is_empty() { return .Err("Local evidence #$id recorded a failed ${failed} command; it does not unlock a merge.") }
+    .Ok(id)
+}
+
+/// Record the durable verdict from an actual authenticated Reviewer run. There
+/// is no CLI or model-supplied identity/path: the hub derives the reviewer,
+/// run identity, exact PR pin, prompt digest and result from persisted rows.
+/// A rejection is durable and blocks; an older run cannot overwrite a newer one.
+fn record_local_merge_verdict(mut db: bsqlite.Database, run_id: u64, reply: Reply, at: u64 = 0) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if run_id == 0 { return "No Reviewer run to record." }
+    let rows = read_sql(mut db,"SELECT r.role,r.agent,r.node,r.status,r.stop,r.publish,r.changes,r.prompt,r.output,t.base,t.gone,t.project,p.gone FROM runs r JOIN tasks t ON t.id=r.task JOIN projects p ON p.id=t.project WHERE r.id=?",[num(run_id)])?
+    if rows.len()!=1 { return "The Reviewer run no longer exists." }
+    if text_at(rows,0,0)!="Reviewer" || text_at(rows,0,3)!=DONE || num_at(rows,0,4)!=0 || num_at(rows,0,5)!=0 || !text_at(rows,0,6).is_empty() || reply.status!=DONE || !reply.changes.is_empty() { return "Only a completed read-only Reviewer run can record a local merge verdict." }
+    if num_at(rows,0,10)!=0 || num_at(rows,0,12)!=0 { return "The Reviewer run belongs to a removed task or project." }
+    let prompt = text_at(rows,0,7)
+    if !prompt.ends_with(VERDICT_FORM) { return "The Reviewer run was not asked for an owner-approved review verdict." }
+    let pin = review_pin(text_at(rows,0,9)) ?? return "The Reviewer run is not pinned to an exact pull request head and base."
+    let (repo,number,head,base_oid) = pin
+    if reply.revision!=head { return "The Reviewer result does not cover the pinned pull request head." }
+    let agent = text_at(rows,0,1)
+    let node = text_at(rows,0,2)
+    if agent.is_empty() || node.is_empty() { return "The Reviewer run has no authenticated agent and worker identity." }
+    if !owned_local_reviewer(mut db,node)? { return "The Reviewer worker is a guest or is no longer owned by this space." }
+    let member = read_sql(mut db,"SELECT agent FROM team WHERE name='Reviewer'",[])?
+    if member.len()!=1 || text_at(member,0,0)!=agent { return "Add or restore the configured named Reviewer team member before recording its verdict." }
+    let output = text_at(rows,0,8)
+    let verdict = review_result(output)
+    if verdict!="Approved" && verdict!="Changes requested" { return "The Reviewer run did not return a valid Ready or Not ready verdict." }
+    let url = "https://github.com/${repo.lower()}/pull/$number"
+    let identity = local_reviewer_identity(run_id,agent,node)
+    let project = num_at(rows,0,11)
+    let evidence_rows = read_sql(mut db,"SELECT id,base,data FROM merge_local_evidence WHERE project=? AND repo=? AND url=? AND head=? AND base_oid=? ORDER BY id DESC LIMIT 1",[num(project),txt(repo.lower()),txt(url),txt(head),txt(base_oid)])?
+    let evidence_id = 0u64
+    let branch = ""
+    if !evidence_rows.is_empty() {
+        evidence_id = num_at(evidence_rows,0,0)
+        branch = text_at(evidence_rows,0,1)
+        let stored = std.json.decode<LocalEvidenceRecord>(text_at(evidence_rows,0,2)) ?? LocalEvidenceRecord {}
+        if stored.author.lower()=="reviewer" || stored.author.lower()==identity.lower() { return "The pull request author cannot review their own local evidence." }
+    }
+    let prior = read_sql(mut db,"SELECT data FROM merge_local_verdicts WHERE project=? AND repo=? AND url=? AND head=? AND base_oid=? ORDER BY id DESC LIMIT 1",[num(project),txt(repo.lower()),txt(url),txt(head),txt(base_oid)])?
+    if !prior.is_empty() {
+        let old = std.json.decode<LocalVerdictRecord>(text_at(prior,0,0)) ?? LocalVerdictRecord {}
+        if old.reviewerRun == run_id { return "" }
+        if old.reviewerRun > run_id { return "A newer independent Reviewer run already decided this exact target." }
+    }
+    let stamp = if at > 0 { at } else { num_at(read_sql(mut db,"SELECT CAST(strftime('%s','now') AS INTEGER)",[])?,0,0) }
+    if stamp == 0 { return "Cannot determine the Reviewer verdict time." }
+    let record = LocalVerdictRecord { source: LOCAL_VERDICT_SOURCE, reviewer: "Reviewer", reviewerRole: "Reviewer", reviewerId: identity, reviewerRun: run_id, reviewerAgent: agent, reviewerNode: node, promptHash: local_text_digest(prompt), reviewedHead: head.clone(), verdict: verdict, at: stamp, note: "Authenticated Reviewer run $run_id for the exact pinned pull request." }
+    let _ = run_sql(mut db,"INSERT INTO merge_local_verdicts(evidence,project,repo,url,head,base,base_oid,data) VALUES(?,?,?,?,?,?,?,?)",[num(evidence_id),num(project),txt(repo.lower()),txt(url),txt(head),txt(branch),txt(base_oid),txt(std.json.encode(record))])?
+    ""
+}
+
+struct EvidenceCaptureArgs {
+    project: u64
+    url: str
+    dir: str = ""
+    cwd: str = ""
+    check: str = ""
+    lint: str = ""
+    tests: str = ""
+}
+
+priv fn evidence_capture_args(args: Vec<str>) -> Option<EvidenceCaptureArgs> {
+    if args.len()<4 || args[0]!="--merge-evidence" || args[1]!="capture" { return .None }
+    let project=std.text.parse_u64(args[2]) ?? return .None
+    if project==0 || pull_path(args[3]).is_empty() { return .None }
+    let captured=EvidenceCaptureArgs {project,url:args[3].clone()}
+    let seen: Vec<str>=[]
+    let at=4u64
+    while at<args.len() {
+        let flag=args[at]
+        if !one_of(["--dir","--cwd","--check","--lint","--tests"],flag) || seen.contains(flag) || at+1>=args.len() { return .None }
+        let value=args[at+1]
+        if value.trim().is_empty() || value.trim().starts_with("--") { return .None }
+        if flag=="--dir" { if !value.starts_with("/") { return .None }; captured.dir=value.clone() }
+        else if flag=="--cwd" { if local_cwd("/",value) is .Err(_) { return .None }; captured.cwd=value.clone() }
+        else if flag=="--check" { captured.check=value.clone() }
+        else if flag=="--lint" { captured.lint=value.clone() }
+        else { captured.tests=value.clone() }
+        seen.push(flag.clone())
+        at+=2
+    }
+    if captured.check.is_empty() || captured.lint.is_empty() || captured.tests.is_empty() { return .None }
+    .Some(move captured)
+}
+
+fn merge_evidence_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process } {
+    if from_agent() || args.is_empty() || args[0]!="--merge-evidence" { return 2u8 }
+    // Reject unrecognized verbs before opening (and possibly migrating) a board.
+    // There is no public CLI verb for manufacturing a reviewer verdict.
+    let mode = args.len() == 3 && (args[2] == EVIDENCE_HOSTED || args[2] == EVIDENCE_LOCAL) && (std.text.parse_u64(args[1]) ?? 0) > 0
+    let capture = evidence_capture_args(args)
+    if args.len() != 1 && !mode && capture.is_none() { return 2u8 }
+    let home = base_dir()
+    if home.is_empty() || far_of(home).is_some() { return 2u8 }
+    let db = open_store(home) ?? return 2u8
+    defer bsqlite.Database.close(move db)
+    if args.len() == 1 {
+        let rows = db.query("SELECT id,directory,title,gone FROM projects ORDER BY id") ?? return 2u8
+        let recent = recent_local_evidence(mut db,100) ?? []
+        for i in 0..rows.len() {
+            let id = num_at(rows,i,0)
+            let mode = merge_evidence_mode(mut db,id) ?? EVIDENCE_HOSTED
+            let current: Option<LocalMergeEvidence> = .None
+            for ev in recent { if current.is_none() && ev.project == id { current = .Some(ev.clone()) } }
+            let evidence = if current is .Some(ev) {
+                let why = local_evidence_db_problem(mut db,ev.clone(),unix_now().to_u64()) catch { e => "Cannot validate the current pull request target: ${bsqlite.error_text(e)}" }
+                if why.is_empty() { "VALID · ${local_evidence_summary(ev)}" } else { "NOT VALID: $why · ${local_evidence_summary(ev)}" }
+            } else { "No pinned local evidence for a PR yet." }
+            say("Project $id · ${if text_at(rows,i,1).is_empty() { "archived" } else { text_at(rows,i,1) }} · Evidence ${merge_evidence_label(mode)} · $evidence")
+        }
+        return 0u8
+    }
+    if args.len() == 3 && (args[2] == EVIDENCE_HOSTED || args[2] == EVIDENCE_LOCAL) {
+        let project = std.text.parse_u64(args[1]) ?? return 2u8
+        let error = save_merge_evidence_policy(mut db,project,args[2]) ?? return 2u8
+        if error.is_empty() { say("Project $project merge evidence mode: ${merge_evidence_label(args[2])}"); 0u8 } else { say(error); 1u8 }
+    } else if capture is .Some(c) {
+        let result: Result<u64,str> = collect_local_evidence(mut db,home,c.project,c.url,c.dir,c.check,c.lint,c.tests,c.cwd,unix_now().to_u64(),"") catch { e => .Err("Cannot record local evidence: ${bsqlite.error_text(e)}") }
+        match result {
+            .Ok(id) => { say("Local evidence #$id recorded for the exact pinned head and base."); 0u8 }
+            .Err(why) => { say(why); 1u8 }
+        }
+    } else { 2u8 }
+}
+
+priv fn local_evidence_fixture(m: Merging) -> LocalMergeEvidence {
+    LocalMergeEvidence {
+        id: 1, project: m.project, repo: m.repo.clone(), url: m.url.clone(), head: m.head.clone(), base: m.base.clone(), baseOid: m.baseOid.clone(),
+        dir: m.dir.clone(), tree: "cccccccccccccccccccccccccccccccccccccccc", clean: true, baseIncluded:true, author: "author", at: 1000,
+        checks: [
+            LocalCheckResult { kind: "check", command: "blood check", cwd: "", ok: true, exit: 0, outputHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", at: 1000 },
+            LocalCheckResult { kind: "lint", command: "blood lint", cwd: "", ok: true, exit: 0, outputHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", at: 1000 },
+            LocalCheckResult { kind: "test", command: "blood test", cwd: "", ok: true, exit: 0, outputHash: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", at: 1000 }
+        ],
+        verdictId: 2, verdictEvidence: 0, verdictSource: LOCAL_VERDICT_SOURCE, reviewer: "Reviewer", reviewerRole: "Reviewer",
+        reviewerId: "reviewer-run:42:Codex@Local", reviewerRun: 42, reviewerAgent: "Codex", reviewerNode: "Local",
+        promptHash: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", reviewedHead: m.head.clone(),
+        verdict: "Approved", verdictAt: 1001
+    }
+}
+
+priv fn save_reviewer_member(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    assert save_member(mut db, [], Member { name: "Reviewer", about: "Independent read-only review.", agent: "Codex", mode: 3 })?.is_empty()
+}
+
+priv fn finish_local_review(mut db: bsqlite.Database, project: u64, repo: str, head: str, base_oid: str, number: u64, approved: bool, node: str = "Local") -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let task = add_task(mut db, project, "Review the exact pinned pull request", TASK, [])?
+    let pin = "pull/$number/$head/$base_oid/$repo"
+    let _ = run_sql(mut db, "UPDATE tasks SET base=? WHERE id=?", [txt(pin), num(task)])?
+    let prompt = "Review the exact pinned pull request.$REVIEW_FORM\n\n$VERDICT_FORM"
+    let queued = Run { task: 0, agent: "Codex", role: "Reviewer", status: "", node: node.clone(), delegated: "review", prompt: prompt.clone() }
+    let id = enqueue(mut db, task, queued)?
+    if id == 0 { fail bsqlite.Error.Io }
+    let output = if approved { "Ready\nChecks: local tests passed\nReviewed the exact pinned head." } else { "Not ready\nChecks: failed\nblood/merge_evidence.blood:12 needs correction" }
+    let actual = Run { id, task: 0, agent: "Codex", role: "Reviewer", status: "", node: node.clone(), delegated: "review", prompt: prompt, live: true }
+    finish(mut db, actual, Reply { status: DONE, revision: head.clone(), output: output })?
+    id
+}
+
+test "local evidence requires exact clean pinned commands and an authenticated independent named Reviewer run" {
+    let m = fixture_merge("/code")
+    let ev = local_evidence_fixture(m)
+    assert validate_local_evidence(ev,m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence {},m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { head: "dddddddddddddddddddddddddddddddddddddddd", ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { baseOid: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { clean: false, ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence {baseIncluded:false,..ev.clone()},m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence {dir:"/wrong-checkout",..ev.clone()},m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { author: "mallory", ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { at: 1, verdictAt: 2, ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { at: 2000, verdictAt: 2001, ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { checks: ev.checks[0..2].to_vec(), ..ev.clone() },m,"author",1200).is_empty()
+    let bad = LocalCheckResult { ok: false, exit: 1, ..ev.checks[0].clone() }
+    assert !validate_local_evidence(LocalMergeEvidence { checks: [bad,ev.checks[1].clone(),ev.checks[2].clone()], ..ev.clone() },m,"author",1200).is_empty()
+    let forged = LocalCheckResult { outputHash: "not-a-hash", ..ev.checks[0].clone() }
+    assert !validate_local_evidence(LocalMergeEvidence { checks: [forged,ev.checks[1].clone(),ev.checks[2].clone()], ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { reviewer: "author", reviewerId: "author", ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { reviewerRole: "Author", ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { reviewerId: "", ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { reviewerRun: 0, ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { reviewerAgent: "", ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { reviewerNode: "", ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { promptHash: "bad", ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { reviewedHead: "dddddddddddddddddddddddddddddddddddddddd", ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { verdict: "Changes requested", ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { verdictSource: "forged", ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { verdictAt: 0, ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { verdictAt: 1300, ..ev.clone() },m,"author",1200).is_empty()
+    assert !validate_local_evidence(ev,m,"bob",1200).is_empty()
+    assert !validate_local_evidence(ev,Merging { head: "ffffffffffffffffffffffffffffffffffffffff", ..m.clone() },"author",1200).is_empty()
+    assert !validate_local_evidence(ev,Merging { url: "https://github.com/acme/repo/pull/8", ..m.clone() },"author",1200).is_empty()
+    assert !validate_local_evidence(ev,Merging { project: 2, ..m.clone() },"author",1200).is_empty()
+    assert !validate_local_evidence(LocalMergeEvidence { verdictProblem: "The authenticated Reviewer run changed.", ..ev.clone() },m,"author",1200).is_empty()
+}
+
+test "local evidence mode allows only complete exact evidence and classifies every hosted security check fail closed" {
+    let m = Merging {checkKeys:[],..fixture_merge("/code")}
+    let ev = local_evidence_fixture(m)
+    let q = MergeIntent {approved:m.clone(),policy:MERGE_POLICY,deadline:1000000,at:1}
+    let none = fixture_pr(m,"OPEN","CLEAN","APPROVED","[]")
+    assert (merge_preflight(q,none,10) ?? q.clone()).status == MERGE_STALE
+    assert (merge_preflight(q,none,10) ?? q.clone()).reason.contains("Green checks are required")
+    let missing = merge_preflight(q,none,10,EVIDENCE_LOCAL,.None) ?? q.clone()
+    assert missing.status == MERGE_WAITING && missing.reason.contains("Local evidence required")
+    let stale = merge_preflight(q,none,200000,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()
+    assert stale.status == MERGE_WAITING && stale.reason.contains("stale")
+    let wrong_head = fixture_pr(Merging {head:"dddddddddddddddddddddddddddddddddddddddd",..m.clone()},"OPEN","CLEAN","APPROVED","[]")
+    assert (merge_preflight(q,wrong_head,10,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()).status == MERGE_STALE
+    let failed = LocalCheckResult {ok:false,exit:1,..ev.checks[2].clone()}
+    let bad = merge_preflight(q,none,1200,EVIDENCE_LOCAL,.Some(LocalMergeEvidence {checks:[ev.checks[0].clone(),ev.checks[1].clone(),failed],..ev.clone()})) ?? q.clone()
+    assert bad.status == MERGE_WAITING && bad.reason.contains("test check did not pass")
+    assert (merge_preflight(q,none,1200,EVIDENCE_LOCAL,.Some(LocalMergeEvidence {reviewer:"author",reviewerId:"author",..ev.clone()})) ?? q.clone()).status == MERGE_WAITING
+    assert (merge_preflight(q,none,1200,EVIDENCE_LOCAL,.Some(LocalMergeEvidence {verdict:"Changes requested",..ev.clone()})) ?? q.clone()).status == MERGE_WAITING
+    assert (merge_preflight(q,none,1200,EVIDENCE_LOCAL,.Some(LocalMergeEvidence {verdictSource:"forged",..ev.clone()})) ?? q.clone()).status == MERGE_WAITING
+    assert merge_preflight(q,none,1200,EVIDENCE_LOCAL,.Some(ev.clone())).is_none()
+    let failed_check = "[{\"name\":\"security-scan\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\"}]"
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED",failed_check),1200,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()).reason.contains("Failed checks")
+    let running = "[{\"name\":\"security-scan\",\"status\":\"IN_PROGRESS\"}]"
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED",running),1200,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()).status == MERGE_WAITING
+    // STALE, unknown conclusions, unknown statuses and malformed status contexts never count as passed.
+    let stale_security = "[{\"name\":\"security-scan\",\"status\":\"COMPLETED\",\"conclusion\":\"STALE\"}]"
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED",stale_security),1200,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()).reason.contains("Failed checks")
+    let unknown_conclusion = "[{\"name\":\"security-scan\",\"status\":\"COMPLETED\",\"conclusion\":\"SOMETHING_NEW\"}]"
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED",unknown_conclusion),1200,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()).reason.contains("Unknown or unsupported check status")
+    let unknown_status = "[{\"name\":\"security-scan\",\"status\":\"SOMETHING_NEW\",\"conclusion\":\"SUCCESS\"}]"
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED",unknown_status),1200,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()).reason.contains("Unknown or unsupported check status")
+    let stale_context = "[{\"context\":\"security-status\",\"state\":\"STALE\"}]"
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED",stale_context),1200,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()).reason.contains("Failed checks")
+    let malformed = "[{\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]"
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED",malformed),1200,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()).reason.contains("Unknown or unsupported check status")
+    // Required reviews, changes requested and branch/ruleset gates still apply.
+    assert (merge_preflight(MergeIntent {approved:Merging {requiredReview:true,..m.clone()},..q.clone()},fixture_pr(m,"OPEN","CLEAN","REVIEW_REQUIRED","[]"),1200,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()).status == MERGE_WAITING
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","CHANGES_REQUESTED","[]"),1200,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()).status == MERGE_WAITING
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","BLOCKED","APPROVED","[]"),1200,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()).status == MERGE_WAITING
+    let pinned = MergeIntent {approved:Merging {checkKeys:["check:required-ci"],..m.clone()},..q.clone()}
+    assert (merge_preflight(pinned,none,1200,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()).reason.contains("no longer reported")
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","DIRTY","APPROVED","[]"),1200,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()).status == MERGE_FAILED
+    // Only known routine Blood CI cancellations are visibly excluded; other cancelled checks block.
+    let routine = "[{\"name\":\"Build, test and lint on linux-x86_64\",\"status\":\"COMPLETED\",\"conclusion\":\"CANCELLED\"}]"
+    for state in ["CLEAN","UNSTABLE"] {
+        assert merge_preflight(q,fixture_pr(m,"OPEN",state,"APPROVED",routine),1200,EVIDENCE_LOCAL,.Some(ev.clone())).is_none()
+        let held = merge_preflight(q,fixture_pr(m,"OPEN",state,"APPROVED",routine),1200,EVIDENCE_LOCAL,.None)
+        if held is .Some(waiting) { assert waiting.status == MERGE_WAITING && waiting.reason.contains("Local evidence") && waiting.reason.contains("Cancelled, so without a result") && waiting.reason.contains("Build, test and lint on linux-x86_64") } else { assert false }
+        let hosted = merge_preflight(q,fixture_pr(m,"OPEN",state,"APPROVED",routine),1200)
+        if hosted is .Some(waiting) { assert waiting.status == MERGE_WAITING } else { assert false }
+    }
+    let nonroutine = "[{\"name\":\"security-scan\",\"status\":\"COMPLETED\",\"conclusion\":\"CANCELLED\"}]"
+    let blocked_cancel = merge_preflight(q,fixture_pr(m,"OPEN","UNSTABLE","APPROVED",nonroutine),1200,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()
+    assert blocked_cancel.status == MERGE_WAITING && blocked_cancel.reason.contains("Cancelled checks outside the known routine CI") && blocked_cancel.reason.contains("security-scan")
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","BLOCKED","APPROVED",routine),1200,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()).status == MERGE_WAITING
+    assert merge_send_reason(EVIDENCE_LOCAL,fixture_pr(m,"OPEN","UNSTABLE","APPROVED",routine)).contains("Known routine hosted checks are cancelled") && merge_send_reason(EVIDENCE_LOCAL,fixture_pr(m,"OPEN","UNSTABLE","APPROVED",routine)).contains("not local validation")
+    assert (merge_preflight(q,fixture_pr(Merging {title:"Changed",..m.clone()},"OPEN","CLEAN","APPROVED","[]"),1200,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()).status == MERGE_STALE
+    assert (merge_preflight(q,fixture_pr(Merging {baseOid:"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",..m.clone()},"OPEN","CLEAN","APPROVED","[]"),1200,EVIDENCE_LOCAL,.Some(ev.clone())) ?? q.clone()).status == MERGE_STALE
+}
+
+test "evidence policy defaults to hosted per project, reserves schema 43 and migrates missing tables safely" {
+    provide { std.sys.Host } { provide { std.sys.MemFs,MergeCardClock,std.sys.Env.Test,std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Env.Test.set("THREADLANE_BLOOD_HOME","/board")
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        add_project(mut db,"/other")?
+        assert save_merge_rule(mut db,0,APPROVED_QUEUE)?.is_empty()
+        assert save_merge_rule(mut db,1,APPROVED_QUEUE)?.is_empty()
+        assert save_merge_rule(mut db,2,APPROVED_QUEUE)?.is_empty()
+        assert SCHEMA_VERSION == 43
+        assert num_at(db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('merge_evidence_policy','merge_local_evidence','merge_local_verdicts')")?,0,0)==3
+        assert merge_evidence_mode(mut db,1)?==EVIDENCE_HOSTED && merge_evidence_mode(mut db,2)?==EVIDENCE_HOSTED
+        let before1 = consent_stamp(mut db,1)?
+        let before2 = consent_stamp(mut db,2)?
+        assert !before1.contains("evidence:")
+        let m = fixture_merge("/code")
+        assert !enqueue_merge(mut db,m,100)?.is_empty()
+        std.sys.Env.Test.set(AGENT_MARK,"1")
+        assert merge_evidence_cli(["--merge-evidence","1","local"]) == 2u8
+        assert merge_evidence_mode(mut db,1)?==EVIDENCE_HOSTED
+        std.sys.Env.Test.set(AGENT_MARK,"")
+        assert save_merge_evidence_policy(mut db,99,EVIDENCE_LOCAL)? != ""
+        assert save_merge_evidence_policy(mut db,0,EVIDENCE_LOCAL)? != ""
+        assert merge_evidence_cli(["--merge-evidence","1","local"]) == 0u8
+        assert merge_evidence_mode(mut db,1)?==EVIDENCE_LOCAL && merge_evidence_mode(mut db,2)?==EVIDENCE_HOSTED
+        let after1 = consent_stamp(mut db,1)?
+        let after2 = consent_stamp(mut db,2)?
+        assert after1 != before1 && after1.contains("evidence:") && after2 == before2
+        let m2 = Merging {project:2,dir:"/other",repo:"acme/repo",checkKeys:[],..m.clone()}
+        assert enqueue_merge(mut db,m2,100)?.contains("No named checks")
+        let s = State {home:"/board",now:100}
+        let _ = sync(mut db,mut s)?
+        assert merge_evidence_mode_for_state(s,1)==EVIDENCE_LOCAL && merge_evidence_mode_for_state(s,2)==EVIDENCE_HOSTED
+        assert evidence_rule_title(s,1,"Project").contains("explicit owner choice")
+        assert evidence_rule_title(s,2,"Project").contains("Hosted checks (default)")
+        let denied_repo = fixture_merge_repo(m)
+        denied_repo.ways = []
+        keep_open(mut db,denied_repo)?
+        assert !enqueue_merge(mut db,m,100)?.is_empty()
+        assert merge_records(mut db)?.is_empty()
+        assert save_merge_choice(mut db,1,"evidence:hosted")?.is_empty()
+        assert merge_evidence_mode(mut db,1)?==EVIDENCE_HOSTED
+        assert consent_stamp(mut db,1)? != after1
+    } }
+}
+
+test "schema migration restores local evidence tables at versions 40, 41, 42 and 43 without losing data" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-evidence-schema-")?
+        defer tmp.close_quiet()
+        for version in [40u64,41,42,43] {
+            let home = "${tmp.path()}/v$version"
+            std.sys.Fs.make_dir_all(home) ?? fail bsqlite.Error.Io
+            {
+                let db = open_store(home)?
+                defer bsqlite.Database.close(move db)
+                add_project(mut db,home)?
+                assert save_merge_rule(mut db,1,APPROVED_QUEUE)?.is_empty()
+                assert save_merge_evidence_policy(mut db,1,EVIDENCE_LOCAL)?.is_empty()
+                let _ = db.exec("DROP TABLE merge_evidence_policy")?
+                let _ = db.exec("DROP TABLE merge_local_evidence")?
+                let _ = db.exec("DROP TABLE merge_local_verdicts")?
+                let _ = db.exec("PRAGMA user_version=$version")?
+            }
+            let reopened = open_store(home)?
+            defer bsqlite.Database.close(move reopened)
+            assert num_at(reopened.query("PRAGMA user_version")?,0,0)==SCHEMA_VERSION
+            assert num_at(reopened.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('merge_evidence_policy','merge_local_evidence','merge_local_verdicts')")?,0,0)==3
+            assert num_at(reopened.query("SELECT COUNT(*) FROM projects")?,0,0)==1
+            assert num_at(reopened.query("SELECT COUNT(*) FROM merge_rules WHERE project=1")?,0,0)==1
+            assert merge_evidence_mode(mut reopened,1)?==EVIDENCE_HOSTED
+        }
+    }
+}
+
+test "pinned local capture rejects dirty, failed, changed checkouts and records only authenticated Reviewer run verdicts" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-local-evidence-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let repo = "$home/code"
+        std.sys.Fs.make_dir_all(repo) ?? fail bsqlite.Error.Io
+        assert execute(std.sys.argv_command(["git","init","-q",repo.clone()])).status == DONE
+        assert git(repo,["remote","add","origin","https://github.com/acme/repo.git"]).status==DONE
+        assert save_projects("$repo/a.txt","base") == true
+        assert execute(std.sys.argv_command(["git","-C",repo.clone(),"add","a.txt"])).status == DONE
+        assert execute(std.sys.argv_command(["git","-C",repo.clone(),"-c","user.name=t","-c","user.email=t@t","commit","-q","-m","base"])).status == DONE
+        let base = git(repo,["rev-parse","HEAD"]).output
+        assert save_projects("$repo/a.txt","head") == true
+        assert execute(std.sys.argv_command(["git","-C",repo.clone(),"add","a.txt"])).status == DONE
+        assert execute(std.sys.argv_command(["git","-C",repo.clone(),"-c","user.name=t","-c","user.email=t@t","commit","-q","-m","head"])).status == DONE
+        let head = git(repo,["rev-parse","HEAD"]).output
+        let m = Merging { title:"Feature",url:"https://github.com/acme/repo/pull/7",head:head.clone(),base:"main",baseOid:base.clone(),headBranch:"feature",headRepository:"acme/repo",way:"squash",repo:"acme/repo",project:1,dir:repo.clone(),checkKeys:[],requiredReview:false }
+        let now = unix_now().to_u64() - 30
+        let fake = "$home/gh"
+        let script = "#!/bin/sh\nset -eu\ncase \"$$1 $$2\" in\n'pr view') cat \"$home/pr\";;\n'pr list') printf '[]\\n';;\n'api graphql') cat \"$home/threads\";;\n*) exit 9;;\nesac\n"
+        assert save_projects(fake,script) == true
+        assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status == DONE
+        assert save_projects("$home/pr",fixture_pr(m,"OPEN","CLEAN","APPROVED","[]")) == true
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,repo.clone())?
+        save_reviewer_member(mut db)?
+        assert save_merge_evidence_policy(mut db,1,EVIDENCE_LOCAL)?.is_empty()
+        // Identical local commits in a fork are not evidence for this registered repo.
+        assert git(repo,["remote","set-url","origin","https://github.com/fork/repo.git"]).status==DONE
+        assert (collect_local_evidence(mut db,home,1,m.url,"","touch $home/should-not-run","printf lint","printf test","",now,fake) catch {e=>fail e}) is .Err(_)
+        assert !(std.sys.Fs.exists("$home/should-not-run")??true) && db.query("SELECT id FROM merge_local_evidence")?.is_empty()
+        assert git(repo,["remote","set-url","origin","https://github.com/acme/repo.git"]).status==DONE
+        // A diverged base is present and valid, but testing the head alone would
+        // omit that base's change. Refuse before any test runs.
+        assert git(repo,["checkout","--detach",base.clone()]).status==DONE
+        assert save_projects("$repo/base.txt","new base")
+        assert git(repo,["add","base.txt"]).status==DONE
+        assert execute(std.sys.argv_command(["git","-C",repo.clone(),"-c","user.name=t","-c","user.email=t@t","commit","-q","-m","advanced base"])).status==DONE
+        let diverged=git(repo,["rev-parse","HEAD"]).output
+        assert git(repo,["checkout","--detach",head.clone()]).status==DONE
+        assert save_projects("$home/pr",fixture_pr(Merging {baseOid:diverged,..m.clone()},"OPEN","CLEAN","APPROVED","[]"))
+        assert (collect_local_evidence(mut db,home,1,m.url,"","touch $home/should-not-run","printf lint","printf test","",now,fake) catch {e=>fail e}) is .Err(_)
+        assert !(std.sys.Fs.exists("$home/should-not-run")??true) && db.query("SELECT id FROM merge_local_evidence")?.is_empty()
+        assert save_projects("$home/pr",fixture_pr(m,"OPEN","CLEAN","APPROVED","[]"))
+        assert (collect_local_evidence(mut db,home,1,m.url,"","printf check","","printf test","",now,fake) catch { e => fail e }) is .Err(_)
+        assert save_projects("$repo/untracked.txt","x") == true
+        assert (collect_local_evidence(mut db,home,1,m.url,"","printf check","printf lint","printf test","",now,fake) catch { e => fail e }) is .Err(_)
+        std.sys.Fs.remove("$repo/untracked.txt")?
+        let bad = collect_local_evidence(mut db,home,1,m.url,"","printf check","exit 1","printf test","",now,fake) catch { e => fail e }
+        assert bad is .Err(_)
+        let failed_ev = match merge_local_evidence(mut db,m)? { .Some(ev) => ev, .None => fail bsqlite.Error.Io }
+        assert failed_ev.checks.len() == 3 && !failed_ev.checks[1].ok && !validate_local_evidence(failed_ev,m,"author",unix_now().to_u64()).is_empty()
+        assert save_projects("$home/pr",fixture_pr(Merging {head:base.clone(),..m.clone()},"OPEN","CLEAN","APPROVED","[]")) == true
+        assert (collect_local_evidence(mut db,home,1,m.url,"","printf check","printf lint","printf test","",now,fake) catch { e => fail e }) is .Err(_)
+        assert save_projects("$home/pr",fixture_pr(m,"OPEN","CLEAN","APPROVED","[]")) == true
+        let id = match (collect_local_evidence(mut db,home,1,m.url,"","printf check","printf lint","printf test","",now,fake) catch { e => fail e }) { .Ok(id) => id, .Err(_) => 0u64 }
+        assert id > 0
+        // Arbitrary CLI/fake identities cannot approve or override the Reviewer run.
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("THREADLANE_BLOOD_HOME","$home/never-open-board")
+            assert merge_evidence_cli(["--merge-evidence","verdict","$id","Reviewer","Reviewer","fake","Approved"]) == 2u8
+            assert !(std.sys.Fs.exists("$home/never-open-board") ?? true)
+        }
+        assert !record_local_merge_verdict(mut db,999999,Reply { status: DONE, revision: head.clone(), output: "Ready\nChecks: ok\nLooks good." })?.is_empty()
+        let approved_run = finish_local_review(mut db,1,"acme/repo",head.clone(),base.clone(),7,true)?
+        assert approved_run > 0
+        let ev = match merge_local_evidence(mut db,m)? { .Some(ev) => ev, .None => fail bsqlite.Error.Io }
+        assert ev.id == id && ev.verdict == "Approved" && ev.reviewerRun == approved_run && ev.reviewerAgent == "Codex" && ev.reviewerNode == "Local"
+        assert validate_local_evidence(ev.clone(),m,"author",unix_now().to_u64()).is_empty()
+        assert !validate_local_evidence(ev.clone(),m,"someone-else",unix_now().to_u64()).is_empty()
+        // Guest results, even with the same named role and exact review pin,
+        // cannot record or replace the prior owned review verdict.
+        let _=db.exec("INSERT INTO machines(node,pool) VALUES('Visitor','/fixture-pool')")?
+        set_option(mut db,"guest:Visitor","1")?
+        let bad_run=finish_local_review(mut db,1,"acme/repo",head.clone(),base.clone(),7,true,"Visitor")?
+        assert record_local_merge_verdict(mut db,bad_run,Reply {status:DONE,revision:head.clone(),output:"Ready\nChecks: ok\nGuest."})?.contains("guest")
+        assert db.query("SELECT id FROM merge_local_verdicts")?.len()==1
+        set_option(mut db,"guest:Visitor","")?
+        let owned=finish_local_review(mut db,1,"acme/repo",head.clone(),base.clone(),7,true,"Visitor")?
+        let remote=merge_local_evidence(mut db,m)? ?? fail bsqlite.Error.Io
+        assert remote.reviewerRun==owned && validate_local_evidence(remote,m,"author",unix_now().to_u64()).is_empty()
+        set_option(mut db,"guest:Visitor","1")?
+        let guest_now=merge_local_evidence(mut db,m)? ?? fail bsqlite.Error.Io
+        assert validate_local_evidence(guest_now,m,"author",unix_now().to_u64()).contains("guest")
+        set_option(mut db,"guest:Visitor","")?
+        let _=db.exec("DELETE FROM machines WHERE node='Visitor'")?
+        let revoked=merge_local_evidence(mut db,m)? ?? fail bsqlite.Error.Io
+        assert !validate_local_evidence(revoked,m,"author",unix_now().to_u64()).is_empty()
+        // A real later rejection is durable and blocks approval; an older run cannot overwrite it.
+        let rejected_run = finish_local_review(mut db,1,"acme/repo",head.clone(),base.clone(),7,false)?
+        assert rejected_run > approved_run
+        let rejected = match merge_local_evidence(mut db,m)? { .Some(ev) => ev, .None => fail bsqlite.Error.Io }
+        assert rejected.verdict == "Changes requested" && !validate_local_evidence(rejected,m,"author",unix_now().to_u64()).is_empty()
+        assert !record_local_merge_verdict(mut db,approved_run,Reply { status: DONE, revision: head.clone(), output: "Ready\nChecks: ok\nStale approval." })?.is_empty()
+        let still = match merge_local_evidence(mut db,m)? { .Some(ev) => ev, .None => fail bsqlite.Error.Io }
+        assert still.verdict == "Changes requested" && !validate_local_evidence(still,m,"author",unix_now().to_u64()).is_empty()
+        assert (merge_local_evidence(mut db,Merging {head:base.clone(),..m.clone()})?).is_none()
+    }
+}
+
+test "local evidence merge queue waits for absent evidence then sends one exact no-check merge with a real Reviewer run" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-local-merge-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let repo = "$home/code"
+        std.sys.Fs.make_dir_all(repo) ?? fail bsqlite.Error.Io
+        assert execute(std.sys.argv_command(["git","init","-q",repo.clone()])).status == DONE
+        assert git(repo,["remote","add","origin","https://github.com/acme/repo.git"]).status==DONE
+        assert save_projects("$repo/a.txt","base") == true
+        assert execute(std.sys.argv_command(["git","-C",repo.clone(),"add","a.txt"])).status == DONE
+        assert execute(std.sys.argv_command(["git","-C",repo.clone(),"-c","user.name=t","-c","user.email=t@t","commit","-q","-m","base"])).status == DONE
+        let base = git(repo,["rev-parse","HEAD"]).output
+        assert save_projects("$repo/a.txt","head") == true
+        assert execute(std.sys.argv_command(["git","-C",repo.clone(),"add","a.txt"])).status == DONE
+        assert execute(std.sys.argv_command(["git","-C",repo.clone(),"-c","user.name=t","-c","user.email=t@t","commit","-q","-m","head"])).status == DONE
+        let head = git(repo,["rev-parse","HEAD"]).output
+        let start = unix_now().to_u64() - 10
+        let m = Merging { title:"Feature",url:"https://github.com/acme/repo/pull/7",head:head.clone(),base:"main",baseOid:base.clone(),headBranch:"feature",headRepository:"acme/repo",way:"squash",repo:"acme/repo",project:1,dir:repo.clone(),checkKeys:[],requiredReview:false }
+        let fake = "$home/gh"
+        assert save_projects("$home/pr",fixture_pr(m,"OPEN","CLEAN","APPROVED","[]")) == true
+        assert save_projects("$home/merged",fixture_pr(m,"MERGED","CLEAN","APPROVED","[]")) == true
+        assert save_projects("$home/stack","[]") == true
+        assert save_projects("$home/threads","[${fixture_threads(m.head,true,false)}]") == true
+        let script = "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$*\" >> calls\ncase \"$$1 $$2\" in\n'pr view') if [ -f merged-now ]; then cat \"$home/merged\"; else cat \"$home/pr\"; fi;;\n'pr list') cat \"$home/stack\";;\n'api graphql') cat \"$home/threads\";;\n'api --hostname') case \"$$*\" in *'PUT repos/acme/repo/pulls/7/merge -f sha='*'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'*) printf x >> sent; touch merged-now; echo '{\"merged\":true}';; *) exit 3;; esac;;\n*) exit 4;;\nesac\n"
+        let guard = script.replace("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",m.head.clone())
+        assert save_projects(fake,guard) == true
+        assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status == DONE
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,repo.clone())?
+        save_reviewer_member(mut db)?
+        let x = OpenRepo { project:1, dir:repo.clone(), repo:"acme/repo", ways:["squash"], seenAt:start.to_i64(), rows:[OpenPull {number:7,url:m.url.clone(),title:m.title.clone(),author:"author",head:m.head.clone(),base:m.base.clone(),baseOid:m.baseOid.clone(),headBranch:m.headBranch.clone(),headRepository:m.headRepository.clone(),checkKeys:[],review:""}] }
+        keep_open(mut db,x)?
+        assert save_merge_evidence_policy(mut db,1,EVIDENCE_LOCAL)?.is_empty()
+        assert enqueue_merge(mut db,m,start)?.is_empty()
+        let q = merge_records(mut db)?[0].clone()
+        advance_merge(mut db,home,q,start+1,fake)?
+        let held = merge_records(mut db)?[0].clone()
+        assert held.status == MERGE_WAITING && held.reason.contains("Local evidence required") && held.evidenceMode == EVIDENCE_LOCAL && !(std.sys.Fs.exists("$home/sent") ?? false)
+        let id = match (collect_local_evidence(mut db,home,1,m.url,"","printf check","printf lint","printf test","",start,fake) catch { e => fail e }) { .Ok(id) => id, .Err(_) => 0u64 }
+        assert id > 0
+        assert finish_local_review(mut db,1,"acme/repo",head.clone(),base.clone(),7,true)? > 0
+        let q = merge_records(mut db)?[0].clone()
+        assert git(repo,["remote","set-url","origin","https://github.com/fork/repo.git"]).status==DONE
+        advance_merge(mut db,home,q,start+20,fake)?
+        let wrong_origin=merge_records(mut db)?[0].clone()
+        assert wrong_origin.status==MERGE_WAITING && wrong_origin.reason.contains("origin") && !(std.sys.Fs.exists("$home/sent")??false)
+        assert git(repo,["remote","set-url","origin","https://github.com/acme/repo.git"]).status==DONE
+        advance_merge(mut db,home,wrong_origin,unix_now().to_u64()+40,fake)?
+        let done = merge_records(mut db)?[0].clone()
+        assert done.status == MERGED && (std.sys.Fs.read_text("$home/sent") ?? "") == "x"
+        assert done.evidenceMode == EVIDENCE_LOCAL && done.evidence.contains("Local evidence #$id") && done.evidence.contains("Reviewer")
+        assert (std.sys.Fs.read_text("$home/pr") ?? "").contains("\"statusCheckRollup\":[]")
+        advance_merge(mut db,home,done,start+40,fake)?
+        assert (std.sys.Fs.read_text("$home/sent") ?? "") == "x"
+        // UI and CLI validation reject expired evidence and changed authors or targets.
+        let ev = match merge_local_evidence(mut db,m)? { .Some(ev) => ev, .None => fail bsqlite.Error.Io }
+        let ok_state = State { home:home.clone(), now:unix_now(), opens:[x.clone()], local_evidence:[ev.clone()] }
+        assert local_evidence_state_problem(ok_state,ev.clone()).is_empty()
+        let stale_state = State { home:home.clone(), now:(unix_now()+LOCAL_EVIDENCE_LIFE.to_i64()+1000), opens:[x.clone()], local_evidence:[ev.clone()] }
+        assert local_evidence_state_problem(stale_state,ev.clone()).contains("stale")
+        let wrong_author = x.clone()
+        wrong_author.rows[0].author = "mallory"
+        let author_state = State { home:home.clone(), now:unix_now(), opens:[wrong_author.clone()], local_evidence:[ev.clone()] }
+        assert local_evidence_state_problem(author_state,ev.clone()).contains("author")
+        let wrong_target = x.clone()
+        wrong_target.rows[0].head = base.clone()
+        let target_state = State { home:home.clone(), now:unix_now(), opens:[wrong_target.clone()], local_evidence:[ev.clone()] }
+        assert local_evidence_state_problem(target_state,ev.clone()).contains("head")
+        keep_open(mut db,x.clone())?
+        assert (local_evidence_db_problem(mut db,ev.clone(),unix_now().to_u64())?).is_empty()
+        keep_open(mut db,wrong_author)?
+        assert (local_evidence_db_problem(mut db,ev.clone(),unix_now().to_u64())?).contains("author")
+        keep_open(mut db,wrong_target)?
+        assert (local_evidence_db_problem(mut db,ev.clone(),unix_now().to_u64())?).contains("head")
+        keep_open(mut db,x)?
+        assert (local_evidence_db_problem(mut db,ev.clone(),unix_now().to_u64()+LOCAL_EVIDENCE_LIFE+1000)?).contains("stale")
+    }
+}
+
+test "mode-aware low-risk batch includes zero hosted checks only for fresh local evidence" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-local-batch-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let repo = "$home/code"
+        std.sys.Fs.make_dir_all(repo) ?? fail bsqlite.Error.Io
+        assert execute(std.sys.argv_command(["git","init","-q",repo.clone()])).status == DONE
+        assert git(repo,["remote","add","origin","https://github.com/acme/repo.git"]).status==DONE
+        assert save_projects("$repo/a.txt","base") == true
+        assert execute(std.sys.argv_command(["git","-C",repo.clone(),"add","a.txt"])).status == DONE
+        assert execute(std.sys.argv_command(["git","-C",repo.clone(),"-c","user.name=t","-c","user.email=t@t","commit","-q","-m","base"])).status == DONE
+        let base = git(repo,["rev-parse","HEAD"]).output
+        assert save_projects("$repo/a.txt","head") == true
+        assert execute(std.sys.argv_command(["git","-C",repo.clone(),"add","a.txt"])).status == DONE
+        assert execute(std.sys.argv_command(["git","-C",repo.clone(),"-c","user.name=t","-c","user.email=t@t","commit","-q","-m","head"])).status == DONE
+        let head = git(repo,["rev-parse","HEAD"]).output
+        let now = unix_now().to_u64() - 20
+        let m = Merging { title:"Feature",url:"https://github.com/acme/repo/pull/7",head:head.clone(),base:"main",baseOid:base.clone(),headBranch:"feature",headRepository:"acme/repo",way:"squash",repo:"acme/repo",project:1,dir:repo.clone(),checkKeys:[],requiredReview:false }
+        let fake = "$home/gh"
+        let script = "#!/bin/sh\nset -eu\ncase \"$$1 $$2\" in\n'pr view') case \"$$*\" in *changedFiles*) cat \"$home/evidence\";; *) cat \"$home/pr\";; esac;;\n'pr list') cat \"$home/stack\";;\n'api graphql') cat \"$home/threads\";;\n*) exit 4;;\nesac\n"
+        assert save_projects(fake,script) == true
+        assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status == DONE
+        assert save_projects("$home/pr",fixture_pr(m,"OPEN","CLEAN","APPROVED","[]")) == true
+        let evidence = "{\"url\":${std.json.encode(m.url)},\"headRefOid\":\"$head\",\"baseRefOid\":\"$base\",\"author\":{\"id\":\"A\"},\"reviewDecision\":\"APPROVED\",\"changedFiles\":1,\"files\":[{\"path\":\"docs/typos.txt\"}],\"reviews\":[{\"author\":{\"id\":\"R\"},\"state\":\"APPROVED\",\"commit\":{\"oid\":\"$head\"},\"body\":\"I inspected the diff $base...$head\"}]}"
+        assert save_projects("$home/evidence",evidence) == true
+        assert save_projects("$home/stack","[]") == true
+        assert save_projects("$home/threads","[${fixture_threads(head,true,false)}]") == true
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,repo.clone())?
+        save_reviewer_member(mut db)?
+        assert save_merge_rule(mut db,0,REVIEWED_MERGE)?.is_empty()
+        assert save_merge_rule(mut db,1,REVIEWED_MERGE)?.is_empty()
+        assert set_reviewer(mut db,1,"R")?.is_empty()
+        let at = unix_now().to_u64()
+        let x = OpenRepo { project:1, dir:repo.clone(), repo:"acme/repo", ways:["squash"], seenAt:at.to_i64(), rows:[OpenPull {number:7,url:m.url.clone(),title:"Feature",author:"author",head:m.head.clone(),base:"main",baseOid:m.baseOid.clone(),headBranch:"feature",headRepository:"acme/repo",state:"OPEN",detailKnown:true,checkKeys:[],review:"APPROVED"}] }
+        keep_open(mut db,x)?
+        let board = State { projects:[], home:home.clone(), opens:[x.clone()], now:at.to_i64(), merge_rules:[MergeRuleRow {project:0,mode:REVIEWED_MERGE},MergeRuleRow {project:1,mode:REVIEWED_MERGE}] }
+        // Hosted mode still refuses a zero-check PR even for a low-risk batch.
+        let hosted = prepare_reviewed_batch(mut db,board,1,at,fake)?
+        assert hosted.candidates.is_empty() && hosted.excluded.any(|line| line.contains(m.url))
+        // Local mode still refuses absent local evidence before any candidate is offered.
+        assert save_merge_evidence_policy(mut db,1,EVIDENCE_LOCAL)?.is_empty()
+        let host = State { opens:[x.clone()], ..board.clone() }
+        let waiting = prepare_reviewed_batch(mut db,host,1,at,fake)?
+        assert waiting.candidates.is_empty() && waiting.excluded.any(|line| line.contains("Local evidence"))
+        let id = match (collect_local_evidence(mut db,home,1,m.url,"","printf check","printf lint","printf test","",now,fake) catch { e => fail e }) { .Ok(id) => id, .Err(_) => 0u64 }
+        assert id > 0
+        assert finish_local_review(mut db,1,"acme/repo",head.clone(),base.clone(),7,true)? > 0
+        let board_now = unix_now().to_u64()
+        let refreshed = State { opens:[x.clone()], now:board_now.to_i64(), ..board.clone() }
+        let ready = prepare_reviewed_batch(mut db,refreshed,1,board_now,fake)?
+        assert ready.candidates.len()==1 && ready.candidates[0].target.checkKeys.is_empty() && ready.candidates[0].target.head==head
+        assert confirm_reviewed_batch(mut db,ready,board_now)?.contains("Queued")
+        let queued = merge_records(mut db)?
+        assert queued.len()==1 && queued[0].evidenceMode==EVIDENCE_LOCAL && queued[0].approved.checkKeys.is_empty()
+    }
+}
+
+test "schema 43 repairs every absent table family without losing board data" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-schema43-repair-")?
+        defer tmp.close_quiet()
+        for missing in ["limitations","permission","role","merge"] {
+            let home = "${tmp.path()}/$missing"
+            std.sys.Fs.make_dir_all(home) ?? fail bsqlite.Error.Io
+            {
+                let db = open_store(home)?
+                defer bsqlite.Database.close(move db)
+                add_project(mut db, home)?
+                assert save_merge_rule(mut db,1,APPROVED_QUEUE)?.is_empty()
+                if missing == "limitations" {
+                    let _ = db.exec("DROP TABLE limitation_grants")?
+                    let _ = db.exec("DROP TABLE limitations")?
+                    let _ = db.exec("DROP TABLE limitation_events")?
+                } else if missing == "permission" {
+                    let _ = db.exec("DROP TABLE permission_reviews")?
+                } else if missing == "role" {
+                    let _ = db.exec("DROP TABLE role_delivery")?
+                    let _ = db.exec("DROP TABLE role_memory")?
+                } else {
+                    for table in ["merge_evidence_policy","merge_local_evidence","merge_local_verdicts"] { let _ = db.exec("DROP TABLE $table")? }
+                }
+                let _ = db.exec("PRAGMA user_version=43")?
+            }
+            let reopened = open_store(home)?
+            defer bsqlite.Database.close(move reopened)
+            assert num_at(reopened.query("PRAGMA user_version")?,0,0)==43
+            assert role_tables_present(mut reopened)? && limitation_tables_present(mut reopened)? && permission_table_present(mut reopened)? && merge_evidence_tables_present(mut reopened)?
+            assert num_at(reopened.query("SELECT COUNT(*) FROM projects")?,0,0)==1
+            assert num_at(reopened.query("SELECT COUNT(*) FROM merge_rules WHERE project=1")?,0,0)==1
+        }
+    }
+}
+
+
+test "malformed capture options reject before board creation or migration" {
+    provide { std.sys.Host } {
+        let tmp=std.test.TempDir.with_prefix("threadlane-evidence-invalid-capture-")?
+        defer tmp.close_quiet()
+        let home=tmp.path().clone()
+        let url="https://github.com/acme/repo/pull/7"
+        let valid: Vec<str>=["--merge-evidence","capture","1",url.clone(),"--check","printf check","--lint","printf lint","--tests","printf test"]
+        assert evidence_capture_args(valid).is_some()
+        let invalid: Vec<Vec<str>> = [
+            ["--merge-evidence","capture","1",url.clone()].to_vec(),
+            ["--merge-evidence","capture","0",url.clone(),"--check","a","--lint","b","--tests","c"].to_vec(),
+            ["--merge-evidence","capture","1","https://example.test/acme/repo/pull/7","--check","a","--lint","b","--tests","c"].to_vec(),
+            ["--merge-evidence","capture","1",url.clone(),"--check","a","--lint","b","--tests",""].to_vec(),
+            ["--merge-evidence","capture","1",url.clone(),"--check","a","--lint","b","--tests"].to_vec(),
+            ["--merge-evidence","capture","1",url.clone(),"--check","a","--lint","b","--tests","c","--unknown","d"].to_vec(),
+            ["--merge-evidence","capture","1",url.clone(),"--check","a","--lint","b","--tests","c","--check","again"].to_vec(),
+            ["--merge-evidence","capture","1",url.clone(),"--check","a","--lint","b","--tests","c","--cwd","../outside"].to_vec(),
+            ["--merge-evidence","capture","1",url.clone(),"--check","a","--lint","b","--tests","c","--dir","relative"].to_vec(),
+            ["--merge-evidence","capture","1",url.clone(),"--check","--unknown","--lint","b","--tests","c"].to_vec()
+        ]
+        let missing="$home/never-open"
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("THREADLANE_BLOOD_HOME",missing)
+            for args in invalid {assert evidence_capture_args(args).is_none() && merge_evidence_cli(args)==2u8}
+            assert !(std.sys.Fs.exists(missing)??true)
+        }
+        let existing="$home/version42"
+        {
+            let db=open_store(existing)?
+            defer bsqlite.Database.close(move db)
+            let _=db.exec("PRAGMA user_version=42")?
+        }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("THREADLANE_BLOOD_HOME",existing)
+            for args in invalid {assert merge_evidence_cli(args)==2u8}
+        }
+        let read=bsqlite.Database.open("$existing/threadlane.db")?
+        defer bsqlite.Database.close(move read)
+        assert num_at(read.query("PRAGMA user_version")?,0,0)==42
+    }
+}
