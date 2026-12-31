@@ -153,6 +153,61 @@ priv fn link_option(mut db: bsqlite.Database,name: str) -> str needs { std.sys.F
     if rows.is_empty() { "" } else { text_at(rows,0,0) }
 }
 
+priv fn git_config_path(dir: str) -> str needs { std.sys.Fs } {
+    let dot = "$dir/.git"
+    let found = std.sys.Fs.lstat(dot) ?? return ""
+    if found.kind is .Dir { return "$dot/config" }
+    if found.kind is .File {
+        let raw = std.sys.Fs.read_text(dot) ?? return ""
+        let line = raw.trim()
+        if !line.starts_with("gitdir:") { return "" }
+        let rel = line[7..line.len()].trim().clone()
+        let base = if rel.starts_with("/") { rel } else { "$dir/$rel" }
+        let common = std.path.normalize("$base/../../config")
+        if std.sys.Fs.exists(common) ?? false { return common }
+        return std.path.normalize("$base/config")
+    }
+    ""
+}
+
+priv fn git_origin_url(config: str) -> str {
+    let inside = false
+    for raw in config.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            let low = line.lower()
+            inside = low.starts_with("[remote \"origin\"]") || low.starts_with("[remote 'origin']") || low.starts_with("[remote.origin]")
+            continue
+        }
+        if !inside { continue }
+        let eq = line.find("=") ?? continue
+        let key = line[0..eq].trim()
+        if key.lower() == "url" { return line[eq + 1..line.len()].trim().clone() }
+    }
+    ""
+}
+
+/// The current canonical GitHub identity of the project, read without
+/// spawning git so UI sync and handoff decisions stay consistent.
+priv fn current_project_repo(mut db: bsqlite.Database,p: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = read_sql(mut db,"SELECT directory FROM projects WHERE id=? AND gone=0",[num(p)])?
+    if rows.is_empty() { return "" }
+    let config = git_config_path(text_at(rows,0,0))
+    if config.is_empty() { return "" }
+    let raw = std.sys.Fs.read_text(config) ?? return ""
+    let origin = git_origin_url(raw)
+    if origin.is_empty() { return "" }
+    match parse_forge_url(origin) {
+        .GitHub { repo, .. } => repo
+        _ => ""
+    }
+}
+
+priv fn repository_diff(saved: str, cur: str) -> str {
+    if saved == cur { return "" }
+    "project repository changed: expected $saved, current ${if cur.is_empty() { "none" } else { cur }}"
+}
+
 priv fn current_source(mut db: bsqlite.Database,p: u64,id: u64) -> (BindingSource, str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = read_sql(mut db,"SELECT r.task,t.title,r.rule,r.agent,r.role,r.model,r.node,r.paused,t.project,t.gone,t.chat FROM routines r LEFT JOIN tasks t ON t.id=r.task WHERE r.id=? AND r.project=? AND r.dream=0",[num(id),num(p)])?
     if rows.is_empty() { return (BindingSource {}, "routine is missing") }
@@ -301,6 +356,8 @@ priv fn policy_diff(saved: BindingPolicy, cur: BindingPolicy) -> str {
 fn handoff_reason(mut db: bsqlite.Database,b: LinkConfig) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     if b.workflow == 0 { return "" }
     if b.repo.is_empty() { return "repository is missing" }
+    let repo_why = repository_diff(b.repo,current_project_repo(mut db,b.project)?)
+    if !repo_why.is_empty() { return repo_why }
     let .Some(ev) = b.evidence.clone() else { return "binding has no semantic evidence (legacy schema)" }
     if ev.version != LINK_EVIDENCE_VERSION { return "binding evidence version is unsupported" }
     let (src, src_bad) = current_source(mut db,b.project,b.routine)?
@@ -365,9 +422,12 @@ fn save_link(mut db: bsqlite.Database,p: u64,m: Management,repo: str = "") -> st
         let _ = run_sql(mut db,"DELETE FROM routine_links WHERE routine=?",[num(m.id)])?
         return "Disabled R-${m.id} handoff."
     }
+    if !outside_repo(repo) { return "Stale handoff — the project repository is unavailable." }
+    let repo_why = repository_diff(repo.lower(),current_project_repo(mut db,p)?)
+    if !repo_why.is_empty() { return "Stale handoff — $repo_why." }
     let (src, src_bad) = current_source(mut db,p,m.id)?
     if !src_bad.is_empty() { return "Stale handoff — $src_bad." }
-    if !outside_repo(repo) || binding_revision(m).is_empty() || workflow_revision(mut db,p,binding_target(m))? != binding_revision(m) { return "Stale handoff — the routine or workflow changed. Review the current link again." }
+    if binding_revision(m).is_empty() || workflow_revision(mut db,p,binding_target(m))? != binding_revision(m) { return "Stale handoff — the routine or workflow changed. Review the current link again." }
     let (wf, wf_bad) = current_workflow(mut db,p,binding_target(m))?
     if !wf_bad.is_empty() { return "Stale handoff — $wf_bad." }
     let routes = binding_routes(mut db,p,src,wf.template)?
@@ -491,6 +551,11 @@ priv fn drain_handoff_fixture(mut db: bsqlite.Database,s: State) needs { std.sys
     for i in 0..pending.len() { drain_checked(mut db,s,num_at(pending,i,0),text_at(pending,i,1),"acme/repo")? }
 }
 
+priv fn fake_origin(dir: str, repo: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("$dir/.git") ?? {}
+    let _ = save_projects("$dir/.git/config", "[remote \"origin\"]\n\turl = https://github.com/$repo.git\n")
+}
+
 test "handoff accepts only a fresh matching open unassigned GitHub issue" {
     let good = "{\"number\":42,\"state\":\"OPEN\",\"url\":\"https://github.com/acme/repo/issues/42\",\"assignees\":[],\"closedByPullRequestsReferences\":[]}"
     assert issue_verified(good,"acme/repo",42)
@@ -581,6 +646,7 @@ test "handoff persists a scheduled result and only queues a new first stage once
             set_option(mut db,"default-mode","ask")?
         set_option(mut db,"default-mode","ask")?
             add_project(mut db,"/code")?
+        fake_origin("/code","acme/repo")
             let id = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Inspect",1)?
             let w = insert_workflow(mut db,1,software_workflow(),"Investigate #42")?
             let target = w.tasks[0]
@@ -658,8 +724,10 @@ test "handoff checks project ownership and current approval before immediate del
         let s = State { projects: [], home: "/immediate", reads: Reads { known:true } }
         set_option(mut db,"default-mode","ask")?
         add_project(mut db,"/code")?
+        fake_origin("/code","acme/repo")
         set_option(mut db,"default-mode","ask")?
         add_project(mut db,"/other")?
+        fake_origin("/other","acme/other")
         let id = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Inspect",1)?
         let w = insert_workflow(mut db,1,software_workflow(),"Investigate")?
         let target = w.tasks[0]
@@ -721,6 +789,7 @@ test "reapproved routine handoff retires only pending receipts and accepts fresh
         defer bsqlite.Database.close(move db)
         set_option(mut db,"default-mode","ask")?
         add_project(mut db,"/code")?
+        fake_origin("/code","acme/repo")
         let s = State { projects:[],home:"/binding-refresh",reads:Reads { known:true } }
         let routine = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Inspect",1)?
         let w = insert_workflow(mut db,1,software_workflow(),"Investigate")?
@@ -770,6 +839,7 @@ test "inventory handoff stays partial until a real workflow receipt commits" {
         defer bsqlite.Database.close(move db)
         let s = State { projects:[], home:"/receipt", reads:Reads { known:true } }
         add_project(mut db,"/code")?
+        fake_origin("/code","acme/repo")
         let id = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Open issue inventory",1)?
         let w = insert_workflow(mut db,1,software_workflow(),"Investigate")?
         let target = w.tasks[0]
@@ -846,6 +916,7 @@ test "handoff review pins both revisions and requires explicit local confirmatio
         let db = open_store("/review")?
         defer bsqlite.Database.close(move db)
         add_project(mut db,"/code")?
+        fake_origin("/code","acme/repo")
         let id = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Check W-2",1)?
         let w = insert_workflow(mut db,1,software_workflow(),"Use R-1")?
         let target = w.tasks[0]
@@ -906,6 +977,7 @@ test "binding semantic evidence survives task revisions and rejects real changes
         defer bsqlite.Database.close(move db)
         set_option(mut db,"default-mode","ask")?
         add_project(mut db,"/code")?
+        fake_origin("/code","acme/repo")
         assert save_member(mut db,[],Member { name:"Builder",agent:"Codex",model:"gpt-6",mode:3 })?.is_empty()
         assert save_member(mut db,[],Member { name:"Reviewer",agent:"Codex",model:"gpt-6",mode:2 })?.is_empty()
         let routine = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",role:"Builder",node:"Local" },"Inspect",1)?
@@ -1007,6 +1079,7 @@ test "stale binding explains status, prevents fake findings and stays distinct f
         let db = open_store("/visible-binding")?
         defer bsqlite.Database.close(move db)
         add_project(mut db,"/code")?
+        fake_origin("/code","acme/repo")
         set_option(mut db,"default-mode","ask")?
         let routine = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Open issue inventory",1)?
         let w = insert_workflow(mut db,1,software_workflow(),"Investigate")?
@@ -1075,5 +1148,65 @@ test "stale binding explains status, prevents fake findings and stays distinct f
         assert s.projects[0].runs[next].routine_result == "unchanged"
         assert read_sql(mut db,"SELECT source FROM findings",[])?.is_empty()
         assert read_sql(mut db,"SELECT id FROM runs WHERE routine=0",[])?.is_empty()
+    }
+}
+
+test "remote repository changes make an approved binding stale without rebinding or launch" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-repo-binding-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        assert git(root,["init","--quiet"]).status == DONE
+        assert git(root,["remote","add","origin","https://github.com/acme/repo.git"]).status == DONE
+        let db = open_store("$root/board")?
+        defer bsqlite.Database.close(move db)
+        set_option(mut db,"default-mode","ask")?
+        add_project(mut db,root)?
+        let routine = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Inspect",1)?
+        let w = insert_workflow(mut db,1,software_workflow(),"Investigate")?
+        let target = w.tasks[0]
+        let revision = workflow_revision(mut db,1,target)?
+        assert save_link(mut db,1,Management { act:"routine-bind",id:routine,text:"$target $revision" },"acme/repo")?.contains("Enabled")
+        let s = State { projects:[], home:"$root/board", reads:Reads { known:true } }
+        let _ = sync(mut db,mut s)?
+        assert handoff_status(mut db,handoff_link(mut db,routine)?)? == "enabled"
+
+        // Changing the project's canonical GitHub remote after approval
+        // invalidates the binding instead of letting the UI claim it is enabled.
+        assert git(root,["remote","set-url","origin","https://github.com/acme/other.git"]).status == DONE
+        let moved = handoff_link(mut db,routine)?
+        let why = "project repository changed: expected acme/repo, current acme/other"
+        assert handoff_status(mut db,moved)? == "stale"
+        assert handoff_reason(mut db,moved)? == why
+        let _ = sync(mut db,mut s)?
+        assert management_context(mut db,s,s.projects[0])?.contains("R-$routine → W-$target: stale — $why")
+        assert intake_summary(mut db,s,s.projects[0],target)?.contains("automatic handoff stale — $why")
+        assert wake(mut db,s,s.routines[0])?
+        let _ = sync(mut db,mut s)?
+        let r = s.projects[0].runs[s.projects[0].runs.len() - 1].clone()
+        assert r.prompt.contains("stale — $why") && r.prompt.contains("Do not claim a workflow launch or receipt")
+        assert !r.prompt.contains(FINDING_FORM)
+        finish(mut db,r,Reply { status:DONE,output:std.json.encode(Finding { issue:42,evidence:"https://github.com/acme/repo/issues/42" }) })?
+        assert read_sql(mut db,"SELECT source FROM findings",[])?.is_empty()
+        assert read_sql(mut db,"SELECT id FROM runs WHERE routine=0",[])?.is_empty()
+        drain_handoff_fixture(mut db,s)?
+        assert read_sql(mut db,"SELECT id FROM runs WHERE routine=0",[])?.is_empty()
+
+        // Neither saving under the old repository nor silently enabling is allowed.
+        let same_revision = workflow_revision(mut db,1,target)?
+        assert save_link(mut db,1,Management { act:"routine-bind",id:routine,text:"$target $same_revision" },"acme/repo")?.contains("Stale handoff")
+        assert handoff_status(mut db,handoff_link(mut db,routine)?)? == "stale"
+
+        // An explicit owner-approved bind of the changed repository works.
+        let fresh = Management { act:"routine-bind",id:routine,revision:routine_revision(mut db,1,routine)?,text:"$target $same_revision" }
+        let asked = request_management(mut db,mut s,1,fresh)?
+        confirm_management(mut db,mut s,asked)?
+        assert handoff_link(mut db,routine)?.repo == "acme/other"
+        assert handoff_status(mut db,handoff_link(mut db,routine)?)? == "enabled"
+
+        // Removing the GitHub remote is also stale, with a visible reason.
+        assert git(root,["remote","remove","origin"]).status == DONE
+        assert handoff_reason(mut db,handoff_link(mut db,routine)?)? == "project repository changed: expected acme/other, current none"
+        assert handoff_status(mut db,handoff_link(mut db,routine)?)? == "stale"
     }
 }
