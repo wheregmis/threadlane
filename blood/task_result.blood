@@ -299,9 +299,13 @@ test "blocker keeps ordinary dependents waiting while repair and reviewer paths 
         assert state(s.projects[0], ak) == "Blocked" && !finished(s.projects[0], ak)
         assert unmet(s.projects[0], dk) == "T-$author"
         // A genuine read-only review created by the hub can inspect partial work.
+        assert review_task(mut db,mut s,0,ak,"")? == 0
+        assert s.view.notice.contains("Add a Reviewer")
         assert save_member(mut db, [], Member { name: "Reviewer", agent: "Codex", mode: 3 })?.is_empty()
         let _ = sync(mut db,mut s)?
-        let review = review_task(mut db,mut s,0,ak,"Reviewer")?
+        assert review_task(mut db,mut s,0,ak,"Codex")? == 0
+        assert s.view.notice.contains("enabled Reviewer")
+        let review = review_task(mut db,mut s,0,ak,"")?
         assert review > 0
         let _ = sync(mut db,mut s)?
         let rk = spot(s.projects[0],review) ?? fail bsqlite.Error.Usage
