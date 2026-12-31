@@ -5,8 +5,9 @@ namespace threadlane
 // What a press or a key asks for. Work that is shared is named by its number in the database, because another computer or
 // a later moment can count it differently: a task in After, ReviewWork, SendReview and PutAway, and a run in Resume,
 // TakeBack, Publish, Stop, Assign, Answer, Refuse, Save, Never, StartOnly, Always and Reply. The rest only moves around this window.
-@derive(std.Json) enum Msg { WorkflowNew(u64), WorkflowField(str, u64, str), WorkflowStep(str, u64), WorkflowCancel, WorkflowCreate, WorkflowStart(u64), WorkflowReview(u64), CustomizeRun, AddMachine(str), DetachProject(str, u64), MachineHost(str), MachineName(str), WorkerLabel(str), WorkerArtifacts(str), MachineFolder(str), Join(str), SettingsTab(u64, bool), ChatChange(u8, u64, u64, str, u64), ChatBreak, ChatLine(bool), ChatPaste, CloseFlag(u64, bool), AskMerge(str, str), Merge, SavedText(str), FollowLink, Unfollow(u64, str), ReviewLink(str), ReviewWork(u64), SendReview(u64), Switch(str), Asked, SpaceHost(str), LinkSpace, ExportSpace(str), ImportSpace, AskSpace(str), DropSpace(str), LinkFolder(str), Unlink(str), UpdateMachine(str), SureDelete(bool), Scan, RunTeam, Auto, Target(u64), Resume(u64), TakeBack(u64), AddPics, PastePic, DropPic(u64), Publish(u64), Follow(str), Answer(u64, str, bool), Why(str), WhyText(str), Refuse(u64, str), Save(u64), Never(u64), StartOnly(u64, Vec<u64>), Include(u64), Hold(bool), HoldAll(bool), Refresh, ReadAll, Run, Tick, Agent(u64), Task(u64), Go(Page), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), AddRepos(Vec<str>), DropRepo(u64), MainRepo(u64), MakeProject, Layout(u64), After(u64), Plan, Stop(u64), StopAll(u64), RoutineText(str), RoutineWhen(Timing), AddRoutine, NewRoutine(u64), EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), Manage, OldProjects, ProjectText(str), SaveProject, PutProject(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, str), Open(u64, u64), Mode(u64), Always(u64, str), Forget(u64), Login, Upgrade, NoteText(str), Space(str), SpaceName(str), NewSpace, Dream(bool), Skills(bool), SkillFrom(str), SkillName(str), SkillAbout(str), LookUp(str), DropOffer, TakeSkills, OpenSkill(str), ShareSkill(str, bool), WriteSkill(str, str, str), DropSkill(str), MemberSkill(str), AddNote, NoteAll(bool), NoteName(str), OpenNote(u64), EditPage(u64), RevertPage(u64, u64), WritePage, SaveDraft, DropDraft, KeepNote(u64, bool), FixPull(u64), SkipNews(str), SyncModels, Menu(u8, u64), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, u64), MentionShut, BaseText(str), SaveBase, Latest, ReadBack, Phone(bool), RelayText(str), RelayIn, AddPhone, RelayStop, RemovePhone(str) }
+@derive(std.Json) enum Msg { HomeNews(str), PrStatus(u64), PrWork(u64, str, str, str, bool), WorkflowNew(u64), WorkflowField(str, u64, str), WorkflowStep(str, u64), WorkflowCancel, WorkflowCreate, WorkflowStart(u64), WorkflowReview(u64), CustomizeRun, AddMachine(str), DetachProject(str, u64), MachineHost(str), MachineName(str), WorkerLabel(str), WorkerArtifacts(str), MachineFolder(str), Join(str), SettingsTab(u64, bool), ChatChange(u8, u64, u64, str, u64), ChatBreak, ChatLine(bool), ChatPaste, CloseFlag(u64, bool), AskMerge(str, str), Merge, PrepareReviewedBatch, ApproveReviewedBatch, CancelReviewedBatch, MergeRule(u64, str), CancelMerge(u64), SavedText(str), FollowLink, Unfollow(u64, str), ReviewLink(str), ReviewWork(u64), SendReview(u64), Switch(str), Asked, SpaceHost(str), LinkSpace, ExportSpace(str), ImportSpace, AskSpace(str), DropSpace(str), LinkFolder(str), Unlink(str), UpdateMachine(str), SureDelete(bool), Scan, RunTeam, Auto, Target(u64), Resume(u64, u64), QueueFollowup(u64), WithdrawFollowup(u64), TakeBack(u64), AddPics, PastePic, DropPic(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Why(str), WhyText(str), Refuse(u64, u64, str), Save(u64, u64), Never(u64, u64), StartOnly(u64, u64, Vec<u64>), Include(u64), Hold(bool), HoldAll(bool), Refresh, ReadAll, Run, Tick, Agent(u64), Task(u64), Go(Page), Pick(u64), Edit(str), Submit, ChatReply(u64, u64), NewTask, AddFolder, Folder(str), AddRepos(Vec<str>), DropRepo(u64), MainRepo(u64), MakeProject, Layout(u64), After(u64), Plan, Stop(u64), StopAll(u64), RoutineText(str), RoutineWhen(Timing), AddRoutine, NewRoutine(u64), EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), RoutineNotify(u64, bool), Role(str), MemberMachine(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), Manage, OldProjects, ProjectText(str), SaveProject, PutProject(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, u64, str), Open(u64, u64), Mode(u64), Always(u64, u64, str), Limitation(u64, str, u64, bool), GithubGrant(u64, str, str, bool), Forget(u64), Login, Upgrade, NoteText(str), Space(str), SpaceName(str), NewSpace, Dream(bool), Skills(bool), SkillFrom(str), SkillName(str), SkillAbout(str), LookUp(str), DropOffer, TakeSkills, OpenSkill(str), ShareSkill(str, bool), WriteSkill(str, str, str), DropSkill(str), MemberSkill(str), AddNote, NoteAll(bool), NoteName(str), OpenNote(u64), EditPage(u64), RevertPage(u64, u64), WritePage, SaveDraft, DropDraft, KeepNote(u64, bool), FixPull(u64, Vec<Pull>), SkipNews(str), SyncModels, Menu(u8, u64), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, u64), MentionShut, BaseText(str), SaveBase, Latest, ReadBack, More, Copy(u64), Phone(bool), RelayText(str), RelayIn, AddPhone, RelayStop, RemovePhone(str) }
 @derive(std.Json) struct Task {
+    @std.Json(omit_empty) workflow_stage: Option<bool> = .None
     id: u64 = 0
     text: str = ""
     // TASK, CHAT or GOAL. A goal has a lead, and `goal` is the id of the goal that this task came from, or 0.
@@ -27,6 +28,7 @@ namespace threadlane
     // Only ever added to, so a place in either list stays valid.
     tasks: Vec<Task> = []
     runs: Vec<Run> = []
+    chat_rev: u64 = 0
     draft: str = ""
     task_draft: str = ""
     // From boards of the first builds.
@@ -65,6 +67,12 @@ namespace threadlane
 /// What this window shows and what is being typed. A click for another computer takes all of it along and brings it back.
 /// The few places in lists here, such as review.run, hold there too, because both sides list work in the order of its numbers.
 @derive(std.Json) struct View {
+    github_project: u64 = 0
+    @std.Json(omit_empty) github_targets: Vec<str> = []
+    @std.Json(omit_empty) github_remote: str = ""
+    @std.Json(omit_empty) home_news: str = ""
+    pr_project: u64 = 0
+    pr_status: u64 = 0
     // The dialog for a new project. This one and the one for a project's settings share a name, folders (the main one
     // first) and a path being typed.
     adding: bool = false
@@ -73,6 +81,8 @@ namespace threadlane
     notice: str = ""
     save_error: bool = false
     // The dialog for an agent of the team.
+    member_machine: str = ""
+    member_project: u64 = 0
     member_open: bool = false
     @std.Json(omit_empty) workflow_draft: Option<WorkflowDraft> = .None
     page: Page = .Tasks
@@ -138,9 +148,12 @@ namespace threadlane
     use_now: i64 = 0
     limits: Vec<Limits> = []
     figures: Vec<Figure> = []
+    digest: WeeklyDigest = WeeklyDigest {}
     quiet_text: str = ""
     saved_text: str = ""
     merging: Merging = Merging {}
+    reviewedBatch: ReviewedBatch = ReviewedBatch {}
+    batchPreview: BatchPreviewRequest = BatchPreviewRequest {}
     // The question open in Inbox, and whether keys may answer it.
     ask: str = ""
     ask_ready: bool = false
@@ -160,6 +173,19 @@ namespace threadlane
     // The person scrolled up in Chat, so new words do not move the page. The mark tells whether there are any.
     back: bool = false
     jump: bool = false
+    // How often the person asked for more of a long list.
+    more: u64 = 0
+    // The messages left out at the start of a long conversation, and how many there were before the person asked for
+    // more of them, to keep the words they were reading in place.
+    skip: u64 = 0
+    hold: Option<u64> = .None
+    // Where that first message was on screen, and in how many more frames to check it, because the
+    // height of what came in can still change in those.
+    hold_at: f32 = 0.0
+    hold_for: u64 = 0
+    // An answer for the clipboard, which only the window's loop can reach, and the run it came from.
+    copy: str = ""
+    copied: u64 = 0
     talk: str = ""
     // Agents' copies of projects.
     copies: Copies = Copies {}
@@ -192,6 +218,12 @@ namespace threadlane
 
 /// The board of the space on screen, what belongs to this computer, and the view.
 struct State {
+    limitations: Vec<Limitation> = []
+    intake: Vec<Choose> = []
+    link_review: Option<LinkReview> = .None
+    followups: Vec<Followup> = []
+    sleep: SleepWatch = SleepWatch {}
+    supervised: u64 = 0
     chat_field: ui.TextField = ui.TextField {}
     view: View = View {}
     projects: Vec<Project> = [Project {}]
@@ -209,6 +241,7 @@ struct State {
     links: str = ""
     machines: Vec<str> = []
     capacities: Vec<str> = []
+    queue_reports: Vec<str> = []
     // How the last update of Threadlane on each machine went.
     updates: Vec<str> = []
     // What the system notifications and the Dock badge last showed, see alerts.blood.
@@ -217,6 +250,12 @@ struct State {
     held: Vec<Alert> = []
     gathered: i64 = 0
     watched: Vec<u64> = []
+    routine_cursor: u64 = 0
+    routine_known: bool = false
+    new_reply: bool = false
+    history_y: f32 = 0.0
+    routine_notice_rev: u64 = 0
+    digest_week: u64 = 0
     badge: u64 = 0
     ssh: Vec<str> = []
     nodes: Vec<str> = ["Local"]
@@ -228,14 +267,19 @@ struct State {
     catalog: Vec<Vec<Model>> = []
     settings: Settings = Settings {}
     door: PhoneDoor = PhoneDoor {}
+    // On a phone, whether its keyboard is open.
+    typing: bool = false
     // How iPhones connect through the person's relay, see phonelink.blood. The code in it never leaves this window.
     relay: PhoneLink = PhoneLink {}
     // This space, every one on this computer, and the name being typed for a new one.
     space: str = ""
     spaces: Vec<Space> = []
+    // Desktop only. Neither phone snapshots nor linked wishes carry other boards.
+    decisions: DecisionQueue = DecisionQueue {}
     space_name: str = ""
     // The computer whose board gets linked, as typed, and the space and computer while that runs.
     space_host: str = ""
+    pending_review: Option<PendingReview> = .None
     linking: str = ""
     linking_to: str = ""
     // The click that another computer has not answered yet.
@@ -244,6 +288,7 @@ struct State {
     // The CLI card on the Settings page.
     clis: Vec<Cli> = []
     setups: Vec<Setup> = []
+    account_rows: Vec<Vec<str>> = []
     options: Vec<Choose> = []
     // Which results were seen, see read.blood, and how many are new.
     reads: Reads = Reads {}
@@ -259,12 +304,15 @@ struct State {
     pulls: Vec<Pull> = []
     // The open pull requests of every project, for their page.
     opens: Vec<OpenRepo> = []
+    merge_rules: Vec<MergeRuleRow> = []
+    merges: Vec<MergeIntent> = []
     flags: Vec<Flag> = []
     guesses: Vec<Guess> = []
     upgrade: Upgrade = Upgrade {}
     upgrading: bool = false
-    // This computer's free space in KB.
+    // This computer's free space in KB, and its total space when known.
     free: u64 = 0
+    disk_total: u64 = 0
     // The newest rows already loaded from the database.
     seen_project: u64 = 0
     seen_task: u64 = 0
@@ -272,6 +320,7 @@ struct State {
 }
 
 fn navigate(mut s: State, page: Page) {
+    s.decisions = DecisionQueue {}
     if s.view.page == .Chat && page != .Chat { leave_chat(mut s) }
     if !s.view.prior_agent.is_empty() {
         pick_agent(mut s, s.view.prior_agent.clone())
@@ -280,6 +329,9 @@ fn navigate(mut s: State, page: Page) {
         s.view.prior_models = []
     }
     s.view.customizing = false
+    s.view.more = 0
+    s.view.hold = .None
+    s.view.copied = 0
     s.view.page = page
     s.view.adding = false
     s.view.creating = false
@@ -333,6 +385,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         _ => s.view.mention = Mention {}
     }
     match move msg {
+        .HomeNews(key) => { s.view.home_news = if s.view.home_news == key { "" } else { move key } }
         .ChatChange(op, a, b, text, time) => {
             let f = chat_field(s, s.projects[i].draft)
             let before = f.value.clone()
@@ -355,11 +408,23 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             settle_ask(mut s)
             if s.view.page != .Chat { return }
             let mark = talk_mark(s)
-            if mark != s.view.talk && !s.view.back { show_latest(mut s) }
+            if mark != s.view.talk {
+                if s.view.back { s.new_reply = true }
+                else { show_latest(mut s) }
+            }
             s.view.talk = move mark
         }
         .Latest => { show_latest(mut s) }
-        .ReadBack => s.view.back = true
+        .ReadBack => { s.history_y = -1.0; s.view.back = true; s.view.jump = false }
+        .More => if s.view.page != .Chat { s.view.more += 1 } else {
+            s.view.back = true
+            s.view.hold = .Some(s.view.skip)
+            s.view.hold_for = 8
+            s.view.skip = if s.view.skip > TALK_STEP { s.view.skip - TALK_STEP } else { 0 }
+        }
+        .Copy(id) => {
+            if run_spot(s, id) is .Some((i, j)) { s.view.copy = spoken(s.projects[i].runs[j]); s.view.copied = id }
+        }
         .AddMachine(host) => {
             show_join(mut s, host)
             let page = ui.key("window")
@@ -372,8 +437,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .MachineFolder(value) => { s.view.notice = ""; s.view.join_folder = move value }
         .SpaceHost(value) => { s.view.notice = ""; s.space_host = move value }
         .RelayText(value) => { s.relay.trouble = ""; s.relay.address = move value }
-        .DetachProject(_, _) | .Join(_) | .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Asked | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .Unlink(_) | .Scan | .RunTeam | .Auto | .Run | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(_) | .HoldAll(_) | .Resume(_) | .TakeBack(_) | .AddPics | .PastePic | .DropPic(_) | .Publish(_) | .Refresh | .ReadAll | .Merge | .CloseFlag(_, _) | .After(_) | .Plan | .Stop(_) | .StopAll(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _) | .Mode(_) | .Switch(_) | .Always(_, _) | .Forget(_) | .Login | .Upgrade | .AddNote | .Dream(_) | .Space(_) | .NewSpace | .LookUp(_) | .DropOffer | .TakeSkills | .OpenSkill(_) | .ShareSkill(_, _) | .WriteSkill(_, _, _) | .DropSkill(_) | .OpenNote(_) | .EditPage(_) | .RevertPage(_, _) | .WritePage | .SaveDraft | .DropDraft | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .Link(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .SaveQuiet | .Gather(_) | .AddRepos(_) | .MainRepo(_) | .MakeProject | .SaveProject | .PutProject(_) | .UpdateCli(_) | .UpdateMachine(_) | .SignIn(_) | .SaveCli | .Option(_, _) | .Period(_) | .Sweep | .Look(_) | .SaveBase | .Phone(_) | .RelayIn | .AddPhone | .RelayStop | .RemovePhone(_) => {}
-        .Submit => { if s.view.page == .Chat && s.view.notice.is_empty() { show_latest(mut s) } }
+        .DetachProject(_, _) | .Join(_) | .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Asked | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .Unlink(_) | .Scan | .RunTeam | .Auto | .Run | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(_) | .HoldAll(_) | .Resume(_, _) | .QueueFollowup(_) | .WithdrawFollowup(_) | .TakeBack(_) | .AddPics | .PastePic | .DropPic(_) | .Publish(_) | .Refresh | .ReadAll | .Merge | .PrepareReviewedBatch | .ApproveReviewedBatch | .CancelReviewedBatch | .MergeRule(_, _) | .CancelMerge(_) | .CloseFlag(_, _) | .After(_) | .Plan | .Stop(_) | .StopAll(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .RoutineNotify(_, _) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _, _) | .Mode(_) | .Switch(_) | .Always(_, _, _) | .Limitation(_, _, _, _) | .GithubGrant(_, _, _, _) | .Forget(_) | .Login | .Upgrade | .AddNote | .Dream(_) | .Space(_) | .NewSpace | .LookUp(_) | .DropOffer | .TakeSkills | .OpenSkill(_) | .ShareSkill(_, _) | .WriteSkill(_, _, _) | .DropSkill(_) | .OpenNote(_) | .EditPage(_) | .RevertPage(_, _) | .WritePage | .SaveDraft | .DropDraft | .KeepNote(_, _) | .FixPull(_, _) | .SkipNews(_) | .Link(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .SaveQuiet | .Gather(_) | .AddRepos(_) | .MainRepo(_) | .MakeProject | .SaveProject | .PutProject(_) | .UpdateCli(_) | .UpdateMachine(_) | .SignIn(_) | .SaveCli | .Option(_, _) | .Period(_) | .Sweep | .Look(_) | .SaveBase | .Phone(_) | .RelayIn | .AddPhone | .RelayStop | .RemovePhone(_) => {}
+        .Submit | .ChatReply(_, _) => { if s.view.page == .Chat && s.view.notice.is_empty() { show_latest(mut s) } }
         .Why(request) => {
             s.view.why = ""
             s.view.why_for = if s.view.why_for == request { "" } else { move request }
@@ -408,6 +473,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.view.selected = s.projects[at].tasks[k].text.clone()
         }
         .AskMerge(url, way) => ask_merge(mut s, url, way)
+        .PrStatus(status) => { if status<=3 { s.view.pr_status=status } }
+        .PrWork(_, _, _, _, _) => {}
         .SavedText(value) => s.view.saved_text = move value
         .QuietText(value) => { s.view.notice = ""; s.view.quiet_text = move value }
         .WorkflowNew(id) => open_workflow_editor(mut s, id)
@@ -451,6 +518,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .NoteAll(all) => s.view.note_all = all
         .NoteName(value) => { s.view.notice = ""; s.view.note_name = move value }
         .Role(name) => pick_agent(mut s, name)
+        .MemberMachine(node) => { s.view.member_machine = move node; s.view.notice = "" }
         .MemberName(value) => { s.view.notice = ""; s.view.member.name = move value }
         .MemberAbout(value) => { s.view.notice = ""; s.view.member.about = move value }
         .MemberBackup(value) => s.view.member.backup = move value
@@ -480,6 +548,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             } else { cmds.focus(ui.key("window").child("member").child("back").child("panel").child("form").child("top").child("name").child("value").child("field").child("text")) }
             s.view.notice = ""
             s.view.member_open = !name.is_empty() || !s.view.member_open
+            s.view.member_project = if s.project < s.projects.len() { s.projects[s.project].id } else { 0 }
+            s.view.member_machine = role_home_of(s, s.view.member_project, name)
             s.view.member = new_member()
             if find_member(s.team, name) is .Some(m) {
                 pick_agent(mut s, name)
@@ -491,7 +561,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.view.menu = if again { Menu {} } else { Menu { kind: PALETTE } }
             if !again { cmds.focus(ui.key("window").child("palette").child("back").child("panel").child("search")) }
         }
-        .AskOpen(id) => { if s.view.page != .Inbox { navigate(mut s, .Inbox) }; s.view.ask = move id; s.view.ask_ready = false }
+        .AskOpen(id) => { s.decisions = DecisionQueue {}; if s.view.page != .Inbox { navigate(mut s, .Inbox) }; s.view.ask = move id; s.view.ask_ready = false }
         .AskStep(by) => step_ask(mut s, by)
         .SyncModels => {}
         .Menu(kind, from) => open_menu(mut s, kind, from, mut cmds)
@@ -532,6 +602,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.view.notice = ""
         }
         .Go(page) => {
+            if page == .Team { s.view.skills_shown = false }
             if page != .Chat { navigate(mut s, page); return }
             open_chat(mut s)
             cmds.focus(chat_column().child("composer").child("chat-entry").child("text"))
@@ -662,4 +733,11 @@ fn chosen_folder(mut s: State, typed: str) -> str needs { std.sys.Fs } {
         return ""
     }
     move path
+}
+
+
+test "typing a new agent name preserves the explicitly selected machine" {
+    let s = State { view: View { member_machine: "OfficeLinux", member_project: 1 } }
+    on(mut s, .MemberName("Reviewer"), mut ui.Cmds.new<Msg>())
+    assert s.view.member.name == "Reviewer" && s.view.member_machine == "OfficeLinux"
 }

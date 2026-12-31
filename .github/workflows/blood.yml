@@ -1,11 +1,13 @@
 name: Blood
 
 on:
+  # Keep a completed Blood check for every PR (including documentation).
   pull_request:
-    paths: ["blood/**", "scripts/**", "relay/**", "relay-client/**", "Makefile", ".github/workflows/blood.yml"]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
-    paths: ["blood/**", "scripts/**", "relay/**", "relay-client/**", "Makefile", ".github/workflows/blood.yml"]
+  merge_group:
+    types: [checks_requested]
 
   # Started by hand on main, it also publishes the version in blood/package.blood.
   workflow_dispatch:
@@ -34,7 +36,7 @@ concurrency:
 
 env:
   # Keep in step with `toolchain` in blood/package.blood.
-  BLOOD_VERSION: 0.0.26
+  BLOOD_VERSION: 0.0.27
   BLOOD_CC: /usr/bin/clang
   WGPU_VERSION: 29.0.1.1
   # Always execute tests, even if Blood has a cached successful verdict.
@@ -53,12 +55,40 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          # Exact event base/head and merge ancestry are needed only on PRs.
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+      - name: Classify PR validation
+        id: scope
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BRANCH: ${{ github.head_ref }}
+          PR_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: |
+          set -euo pipefail
+          # Use the trusted base's classifier, not a PR-modified copy.
+          # The first classifier PR or a missing/invalid base goes full.
+          args=()
+          if [[ "$PR_FULL" == "true" ]]; then args+=(--force-full); fi
+          if [[ "$PR_BASE" =~ ^[0-9a-f]{40}$ ]] &&
+             git show "$PR_BASE:scripts/ci_scope.py" > "$RUNNER_TEMP/ci_scope.py" &&
+             python3 -B "$RUNNER_TEMP/ci_scope.py" --base "$PR_BASE" --head "$PR_HEAD" \
+               --checkout "$GITHUB_SHA" --branch "$PR_BRANCH" "${args[@]}"; then
+            :
+          else
+            printf 'mode=full\ntargets=\nreason=classifier unavailable; full validation\n' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Test CI scope classifier
+        if: github.event_name != 'workflow_dispatch'
+        run: python3 -B scripts/test_ci_scope.py
       - name: Prepare Linux
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.scope.outputs.mode != 'docs' && steps.scope.outputs.mode != 'site'
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-19 pkg-config libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
-            libharfbuzz-dev libfontconfig-dev libfreetype-dev fonts-noto-core bubblewrap openssh-server
+            libharfbuzz-dev libfontconfig-dev libfreetype-dev fonts-noto-core bubblewrap openssh-server sqlite3
           # The test of what agents may write needs bubblewrap, which Ubuntu does not let start by default.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           echo "BLOOD_CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
@@ -76,13 +106,14 @@ jobs:
           sudo cp -r "$RUNNER_TEMP/wgpu/include/webgpu" /usr/local/include/
           sudo cp "$RUNNER_TEMP/wgpu/lib/libwgpu_native.a" /usr/local/lib/
       - name: Install Blood
+        if: steps.scope.outputs.mode != 'docs' && steps.scope.outputs.mode != 'site'
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" \
             "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-${{ matrix.platform }}.tar.gz"
           case "${{ matrix.platform }}" in
-            macos-arm64) blood_sha=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 ;;
-            linux-x86_64) blood_sha=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
-            linux-arm64) blood_sha=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;;
+            macos-arm64) blood_sha=cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a ;;
+            linux-x86_64) blood_sha=cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a ;;
+            linux-arm64) blood_sha=ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8 ;;
             *) exit 1 ;;
           esac
           echo "$blood_sha  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c
@@ -91,6 +122,7 @@ jobs:
           dirname "$(find "$RUNNER_TEMP/blood" -name blood -type f -perm -u+x | head -1)" >> "$GITHUB_PATH"
       - name: Identify reusable cache
         id: cache-key
+        if: steps.scope.outputs.mode != 'docs' && steps.scope.outputs.mode != 'site'
         env:
           LOCK_HASH: ${{ hashFiles('blood/package.lock') }}
         run: |
@@ -101,6 +133,7 @@ jobs:
           echo "prefix=blood-objects-v1-${{ matrix.platform }}-$fingerprint-" >> "$GITHUB_OUTPUT"
       - name: Restore Blood dependencies and native objects
         id: blood-cache
+        if: steps.scope.outputs.mode != 'docs' && steps.scope.outputs.mode != 'site'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -112,18 +145,95 @@ jobs:
       # Fetch/verify dependencies and lint/test/build on both misses and hits.
       # No workspace/store, cached test verdicts, executable packages, or signing material.
       - run: blood pkg fetch && git diff --exit-code -- package.lock
+        if: steps.scope.outputs.mode != 'docs' && steps.scope.outputs.mode != 'site'
         working-directory: blood
+      - name: Verify affected test selection
+        id: plan
+        if: github.event_name == 'pull_request'
+        working-directory: blood
+        env:
+          SCOPE_MODE: ${{ steps.scope.outputs.mode }}
+          SCOPE_TARGETS: ${{ steps.scope.outputs.targets }}
+          SCOPE_REASON: ${{ steps.scope.outputs.reason }}
+        run: |
+          set -euo pipefail
+          mode=full
+          case "$SCOPE_MODE" in
+            docs|relay|site) mode="$SCOPE_MODE" ;;
+            quick)
+              read -r -a targets <<< "$SCOPE_TARGETS"
+              if (( ${#targets[@]} > 0 )); then
+                mode=quick
+                for target in "${targets[@]}"; do
+                  # Reject unexpected options/paths even if classification is corrupted.
+                  if [[ ! "$target" =~ ^[a-z][a-z_]*\.blood$ ]] ||
+                     ! selected=$(blood test --all-reaching --list "$target") ||
+                     ! grep -Fxq 'query-v2 test scope=reaching' <<< "$selected" ||
+                     ! grep -Eq '^ok listed=[1-9][0-9]* picked=[1-9][0-9]* executed=0 ' <<< "$selected"; then
+                    echo "Affected selection unconfirmed; running the complete suite and fixtures."
+                    mode=full
+                    break
+                  fi
+                done
+              fi
+              ;;
+          esac
+          if [[ "$mode" == quick ]]; then
+            printf 'targets=%s\n' "$SCOPE_TARGETS" >> "$GITHUB_OUTPUT"
+          fi
+          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
+          # Missing plan output (main/merge_group/dispatch) is always full.
+          if [[ "$mode" == full ]]; then echo 'full=true' >> "$GITHUB_OUTPUT"; else echo 'full=false' >> "$GITHUB_OUTPUT"; fi
+          {
+            printf '### Blood validation: %s\n' "$mode"
+            printf 'Scope: %s\n' "$SCOPE_REASON"
+            if [[ "$mode" == quick ]]; then printf 'All-reaching targets: %s\n' "$SCOPE_TARGETS"; fi
+            if [[ "$mode" == full && "$SCOPE_MODE" == quick ]]; then printf 'Affected selection was unconfirmed; full validation used.\n'; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Validate static website
+        if: steps.plan.outputs.mode == 'site'
+        run: |
+          mkdir "$RUNNER_TEMP/blood-ci-site"
+          cp -R website/index.html website/style.css website/site.js website/fonts blood/icon.png "$RUNNER_TEMP/blood-ci-site/"
+          python3 -B website/test_site.py "$RUNNER_TEMP/blood-ci-site"
       - run: scripts/check-build-stamp.sh
+        if: steps.plan.outputs.full != 'false'
+      - run: python3 -B scripts/test_publish_blood.py
+        if: steps.plan.outputs.full != 'false'
+      - run: scripts/test-ios-scroll-velocity.sh
+        if: steps.plan.outputs.full != 'false'
+      - run: blood check
+        if: steps.plan.outputs.mode == 'quick' || steps.plan.outputs.mode == 'relay'
+        working-directory: blood
       - run: blood lint
+        if: steps.plan.outputs.mode != 'docs' && steps.plan.outputs.mode != 'site'
         working-directory: blood
       - run: blood test
+        if: steps.plan.outputs.full != 'false'
         working-directory: blood
+      - name: Run all-reaching affected Blood tests
+        if: steps.plan.outputs.mode == 'quick'
+        env:
+          BLOOD_TEST_TARGETS: ${{ steps.plan.outputs.targets }}
+        working-directory: blood
+        run: |
+          set -euo pipefail
+          read -r -a targets <<< "$BLOOD_TEST_TARGETS"
+          blood test --all-reaching "${targets[@]}"
       - name: Pack the Mac app
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && steps.plan.outputs.full != 'false'
         run: scripts/bundle-blood.sh && scripts/pack-blood.sh "blood/Threadlane.app" package
       - name: Pack the Linux program
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.plan.outputs.full != 'false'
         run: make build && scripts/pack-blood.sh blood/threadlane package
+      - name: Build native relay fixture
+        if: steps.plan.outputs.mode == 'relay'
+        run: make build
+      - name: Test draft publication with isolated fixtures
+        if: runner.os == 'Linux' && steps.plan.outputs.full != 'false'
+        run: |
+          python3 scripts/test-draft-publication.py blood/threadlane
+          python3 scripts/test-draft-handoff.py blood/threadlane
       - uses: actions/upload-artifact@v7.0.2
         if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
         with:
@@ -131,8 +241,10 @@ jobs:
           path: package
           if-no-files-found: error
       - name: Install the package, also over version 0.2.0
+        if: steps.plan.outputs.full != 'false'
         run: scripts/install-blood.sh package
       - name: Use the built program
+        if: steps.plan.outputs.full != 'false'
         working-directory: blood
         run: |
           export THREADLANE_BLOOD_HOME="$RUNNER_TEMP/board"
@@ -141,16 +253,21 @@ jobs:
           ./threadlane tasks | grep "Check the build"
 
       - name: Check bounded benchmark measurement lease
+        if: steps.plan.outputs.full != 'false'
         run: bash scripts/benchmark-blood.sh
 
+      - name: Verify local named agent account selection and session bindings
+        if: steps.plan.outputs.full != 'false'
+        run: bash scripts/accounts-blood.sh
+
       - name: Check pinned SSH relay and rejected peers
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.plan.outputs.full != 'false'
         run: bash scripts/ssh-blood.sh
       - name: Add a machine over SSH
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.plan.outputs.full != 'false'
         run: bash scripts/join-blood.sh
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: runner.os == 'Linux' && matrix.platform == 'linux-x86_64'
+        if: runner.os == 'Linux' && matrix.platform == 'linux-x86_64' && steps.plan.outputs.mode != 'docs' && steps.plan.outputs.mode != 'site' && steps.plan.outputs.mode != 'quick'
         with:
           node-version: 24.22.1
           cache: npm
@@ -158,7 +275,7 @@ jobs:
             relay/package-lock.json
             relay-client/package-lock.json
       - name: Verify Cloudflare relay and client
-        if: runner.os == 'Linux' && matrix.platform == 'linux-x86_64'
+        if: runner.os == 'Linux' && matrix.platform == 'linux-x86_64' && steps.plan.outputs.mode != 'docs' && steps.plan.outputs.mode != 'site' && steps.plan.outputs.mode != 'quick'
         run: |
           node --version
           npm --prefix relay ci --ignore-scripts --no-audit --no-fund
@@ -170,8 +287,10 @@ jobs:
       # The exact build can also be installed on a worker by its development hub.
       # No extra runner, release credentials, or mutable/latest artifact lookup.
       - name: Pack the worker for this build
+        if: steps.plan.outputs.full != 'false'
         run: scripts/worker-artifact.sh worker-artifact
       - uses: actions/upload-artifact@v7.0.2
+        if: steps.plan.outputs.full != 'false'
         with:
           name: threadlane-worker-${{ matrix.platform }}
           path: worker-artifact
@@ -227,13 +346,4 @@ jobs:
           # The Rust app reads its update file from the latest release too. Its own last one, with the signature it
           # already has, keeps it on v0.1.84 instead of showing an error.
           gh release download v0.1.84 --pattern 'threadlane-update.json*'
-          version=$(jq -r .version threadlane-release.json)
-          if gh release view "v$version" >/dev/null 2>&1; then echo "v$version is already published" >&2; exit 1; fi
-          # The beta, 0.1.0, looks for updates only here. The manifest goes last, so it always names a complete download.
-          # It comes before the stable release, so that this job can run again if either fails.
-          gh release upload blood Threadlane-Blood-*.zip Threadlane-Blood-*.tar.gz --clobber
-          gh release upload blood threadlane-blood-update.json threadlane-blood-update.json.sig --clobber
-          # The stable release becomes public only once every file is there.
-          gh release create "v$version" --latest --target "$GITHUB_SHA" --title "Threadlane $version" --generate-notes \
-            --notes "For Macs with Apple silicon and for Linux. [How to install it](https://github.com/wheregmis/threadlane#install). The Rust app stays at v0.1.84 and does not update to this version." \
-            Threadlane-*.zip Threadlane-*.tar.gz threadlane-release.json* threadlane-blood-update.json* threadlane-update.json*
+          python3 ../source/scripts/publish_blood.py

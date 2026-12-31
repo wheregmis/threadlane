@@ -23,15 +23,20 @@ pub fn main() -> u8 {
         if args.len() == 2 && args[0] == "--relay-stdio" { return relay_stdio(args[1]) }
         if args.len() == 4 && args[0] == "--relay-job" { return work(args[1], args[2], args[3]) }
         if args.len() == 2 && args[0] == "--serve" { return serve(args[1]) }
+        if args.len() == 1 && args[0] == "--limitations" { return poll_limitations() }
         if args.len() == 1 && args[0] == "--hub" { return hub() }
+        if args.len() == 1 && args[0] == "--backup" { if from_agent() { return 2u8 }; return if backup_now(base_dir()).is_empty() { 0u8 } else { 2u8 } }
         if args.len() == 2 && args[0] == "--copies" { return sweep_now(args[1]) }
         if args.len() == 1 && args[0] == "--pulls" { return poll_pulls() }
+        if args.len() == 2 && args[0] == "--repair-refresh" { return poll_repair_refresh(std.text.parse_u64(args[1]) ?? 0) }
         if args.len() == 1 && args[0] == "--opens" { return poll_opens() }
-        if args.len() == 2 && args[0] == "--merge" { return run_merge(args[1]) }
+        if args.len() == 2 && args[0] == "--review-batch-preview" { return poll_review_batch_preview(args[1]) }
+        if (args.len() == 2 && args[0] == "--merge") || (args.len() == 1 && args[0] == "--merge-queue") { return poll_merge_queue() }
         if args.len() == 1 && args[0] == "--guesses" { return poll_guesses() }
         if args.len() == 1 && args[0] == "--untils" { return poll_untils() }
         if args.len() == 1 && args[0] == "--routines" { return poll_routines() }
         if args.len() == 2 && args[0] == "--skills" { return save_offer(base_dir(), args[1]) }
+        if args.len() > 0 && args[0] == "--merge-policy" { return rule_cli(args) }
         if args.len() == 1 && args[0] == "--clis" { return check_clis() }
         if args.len() == 2 && args[0] == "--update-cli" && agent_index(args[1]) < AGENTS.len() { let _ = update_cli(base_dir(), agent_index(args[1])); return 0u8 }
         if args.len() == 2 && args[0] == "--sign-in" && agent_index(args[1]) < 2 { let _ = sign_in(agent_index(args[1])); return check_clis() }
@@ -48,6 +53,7 @@ pub fn main() -> u8 {
             say(std.json.encode(found))
             return if found.problem.is_empty() { 0u8 } else { 1u8 }
         }
+        if args.len() == 2 && args[0] == "--inspect-worker" { refresh_worker_build(args[1]); return 0u8 }
         if args.len() == 2 && args[0] == "--update-machine" { let _ = update_machine(args[1]); return 0u8 }
         if args.len() == 2 && args[0] == "--add-machine" { return run_join(args[1]) }
         if args.len() == 1 && args[0] == "--station" { say(station_card()); return 0u8 }
@@ -140,8 +146,10 @@ fn sidebar_live(s: State) -> SidebarLive {
     let busy = Set.new<str>()
     for job in s.live {
         if job.project >= s.projects.len() { continue }
-        if job.request.is_empty() { running[job.project] = true } else { asks[job.project] += 1 }
-        if !job.dir.is_empty() && job.index < s.projects[job.project].runs.len() {
+        let known = job.index < s.projects[job.project].runs.len()
+        let idle = known && before_start(s.projects[job.project].runs[job.index].status)
+        if !job.request.is_empty() { asks[job.project] += 1 } else if !idle { running[job.project] = true }
+        if !job.dir.is_empty() && known && !idle {
             let _ = busy.insert(s.projects[job.project].runs[job.index].node.clone())
         }
     }
@@ -175,7 +183,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
             v.text("label", "Projects", quiet)
             push(mut v)
-            ui.kit.icon_button(mut v, "add", "New project", "plus", .Sm, .Ghost, theme(v), .AddFolder)
+            icon_button(mut v, "add", "New project", "plus", .Quiet, .AddFolder)
         }
         v.scroll("checkouts", ui.Box { h: .Fill, w: .Fill, gap: 2.0 }) { mut v =>
             let old: Vec<u64> = []
@@ -209,18 +217,46 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
 }
 
 /// The runs that wait for the person or are under way, in every project. Waiting ones come first and queued ones last.
-/// Chat messages that wait for an answer are not work of their own.
+/// Project activity covers Chat. Only its decisions need a sidebar row.
 fn going(s: State) -> Vec<u64> {
     let out: Vec<u64> = []
     for turn in 0..3u64 {
         for n in 0..s.live.len() {
-            let r = s.projects[s.live[n].project].runs[s.live[n].index]
-            if r.status == NEXT { continue }
-            let place = if !s.live[n].request.is_empty() { 0u64 } else if r.status == QUEUED { 2 } else { 1 }
+            let job = s.live[n]
+            let p = s.projects[job.project]
+            let r = p.runs[job.index]
+            if r.status == NEXT || dormant(p, r) { continue }
+            if job.request.is_empty() && p.tasks[r.task].kind == CHAT { continue }
+            let place = if !job.request.is_empty() { 0u64 } else if before_start(r.status) { 2 } else { 1 }
             if place == turn { out.push(n) }
         }
     }
     move out
+}
+
+priv fn sidebar_title(p: Project, k: u64) -> str {
+    if p.tasks[k].kind == CHAT { "Chat" } else { headline(topic(p, k), 80) }
+}
+
+test "only delegated work and Chat decisions take sidebar slots" {
+    let s = State {}
+    s.projects[0].tasks = [Task { id: 1, kind: CHAT }, Task { id: 2, text: "Review attachment" }]
+    s.projects[0].runs = [
+        Run { id: 1, task: 0, agent: "Codex", role: LEAD, status: RUNNING, prompt: "Private message",
+            images: [Paper { path: "a.png", text: "first", coded: true }] },
+        Run { id: 2, task: 1, agent: "Codex", status: RUNNING }
+    ]
+    s.live = [Live { project: 0, index: 0, dir: "" }]
+    assert going(s).is_empty() && sidebar_live(s).running[0]
+    assert topic(s.projects[0], 0) == "Private message"
+    s.live.push(Live { project: 0, index: 1, dir: "" })
+    assert going(s) == [1u64]
+    assert sidebar_title(s.projects[0], 1) == "Review attachment"
+    s.live[0].request = "ask-1"
+    assert going(s) == [0u64, 1] && sidebar_title(s.projects[0], 0) == "Chat"
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, going_action(s, 0), mut cmds)
+    assert s.view.page == .Inbox && s.view.ask == "1-r0" && !s.view.ask_ready
 }
 
 /// How long something has gone on, as short as a sidebar needs.
@@ -255,11 +291,11 @@ priv fn going_list(s: State, mut v: ui.View<Msg>) {
         let here = if !job.request.is_empty() { s.view.page == .Inbox && s.view.ask == ask_id(s, job) } else { s.project == job.project && (if p.tasks[r.task].kind == CHAT { s.view.page == .Chat } else { s.view.page == .Tasks && s.task == .Some(r.task) }) }
         let st = ui.Style { bg: .Some(if here { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, RAISED)), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0) }
         let when = lasted(s.now, r.since)
-        let name = headline(topic(p, r.task), 80)
+        let name = sidebar_title(p, r.task)
         press(mut v, "going${r.id}-${all[at]}", "${project_name(p)}, $name, ${r.status}${if when.is_empty() { "" } else { ", $when" }}", 0u8, ui.Box { h: .Fixed(30.0), align: .Center, gap: 9.0 }, st, going_action(s, all[at])) { mut v =>
             v.row("mark", ui.Box { w: .Fixed(17.0), justify: .Center }) { mut v =>
                 let (symbol, color) = tone(r.status)
-                if !job.request.is_empty() { icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER) } else if color == BLUE { ui.kit.spinner(mut v, "spin", 12.0, rgb(v, BLUE)) } else { icon(mut v, "icon", symbol, 12.0, color) }
+                if !job.request.is_empty() { icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER) } else if color == BLUE { spinner(mut v, "spin", 12.0, rgb(v, BLUE)) } else { icon(mut v, "icon", symbol, 12.0, color) }
             }
             // What the row's padding, mark, gaps and time leave of its 200 points.
             let room = 144.0 - (if when.is_empty() { 0.0 } else { v.measure_text(when, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 9.0 })
@@ -306,7 +342,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
             v.text("path", if linked(s) is .Some(x) { "On ${x.host}: ${short_label(s.workspace, 64)}" } else { short_label(s.workspace, 80) }, quiet)
         }
         if s.projects[s.project].gone_as > 0 { return }
-        ui.kit.icon_button(mut v, "manage", "Project settings", "gearshape", .Sm, .Ghost, theme(v), .Manage)
+        icon_button(mut v, "manage", "Project settings", "gearshape", .Quiet, .Manage)
         button(mut v, "New task", "plus", "New task", .Accent, .NewTask)
     }
     v.col("tabs", ui.Box {}) { mut v =>
@@ -407,7 +443,7 @@ test "sidebar waiting rows open the exact question, even from another project" {
     s.live = [Live { project: 1, index: 0, dir: "", request: "ask-1" }, Live { project: 1, index: 1, dir: "" }]
     let cmds = ui.Cmds.new<Msg>()
     on(mut s, going_action(s, 0), mut cmds)
-    assert s.view.page == .Inbox && s.view.ask == "12-ask-1" && !s.view.ask_ready
+    assert s.view.page == .Inbox && s.view.ask == "12-r0" && !s.view.ask_ready
     on(mut s, going_action(s, 1), mut cmds)
     assert s.project == 1 && s.view.page == .Tasks && s.task == .Some(0)
 }

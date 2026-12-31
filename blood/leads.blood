@@ -90,24 +90,129 @@ fn leave_chat(mut s: State) {
     s.view.picks = move picks
 }
 
-/// Who a lead can give work to on this machine: the CLIs and the team, without the lead itself.
-fn crew(s: State, p: Project, r: Run) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let found: Vec<str> = []
-    for a in 0..AGENTS.len() { if !p.off.contains(AGENTS[a]) && offers(s, r.node, a) { found.push(AGENTS[a].clone()) } }
-    let names = found.clone()
-    for m in s.team { if m.name != r.role && !p.off.contains(m.name) && found.contains(m.agent) && (role_home_of(s, p.id, m.name).is_empty() || role_home_of(s, p.id, m.name) == r.node) { names.push("${m.name} (${headline(m.about, 200)})") } }
-    move names
+/// Who a lead can give work to, and which members it cannot, with the reason.
+struct Crew { names: Vec<str> = [], out: Vec<str> = [] }
+
+/// Why a machine can never take this work as things are set up, or empty. A machine that is only busy or away can take it later.
+priv fn unfit(s: State, p: Project, node: str, agent: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !s.nodes.contains(node) { return "its machine was removed" }
+    if guest_of(s, node) > 0 { return "it is assigned to a guest machine, where only the person can send work" }
+    if !has_project(s, node, p.id) { return "this project is not set up on ${worker_name(s, node)}" }
+    let gone = "${AGENTS[agent]} is not available on ${worker_name(s, node)}"
+    if node == "Local" { return if offers(s, node, agent) { "" } else { gone } }
+    // Without a recent sign of life nobody knows what is installed there.
+    let installed = roster(route(s, node), node) ?? return ""
+    if installed.contains(AGENTS[agent]) { "" } else { gone }
+}
+
+/// What new work would meet on a machine now, in the order in which `choose` looks.
+priv fn room_words(s: State, node: str, agent: u64, lead: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if s.ssh.contains(node) && worker_update_busy(route(s, node)) { return "updating, so new work waits" }
+    if node != "Local" && roster(route(s, node), node).is_none() { return "offline, so new work waits until it is back" }
+    if is_paused(s, node) { return "paused, so new work waits" }
+    if node == "Local" && s.free > 0 && s.free < DISK_STOP { return "low on disk space, so new work waits" }
+    if !benchmark_state(s, node).is_empty() { return "running a benchmark, so new work waits" }
+    let cap = effective_slots(s, node).slots
+    let extra = if node == lead.node && !lead.publish && !lead.job.is_empty() && !s.live.any(|job| job.dir == lead.job) { 1u64 } else { 0u64 }
+    let (leases, occupied) = lease_words(node)
+    let slots = slot_words(s, node, cap, leases, extra)
+    let limit = if limited(s, AGENTS[agent], node) { ", ${AGENTS[agent]} is at its usage limit" } else { "" }
+    let wait = if cap == 0 { "resource hold" } else if occupied >= cap { "lease limit reached" } else if taken(s, node, "") + extra >= cap { "dispatch limit reached" } else { "" }
+    if wait.is_empty() { "$slots$limit" } else { "$slots · $wait, work can queue but execution waits$limit" }
+}
+
+/// Everyone a lead can give work to, wherever it would run. What the plan may start without a yes is decided elsewhere.
+fn crew(s: State, p: Project, r: Run, starts: bool = false) -> Crew needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let c = Crew {}
+    for a in 0..AGENTS.len() { if !p.off.contains(AGENTS[a]) && offers(s, r.node, a) { c.names.push(AGENTS[a].clone()) } }
+    let here = c.names.clone()
+    // Someone else's machine hears nothing about the person's other machines.
+    let guest = guest_of(s, r.node) > 0
+    for m in s.team {
+        if m.name == r.role { continue }
+        let node = route_for(s, p.id, m.name)
+        if guest {
+            if (node.is_empty() || node == r.node) && here.contains(m.agent) && !p.off.contains(m.name) { c.names.push("${m.name} (${headline(m.about, 200)})") }
+            continue
+        }
+        let agent = agent_index(m.agent)
+        if agent >= AGENTS.len() { continue }
+        let off = switched_off(p, m.agent, m.name)
+        let choices: Vec<str> = []
+        let why = if !off.is_empty() { "$off is switched off in this project" }
+            else if !node.is_empty() { unfit(s, p, node, agent) }
+            else {
+                for candidate in s.nodes {
+                    if !automatic_worker(s, candidate) || guest_of(s, candidate) > 0 || !has_project(s, candidate, p.id) || !offers(s, candidate, agent) { continue }
+                    choices.push("${worker_name(s, candidate)}: ${room_words(s, candidate, agent, r)}")
+                }
+                if choices.is_empty() { "no eligible machine currently offers ${m.agent}" } else { "" }
+            }
+        if !why.is_empty() { c.out.push("${m.name} ($why)"); continue }
+        let facts: Vec<str> = []
+        if !m.about.is_empty() { facts.push(headline(m.about, 200)) }
+        facts.push("uses ${m.agent}${if m.model.is_empty() { "" } else { ", ${model_words(m.model)}" }}")
+        if node.is_empty() { facts.push("automatic placement: ${std.text.join(choices, "; ")}") }
+        else { facts.push("runs on ${worker_name(s, node)}: ${room_words(s, node, agent, r)}") }
+        if m.most > 0 {
+            let active = taken(s, "", m.name)
+            facts.push("role limit $active/${m.most} in use")
+            if active >= m.most { facts.push("${m.name} is at its limit, so new work waits") }
+        }
+        let by = Run { task: r.task, agent: m.agent.clone(), role: m.name.clone(), status: "", node: r.node.clone(), delegated: "work" }
+        if starts && (!can_delegate(s, p, by) || !offers(s, r.node, agent)) { facts.push("starts only after the person's yes") }
+        c.names.push("${m.name} (${std.text.join(facts, "; ")})")
+    }
+    move c
+}
+
+/// How a lead reads the list of agents. An earlier list in the same session may be out of date.
+fn crew_notes(c: Crew) -> str {
+    let out = if c.out.is_empty() { "" } else { "\n\nTeam members who cannot take tasks now: ${std.text.join(c.out, ", ")}." }
+    "This current list replaces any earlier one. Work for a machine that is busy or away waits for it. If the person names an agent, use that one or say why it cannot take the work. Never give the work to another instead without asking.$out"
 }
 
 /// What the person's contact in Chat knows beside the files.
 fn chat_context(s: State, i: u64, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let rows: Vec<str> = []
-    let who = crew(s, s.projects[i], r)
-    if !who.is_empty() { rows.push("Agents you can give tasks to: ${std.text.join(who, ", ")}. Choose one whose role in parentheses fits, and name it without its role.") }
-    if !r.auto && lead_starts(s, s.projects[i], r) { rows.push("Tasks that you propose in answer to the person's own message start at once, without a yes, and so do \"message\" and \"run\" in a board block. So propose them only when the person wants something done, and say how you split the work. If it is unclear what they want, ask first and leave the block out.") }
+    let starts = !r.auto && lead_starts(s, s.projects[i], r) && can_delegate(s, s.projects[i], r)
+    let who = crew(s, s.projects[i], r, starts)
+    rows.push("Agents you can give tasks to: ${if who.names.is_empty() { "none" } else { std.text.join(who.names, ", ") }}. Choose one whose role in parentheses fits, and name it without its role. ${crew_notes(who)}")
+    if starts { rows.push("Within approval limits, tasks you propose in answer to the person's own message start at once, and so do \"message\" and \"run\" in a board block. A plan with an agent that starts only after the person's yes waits for it as a whole. So propose them only when the person wants something done, and say how you split the work. If it is unclear what they want, ask first and leave the block out.") }
+    let p = s.projects[i]
+    if r.auto && root_of(p,r).prompt.starts_with(NEWS) && p.runs.any(|q| q.lead_wait && q.fact_lead == p.tasks[r.task].id) {
+        // The task asking about a PR may only be following another task's branch.
+        for pull in s.pulls {
+            if pull.follow || !is_open(pull) { continue }
+            let .Some(k) = spot(p,pull.task) else { continue }
+            if p.tasks[k].kind != TASK || away(p,k) > 0 { continue }
+            let .Some((repo,number)) = github_url(pull.url) else { continue }
+            if p.runs.any(|q| q.lead_wait && q.fact_lead == p.tasks[r.task].id && mentions_issue(q.question,repo,number,"pull")) {
+                rows.push("Registered task for ${pull.url}: ${tag(p,k)}. For an update, check whether that task can resume and request GitHub approval. This link grants no permission to publish.")
+            }
+        }
+        let copies: Vec<str> = []
+        for offset in 0..p.tasks.len() {
+            let k = p.tasks.len() - 1 - offset
+            let task = p.tasks[k]
+            if task.kind != TASK || away(p,k) > 0 || copies.len() >= 45 { continue }
+            let .Some(j) = last_work(p,k) else { continue }
+            let run = p.runs[j]
+            let tree = task_tree(p,k,run.node)
+            copies.push("${tag(p,k)} ${headline(task.text,100)} · ${state(p,k)} · base ${if task.base.is_empty() { "unknown" } else { task.base }} · ${run.node} · checkout ${if tree.is_empty() { "unconfirmed" } else { tree }}")
+        }
+        rows.push("Recent project checkouts at dispatch (board records only):\n${std.text.join(copies, "\n")}")
+    }
     let more = lead_context(s, i, r.task)
     if !more.is_empty() { rows.push(move more) }
     std.text.join(rows, "\n\n")
+}
+
+/// What a goal's lead sees when it goes on: who can take work now, and the board.
+fn goal_context(s: State, i: u64, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let who = crew(s, s.projects[i], r)
+    let board = lead_context(s, i, r.task)
+    "Available agents: ${if who.names.is_empty() { "none" } else { std.text.join(who.names, ", ") }}. Name an agent without its role. ${crew_notes(who)}${if board.is_empty() { "" } else { "\n\n$board" }}"
 }
 
 /// Whether this turn answers a message that the person wrote in Chat, also when the lead first read tasks or corrected
@@ -125,6 +230,8 @@ fn lead_starts(s: State, p: Project, r: Run) -> bool {
 
 /// Why this run may not start by itself.
 fn blocked_words(s: State, p: Project, by: Run) -> str {
+    let pin = role_home_of(s, p.id, by.role)
+    if !pin.is_empty() && pin != by.node { return "${run_name(by)} is assigned to ${worker_name(s, pin)}, and work for another machine than this one's needs your yes" }
     if (by.agent != "Codex" || by.node != "Local") && !auto_enabled(s, p.id, "workers") { return "${run_name(by)} may not work alone here. To allow it, switch on \"${AUTO_LABELS[3]}\" in Approvals" }
     "the settings for ${run_name(by)} or for ${if by.node == "Local" { "this computer" } else { by.node }} do not let it work alone here"
 }
@@ -159,7 +266,7 @@ fn start_asked(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut a: 
     if !why.is_empty() { a.message = "${a.message}\n\nThis waits for your yes, because $why.".trim(); return false }
     let chat = p.tasks[r.task].id
     db.transaction_immediate { mut tx =>
-        if run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto, delivered) SELECT id, '$PLAN_REQUEST', ?, 'allow', ?, 1, 1 FROM runs WHERE id = ? AND live = 1 AND stop = 0", [txt(plan_question(plan, r, s.team)), num(unix_now().to_u64()), num(r.id)])? != 1 { return false }
+        if run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto, delivered, source, scope) SELECT id, '$PLAN_REQUEST', ?, 'allow', ?, 1, 1, 'Automatic · Lead chat plan', 'This plan only' FROM runs WHERE id = ? AND live = 1 AND stop = 0", [txt(plan_question(plan, r, s.team)), num(unix_now().to_u64()), num(r.id)])? != 1 { return false }
         let done = reply.clone()
         done.output = a.message.clone()
         finish(mut tx, r, done)?
@@ -307,8 +414,8 @@ test "messages sent during an answer go in together after it, in the same sessio
         assert s.projects[0].tasks.len() == 1 && s.projects[0].runs.len() == 2
         let next = s.projects[0].runs[1].clone()
         assert next.status == NEXT && next.prompt == "As CSV\n\nAnd test it" && unread(next)
-        // Everywhere else it is part of the answer under way, not work of its own.
-        assert going(s).len() == 1 && topic(s.projects[0], 0) == "Add export" && latest(s.projects[0], 0) == RUNNING
+        assert going(s).is_empty() && sidebar_live(s).running[0]
+        assert topic(s.projects[0], 0) == "Add export" && latest(s.projects[0], 0) == RUNNING
         // It waits, also while the agent goes on by itself.
         assert !take_turns(mut db, s)?
         finish(mut db, first, Reply { status: DONE, output: "Reading", session: "s-1" })?
@@ -391,7 +498,7 @@ test "in Auto a message to the lead starts its tasks, one report comes back, and
         settle_turn(mut db, s, s.projects[0].runs[3].clone(), "/none", done.clone())?
         let _ = sync(mut db, mut s)?
         assert s.projects[0].tasks.len() == 3 && s.projects[0].runs[3].request == PLAN_REQUEST
-        assert answer(mut db, s.projects[0].runs[3].id, PLAN_REQUEST, true)?
+        assert fixture_answer(mut db, s.projects[0].runs[3].id, PLAN_REQUEST, true)?
         deliver(mut db, s)?
         let _ = sync(mut db, mut s)?
         // Everything from that message stops, and the lead does not report it.
@@ -433,4 +540,43 @@ test "a plan from Chat asks unless the project's lead answers the person within 
     assert !answers_person(p, p.runs[2])
     r.prompt = "${DECLINED_PLAN}Too much"
     assert !answers_person(p, r)
+}
+
+test "seven tickets with three leases above a reduced limit" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("THREADLANE_RELAY_HOME", "/isolated")
+        std.sys.Clock.sleep(std.time.seconds(100))
+        let root = physical_slots()
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all("/board/jobs")?
+        assert save_projects(capacity_path("/board/jobs", "Local"), std.json.encode(Capacity { slots: 2, sampled: unix_now() }))
+        let .Some(a) = std.sys.Fs.try_lock_path("$root/slot-0")? else { assert false; return }
+        defer a.release()
+        let .Some(b) = std.sys.Fs.try_lock_path("$root/slot-1")? else { assert false; return }
+        defer b.release()
+        let .Some(c) = std.sys.Fs.try_lock_path("$root/slot-3")? else { assert false; return }
+        defer c.release()
+        let s = State { home: "/board", nodes: ["Local"], projects: [Project {}], options: [Choose { name: "slots:Local", value: "4" }] }
+        for i in 0..7u64 {
+            s.projects[0].runs.push(Run { task: i, agent: "Codex", node: "Local", job: "/job$i", live: true, status: if i < 3 { RUNNING } else { APPROVED }, waiting: if i < 3 { "" } else { "Waiting for a slot" } })
+            s.live.push(Live { project: 0, index: i, dir: "/job$i" })
+        }
+        let lead = s.projects[0].runs[0].clone()
+        let queued = Run { task: 7, agent: "Codex", status: QUEUED, live: true, node: "Local" }
+        assert taken(s, "Local", "") == 7
+        let summary = "configured slots 4, dynamic limit 2, 3 running leases across Spaces · Space tickets: 3 running, 0 reserved, 4 waiting"
+        assert room_words(s, "Local", 0, lead).contains("$summary · lease limit reached, work can queue but execution waits")
+        update_machines(mut s)
+        assert queue_detail(s, "Local") == summary && s.capacities[0].contains(summary)
+        let board = Project { tasks: [Task { id: 8, text: "Next" }], runs: [Run { task: 0, ..queued.clone() }] }
+        assert describe(board, 0, s).contains(summary) && placed_worker(s, 0, queued).contains(summary)
+        s.projects[0].runs[3].waiting = NOT_BEGUN
+        s.projects[0].runs[4].publish = true
+        assert ticket_words(s, "Local") == "Space tickets: 3 running, 1 reserved, 2 waiting"
+        assert taken(s, "Local", "") == 6
+        let .Some(gate) = std.sys.Fs.try_lock_path("$root/admission")? else { assert false; return }
+        defer gate.release()
+        update_queue_reports(mut s)
+        assert queue_detail(s, "Local").contains("running leases unknown")
+    }
 }

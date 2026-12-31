@@ -1,0 +1,204 @@
+namespace threadlane
+
+const MANUAL_MERGE: str = "Manual"
+const APPROVED_QUEUE: str = "Approved queue"
+const REVIEWED_MERGE: str = "Reviewed low risk"
+
+fn merge_ceiling(space: str, project: str) -> str {
+    if space == REVIEWED_MERGE && project == REVIEWED_MERGE { return REVIEWED_MERGE }
+    let allowed = [APPROVED_QUEUE, REVIEWED_MERGE]
+    if one_of(allowed,space) && one_of(allowed,project) { return APPROVED_QUEUE }
+    MANUAL_MERGE
+}
+
+// IDs are immutable GitHub user IDs. Trust comes from owner configuration.
+struct DiffApproval {
+    reviewer: str = ""
+    commit: str = ""
+    state: str = ""
+    body: str = ""
+}
+
+fn inspected_diff(review: DiffApproval, trusted: Vec<str>, author: str, base: str, head: str) -> bool {
+    !author.is_empty() && !review.reviewer.is_empty() && review.reviewer != author &&
+    trusted.contains(review.reviewer) && review.state == "APPROVED" &&
+    valid_merge_oid(base) && valid_merge_oid(head) && base.len() == head.len() && base != head &&
+    review.commit == head && review.body == "I inspected the diff $base...$head"
+}
+
+test "merge ceiling fails closed and approval binds both revisions" {
+    assert merge_ceiling("",REVIEWED_MERGE) == MANUAL_MERGE
+    assert merge_ceiling(REVIEWED_MERGE,"") == MANUAL_MERGE
+    assert merge_ceiling(APPROVED_QUEUE,REVIEWED_MERGE) == APPROVED_QUEUE
+    assert merge_ceiling(REVIEWED_MERGE,APPROVED_QUEUE) == APPROVED_QUEUE
+    assert merge_ceiling(REVIEWED_MERGE,REVIEWED_MERGE) == REVIEWED_MERGE
+    let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let review = DiffApproval {reviewer:"2",commit:head.clone(),state:"APPROVED",body:"I inspected the diff $base...$head"}
+    assert inspected_diff(review,["2"],"1",base,head)
+    assert !inspected_diff(review,["2"],"2",base,head)
+    assert !inspected_diff(review,["3"],"1",base,head)
+    assert !inspected_diff(review,["2"],"1",head,base)
+    assert !inspected_diff(DiffApproval {body:"LGTM",..review.clone()},["2"],"1",base,head)
+}
+
+@derive(std.Json) struct MergeRuleRow {
+    project: u64 = 0
+    mode: str = ""
+}
+
+// A missing row preserves per-action approval, including explicit queue cards.
+fn stored_rules(mut db: bsqlite.Database) -> Vec<MergeRuleRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rules: Vec<MergeRuleRow> = []
+    if num_at(db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='merge_rules'")?,0,0)==0 { return [] }
+    let rows = db.query("SELECT project,mode FROM merge_rules ORDER BY project")?
+    for i in 0..rows.len() {
+        rules.push(MergeRuleRow {project:num_at(rows,i,0),mode:text_at(rows,i,1)})
+    }
+    move rules
+}
+
+fn save_merge_rule(mut db: bsqlite.Database, project: u64, mode: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !(project > 0 && mode == "Inherit") && !one_of([MANUAL_MERGE,APPROVED_QUEUE,REVIEWED_MERGE],mode) { return "Unknown merge mode" }
+    db.transaction_immediate { mut tx =>
+        if project != 0 && num_at(read_sql(mut tx,"SELECT COUNT(*) FROM projects WHERE id=? AND gone=0",[num(project)])?,0,0)!=1 { return "Unknown project" }
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS merge_rules(project INTEGER PRIMARY KEY,mode TEXT NOT NULL,revision INTEGER NOT NULL)")?
+        let _ = run_sql(mut tx,"INSERT INTO merge_rules VALUES(?,?,1) ON CONFLICT(project) DO UPDATE SET mode=excluded.mode,revision=revision+1 WHERE mode<>excluded.mode",[num(project),txt(mode)])?
+        ""
+    }?
+}
+
+fn selected_rule(rules: Vec<MergeRuleRow>, project: u64) -> str {
+    for row in rules { if row.project == project { return row.mode.clone() } }
+    if project == 0 { MANUAL_MERGE } else { "Inherit" }
+}
+
+// Missing rows retain the old explicit owner-approved queue; configured
+// scopes use the most restrictive policy and never infer reviewed permission.
+fn effective_merge_rule(rules: Vec<MergeRuleRow>, project: u64) -> str {
+    if rules.is_empty() { return APPROVED_QUEUE }
+    let space = selected_rule(rules,0)
+    let choice = selected_rule(rules,project)
+    if project == 0 || choice == "Inherit" { space } else { merge_ceiling(space,choice) }
+}
+
+fn rule_choices(s: State, mut v: ui.View<Msg>, project: u64, label: str) {
+    let title = rule_title(s.merge_rules,project,label)
+    section(mut v,"rule-$project",title,0) { mut v =>
+        v.row("choices",ui.Box {gap:8.0}) { mut v =>
+            if project > 0 { pill(mut v,"Inherit",selected_rule(s.merge_rules,project)=="Inherit",.MergeRule(project,"Inherit")) }
+            for mode in [MANUAL_MERGE,APPROVED_QUEUE,REVIEWED_MERGE] {
+                pill(mut v,if mode==REVIEWED_MERGE { "Reviewed evidence only" } else { mode.clone() },selected_rule(s.merge_rules,project)==mode,.MergeRule(project,mode.clone()))
+            }
+        }
+    }
+}
+
+fn rule_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process } {
+    if from_agent() || args.len()!=3 { return 2u8 }
+    let home = base_dir()
+    if home.is_empty() || far_of(home).is_some() { return 2u8 }
+    let project = if args[1]=="space" { 0u64 } else { std.text.parse_u64(args[1]) ?? return 2u8 }
+    if project==0 && args[1]!="space" { return 2u8 }
+    let mode = if project > 0 && args[2]=="inherit" { "Inherit" } else if args[2]=="manual" { MANUAL_MERGE } else if args[2]=="queue" { APPROVED_QUEUE } else if args[2]=="reviewed" { REVIEWED_MERGE } else if project>0 && args[2].starts_with("reviewer=") { args[2].clone() } else if project>0 && args[2].starts_with("candidate=https://github.com/") { args[2].clone() } else { return 2u8 }
+    let db = open_store(home) ?? return 2u8
+    defer bsqlite.Database.close(move db)
+    if mode.starts_with("candidate=") {
+        let parts = mode.split("=")
+        if parts.len()!=2 { return 2u8 }
+        let now = unix_now()
+        let board = State {projects:[],home:home.clone(),now}
+        let _ = sync(mut db,mut board) ?? return 2u8
+        ask_merge(mut board,parts[1],"squash")
+        let target = board.view.merging
+        if target.project!=project || target.way!="squash" || target.url!=parts[1] { return 2u8 }
+        let result = reviewed_card(mut db,target,now.to_u64(),"") ?? return 2u8
+        return if result.is_empty() { 0u8 } else { 2u8 }
+    }
+    if mode.starts_with("reviewer=") {
+        let parts = mode.split("=")
+        if parts.len()!=2 { return 2u8 }
+        let id = verified_reviewer(home,parts[1],"")
+        if id.is_empty() { return 2u8 }
+        let result = set_reviewer(mut db,project,id) ?? return 2u8
+        return if result.is_empty() { 0u8 } else { 2u8 }
+    }
+    let error = save_merge_rule(mut db,project,mode) ?? return 2u8
+    if error.is_empty() { 0u8 } else { 2u8 }
+}
+
+test "merge controls preserve old boards and reject agent CLI edits" {
+    provide { std.sys.Host } { provide { std.sys.MemFs,MergeCardClock,std.sys.Env.Test,std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Env.Test.set(AGENT_MARK,"1")
+        std.sys.Env.Test.set("THREADLANE_BLOOD_HOME","/board")
+        assert rule_cli(["--merge-policy","space","reviewed"]) == 2u8
+        assert !(std.sys.Fs.exists("/board/threadlane.db") ?? true)
+        std.sys.Env.Test.set(AGENT_MARK,"")
+        {
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        assert consent_stamp(mut db,1)? == MERGE_POLICY
+        assert effective_merge_rule(stored_rules(mut db)?,1)==APPROVED_QUEUE
+        assert selected_rule(stored_rules(mut db)?,0)==MANUAL_MERGE
+        assert selected_rule(stored_rules(mut db)?,1)=="Inherit"
+        assert !save_merge_rule(mut db,99,REVIEWED_MERGE)?.is_empty()
+        assert save_merge_rule(mut db,0,APPROVED_QUEUE)?.is_empty()
+        assert save_merge_rule(mut db,1,REVIEWED_MERGE)?.is_empty()
+        assert set_reviewer(mut db,1,"fixture-user")?.is_empty()
+        }
+        std.sys.Env.Test.set(AGENT_MARK,"1")
+        assert rule_cli(["--merge-policy","space","manual"]) == 2u8
+        assert rule_cli(["--merge-policy","1","manual"]) == 2u8
+        assert rule_cli(["--merge-policy","1","reviewer=none"]) == 2u8
+        std.sys.Env.Test.set(AGENT_MARK,"")
+        let reopened = open_store("/board")?
+        defer bsqlite.Database.close(move reopened)
+        let rules = stored_rules(mut reopened)?
+        assert selected_rule(rules,0)==APPROVED_QUEUE && selected_rule(rules,1)==REVIEWED_MERGE
+        assert trusted_id(mut reopened,1)?=="fixture-user"
+        assert rule_title(rules,1,"Project").contains("Effective Approved queue")
+        let stamp = consent_stamp(mut reopened,1)?
+        assert !stamp.is_empty()
+        assert save_merge_rule(mut reopened,0,MANUAL_MERGE)?.is_empty()
+        assert effective_merge_rule(stored_rules(mut reopened)?,1)==MANUAL_MERGE
+        assert consent_stamp(mut reopened,1)?.is_empty()
+        assert save_merge_rule(mut reopened,0,APPROVED_QUEUE)?.is_empty()
+        assert consent_stamp(mut reopened,1)? != stamp
+        assert merge_ceiling(selected_rule(rules,0),selected_rule(rules,1))==APPROVED_QUEUE
+    } }
+}
+
+fn rule_title(rules: Vec<MergeRuleRow>, project: u64, label: str) -> str {
+    let choice = if rules.is_empty() { "Legacy owner approval" } else { selected_rule(rules,project) }
+    let effective = effective_merge_rule(rules,project)
+    "$label · $choice · Effective $effective · Green checks required. No checks blocks queueing. Reviewed evidence never sends a merge; owner approval remains required."
+}
+
+// Legacy explicit cards remain valid until either scope is edited.
+fn consent_stamp(mut db: bsqlite.Database, project: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rules = stored_rules(mut db)?
+    if rules.is_empty() { return MERGE_POLICY }
+    let mode = effective_merge_rule(rules,project)
+    if mode==MANUAL_MERGE { return "" }
+    let rows = read_sql(mut db,"SELECT COALESCE(MAX(CASE WHEN project=0 THEN revision END),0),COALESCE(MAX(CASE WHEN project=? THEN revision END),0) FROM merge_rules",[num(project)])?
+    "$MERGE_POLICY/$mode/${num_at(rows,0,0)}/${num_at(rows,0,1)}"
+}
+
+
+// Resolve the exact login twice, once for preview and once for confirmation.
+fn verified_reviewer(home:str, proposal:str, fake:str) -> str needs { std.sys.Process,std.sys.Stdio } {
+    if proposal=="none" { return "none" }
+    let parts = proposal.split(":")
+    if parts.len()==0 || parts.len()>2 || parts[0].is_empty() || parts[0].len()>39 { return "" }
+    let login = parts[0]
+    for c in login.chars() {
+        if !(c>='a' && c<='z' || c>='A' && c<='Z' || c>='0' && c<='9' || c=='-') { return "" }
+    }
+    let reply = merge_call(home,["api","--hostname","github.com","users/$login"],fake)
+    let id = read(reply.output,"node_id")
+    if reply.status!=DONE || read(reply.output,"type")!="User" || read(reply.output,"login")!=login || id.is_empty() || id=="none" { return "" }
+    std.sys.Stdio.eprintln("GitHub https://github.com/$login · immutable ID $id · confirm with reviewer=$login:$id")
+    if parts.len()==2 && parts[1]==id { id.clone() } else { "" }
+}

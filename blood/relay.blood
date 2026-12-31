@@ -3,9 +3,13 @@ namespace threadlane
 // One request and one response in flight on an authenticated SSH channel.
 // Only the desktop supplies a ticket. Neither peer supplies paths to the other.
 // Raise this whenever a worker of an earlier build would do something else with the same ticket.
-const RELAY_VERSION: u64 = 26
+// v38 combines prior draft identity, verified fallback and quota/refusal holds.
+const MIN_RELAY_VERSION: u64 = 38
+const RELAY_VERSION: u64 = 43
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
+
+fn compatible_relay(v: u64) -> bool { v >= MIN_RELAY_VERSION && v <= RELAY_VERSION }
 
 @derive(std.Json) struct Exchange {
     version: u64 = RELAY_VERSION
@@ -16,6 +20,7 @@ const FRAME_LIMIT: u64 = 16777216
     answer: str = ""
     ack: bool = false
     stop: bool = false
+    @std.Json(omit_empty) cleanup: str = ""
 }
 
 @derive(std.Json) struct Update {
@@ -31,6 +36,7 @@ const FRAME_LIMIT: u64 = 16777216
     result: str = ""
     progress: str = ""
     todo: str = ""
+    @std.Json(omit_empty) cleanup: str = ""
 }
 
 @derive(std.Json) struct Station {
@@ -56,8 +62,9 @@ fn safe_component(name: str, prefix: str) -> bool {
 }
 
 fn valid_exchange(q: Exchange, node: str) -> bool {
-    if q.version != RELAY_VERSION || q.node != node { return false }
-    if q.id.is_empty() { return q.ticket.is_empty() && !q.ack && q.request.is_empty() && q.answer.is_empty() }
+    if !compatible_relay(q.version) || q.node != node { return false }
+    if q.id.is_empty() { return q.ticket.is_empty() && !q.ack && q.request.is_empty() && q.answer.is_empty() && !q.stop && q.cleanup.len() <= 8192 }
+    if !q.cleanup.is_empty() { return false }
     if !safe_component(q.id, ".job-") { return false }
     if q.ack { return q.ticket.is_empty() && q.request.is_empty() && q.answer.is_empty() }
     if q.answer.is_empty() { return q.request.is_empty() }
@@ -95,10 +102,20 @@ fn launch_remote(dir: str, node: str, at: str) -> bool needs { std.sys.Process }
     detached(cmd)
 }
 
-fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Option<Update> needs { std.sys.Fs, std.sys.Process } {
+fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>, home: str = "", now: i64 = 0, wake: SleepWatch = SleepWatch {}, turns: str = "") -> Option<Update> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !valid_exchange(q, cfg.node) { return .None }
     let u = Update { node: cfg.node.clone(), id: q.id.clone(), installed: installed.clone() }
-    if q.id.is_empty() { return .Some(move u) }
+    if q.id.is_empty() {
+        if !q.cleanup.is_empty() {
+            let request = std.json.decode<CleanRequest>(q.cleanup) ?? return .None
+            let locked: Option<std.sys.Fs.Lock> = if turns.is_empty() { .None } else { std.sys.Fs.make_dir_all(turns) ?? return .None; std.sys.Fs.try_lock_path("$turns/measurement.lock") ?? return .None }
+            defer { if move locked is .Some(held) { held.release() } }
+            if !turns.is_empty() && locked.is_none() {
+                u.cleanup = std.json.encode(CleanReport { id: request.id.clone(), mode: request.mode.clone(), problem: "Benchmark measurement lease; cleanup deferred." })
+            } else { u.cleanup = std.json.encode(worker_cleanup(home, root, cfg, request, now)) }
+        }
+        return .Some(move u)
+    }
     let dir = "$root/${q.id}"
     if q.ack {
         if std.sys.Fs.exists("$dir/result") ?? false { std.sys.Fs.remove_tree(dir) ?? return .None }
@@ -107,7 +124,7 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Opt
     // A link sends the ticket once. After that the copy here counts.
     let raw = if q.ticket.is_empty() { std.sys.Fs.read_text("$dir/ticket") ?? return .None } else { q.ticket.clone() }
     let ticket = std.json.decode<Ticket>(raw) ?? return .None
-    if !ticket.review || ticket.node != cfg.node || ticket.agent >= AGENTS.len() || ticket.session.starts_with("-") { return .None }
+    if ticket.grant_run != 0 || !ticket.review || ticket.node != cfg.node || ticket.agent >= AGENTS.len() || ticket.owner_at > 253402300799 || ticket.session.starts_with("-") { return .None }
     if !(std.sys.Fs.exists(dir) ?? return .None) {
         std.sys.Fs.create_dir(dir) ?? return .None
     }
@@ -115,16 +132,31 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Opt
         let old = std.sys.Fs.read_text("$dir/ticket") ?? return .None
         if old != raw { return .None }
     } else if !save_projects("$dir/ticket", raw) { return .None }
+    // A claimed worker whose lock is no longer held ended without a result. Never launch
+    // the same ticket again; recover its terminal evidence instead. A suspended worker
+    // retains its lock, and reconnect continues the exact same ticket.
+    let gone = abandoned(dir)
+    if gone && !(std.sys.Fs.exists("$dir/result") ?? return .None) {
+        let err = Reply { status: "Worker stopped", output: "The worker ended without a result. Its worktree keeps any edits." }
+        if !save_projects("$dir/result", std.json.encode(err)) { return .None }
+    }
+    if q.stop && !(std.sys.Fs.exists("$dir/stop") ?? true) && !save_projects("$dir/stop", "") { return .None }
     if !(std.sys.Fs.exists("$dir/result") ?? return .None) && !(std.sys.Fs.exists("$dir/claimed") ?? return .None) {
+        if q.stop {
+            let _ = finish_unclaimed(dir, Reply { status: STOPPED, output: "Stopped before remote launch." })
+            u.result = std.sys.Fs.read_text("$dir/result") ?? ""
+            return .Some(move u)
+        }
+        // Store the original ticket but do not claim it until this host stays awake.
+        if !ticket_awake(wake, ticket) { return .Some(move u) }
         let at = place_dir(cfg, ticket.place)
         if at.is_empty() || !installed.contains(AGENTS[ticket.agent]) || !launch_remote(dir, cfg.node, at) {
             let err = Reply { status: NO_START, output: if at.is_empty() { "This project is not set up on ${cfg.node}. Set it up again in Machines." } else { "Check the worker checkout and CLI installation." } }
-            u.result = std.json.encode(err)
-            if !save_projects("$dir/result", u.result) { return .None }
+            let _ = finish_unclaimed(dir, err)
+            u.result = std.sys.Fs.read_text("$dir/result") ?? ""
             return .Some(move u)
         }
     }
-    if q.stop && !(std.sys.Fs.exists("$dir/stop") ?? true) && !save_projects("$dir/stop", "") { return .None }
     u.result = std.sys.Fs.read_text("$dir/result") ?? ""
     if !u.result.is_empty() { return .Some(move u) }
     u.progress = std.sys.Fs.read_text("$dir/progress") ?? ""
@@ -148,7 +180,7 @@ fn read_station(home: str, node: str) -> Option<Station> needs { std.sys.Fs } {
     if cfg.node == node && (cfg.workspace.is_empty() || cfg.workspace.starts_with("/")) && cfg.projects.all(|p| !p.name.is_empty() && p.dir.starts_with("/")) { .Some(cfg) } else { .None }
 }
 
-fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     if !ssh_label(node) { return 2u8 }
     let home = std.os.env("THREADLANE_RELAY_HOME") ?? (std.os.env("HOME") ?? return 2u8)
     if !home.starts_with("/") { return 2u8 }
@@ -164,6 +196,9 @@ fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, st
     let installed = installed_agents()
     let exe = std.sys.Fs.resolve(own_path()) ?? own_path()
     let built = stamp(exe)
+    let awake_file = "$root/awake-$node"
+    let wake = worker_wake(awake_file)
+    worker_beat(mut wake, awake_file)
     loop {
         let buf = std.bytes.Bytes.new()
         loop {
@@ -176,14 +211,22 @@ fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, st
         reap()
         let line = buf.to_str() ?? return 2u8
         let q = std.json.decode<Exchange>(line) ?? return 2u8
+        worker_beat(mut wake, awake_file)
         // A project can be set up here while this link is open.
         let cfg = read_station(home, node) ?? return NOT_SET_UP
-        let .Some(u) = worker_sync(q, cfg, root, installed) else { return 2u8 }
+        let .Some(u) = worker_sync(q, cfg, root, installed, std.os.env("HOME") ?? "", unix_now(), wake, physical_slots()) else { return 2u8 }
         if q.id.is_empty() {
             u.resources = read_resources(root)
             u.capabilities = detect_capabilities()
             u.measurement = measurement_words(physical_slots())
             for checkout in cfg.projects {
+                if cfg.projects.len() <= 32 && blood_detected(u.capabilities) {
+                    let probe = std.sys.argv_command(["git", "-C", checkout.dir.clone(), "rev-parse", "--verify", "HEAD^{commit}"])
+                    probe.stdout = .Capture
+                    std.sys.timeout(mut probe, 250000000)
+                    let head = execute(probe)
+                    if head.status == DONE { u.capabilities.heads.push("${checkout.name}=${head.output.trim()}") }
+                }
                 let free = free_kb(checkout.dir)
                 if free == 0 || free < u.resources.disk { u.resources.disk = free }
             }
@@ -210,7 +253,7 @@ fn rpc(mut child: std.sys.IoChild, msg: Exchange) -> Option<Update> needs { std.
     }
     let text = buf.to_str() ?? return .None
     let update = std.json.decode<Update>(text) ?? return .None
-    if update.version != RELAY_VERSION || update.node != msg.node || update.id != msg.id { return .None }
+    if !compatible_relay(update.version) || update.node != msg.node || update.id != msg.id { return .None }
     if !update.request.is_empty() && !safe_component(update.request, ".ask-") { return .None }
     .Some(move update)
 }
@@ -275,8 +318,9 @@ fn worker_update_busy(pool: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64, cloud: bool = false) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64, cloud: bool = false, probe_target: str = "") needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let last = 0u64
+    let last_probe = std.sys.Clock.now()
     let sent: Vec<str> = []
     while alive(owner) && !worker_update_busy(pool) {
         let now = std.sys.Clock.now()
@@ -288,6 +332,12 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64, cloud
             save_capabilities(pool, node, u.capabilities)
             let _ = save_projects(measurement_path(pool, node), u.measurement)
             last = now
+            // Keep slow SSH checks out of the forwarding process.
+            if !cloud && !probe_target.is_empty() && now - last_probe >= 240000000000 {
+                last_probe = now
+                if stored_worker_endpoint(node) == probe_target { let _ = own_process("--inspect-worker", node) }
+            }
+            if owner != 0 && !link_cleanup(mut child, pool, node) { return }
         }
         let entries = std.sys.Fs.list(pool) ?? return
         let active = false
@@ -376,6 +426,7 @@ fn connect(node: str, owner: u64, endpoint: str = "", cloud: bool = false) -> u8
             std.sys.Clock.sleep(std.time.millis(250))
             continue
         }
+        if !cloud { let _ = save_projects("$pool/build-status-$RELAY_VERSION-$WORKER_BUILD", inspect_build(node, target, false)) }
         let cmd = if cloud { cloud_command("hub", node) } else { ssh_command(target, config, ["--relay-stdio", node.clone()]) }
         let opts = std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Capture, stderr: if owner == 0 { .Inherit } else { .Null },
@@ -388,7 +439,7 @@ fn connect(node: str, owner: u64, endpoint: str = "", cloud: bool = false) -> u8
                 return 2u8
             }
         }
-        sync_link(mut child, pool, node, owner, cloud)
+        sync_link(mut child, pool, node, owner, cloud, target)
         let why = match child.wait_within(2000000000) ?? .None { .Some(.Code { code: n }) => if cloud { if n == 0 { "" } else { "Relay pairing unavailable. Check the relay client and worker." } } else { trouble_words(n.to_i64()) }, _ => "" }
         child.abort()
         if (std.sys.Fs.read_text("$pool/trouble") ?? "") != why { let _ = save_projects("$pool/trouble", why) }
@@ -461,34 +512,148 @@ fn update_worker_link(node: str, endpoint: str, seen: str, force: bool, supplied
     ensure_worker(endpoint, seen, force, supplied)
 }
 
+priv fn build_written_since(path: str, started: i64) -> bool needs { std.sys.Fs } {
+    let meta = std.sys.Fs.stat(path) ?? return false
+    meta.modified.ns >= started
+}
+
+fn refresh_worker_build(node: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !ssh_label(node) || cloud_registered(node) { return }
+    let pool = "${links_dir()}/$node"
+    let endpoint = stored_worker_endpoint(node)
+    if !pool.starts_with("/") || !endpoint_valid(endpoint) || worker_update_busy(pool) { return }
+    let started = std.sys.Clock.wall().ns
+    let report = inspect_build(node, endpoint, false)
+    if worker_update_busy(pool) || stored_worker_endpoint(node) != endpoint { return }
+    let path = "$pool/build-status-$RELAY_VERSION-$WORKER_BUILD"
+    if build_written_since(path, started) { return }
+    let _ = save_projects(path, report)
+}
+
+fn inspect_build(node: str, endpoint: str, verify: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let checked = run_there(endpoint, LOOK_THERE, [], 60)
+    let read = if checked.status == DONE && said_there(checked.output, "end") == "yes" { run_there(endpoint, READ_WORKER, [], 20) } else { checked.clone() }
+    let report = build_report(node, checked, read, verify)
+    if !verify && report.starts_with("Different build") {
+        let folder = stored_worker_artifacts()
+        let supplied = if folder.is_empty() { std.os.env("THREADLANE_WORKER_ARTIFACTS") ?? "" } else { folder.clone() }
+        let target = worker_target(said_there(checked.output, "system"), said_there(checked.output, "arch"))
+        return "$report\n${artifact_hint(supplied, target)}"
+    }
+    report.clone()
+}
+
+fn build_report(node: str, checked: Reply, read: Reply, verify: bool) -> str {
+    if checked.status != DONE || said_there(checked.output, "end") != "yes" { return "Offline or timed out. Check SSH and retry." }
+    let station = std.json.decode<Station>(said_there(checked.output, "config")) ?? return "Check worker enrollment and retry."
+    if station.node != node { return "Worker identity changed. Check enrollment." }
+    let remote = std.json.decode<WorkerBuild>(said_there(read.output, "build")) ?? WorkerBuild {}
+    let platform = worker_target(said_there(checked.output, "system"), said_there(checked.output, "arch"))
+    let local = WorkerBuild { version: VERSION, relay: RELAY_VERSION, build: WORKER_BUILD }
+    let exact = read.status == DONE && matches_worker(local, remote) && said_there(checked.output, "version") == VERSION
+    if verify && !exact { return "Verification failed. Worker build unchanged or unconfirmed. Check the artifact and retry." }
+    if platform.is_empty() { return "Unsupported platform. No matching artifact." }
+    let protocol = if remote.relay == 0 { "unknown" } else if remote.relay == RELAY_VERSION { "compatible" } else { "incompatible" }
+    let state = if remote.relay > RELAY_VERSION { "Newer worker relay. Update this app first" } else if WORKER_BUILD.is_empty() { "Unstamped hub. Rebuild with make build before updating" } else if exact { "Same build" } else if remote.build.is_empty() { "Build unknown" } else { "Different build" }
+    "$state · $platform · worker ${remote.version} ${remote.build} · protocol ${remote.relay} ($protocol)"
+}
+
 /// The hub selects an authenticated artifact compatible with itself; an older worker need not understand this protocol.
+fn worker_update_ok(words: str) -> bool { words.starts_with("Verified installation") || words.starts_with("Already up to date") }
+
+@derive(std.Json) struct WorkerUpdateAttempt {
+    target: WorkerBuild
+    words: str
+}
+
+priv fn write_worker_attempt(pool: str, words: str) needs { std.sys.Fs } {
+    let target = WorkerBuild { version: VERSION, relay: RELAY_VERSION, build: WORKER_BUILD }
+    let _ = save_projects("$pool/update", std.json.encode(WorkerUpdateAttempt { target, words: words.clone() }))
+}
+
+// The update result is an event, never a current compatibility observation.
+// Older unscoped files and results against prior hub builds stay explicitly historical.
+priv fn worker_attempt_words(raw: str, local: WorkerBuild) -> str {
+    if raw.is_empty() { return "None recorded" }
+    let attempt = std.json.decode<WorkerUpdateAttempt>(raw) ?? return "Historical (target unknown): $raw"
+    let t = attempt.target
+    let scope = if matches_worker(local, t) { "Recorded for this target" } else { "Historical (different hub target)" }
+    "$scope · ${t.version} ${t.build} · protocol ${t.relay}: ${attempt.words}"
+}
+
 fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if cloud_registered(node) { return "Update Threadlane on the relay worker locally." }
     let pool = "${links_dir()}/$node"
     let endpoint = stored_worker_endpoint(node)
     if !ssh_label(node) || !pool.starts_with("/") || !endpoint_valid(endpoint) { return "Only an enrolled SSH worker can be updated here." }
-    std.sys.Fs.make_dir_all(pool) ?? return "Cannot write to $pool."
-    let _ = save_projects("$pool/update", "Checking the worker's installed build…")
+    std.sys.Fs.make_dir_all(pool) ?? return "Cannot write worker status."
+    write_worker_attempt(pool, "Checking the worker's installed build…")
     let checked = run_there(endpoint, LOOK_THERE, [], 60)
     let raw = said_there(checked.output, "config")
     let had = std.json.decode<Station>(raw) ?? Station { node: "", workspace: "" }
-    let words = if said_there(checked.output, "end").is_empty() { "Cannot reach the configured SSH endpoint: ${last_words(checked.output)}" }
-        else if !raw.is_empty() && had.node != node { "The configured endpoint has another worker identity. Nothing changed." }
+    let words = if checked.status != DONE || said_there(checked.output, "end") != "yes" { "Offline or timed out. Check SSH and retry." }
+        else if had.node != node { "The configured endpoint has another worker identity. Nothing changed." }
         else {
+            let platform = worker_target(said_there(checked.output, "system"), said_there(checked.output, "arch"))
+            write_worker_attempt(pool, "Checking trusted artifact for $platform · $VERSION $WORKER_BUILD and verifying worker…")
             let wrong = update_worker_link(node, endpoint, checked.output, true, stored_worker_artifacts())
-            if wrong.is_empty() { if raw.is_empty() { "Compatible worker installed. Attach its projects again; its worker configuration is missing." } else { "Worker is compatible with this Threadlane build." } } else { wrong.clone() }
+            if !wrong.is_empty() && !wrong.starts_with("Already up to date") { wrong.clone() } else {
+                let result = inspect_build(node, endpoint, true)
+                let _ = save_projects("$pool/build-status-$RELAY_VERSION-$WORKER_BUILD", result)
+                if result.starts_with("Same build") { if wrong.is_empty() { "Verified installation of $VERSION $WORKER_BUILD after reconnect." } else { wrong.clone() } } else { result.clone() }
+            }
         }
-    let _ = save_projects("$pool/update", words)
+    if !worker_update_ok(words) { let _ = save_projects("$pool/build-status-$RELAY_VERSION-$WORKER_BUILD", "Unconfirmed. Retry the check.") }
+    write_worker_attempt(pool, words.clone())
     move words
+}
+
+fn worker_action(status: str) -> str {
+    // Only the current check may disable the update action; history cannot.
+    let check = status.clone()
+    for line in status.split("\n") { if line.starts_with("Last SSH check: ") { check = line.clone(); break } }
+    if check.starts_with("Last SSH check: Same build") || check.starts_with("Last SSH check: Newer worker relay") { return "" }
+    if check.contains("retry") || check.contains("Retry") || check.contains("Stale") { return "Retry worker update" }
+    "Check and update worker"
+}
+
+fn cached_build(folder: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let path = "$folder/build-status-$RELAY_VERSION-$WORKER_BUILD"
+    let meta = std.sys.Fs.stat(path) ?? return "Checking installed build…"
+    let age = std.sys.Clock.wall().ns - meta.modified.ns
+    let report = std.sys.Fs.read_text(path) ?? return "Checking installed build…"
+    let checked = day_label(meta.modified.ns / 1000000000)
+    if age < 0 || age > 300000000000 { return "Stale build observation. Check again before updating. Historical ($checked): $report" }
+    "$report · checked $checked"
+}
+
+priv fn worker_attempt_time(folder: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let meta = std.sys.Fs.stat("$folder/update") ?? return " · time unavailable"
+    " · recorded ${day_label(meta.modified.ns / 1000000000)}"
 }
 
 fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     s.machines.clear()
     s.updates.clear()
     s.capacities.clear()
+    s.queue_reports.clear()
     for name in s.nodes {
-        s.capacities.push("${pressure_label(effective_slots(s, name), slots_of(s, name))}\n${capability_words(s, name)}${if benchmark_state(s, name).is_empty() { "" } else { "\n${benchmark_state(s, name)}" }}")
-        s.updates.push(if s.ssh.contains(name) { std.sys.Fs.read_text("${route(s, name)}/update") ?? "" } else { "" })
+        let cap = effective_slots(s, name)
+        let report = queue_report(s, name, cap)
+        s.queue_reports.push(report.clone())
+        s.capacities.push("${pressure_label(cap, slots_of(s, name))}\n$report\n${capability_words(s, name)}${if benchmark_state(s, name).is_empty() { "" } else { "\n${benchmark_state(s, name)}" }}")
+        s.updates.push(if s.ssh.contains(name) { {
+            let folder = route(s, name)
+            let transport = if roster(folder, name) is .None { "Offline or stale" } else { "Connected" }
+            let status = cached_build(folder)
+            let raw = std.sys.Fs.read_text("$folder/update") ?? ""
+            let local = WorkerBuild { version: VERSION, relay: RELAY_VERSION, build: WORKER_BUILD }
+            let attempt = worker_attempt_words(raw, local)
+            let at = if raw.is_empty() { "" } else {
+                worker_attempt_time(folder)
+            }
+            "Local target $VERSION $WORKER_BUILD · protocol $RELAY_VERSION\nTransport: $transport\nLast SSH check: $status\nLast update attempt: $attempt$at"
+        } } else { "" })
         let installed = if name == "Local" { installed_agents() }
             else { roster(route(s, name), name) ?? {
                 let why = if s.ssh.contains(name) { std.sys.Fs.read_text("${route(s, name)}/trouble") ?? "" } else { "" }
@@ -501,7 +666,7 @@ fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock 
 }
 
 test "remote RPC rejects unattended execution, reattaches by ticket and retains output until acknowledged" {
-    provide { std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
         let cfg = Station { node: "host", workspace: "/code" }
         let root = "/spool"
         let dir = "$root/.job-42"
@@ -511,7 +676,29 @@ test "remote RPC rejects unattended execution, reattaches by ticket and retains 
         let agents: Vec<str> = ["Codex"]
         assert worker_sync(q, cfg, root, agents).is_none()
         t.review = true
+        t.grant_run = 99
         q.ticket = std.json.encode(t)
+        assert worker_sync(q, cfg, root, agents).is_none()
+        assert !(std.sys.Fs.exists("$dir/ticket") ?? true)
+        t.grant_run = 0
+        q.ticket = std.json.encode(t)
+        for version in [41u64, 42] {
+            q.version = version
+            assert compatible_relay(version)
+            let held = std.sys.Fs.try_lock_path("$dir/lock") ?? fail bsqlite.Error.Io
+            let .Some(lock) = move held else { assert false; return }
+            assert claim(dir)
+            assert worker_sync(q, cfg, root, agents).is_some()
+            q.ticket = ""
+            assert worker_sync(q, cfg, root, agents).is_some()
+            assert !claim(dir)
+            lock.release()
+            let .Some(stopped) = worker_sync(q, cfg, root, agents) else { assert false; return }
+            assert stopped.result.contains("Worker stopped")
+            assert worker_sync(Exchange { node: "host", id: ".job-42", ack: true }, cfg, root, agents).is_some()
+            std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+            q.ticket = std.json.encode(t)
+        }
         assert claim(dir)
         assert worker_sync(q, cfg, root, agents).is_some()
         t.prompt = "different prompt"
@@ -565,13 +752,14 @@ test "a change to what workers receive comes with a new version" {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "26\nTicket node agent prompt session title asked review delegated tree existing publish deeds model bases base also place titles hours build_slots unattended heavy budget_off shelf\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows todo\nExchange version node id ticket request answer ack stop\nUpdate version node id installed resources capabilities measurement request question result progress todo"
+        assert std.text.join(rows, "\n") == "43\nTicket node agent prompt session title asked review delegated tree existing publish drafts grant_run github_login deeds model bases base also place titles hours build_slots unattended heavy budget_off shelf owner_at access verified_until revision sandbox agent_id agent_spec workspace_mode\nDeed act repo number replace title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used quota_at quota_profile revision default_at windows todo refusal images_sent\nExchange version node id ticket request answer ack stop cleanup\nUpdate version node id installed resources capabilities measurement request question result progress todo cleanup"
+        assert compatible_relay(38) && compatible_relay(39) && compatible_relay(40) && compatible_relay(41) && compatible_relay(42) && compatible_relay(43) && !compatible_relay(37)
     }
 }
 
 
 test "an enrolled worker without a named checkout advertises agents but never launches a ticket" {
-    provide { std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
         let cfg = Station { node: "office", workspace: "" }
         let agents: Vec<str> = ["Codex"]
         std.sys.Fs.make_dir_all("/spool") ?? fail bsqlite.Error.Io
@@ -584,5 +772,127 @@ test "an enrolled worker without a named checkout advertises agents but never la
             let reply = std.json.decode<Reply>(result.result) ?? fail bsqlite.Error.Io
             assert reply.status == NO_START && reply.output.contains("not set up") && !(std.sys.Fs.exists("/spool/$job/claimed") ?? true)
         }
+    }
+}
+
+test "reconnect keeps a live claim and records an abandoned claim without running it again" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
+        let cfg = Station { node: "host", workspace: "/code" }
+        let dir = "/spool/.job-sleep"
+        std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+        let ticket = Ticket { node: "host", agent: 0, prompt: "existing task", session: "prior-session", tree: "T-2-copy", review: true }
+        let q = Exchange { node: "host", id: ".job-sleep", ticket: std.json.encode(ticket) }
+        let agents: Vec<str> = ["Codex"]
+        let held = std.sys.Fs.try_lock_path("$dir/lock") ?? fail bsqlite.Error.Io
+        let .Some(guard) = move held else { assert false; return }
+        assert claim(dir)
+        let .Some(live) = worker_sync(q, cfg, "/spool", agents) else { assert false; return }
+        assert live.result.is_empty()
+        guard.release()
+        let .Some(dead) = worker_sync(q, cfg, "/spool", agents) else { assert false; return }
+        let reply = std.json.decode<Reply>(dead.result)?
+        assert reply.status == "Worker stopped"
+        assert (std.sys.Fs.read_text("$dir/ticket") ?? "") == q.ticket
+        let .Some(again) = worker_sync(q, cfg, "/spool", agents) else { assert false; return }
+        assert again.result == dead.result
+        let cancelled = Exchange { node: "host", id: ".job-cancelled", ticket: q.ticket.clone(), stop: true }
+        let .Some(stopped) = worker_sync(cancelled, cfg, "/spool", agents) else { assert false; return }
+        assert (std.json.decode<Reply>(stopped.result) ?? Reply { status: "", output: "" }).status == STOPPED
+        assert !(std.sys.Fs.exists("/spool/.job-cancelled/claimed") ?? true)
+    }
+}
+
+test "worker wake admission retains an unclaimed ticket and permits only a fresh owner request" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
+        let cfg = Station { node: "host", workspace: "" }
+        std.sys.Fs.make_dir_all("/spool") ?? fail bsqlite.Error.Io
+        let w = SleepWatch {}
+        sleep_beat(mut w, 1000000000, 1000000000000)
+        sleep_beat(mut w, 2000000000, 29800000000000)
+        let t = Ticket { node: "host", agent: 0, review: true, prompt: "background" }
+        let first = Exchange { node: "host", id: ".job-background", ticket: std.json.encode(t) }
+        let agents: Vec<str> = ["Codex"]
+        let deferred = worker_sync(first, cfg, "/spool", agents, "", 0, w) ?? fail bsqlite.Error.Io
+        assert deferred.result.is_empty()
+        assert !(std.sys.Fs.exists("/spool/.job-background/claimed") ?? true)
+        assert (std.sys.Fs.read_text("/spool/.job-background/ticket") ?? "") == first.ticket
+        t.owner_at = 29801
+        let owner = Exchange { node: "host", id: ".job-owner", ticket: std.json.encode(t) }
+        // The owner is admitted and reaches the actual checkout check; not a real launch.
+        let result = worker_sync(owner, cfg, "/spool", agents, "", 0, w) ?? fail bsqlite.Error.Io
+        assert (std.json.decode<Reply>(result.result) ?? Reply { status: "", output: "" }).status == NO_START
+        for n in 1..11u64 { sleep_beat(mut w, 2000000000 + n * 60000000000, 29800000000000 + (n * 60000000000).to_i64()) }
+        let background = worker_sync(first, cfg, "/spool", agents, "", 0, w) ?? fail bsqlite.Error.Io
+        assert (std.json.decode<Reply>(background.result) ?? Reply { status: "", output: "" }).status == NO_START
+        let again = worker_sync(first, cfg, "/spool", agents, "", 0, w) ?? fail bsqlite.Error.Io
+        assert again.result == background.result
+    }
+}
+
+test "prelaunch stop cannot overwrite a competing worker claim or an existing result" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
+        let cfg = Station { node: "host", workspace: "/code" }
+        let dir = "/spool/.job-race"
+        std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+        let ticket = Ticket { node: "host", agent: 0, prompt: "same task", review: true }
+        let q = Exchange { node: "host", id: ".job-race", ticket: std.json.encode(ticket), stop: true }
+        let agents: Vec<str> = ["Codex"]
+        let lock = std.sys.Fs.try_lock_path("$dir/lock") ?? fail bsqlite.Error.Io
+        let .Some(guard) = move lock else { assert false; return }
+        // The child has the lock but has not yet made the claim visible.
+        let update = worker_sync(q, cfg, "/spool", agents) ?? Update { node: "", id: "", result: "invalid" }
+        assert update.result.is_empty() && (std.sys.Fs.exists("$dir/stop") ?? false)
+        assert !(std.sys.Fs.exists("$dir/result") ?? true)
+        assert claim(dir)
+        guard.release()
+        // Even after releasing the lock, a claimed worker's result is its own.
+        assert !finish_unclaimed(dir, Reply { status: STOPPED, output: "wrong early result" })
+        let actual = std.json.encode(Reply { status: STOPPED, output: "worker acknowledged stop" })
+        assert save_projects("$dir/result", actual)
+        assert finish_unclaimed(dir, Reply { status: STOPPED, output: "wrong early result" })
+        assert (std.sys.Fs.read_text("$dir/result") ?? "") == actual
+    }
+}
+
+test "SSH build replies require fresh identity and exact executable after retry" {
+    let config = std.json.encode(Station { node: "office", workspace: "" })
+    let seen = Reply { status: DONE, output: "tl:system=Linux\ntl:arch=x86_64\ntl:version=$VERSION\ntl:config=$config\ntl:end=yes" }
+    let other = WorkerBuild { version: VERSION, relay: RELAY_VERSION, build: "different-$WORKER_BUILD" }
+    let old = Reply { status: DONE, output: "tl:build=${std.json.encode(other)}" }
+    let current = Reply { status: DONE, output: "tl:build=${worker_build_info()}" }
+    let timeout = Reply { status: TIMED_OUT, output: "private.example" }
+    assert build_report("office", seen, old, false).contains("compatible)")
+    assert build_report("office", seen, old, true).starts_with("Verification failed")
+    assert build_report("office", timeout, current, true).starts_with("Offline")
+    assert !build_report("office", timeout, current, true).contains("private.example")
+    assert build_report("other", seen, current, true).contains("identity changed")
+    assert build_report("office", seen, current, true).starts_with("Same build") == !WORKER_BUILD.is_empty()
+}
+
+test "Machines action and CLI exit distinguish retry, refusal, match and installation" {
+    assert worker_action("Last SSH check: Same build").is_empty()
+    assert worker_action("Last SSH check: Newer worker relay").is_empty()
+    assert worker_action("Last SSH check: Different build · compatible") == "Check and update worker"
+    assert worker_action("Offline or stale. Check SSH and retry.") == "Retry worker update"
+    assert worker_update_ok("Already up to date. No installation needed.")
+    assert worker_update_ok("Verified installation after reconnect.")
+    assert !worker_update_ok("Verification failed")
+    assert !worker_update_ok("Update this app first")
+}
+
+test "upgrading only the hub cannot turn historical compatibility into a current match" {
+    let before = WorkerBuild { version: "0.2.3", relay: 38, build: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    let after = WorkerBuild { version: "0.2.3", relay: 39, build: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+    let raw = std.json.encode(WorkerUpdateAttempt { target: before.clone(), words: "Already up to date. No installation needed." })
+    assert worker_attempt_words(raw, before).starts_with("Recorded for this target")
+    let historical = worker_attempt_words(raw, after)
+    assert historical.starts_with("Historical (different hub target)") && historical.contains("protocol 38")
+    assert worker_attempt_words("Worker is compatible with this build.", after).starts_with("Historical (target unknown)")
+    assert worker_action("Transport: Offline or stale\nLast SSH check: Different build · incompatible\nLast update attempt: $historical") == "Check and update worker"
+    assert worker_action("Last SSH check: Different build · incompatible\nLast update attempt: Newer worker relay") == "Check and update worker"
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert !build_written_since("/new-build", 0)
+        assert save_projects("/new-build", "Different build")
+        assert build_written_since("/new-build", 0)
     }
 }

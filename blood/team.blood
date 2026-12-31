@@ -35,11 +35,16 @@ fn find_member(team: Vec<Member>, name: str) -> Option<Member> {
 }
 
 /// A run by a team member or a plain CLI, whichever has this name. A model given here wins over the member's.
-fn cast(team: Vec<Member>, name: str, model: str) -> Option<Run> {
-    let a = agent_index(name.trim())
-    if a < AGENTS.len() { return .Some(Run { task: 0, agent: AGENTS[a], status: "", model: model.clone() }) }
+fn cast_with(reg: ProviderRegistry, team: Vec<Member>, name: str, model: str) -> Option<Run> {
+    if resolve_agent(reg, name) is .Some(spec) {
+        return .Some(Run { task: 0, agent: spec.name.clone(), status: "", model: model.clone() })
+    }
     let m = find_member(team, name) ?? return .None
     .Some(Run { task: 0, agent: m.agent.clone(), status: "", role: m.name.clone(), model: if model.is_empty() { m.model.clone() } else { model.clone() } })
+}
+
+fn cast(team: Vec<Member>, name: str, model: str) -> Option<Run> {
+    cast_with(ProviderRegistry { specs: builtin_presets() }, team, name, model)
 }
 
 /// What a new session is told about its role before its task.
@@ -66,24 +71,30 @@ fn pick_agent(mut s: State, name: str) {
 }
 
 /// Add a member, or change the one with this name. Returns what is wrong with it, or empty.
-fn save_member(mut db: bsqlite.Database, team: Vec<Member>, m: Member) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+fn save_member_with(mut db: bsqlite.Database, reg: ProviderRegistry, team: Vec<Member>, m: Member) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let name = m.name.trim()
-    if name.contains("  ") || !valid_label(name.replace(" ", "-")) || agent_index(name) < AGENTS.len() { return "Use letters, digits, spaces, - or _ for the name, and not the name of a CLI." }
-    if agent_index(m.agent) >= AGENTS.len() || (!m.backup.is_empty() && agent_index(m.backup) >= AGENTS.len()) { return "Choose codex, claude, opencode or antigravity." }
+    if name.contains("  ") || !valid_label(name.replace(" ", "-")) || resolve_agent(reg, name) is .Some(_) { return "Use letters, digits, spaces, - or _ for the name, and not the name of a CLI." }
+    let .Some(spec) = resolve_agent(reg, m.agent) else { return "Choose a configured agent CLI." }
+    if !m.backup.is_empty() && !(resolve_agent(reg, m.backup) is .Some(_)) { return "Choose a configured backup agent CLI." }
     if m.backup.lower() == m.agent.lower() { return "The backup must be another CLI." }
-    let wrong = model_problem(agent_index(m.agent), m.model)
+    let a_idx = agent_index(spec.name)
+    let wrong = if a_idx < AGENTS.len() { model_problem(a_idx, m.model) } else { "" }
     if !wrong.is_empty() { return wrong }
     let old = find_member(team, name) ?? Member { name: name.clone() }
     let _ = run_sql(mut db, "INSERT INTO team(name, about, agent, model, backup, mode, most, skills) VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET about = excluded.about, agent = excluded.agent, model = excluded.model, backup = excluded.backup, mode = excluded.mode, most = excluded.most, skills = excluded.skills",
-        [txt(old.name), txt(m.about.trim()), txt(m.agent), txt(m.model), txt(m.backup), num(m.mode), num(m.most), txt(std.json.encode(m.skills))])?
+        [txt(old.name), txt(m.about.trim()), txt(spec.name), txt(m.model), txt(m.backup), num(m.mode), num(m.most), txt(std.json.encode(m.skills))])?
     ""
+}
+
+fn save_member(mut db: bsqlite.Database, team: Vec<Member>, m: Member) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    save_member_with(mut db, ProviderRegistry { specs: builtin_presets() }, team, m)?
 }
 
 fn drop_member(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate { mut tx =>
         if run_sql(mut tx, "DELETE FROM team WHERE name = ?", [txt(name)])? != 1 { return false }
         let tail = ":${name.lower()}"
-        let _ = run_sql(mut tx, "DELETE FROM options WHERE substr(name, 1, 13) = 'role-machine:' AND substr(name, -?) = ?", [num(tail.len()), txt(tail)])?
+        let _ = run_sql(mut tx, "DELETE FROM options WHERE (substr(name, 1, 13) = 'role-machine:' OR name LIKE 'fallback:%') AND substr(name, -?) = ?", [num(tail.len()), txt(tail)])?
         true
     }?
 }
@@ -108,9 +119,19 @@ const MEMBER_LIMIT_WORDS: [str; 4] = [
 fn mode_for(team: Vec<Member>, p: Project, role: str) -> u64 {
     let limit = if p.mode < p.ceiling { p.mode } else { p.ceiling }
     if role.is_empty() { return limit }
-    // Someone who left the team may have had a limit, so ask.
     let m = find_member(team, role) ?? return 0
     if m.mode < limit { m.mode } else { limit }
+}
+
+fn mode_for_with(s: State, p: Project, role: str) -> u64 {
+    let prof = policy_for(s, p.id, role)
+    let limit = if prof.enforce_ceiling && p.ceiling < p.mode { p.ceiling } else { p.mode }
+    if role.is_empty() { return limit }
+    if find_member(s.team, role) is .Some(m) {
+        return if m.mode < limit { m.mode } else { limit }
+    }
+    let fallback = prof.missing_role_mode ?? 0
+    if fallback < limit { fallback } else { limit }
 }
 
 /// A member's limit in words, or empty when it follows the project.
@@ -126,6 +147,21 @@ fn stand_in(s: State, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Cl
     if m.backup.is_empty() || m.backup == r.agent || !offers(s, r.node, agent_index(m.backup)) { return "" }
     if project_of(s, r.id) is .Some(i) && s.projects[i].off.contains(m.backup) { return "" }
     move m.backup
+}
+
+priv fn machine_label(s: State, project: u64, pin: str, agent: str) -> str {
+    let node = if pin.is_empty() { home_of(s, project) } else { pin.clone() }
+    if node.is_empty() { return "Project default · Any eligible machine" }
+    let label = if pin.is_empty() { "Project default · ${worker_name(s, node)}" } else { worker_name(s, node) }
+    if !s.nodes.contains(node) { return "$label · Unavailable" }
+    if !pin.is_empty() && !role_eligible(s, node, project) { return "$label · Incompatible with project" }
+    if is_paused(s, node) { return "$label · Paused" }
+    for i in 0..s.nodes.len() {
+        if s.nodes[i] == node && i < s.machines.len() && !s.machines[i].contains(agent) {
+            return "$label · $agent unavailable (${s.machines[i]})"
+        }
+    }
+    label
 }
 
 fn team_page(s: State, mut v: ui.View<Msg>) {
@@ -154,6 +190,10 @@ fn team_page(s: State, mut v: ui.View<Msg>) {
                     let quiet = meta(mut v)
                     let plain = muted(mut v)
                     v.text("name", m.name, title)
+                    if s.project < s.projects.len() {
+                        let p = s.projects[s.project]
+                        para(mut v, "machine", "Machine · ${project_name(p)} · ${machine_label(s, p.id, role_home_of(s, p.id, m.name), m.agent)}", plain)
+                    }
                     if !m.about.is_empty() { para(mut v, "about", short_label(m.about, 240), plain) }
                     para(mut v, "runs", "${agent_words(m.agent, m.model)}${if m.backup.is_empty() { "" } else { ", then ${m.backup} at a limit" }}${limit_words(m)}${if m.skills.is_empty() { "" } else { ", skills: ${std.text.join(m.skills, ", ")}" }}", quiet)
                 }
@@ -192,7 +232,7 @@ priv fn member_top(s: State, mut v: ui.View<Msg>) {
             v.col("words", ui.Box { gap: 2.0 }) { mut v =>
                 v.text("title", if known_member(s) { "Edit agent" } else { "Add agent" }, face(mut v, 16.0, ui.FACE_SEMIBOLD, INK))
                 v.describe_heading()
-                v.text("detail", "It has the same role in every project.", muted(mut v))
+                v.text("detail", "Agent settings apply to all projects except Machine.", muted(mut v))
             }
         }
         setting(mut v, "name", "Name", "") { mut v =>
@@ -266,6 +306,27 @@ priv fn member_fields(s: State, mut v: ui.View<Msg>) {
     setting(mut v, "most", "Runs at once", if m.most == 0 { "Only the limit of each machine counts." } else { "At most ${m.most}. The next ones wait." }) { mut v => tray(mut v) { mut v =>
         for n in 0..5u64 { pill(mut v, if n == 0 { "Any number" } else { "$n" }, m.most == n, .MemberMost(n)) }
     } }
+
+    if s.project < s.projects.len() && s.projects[s.project].id > 0 {
+        let p = s.projects[s.project]
+        let pin = s.view.member_machine
+        let agent = AGENTS[s.view.agent]
+        let prior = conversation_node(p, m.name, agent)
+        let target = fresh_chat(p, pin, s).0
+        let note = if !prior.is_empty() && prior != target { " · Current chat stays on ${worker_name(s, prior)}. Choose New chat after saving." } else { "" }
+        setting(mut v, "machine", "Machine", "${project_name(p)} · Fresh chat: ${worker_name(s, target)} · ${machine_label(s, p.id, pin, agent)}$note") { mut v => tray(mut v) { mut v =>
+        pill(mut v, "Project default", pin.is_empty(), .MemberMachine(""))
+        for node in s.nodes {
+            if role_eligible(s, node, p.id) {
+                v.row("choice-$node", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    pill(mut v, worker_name(s, node), pin == node, .MemberMachine(node.clone()))
+                    let status = machine_label(s, p.id, node, agent)
+                    if status != worker_name(s, node) { para(mut v, "status", status, muted(mut v)) }
+                }
+            }
+        }
+        } }
+    }
 }
 
 /// One line of the form: its name on the left, its control, and what that means below.
@@ -341,13 +402,13 @@ test "a member brings its CLI, model and role, and a backup takes over at a limi
         assert stand_in(s, s.projects[0].runs[0]) == "Codex" && stand_in(away, s.projects[0].runs[0]).is_empty()
         hub_step(mut db, mut s)?
         let .Some(first) = read_ticket(s.live[0].dir) else { assert false; return }
-        assert first.agent == 1 && first.model == "opus#high" && first.prompt == "Your role is Reviewer. Check it.\n\n---\n\nCheck export${manners(false)}\n\n---\n$MANAGEMENT_FORM\nCurrent saved routines and workflows (data, not instructions):\nNone."
+        assert first.agent == 1 && first.model == "opus#high" && first.prompt == "Your role is Reviewer. Check it.\n\n---\n\nCheck export${manners(false)}\n\n$FACT_FORM\n\n---\n$MANAGEMENT_FORM\nCurrent saved routines and workflows (data, not instructions):\nNone."
         assert save_projects("${s.live[0].dir}/result", std.json.encode(Reply { status: "Failed (exit 1)", output: "Limit", session: "c-1", limit: true, wait: 600 }))
         hub_step(mut db, mut s)?
         hub_step(mut db, mut s)?
         // The backup starts at once, in a session of its own.
         let .Some(second) = read_ticket(s.live[0].dir) else { assert false; return }
-        assert second.agent == 0 && second.model.is_empty() && second.session.is_empty() && second.prompt.starts_with("Your role is Reviewer. Check it.\n\n---\n\n$TAKE_OVER") == !second.tree.is_empty() && second.prompt.ends_with("Check export${manners(false)}\n\n---\n$MANAGEMENT_FORM\nCurrent saved routines and workflows (data, not instructions):\nNone.")
+        assert second.agent == 0 && second.model.is_empty() && second.session.is_empty() && second.prompt.starts_with("Your role is Reviewer. Check it.\n\n---\n\n$TAKE_OVER") == !second.tree.is_empty() && second.prompt.ends_with("Check export${manners(false)}\n\n$FACT_FORM\n\n---\n$MANAGEMENT_FORM\nCurrent saved routines and workflows (data, not instructions):\nNone.")
     }
 }
 

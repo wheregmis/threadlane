@@ -129,7 +129,7 @@ fn waiting_pictures(s: State, room: f32, mut v: ui.View<Msg>) {
                     v.row("picture$i", ui.Box { w: .Fixed(PICTURE_TILE), h: .Fixed(32.0), align: .Center, gap: 7.0, style: tile }) { mut v =>
                         icon(mut v, "icon", "photo", 13.0, BLUE)
                         let words = body(mut v)
-                        v.text("name", short_label(s.pics[i].name, 17), words)
+                        v.text("name", fitted(mut v, s.pics[i].name, ui.Font.sized(13.0, ui.FACE_REGULAR), PICTURE_TILE - 120.0), words)
                         push(mut v)
                         row_button(mut v, "drop", "Remove", "Remove ${s.pics[i].name}", .DropPic(i))
                     }

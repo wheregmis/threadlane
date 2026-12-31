@@ -63,28 +63,53 @@ fn talk_model(s: State) -> str { if find_member(s.team, s.view.role) is .Some(m)
 
 // A conversation stays on its originating worker unless the person explicitly picks another machine.
 // Only a new conversation uses the configured placement, falling back to Local for a stable session.
-fn chat_machine(s: State) -> str {
-    if !s.view.route_default { return s.nodes[s.target].clone() }
+fn chat_machine(s: State) -> str { chat_placement(s).0 }
+
+fn chat_placement(s: State) -> (str, str) {
+    if !s.view.route_default { return (s.nodes[s.target].clone(), "run choice") }
     let p = s.projects[s.project]
+    let prior = conversation_node(p, s.view.role, AGENTS[s.view.agent])
+    if !prior.is_empty() { return (prior, "existing conversation") }
+    fresh_chat(p, role_home_of(s, p.id, s.view.role), s)
+}
+
+fn conversation_node(p: Project, role: str, agent: str) -> str {
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if !r.node.is_empty() && (!r.role.is_empty() || r.agent == AGENTS[s.view.agent]) && r.role == s.view.role && !r.publish && in_talk(p, r) { return r.node.clone() }
+        if !r.node.is_empty() && (!role.is_empty() || r.agent == agent) && r.role == role && !r.publish && in_talk(p, r) { return r.node.clone() }
     }
-    let pin = route_for(s, p.id, s.view.role)
-    if pin.is_empty() { "Local" } else { pin }
+    ""
+}
+
+fn fresh_chat(p: Project, pin: str, s: State) -> (str, str) {
+    if !pin.is_empty() { return (pin.clone(), "role assignment") }
+    let home = home_of(s, p.id)
+    if home.is_empty() { ("Local", "local fallback") } else { (home, "project default") }
 }
 
 /// The conversation with whoever is chosen, on the chosen machine. A member keeps it on another CLI too.
 fn talk_with(s: State) -> Option<u64> {
     let p = s.projects[s.project]
+    // This looks through the same runs, so once is enough.
+    let machine = chat_machine(s)
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.node == chat_machine(s) && (!r.role.is_empty() || r.agent == AGENTS[s.view.agent]) && r.role == s.view.role && p.tasks[r.task].kind == CHAT && away(p, r.task) == 0 { return .Some(r.task) }
+        if r.node == machine && (!r.role.is_empty() || r.agent == AGENTS[s.view.agent]) && r.role == s.view.role && p.tasks[r.task].kind == CHAT && away(p, r.task) == 0 { return .Some(r.task) }
     }
     .None
 }
 
 priv fn in_talk(p: Project, r: Run) -> bool { r.task < p.tasks.len() && p.tasks[r.task].kind == CHAT && away(p, r.task) == 0 && !taken_back(r) }
+
+// Sync keeps job indices stable even when an older ID arrives late.
+fn chat_start(skip: u64, count: u64) -> u64 { if skip < count { skip } else { 0 } }
+
+fn chat_rows(p: Project) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    for i in 0..p.runs.len() { if in_talk(p, p.runs[i]) { rows.push(i) } }
+    rows.sort_by(|a, b| p.runs[a].id.cmp(p.runs[b].id))
+    rows
+}
 
 /// Changes whenever the conversation gets longer, so that its end can stay in view.
 fn talk_mark(s: State) -> str {
@@ -93,31 +118,71 @@ fn talk_mark(s: State) -> str {
     let size = 0u64
     let last = ""
     for r in p.runs { if in_talk(p, r) { count += 1; size += r.output.len() + r.waiting.len(); last = "${r.status} ${r.request}" } }
-    "${s.project} $count $size $last"
+    "${s.project} ${p.chat_rev} $count $size $last"
 }
 
 fn chat_column() -> ui.Id { ui.key("window").child("middle").child("project").child("page").child("column") }
 
+// How many messages are drawn at first, and with each press for more. Every one of them costs time in every frame.
+const TALK_STEP: u64 = 30
+
 /// Show the newest message, once the next frame has a place for it.
-fn show_latest(mut s: State) { s.view.back = false; s.view.jump = true }
+fn show_latest(mut s: State) {
+    s.view.back = false
+    s.new_reply = false
+    s.view.jump = true
+    // It would wait for messages that are left out again, and draw without end.
+    s.view.hold = .None
+    let count = chat_rows(s.projects[s.project]).len()
+    // The start moves ten messages at a time, so a new one at the end rarely moves the rest.
+    s.view.skip = if count > TALK_STEP { (count - TALK_STEP) / 10 * 10 } else { 0 }
+}
+
 
 /// Moves the thread there. A command cannot scroll, so the window's loop calls this between frames. A scroll that is
 /// sent past its end comes to rest at the end.
 fn keep_latest(mut s: State, mut scene: ui.Scene<Msg>) {
+    let thread = chat_column().child("talk").child("thread")
+    let now = scene.now_ns
+    if s.view.hold is .Some(was) {
+        // Earlier messages came in above the ones on screen, and push them down by their own height.
+        let all = chat_rows(s.projects[s.project])
+        if was >= all.len() { s.view.hold = .None }
+        else if scene.rect_of(thread.child("turn${all[s.view.skip]}")) is .Some(top) && scene.rect_of(thread.child("turn${all[was]}")) is .Some(old) {
+            if s.view.hold_for == 8 { s.view.hold_at = top.y }
+            let _ = scene.eph.scroll_by(thread, old.y - s.view.hold_at, 10000000.0, now)
+            s.view.hold_for -= 1
+            if s.view.hold_for == 0 { s.view.hold = .None }
+        }
+        s.history_y = scene.scroll_of(thread)
+        scene.invalidate()
+        return
+    }
+    if s.view.back {
+        let y = scene.scroll_of(thread)
+        let previous = s.history_y
+        s.history_y = y
+        // ReadBack has no measured offset until this first frame.
+        if previous < 0.0 { return }
+        let down = y > previous
+        let .Some(range) = scene.scroll_range_of(thread) else { return }
+        if !down || y < range.most { return }
+        show_latest(mut s)
+    }
     if !s.view.jump { return }
     s.view.jump = false
-    let now = scene.now_ns
-    let _ = scene.eph.scroll_by(chat_column().child("talk").child("thread"), 10000000.0, 10000000.0, now)
+    let _ = scene.eph.scroll_by(thread, 10000000.0, 10000000.0, now)
     scene.invalidate()
 }
 
 fn follow_talk(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) {
-    if !s.view.jump { return }
+    if !s.view.jump && !(s.view.page == .Chat && s.view.back) { return }
     let at = r.find_slot(ui.app.MAIN) ?? return
     let .Some(w) = r.take_slot(at) else { return }
+    let paused = s.view.back
     keep_latest(mut s, mut w.session.scene)
     r.restore_slot(at, move w)
-    r.invalidate(ui.app.MAIN)
+    if !paused || !s.view.back { r.invalidate(ui.app.MAIN) }
 }
 
 fn transcript(s: State, mut v: ui.View<Msg>) {
@@ -132,13 +197,18 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                     v.scroll("thread", ui.Box { h: .Fill, w: .Fill, gap: 22.0 }) { mut v =>
                         let quiet = muted(mut v)
                         for i in 0..p.messages.len() { para(mut v, "draft$i", "Never sent: ${p.messages[i]}", quiet) }
-                        for i in 0..p.runs.len() { if in_talk(p, p.runs[i]) { exchange(s, i, mut v) } }
+                        let all = chat_rows(p)
+                        let first = chat_start(s.view.skip, all.len())
+                        if first > 0 { rest(mut v, "Show earlier messages", first) }
+                        // As high as the button, so nothing moves when the last of them come in.
+                        else if all.len() > TALK_STEP { v.row("start", ui.Box { h: .Fixed(tap_high(mut v)), align: .Center, justify: .Center }) { mut v => let small = meta(mut v); v.text("words", "The conversation starts here", small) } }
+                        for n in first..all.len() { exchange(s, all[n], mut v) }
                         v.spacer("end", .Fixed(1.0), .Fixed(2.0))
                     }
                 }
                 // Only the first turn of the wheel is taken, to stop following new words. The page scrolls by itself then.
                 if !s.view.back { v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise: _ } => if dy < 0.0 { .Send(.ReadBack) } else { .Pass }, _ => .Pass } } }
-                if s.view.back { v.row("newest", ui.Box { justify: .Center }) { mut v => button(mut v, "latest", "chevron.down", "Latest message", .Secondary, .Latest) } }
+                if s.view.back { v.row("newest", ui.Box { justify: .Center }) { mut v => if s.new_reply { para(mut v, "activity", "New activity", face(mut v, 13.0, ui.FACE_REGULAR, SOFT)) }; button(mut v, "latest", "chevron.down", "Latest message", .Secondary, .Latest) } }
             }
             if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
             message_box(s, mut v)
@@ -150,10 +220,17 @@ priv fn message_box(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     if p.gone_as > 0 { return }
     let k = talk_with(s)
-    let asked = k is .Some(at) && p.runs.any(|r| r.task == at && r.live && r.request == ASK_REQUEST)
+    let send = Msg.Submit
+    for r in p.runs {
+        if k == .Some(r.task) && r.live && r.request == ASK_REQUEST { send = .ChatReply(r.id, r.rev); break }
+    }
+    let asked = send is .ChatReply(_, _)
     let small = narrow(mut v)
     let box = framed(mut v, 10.0)
     v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
+        let (node, reason) = chat_placement(s)
+        let hint = if reason == "existing conversation" { " · New chat uses current placement" } else { "" }
+        para(mut v, "destination", "Next message · ${worker_name(s, node)} · $reason$hint", muted(mut v))
         waiting_pictures(s, text_room(mut v, CHAT_WIDE, 20.0), mut v)
         // Keep the editable line in view even when a paste spans many screens.
         let (start, end) = chat_line(p.draft, chat_field(s, p.draft).selection.caret)
@@ -162,7 +239,7 @@ priv fn message_box(s: State, mut v: ui.View<Msg>) {
             let (prev, _) = chat_line(p.draft, start - 1)
             v.text_box("previous", p.draft[prev..start - 1], .Fill, .Fixed(20.0), line)
         }
-        talk(s, mut v, "chat-entry", CHAT_BOX, if asked { "Answer ${chosen(s)}…" } else { "Message ${chosen(s)}…" }, p.draft, .Submit) { move value => .Edit(move value) }
+        talk(s, mut v, "chat-entry", CHAT_BOX, if asked { "Answer ${chosen(s)}…" } else { "Message ${chosen(s)}…" }, p.draft, send.clone()) { move value => .Edit(move value) }
         if end < p.draft.len() {
             let (_, next) = chat_line(p.draft, end + 1)
             v.text_box("next", p.draft[end + 1..next], .Fill, .Fixed(20.0), line)
@@ -170,12 +247,37 @@ priv fn message_box(s: State, mut v: ui.View<Msg>) {
         v.row("foot", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             who_menu(s, mut v)
             push(mut v)
-            if k is .Some(at) && !active(s, at) { ui.kit.icon_button(mut v, "fresh", "Start over with ${chosen(s)}", "plus", .Sm, .Ghost, theme(v), .PutAway(p.tasks[at].id, ARCHIVED)) }
+            if k is .Some(at) && !active(s, at) { button(mut v, "fresh", "plus", "New chat", .Quiet, .PutAway(p.tasks[at].id, ARCHIVED)) }
             // The phone's photos cannot be chosen yet.
-            if phone(mut v) {} else if small { ui.kit.icon_button(mut v, "attach", "Attach", "photo", .Sm, .Ghost, theme(v), .AddPics) } else { button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics) }
-            button(mut v, "Send", "arrow.up", "Send", .Primary, .Submit)
+            if phone(mut v) {} else if small { icon_button(mut v, "attach", "Attach", "photo", .Quiet, .AddPics) } else { button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics) }
+            button(mut v, "Send", "arrow.up", "Send", .Primary, send.clone())
         }
     }
+}
+
+/// The lines of an answer from GitHub that only the agent needs, such as the data of a pull request, or 0. In a
+/// conversation they would push everything else away.
+priv fn github_data(r: Run) -> u64 {
+    if !r.publish || r.status != DONE { return 0 }
+    let text = r.output.trim()
+    let many = std.text.lines(text).len()
+    if text.starts_with("{") || text.starts_with("[") || many > 20 { many } else { 0 }
+}
+
+test "Chat leaves out what GitHub answered to an agent, and keeps what a person reads" {
+    let r = Run { task: 0, agent: "Codex", publish: true, status: DONE, output: "{\"number\": 7,\n\"title\": \"Export\"}" }
+    assert github_data(r) == 2
+    r.output = "[]"
+    assert github_data(r) == 1
+    r.output = "https://github.com/acme/web/pull/7"
+    assert github_data(r) == 0
+    r.output = std.text.join(Vec.filled<str>(21, "- a line"), "\n")
+    assert github_data(r) == 21
+    r.status = DEED_FAILED
+    assert github_data(r) == 0
+    r.status = DONE
+    r.publish = false
+    assert github_data(r) == 0
 }
 
 /// One message and what came of it.
@@ -202,13 +304,19 @@ priv fn exchange(s: State, i: u64, mut v: ui.View<Msg>) {
             if !r.live && r.status != DONE { chip(mut v, "state", r.status) }
             let when = if r.live { "" } else { ago(s.now, r.at) }
             if !when.is_empty() { v.text("when", when, quiet) }
+            push(mut v)
+            copy_button(s, r, mut v)
         }
-        if !spoken(r).is_empty() { prose(mut v, "output", spoken(r), text_room(mut v, CHAT_WIDE, 0.0)) }
+        if github_data(r) > 0 {
+            let quiet = muted(mut v)
+            para(mut v, "read", "GitHub's answer went to the agent, ${github_data(r)} line${if github_data(r) == 1 { "" } else { "s" }}.", quiet)
+        }
+        else if !spoken(r).is_empty() { prose(mut v, "output", spoken(r), text_room(mut v, CHAT_WIDE, 0.0)) }
         if at is .Some(n) { request_card(s, n, 0, mut v) }
-        else if r.live { busy_line(r, mut v) }
+        else if r.live { busy_line(s, r, mut v) }
         let made = made_by(r)
         for id in made { handed(s, id, mut v) }
-        if s.projects.any(|q| !under_way(q, made).is_empty()) {
+        if !made.is_empty() && s.projects.any(|q| !under_way(q, made).is_empty()) {
             v.row("all", ui.Box { justify: .End }) { mut v => row_button(mut v, "stop-all", "Stop all", "Stop all tasks from this message", .StopAll(r.id)) }
         }
     }
@@ -218,7 +326,7 @@ priv fn exchange(s: State, i: u64, mut v: ui.View<Msg>) {
 priv fn unread_line(s: State, r: Run, mut v: ui.View<Msg>) {
     v.row("unread", ui.Box { justify: .End, align: .Center, gap: 2.0 }) { mut v =>
         let quiet = meta(mut v)
-        v.text("words", if r.waiting.is_empty() || r.waiting == SOON { unread_words(s, r) } else { r.waiting.clone() }, quiet)
+        v.text("words", if r.waiting.is_empty() || r.waiting == SOON { unread_words(s, r) } else { worker_wait_words(s, r.waiting) }, quiet)
         row_button(mut v, "back", "Take back", "Take back", .TakeBack(r.id))
     }
 }
@@ -235,17 +343,17 @@ priv fn launch_line(s: State, at: u64, mut v: ui.View<Msg>) -> bool {
         let ink = body(mut v)
         para(mut v, "words", ask_title(first), ink)
         button(mut v, "back", "", "Take back", .Quiet, .TakeBack(r.id))
-        button(mut v, "Approve once", "checkmark", "Approve once", .Primary, .Answer(r.id, job.request.clone(), true))
+        button(mut v, "Approve once", "checkmark", "Approve once", .Primary, .Answer(r.id, r.rev, job.request.clone(), true))
     }
     true
 }
 
-priv fn busy_line(r: Run, mut v: ui.View<Msg>) {
+priv fn busy_line(s: State, r: Run, mut v: ui.View<Msg>) {
     v.row("busy", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         let waits = !r.waiting.is_empty() && r.waiting != SOON
-        if waits { icon(mut v, "icon", "clock", 12.0, MUTED) } else { ui.kit.spinner(mut v, "spin", 12.0, rgb(v, BLUE)) }
+        if waits { icon(mut v, "icon", "clock", 12.0, MUTED) } else { spinner(mut v, "spin", 12.0, rgb(v, BLUE)) }
         let quiet = muted(mut v)
-        v.text("words", if r.stop { "Stopping…" } else if waits { r.waiting.clone() } else if spoken(r).is_empty() { "Reading…" } else { "Still working…" }, quiet)
+        v.text("words", if r.stop { "Stopping…" } else if waits { worker_wait_words(s, r.waiting) } else if spoken(r).is_empty() { "Reading…" } else { "Still working…" }, quiet)
         if !r.stop { row_button(mut v, "stop", "Stop", "Stop", .Stop(r.id)) }
     }
 }

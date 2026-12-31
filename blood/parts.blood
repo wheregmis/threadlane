@@ -107,6 +107,37 @@ fn icon(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: u32) {
     v.decorative()
 }
 
+/// How long the ring that marks a running agent rests between two steps.
+const SPIN_MS: u64 = 125
+
+/// The ring that marks a running agent. The library's own turns by drawing the whole window again at the screen's full
+/// rate. Agents can run for hours, so this one takes a step at a time, and the window's loop draws it only then.
+fn spinner(mut v: ui.View<Msg>, key: str, size: f32, color: ui.Color) {
+    // The iPhone app has a loop of its own.
+    if phone(mut v) { ui.kit.spinner(mut v, key, size, color); return }
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, t =>
+        let width = std.num.max<f32>(1.5, size * 0.125)
+        // Eight steps make a turn, and the ring is open for a quarter of it.
+        let start = ((t.millis() / SPIN_MS.to_f64()).to_u64() % 8).to_f32() * 0.7854
+        c.arc(ui.canvas.Pt { x: size / 2.0, y: size / 2.0 }, (size - width) / 2.0, start, start + 4.7124, ui.canvas.StrokeStyle { width, ink: color, caps: ui.CAP_ROUND })
+    }
+    v.decorative()
+}
+
+/// Whether a ring turns somewhere: the sidebar shows every running agent on every page.
+fn spinning(s: State) -> bool { s.live.any(|job| job.request.is_empty()) }
+
+/// A small button that is only a symbol. Its words are for a screen reader. The library's own draws letters in place of
+/// symbols on Linux, too small to read.
+fn icon_button(mut v: ui.View<Msg>, key: str, spoken: str, symbol: str, kind: Kind, move msg: Msg) {
+    let quiet = !(kind is .Secondary)
+    let st = ui.Style {
+        bg: .Some(if quiet { ui.Color.clear() } else { rgb(v, RAISED) }), hover_bg: .Some(if quiet { rgb(v, HOVER) } else { rgb(v, PICKED) })
+        border_w: 1.0, border: .Some(if quiet { ui.Color.clear() } else { rgb(v, EDGE) }), radius: 7.0
+    }
+    press(mut v, key, spoken, 0u8, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }, st, move msg) { mut v => icon(mut v, "icon", symbol, 13.0, MUTED) }
+}
+
 fn push(mut v: ui.View<Msg>) { v.spacer("push", .Fill, .Fixed(1.0)) }
 
 fn rule(mut v: ui.View<Msg>, key: str) {
@@ -132,6 +163,18 @@ fn row_button(mut v: ui.View<Msg>, key: str, label: str, spoken: str, move msg: 
         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, MUTED)
         v.text("label", label, ink)
     }
+}
+
+/// The text of an answer cannot be selected, so this puts all of it on the clipboard. The phone has no way to do that yet.
+fn copy_button(s: State, r: Run, mut v: ui.View<Msg>) {
+    if phone(mut v) || r.live || r.publish || spoken(r).is_empty() { return }
+    let done = s.view.copied == r.id
+    row_button(mut v, "copy", if done { "Copied" } else { "Copy" }, if done { "Copied the answer" } else { "Copy the answer" }, .Copy(r.id))
+}
+
+/// The end of what is shown of a long list, with the number left out.
+fn rest(mut v: ui.View<Msg>, label: str, left: u64) {
+    v.row("rest", ui.Box { justify: .Center }) { mut v => row_button(mut v, "more", "$label ($left)", "$label, $left left", .More) }
 }
 
 fn button_sized(mut v: ui.View<Msg>, key: str, symbol: str, label: str, kind: Kind, w: ui.Sizing, move msg: Msg) {
@@ -172,7 +215,7 @@ priv fn nav(mut v: ui.View<Msg>, key: str, symbol: str, label: str, count: u64, 
             v.text("fresh", "$fresh", meta(mut v))
         }
         if count > 0 { badge(mut v, count) }
-        else if running { ui.kit.spinner(mut v, "running", 11.0, rgb(v, BLUE)) }
+        else if running { spinner(mut v, "running", 11.0, rgb(v, BLUE)) }
     }
 }
 
@@ -192,12 +235,13 @@ fn badge(mut v: ui.View<Msg>, count: u64) {
 fn tone(status: str) -> (str, u32) {
     match status {
         "Not started" | "Archived" | "Later" => ("circle.dashed", MUTED)
-        "Queued" => ("clock", MUTED)
+        "Queued" | "Approved" => ("clock", MUTED)
         "Paused" => ("pause.fill", MUTED)
         "Guest" => ("person.2", MUTED)
-        "Running" | "Approved" | "Declining" => ("play.fill", BLUE)
+        "Running" | "Declining" => ("play.fill", BLUE)
         "Waiting on you" => ("questionmark.circle.fill", AMBER)
-        "Done" => ("checkmark", GREEN)
+        "Done" | "Checked, no change" => ("checkmark", GREEN)
+        "Partial" => ("clock", AMBER)
         _ => ("exclamationmark.triangle.fill", RED)
     }
 }
@@ -213,7 +257,7 @@ fn chip(mut v: ui.View<Msg>, key: str, status: str) {
 }
 
 /// One line of a choice, with a quiet note on the right. `many` marks a list where several can be on.
-priv fn choice(mut v: ui.View<Msg>, key: str, label: str, note: str, selected: bool, move msg: Msg, many: bool = false) {
+priv fn choice(mut v: ui.View<Msg>, key: str, label: str, note: str, selected: bool, move msg: Msg, many: bool = false, room: f32 = 0.0) {
     let st = ui.Style {
         bg: .Some(if selected { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, HOVER))
         radius: 7.0, pad: ui.Insets.xy(8.0, 0.0)
@@ -223,7 +267,7 @@ priv fn choice(mut v: ui.View<Msg>, key: str, label: str, note: str, selected: b
         let off = if many { "square" } else { "circle" }
         icon(mut v, "icon", if selected { on } else { off }, 12.0, if selected { BLOOD } else { FAINT })
         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, if selected { INK } else { MUTED })
-        v.text("label", label, ink)
+        v.text("label", if room > 0.0 { fitted(mut v, label, ui.Font.sized(13.0, ui.FACE_MEDIUM), room) } else { label.clone() }, ink)
         push(mut v)
         if !note.is_empty() {
             let quiet = meta(mut v)
@@ -286,16 +330,20 @@ fn entry(mut v: ui.View<Msg>, key: str, hint: str, value: str, send: |move str| 
 
 /// A centred message for a screen with nothing on it. The caller draws the way forward in `next`.
 fn nothing(mut v: ui.View<Msg>, symbol: str, title: str, detail: str, next: |mut ui.View<Msg>| -> ()) {
-    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets { bottom: 60.0 } }) { mut v =>
+    // A phone's keyboard leaves little room, and on a small phone none.
+    let tight = phone(mut v) && v.height() < 600.0
+    if tight && v.height() < 480.0 { v.spacer("empty", .Fixed(1.0), .Fill); return }
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets { bottom: if tight { 0.0 } else { 60.0 } } }) { mut v =>
         let disc = v.style(ui.Style { bg: .Some(rgb(v, RAISED)), radius: 14.0 })
-        v.row("disc", ui.Box { w: .Fixed(52.0), h: .Fixed(52.0), align: .Center, justify: .Center, style: disc }) { mut v =>
+        if !tight { v.row("disc", ui.Box { w: .Fixed(52.0), h: .Fixed(52.0), align: .Center, justify: .Center, style: disc }) { mut v =>
             icon(mut v, "icon", symbol, 20.0, MUTED)
-        }
+        } }
         v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
         let head = face(mut v, 16.0, ui.FACE_SEMIBOLD, INK)
         v.text("title", title, head)
         let quiet = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(rgb(v, MUTED)) })
-        v.text_box("detail", detail, .Fixed(if phone(mut v) { v.width() - 72.0 } else { 400.0 }), .Hug, quiet)
+        // One line is only as wide as its words, so it is centred even where the text itself is not.
+        v.col("words", ui.Box { w: .Hug, max_w: if phone(mut v) { v.width() - 72.0 } else { 400.0 } }) { mut v => v.text("detail", detail, quiet) }
         v.spacer("gap2", .Fixed(1.0), .Fixed(6.0))
         next(mut v)
     }
@@ -321,4 +369,22 @@ fn key_names(words: str, mac: bool) -> str {
 
 test "shortcuts are named after the keys of the system" {
     assert key_names("⌘↩ and ⌘⌫", false) == "Ctrl+Enter and Ctrl+Backspace" && key_names("⌘K", true) == "⌘K"
+}
+
+test "the ring of a running agent takes steps, and does not keep the window drawing" {
+    let s = State { nodes: ["Local"] }
+    s.projects = [Project { tasks: [Task { id: 1, text: "Fix export" }], runs: [Run { id: 1, task: 0, agent: "Codex", node: "Local", status: RUNNING, live: true }] }]
+    assert !spinning(s)
+    s.live = [Live { project: 0, index: 0, dir: "" }]
+    let w = ui.Scene.open<Msg>(2048, 1240.0, 760.0)
+    let sh = ui.Window.headless(.Dark)
+    for page in PAGES {
+        navigate(mut s, page)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert spinning(s) && !w.wants_frame_now()
+    }
+    // A question waits for the person, so nothing turns.
+    s.live[0].request = "r"
+    assert !spinning(s)
 }

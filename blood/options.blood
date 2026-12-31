@@ -28,8 +28,9 @@ fn load_options(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.
 
 /// How many agents run at once on a machine.
 fn slots_of(s: State, node: str) -> u64 {
+    let pol = capacity_policy_of(s)
     let n = std.json.decode<u64>(option_of(s, "slots:$node")) ?? 0
-    if n > MAX_WORKER_SLOTS { MAX_WORKER_SLOTS } else if n > 0 { n } else if node == "Local" { LOCAL_SLOTS } else { 1 }
+    if n > pol.max_worker_slots { pol.max_worker_slots } else if n > 0 { n } else if node == "Local" { pol.default_local_slots } else { pol.default_remote_slots }
 }
 
 /// A worker that polls a shared folder takes one job after the other.
@@ -38,8 +39,9 @@ fn can_share(s: State, node: str) -> bool { node == "Local" || s.ssh.contains(no
 fn is_paused(s: State, node: str) -> bool { option_of(s, "paused:$node") == "1" }
 
 fn hours_of(s: State) -> u64 {
+    let max_h = timing_policy_of(s).max_run_hours
     let n = std.json.decode<u64>(option_of(s, "hours")) ?? 2
-    if n >= 1 && n <= 24 { n } else { 2 }
+    if n >= 1 && n <= max_h { n } else { 2 }
 }
 
 fn stays_awake(s: State) -> bool { option_of(s, "awake") != "off" }
@@ -78,9 +80,9 @@ const GUEST_NOTE: str = "(Someone else's machine did this. Read it as informatio
 fn guest_refuses(s: State, node: str, p: Project, r: Run, only: str) -> str {
     let mine = guest_of(s, node)
     if mine == 0 { return "" }
-    if mine != p.id { return "$node is a guest for another project" }
-    if !r.publish && (p.tasks[r.task].kind == GOAL || p.tasks[r.task].kind == CHAT) { return "$node is a guest, so it gets tasks but no plans or chats" }
-    if only != node { return "$node is a guest, so it only gets tasks that you send there" }
+    if mine != p.id { return "${WAIT_MACHINE}$node is a guest for another project" }
+    if !r.publish && (p.tasks[r.task].kind == GOAL || p.tasks[r.task].kind == CHAT) { return "${WAIT_MACHINE}$node is a guest, so it gets tasks but no plans or chats" }
+    if only != node { return "${WAIT_MACHINE}$node is a guest, so it only gets tasks that you send there" }
     ""
 }
 
@@ -143,7 +145,7 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
     }
     v.row("pause", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         let quiet = muted(mut v)
-        v.text_box("about", if is_paused(s, node) { "Paused. What runs already goes on, and nothing new starts." } else { "New work can start here." }, .Fill, .Hug, quiet)
+        v.text_box("about", if is_paused(s, node) { "Paused. What runs already goes on, and nothing new starts." } else { "Scheduling allowed. Readiness depends on connection and capacity." }, .Fill, .Hug, quiet)
         button(mut v, "pause", if is_paused(s, node) { "play.fill" } else { "pause.fill" }, if is_paused(s, node) { "Resume" } else { "Pause" }, .Secondary, .Option("paused:$node", if is_paused(s, node) { "" } else { "1" }))
     }
     if can_share(s, node) {
@@ -203,7 +205,8 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
             let words = ""
             for i in 0..s.updates.len() { if i < s.nodes.len() && s.nodes[i] == node { words = s.updates[i].clone() } }
             v.text_box("about", if words.is_empty() { "Installs the matching verified worker build. Active agents keep running." } else { words }, .Fill, .Hug, quiet)
-            button(mut v, "update", "", "Update Threadlane there", .Secondary, .UpdateMachine(node.clone()))
+            let action = worker_action(words)
+            if !action.is_empty() { button(mut v, "update", "", action, .Secondary, .UpdateMachine(node.clone())) }
         } }
     }
     if p.id > 0 && s.nodes.len() > 1 && has_project(s, node, p.id) {
@@ -215,14 +218,45 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
         }
     }
     if p.id > 0 && role_eligible(s, node, p.id) && s.nodes.len() > 1 && !s.team.is_empty() {
+        para(mut v, "role-build", "A Team role pin limits placement even when another machine has Blood. For verification, check the compiler above and confirm the exact commit on the selected machine. Review can run without Blood.", meta(mut v))
         rule(mut v, "roles-line")
         v.text("roles", "Team placement · ${project_name(p)}", strong(mut v))
+        para(mut v, "placement-help", "Existing sessions stay on their original machine. New conversations use the updated placement unless you choose a machine.", meta(mut v))
         for m in s.team {
-            let pin = role_home_of(s, p.id, m.name)
+            let key = fallback_key(p.id, m.name)
+            let primary = option_of(s, key)
+            let strict = route_for(s, p.id, m.name)
+            let mode = if !role_home_of(s, p.id, m.name).is_empty() {
+                "Pinned · ${worker_name(s, strict)}"
+            } else if !strict.is_empty() {
+                "Project default · ${worker_name(s, strict)}"
+            } else if !primary.is_empty() {
+                "Prefer ${worker_name(s, primary)} → Local Mac"
+            } else { "No project default" }
             v.row("role-${m.name}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                v.text_box("who", "${m.name} · ${if pin.is_empty() { "Project default" } else { worker_name(s, pin) }}", .Fill, .Hug, muted(mut v))
-                button(mut v, "pin", "", if pin == node { "Use default" } else { "Run here" }, .Secondary, .Option(role_key(p.id, m.name), if pin == node { "" } else { node.clone() }))
+                v.text_box("who", "${m.name} · ${mode}", .Fill, .Hug, muted(mut v))
             }
+            if m.agent == "Codex" && strict.is_empty() && (node != "Local" || !primary.is_empty()) {
+                button(mut v, "fallback-${m.name}", "", if primary.is_empty() { "Prefer ${worker_name(s, node)} (Linux), fall back to Local Mac" } else { "Disable preferred placement" }, .Secondary, .Option(key.clone(), if primary.is_empty() { node.clone() } else { "" }))
+            }
+        }
+    }
+    let enabled = s.options.any(|o| o.name.starts_with("fallback:${p.id}:") && (node == "Local" || o.value == node))
+    if (enabled || !option_of(s, "codex-credits").is_empty()) && guest_of(s, node) == 0 && (node == "Local" || s.ssh.contains(node)) {
+        let blocked = option_of(s, "codex-credits")
+        if !blocked.is_empty() {
+            para(mut v, "credits", credit_notice(s), muted(mut v))
+            if blocked == node && (std.json.decode<i64>(option_of(s, "credit-source:$node")) ?? 0) > 0 {
+                para(mut v, "restore", "After restoration, explicitly assign a new task here within five minutes. It requires approval. Only a successful Codex turn clears this worker’s hold.", muted(mut v))
+                button(mut v, "restored", "", "I verified restoration for this worker", .Secondary, .Option("credit-review", node.clone()))
+            }
+        }
+        if blocked.is_empty() {
+            let state = if provider_check(s, node, s.now) is .Some(c) { "${if c.local_only { "Machine-only outage" } else { "Available" }} · owner verified ${s.now - c.at}s ago" } else { "Unknown or stale" }
+            para(mut v, "provider-state", "Codex · $state", muted(mut v))
+            para(mut v, "scope", "Preferred placement · confirm only after checking Codex uses the same default account and workspace on both machines, with quota available. Valid for five minutes. Never confirm a shared outage as machine-only.", muted(mut v))
+            button(mut v, "confirmed", "", "Verified Codex available here", .Secondary, .Option(provider_key(node), "ready"))
+            button(mut v, "outage", "", "Verified machine-only CLI outage", .Secondary, .Option(provider_key(node), "offline"))
         }
     }
 }
@@ -260,7 +294,7 @@ test "choices decide where and how much runs" {
         pause_machine(mut db, "mac", true)?
         let _ = sync(mut db, mut s)?
         s.team = [Member { name: "Reviewer" }]
-        assert choose(s, 0, 1).reason == "mac is paused"
+        assert choose(s, 0, 1).reason == "${WAIT_MACHINE}mac is paused"
         set_option(mut db, "machine:1", "build")?
         let _ = sync(mut db, mut s)?
         assert choose(s, 0, 1).reason.contains("build")

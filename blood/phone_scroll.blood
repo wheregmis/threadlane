@@ -1,0 +1,282 @@
+namespace threadlane
+
+// App-owned extensions to the pinned UIKit host's event wire. The host emits
+// raw wheel deltas and no Up after a drag; ios/main.m observes real touch end
+// or cancellation without taking over UIKit's gesture or any control's input.
+const PHONE_TOUCH_END: u32 = 0x544c0001u32
+const PHONE_TOUCH_CANCEL: u32 = 0x544c0002u32
+
+priv struct PhonePan {
+    touching: bool = false
+    dragging: bool = false
+    momentum: bool = false
+    began_momentum: bool = false
+    last: u64 = 0
+    tick: u64 = 0
+    started: u64 = 0
+    velocity: f64 = 0.0
+    rate: f64 = 0.998
+    remainder: f64 = 0.0
+}
+
+priv fn pan_event(t:u64,delta:i32,phase:ui.ScrollPhase,momentum:ui.ScrollPhase) -> ui.engine.HostEvent {
+    ui.engine.HostEvent {kind:ui.engine.EV_SCROLL,mods:ui.engine.pack_wheel_mods(ui.Mods {},phase,momentum,true),a:0,b:delta,t_ns:t}
+}
+
+// Stop-tap is encoded as precise momentum Cancelled immediately before the
+// host Down with the same timestamp so Blood can consume only the tap that
+// stops a fling instead of accidentally activating a result behind it.
+priv fn pan_cancel(mut p:PhonePan,t:u64) -> Option<ui.engine.HostEvent> {
+    let active=p.dragging
+    let coasting=p.began_momentum
+    p=PhonePan {}
+    if coasting {.Some(pan_event(t,0,.None,.Cancelled))}
+    else if active {.Some(pan_event(t,0,.Cancelled,.None))}
+    else {.None}
+}
+
+// Returns at most one extra event before the original/translated event. No
+// timer, allocation or view relayout is required to compute the physics.
+priv fn phone_pan(mut p:PhonePan,ev:ui.engine.HostEvent,still:bool) -> (Option<ui.engine.HostEvent>,Option<ui.engine.HostEvent>) {
+    let t=ev.t_ns
+    if ev.kind==ui.engine.EV_DOWN {
+        let cancel=pan_cancel(mut p,t)
+        p.touching=true
+        p.last=t
+        return (cancel,.Some(ev))
+    }
+    if ev.kind==PHONE_TOUCH_CANCEL || ev.kind==ui.engine.EV_RESIZE {
+        let cancel=pan_cancel(mut p,t)
+        return (cancel,if ev.kind==PHONE_TOUCH_CANCEL {.None} else {.Some(ev)})
+    }
+    if ev.kind==ui.engine.EV_UP {
+        // An ordinary tap ends contact. If a host ever sends Up during a
+        // drag, end that phase rather than leave the gesture latched.
+        if p.dragging {return (pan_cancel(mut p,t),.Some(ev))}
+        p.touching=false
+        return (.None,.Some(ev))
+    }
+    if ev.kind==ui.engine.EV_SCROLL && ev.mods==0 && p.touching {
+        if ev.b==0 {return (.None,.None)}
+        let phase:ui.ScrollPhase=if p.dragging {.Changed} else {.Began}
+        let dt=if t>p.last {(t-p.last).to_f64()/1000000000.0} else {0.0}
+        if dt>0.0 && dt<0.1 {
+            let sample=ev.b.to_f64()/std.num.max<f64>(0.004,dt)
+            let capped=std.num.max<f64>(-256000.0,std.num.min<f64>(256000.0,sample))
+            p.velocity=if !p.dragging || capped*p.velocity<0.0 {capped} else {p.velocity*0.25+capped*0.75}
+        } else {p.velocity=0.0}
+        p.last=t
+        p.dragging=true
+        return (.None,.Some(pan_event(t,ev.b,phase,.None)))
+    }
+    if ev.kind==PHONE_TOUCH_END {
+        if !p.touching || !p.dragging {p.touching=false;return (.None,.None)}
+        p.touching=false
+        p.dragging=false
+        // The app-owned UIKit observer supplies actual timestamped samples,
+        // not callback timing. A valid zero sample also suppresses inertia.
+        let native=ev.b>=980000 && ev.b<=999000
+        if native {
+            p.rate=ev.b.to_f64()/1000000.0
+            p.velocity=std.num.max<f64>(-256000.0,std.num.min<f64>(256000.0,ev.a.to_f64()))
+        }
+        // A hold, an imperceptible swipe, or Reduce Motion never flings.
+        // Legacy unsampled events retain the prior recent-input requirement.
+        p.momentum=!still && (native || (t>=p.last && t-p.last<=90000000)) && std.f64.abs(p.velocity)>=320.0
+        p.tick=t
+        p.started=t
+        p.remainder=0.0
+        return (.None,.Some(pan_event(t,0,.Ended,.None)))
+    }
+    if ev.kind==ui.engine.EV_TICK && p.momentum {
+        if still || t<p.tick || t-p.tick>500000000 || t-p.started>5000000000 || std.f64.abs(p.velocity)<=80.0 {
+            let phase:ui.ScrollPhase=if still {.Cancelled} else {.Ended}
+            let extra:Option<ui.engine.HostEvent>=if p.began_momentum {.Some(pan_event(t,0,.None,phase))} else {.None}
+            p=PhonePan {}
+            return (extra,.Some(ev))
+        }
+        let elapsed=(t-p.tick).to_f64()/1000000000.0
+        if elapsed<0.001 {return (.None,.Some(ev))}
+        p.tick=t
+        // UIScrollView's deceleration rate is the velocity multiplier per
+        // millisecond. Integrate the exponential exactly over elapsed time,
+        // so a 60Hz screen, 120Hz screen or a delayed frame travel the same
+        // distance at the same physical time. Stop at a 5pt/s tail.
+        let drag= -1000.0*std.f64.ln(p.rate)
+        let remaining=std.f64.ln(std.f64.abs(p.velocity)/80.0)/drag
+        let dt=std.num.min<f64>(elapsed,remaining)
+        let next=p.velocity*std.f64.exp(-drag*dt)
+        let step=(p.velocity-next)/drag+p.remainder
+        let raw=step.to_i32()
+        p.remainder=step-raw.to_f64()
+        p.velocity=if elapsed>=remaining {0.0} else {next}
+        let phase:ui.ScrollPhase=if p.began_momentum {.Changed} else {.Began}
+        p.began_momentum=true
+        return (.Some(pan_event(t,raw,.None,phase)),.Some(ev))
+    }
+    (.None,.Some(ev))
+}
+
+// Ordinary board polling is never performed from a touch callback. During an
+// active drag the tick delays it until a gap, for at most 350 ms past its due
+// time. Pending owner actions and pairing/recovery are not delayed.
+// A direct touch can deliver several deltas between display-link ticks. Route
+// every delta immediately but present once on the next display tick; clicks,
+// keyboard and release/cancel still present as soon as they arrive.
+priv fn phone_paint_now(kind:u32,dragging:bool) -> bool {kind!=ui.engine.EV_SCROLL || !dragging}
+
+priv fn phone_can_beat(kind:u32,now:u64,due:u64,last_touch:u64,dragging:bool,urgent:bool) -> bool {
+    if now<due {return false}
+    if kind!=ui.engine.EV_TICK {return false}
+    if urgent {return true}
+    !dragging || now<last_touch || now-last_touch>=180000000 || now-due>=350000000
+}
+
+priv fn sample_phone(kind:u32,t:u64,delta:i32=0) -> ui.engine.HostEvent {
+    ui.engine.HostEvent {kind,mods:0,a:0,b:delta,t_ns:t}
+}
+
+test "phone gesture has precise phases, measured inertia and tap cancellation" {
+    let pan=PhonePan {}
+    let (a,down)=phone_pan(mut pan,sample_phone(ui.engine.EV_DOWN,100000000),false)
+    assert a.is_none() && down.is_some() && pan.touching
+    let (_,first)=phone_pan(mut pan,sample_phone(ui.engine.EV_SCROLL,116000000,-320),false)
+    assert first is .Some(e) && ui.engine.wheel_phase(e.mods)==.Began && ui.engine.wheel_precise(e.mods) && e.b == -320
+    let (_,second)=phone_pan(mut pan,sample_phone(ui.engine.EV_SCROLL,132000000,-320),false)
+    assert second is .Some(e) && ui.engine.wheel_phase(e.mods)==.Changed
+    let (_,end)=phone_pan(mut pan,sample_phone(PHONE_TOUCH_END,134000000),false)
+    assert end is .Some(e) && ui.engine.wheel_phase(e.mods)==.Ended && pan.momentum
+    let (momentum,_)=phone_pan(mut pan,sample_phone(ui.engine.EV_TICK,150000000),false)
+    assert momentum is .Some(e) && ui.engine.wheel_momentum_phase(e.mods)==.Began && e.b<0
+    let speed=std.f64.abs(pan.velocity)
+    let (next,_)=phone_pan(mut pan,sample_phone(ui.engine.EV_TICK,166000000),false)
+    assert next is .Some(e) && ui.engine.wheel_momentum_phase(e.mods)==.Changed && e.b<0 && std.f64.abs(pan.velocity)<speed
+    let (cancel,tap)=phone_pan(mut pan,sample_phone(ui.engine.EV_DOWN,170000000),false)
+    assert cancel is .Some(e) && ui.engine.wheel_momentum_phase(e.mods)==.Cancelled && e.t_ns==170000000
+    assert tap is .Some(e) && e.kind==ui.engine.EV_DOWN && !pan.momentum
+    let _=phone_pan(mut pan,sample_phone(ui.engine.EV_UP,180000000),false)
+    let (_,access)=phone_pan(mut pan,sample_phone(ui.engine.EV_SCROLL,200000000,-2000),false)
+    assert access is .Some(e) && e.mods==0 && !pan.momentum
+}
+
+test "phone slow or cancelled or reduced-motion gestures never coast; polling is bounded" {
+    for mode in [0u64,1,2,3] {
+        let pan=PhonePan {}
+        let _=phone_pan(mut pan,sample_phone(ui.engine.EV_DOWN,100000000),false)
+        let _=phone_pan(mut pan,sample_phone(ui.engine.EV_SCROLL,116000000,if mode==0 {1} else {160}),false)
+        let release=if mode==1 {230000000} else {120000000}
+        let _=phone_pan(mut pan,sample_phone(if mode==2 {PHONE_TOUCH_CANCEL} else {PHONE_TOUCH_END},release),mode==3)
+        assert !pan.momentum
+    }
+    assert !phone_can_beat(ui.engine.EV_SCROLL,500000000,100000000,500000000,true,false)
+    assert !phone_can_beat(ui.engine.EV_DOWN,500000000,100000000,500000000,true,true)
+    assert !phone_can_beat(ui.engine.EV_TICK,200000000,100000000,190000000,true,false)
+    assert phone_can_beat(ui.engine.EV_TICK,450000000,100000000,445000000,true,false)
+    assert phone_can_beat(ui.engine.EV_TICK,200000000,100000000,190000000,true,true)
+    assert phone_can_beat(ui.engine.EV_TICK,400000000,100000000,190000000,true,false)
+}
+
+priv fn fixture_phone_event(mut s:State,mut scene:ui.Scene<Msg>,mut sh:ui.FakeShell,mut pan:PhonePan,ev:ui.engine.HostEvent) {
+    let (extra,routed)=phone_pan(mut pan,ev,false)
+    for e in [extra,routed] {if e is .Some(host) {ui.ios.route_with(mut scene,mut s,host,draw,|mut a,move msg,move cmds| {on(mut a,msg,mut cmds);cmds})}}
+    if phone_paint_now(ev.kind,pan.dragging) {let _=scene.step_with(s,mut sh,ui.OutlineText {},draw)}
+}
+
+test "actual phone Home follows drag and then coasts without opening a result" {
+    let s=State {space:MAIN,spaces:[Space {name:MAIN,host:THE_MAC,waiting:0,trouble:""}],projects:[Project {id:1,directory:"/code"}]}
+    s.view.page=.Home
+    s.reads=Reads {known:true}
+    for i in 0..30u64 {
+        s.projects[0].tasks.push(Task {id:i+1,text:"Task $i"})
+        s.projects[0].runs.push(Run {id:i+1,task:i,agent:"Codex",status:DONE,output:"Result $i",at:i+1})
+    }
+    let scene=ui.Scene.open<Msg>(4096,390.0,844.0)
+    let sh=ui.FakeShell {}
+    let pan=PhonePan {}
+    let _=scene.step_with(s,mut sh,ui.OutlineText {},draw)
+    let list=ui.key("window").child("middle").child("project").child("home")
+    assert scene.scroll_range_of(list).is_some()
+    fixture_phone_event(mut s,mut scene,mut sh,mut pan,ui.engine.HostEvent {kind:ui.engine.EV_DOWN,mods:0,a:160*16,b:300*16,t_ns:100000000})
+    fixture_phone_event(mut s,mut scene,mut sh,mut pan,ui.engine.HostEvent {kind:ui.engine.EV_BLUR,mods:0,a:160*16,b:300*16,t_ns:110000000})
+    let before_frames=scene.frames
+    fixture_phone_event(mut s,mut scene,mut sh,mut pan,sample_phone(ui.engine.EV_SCROLL,116000000,-640))
+    fixture_phone_event(mut s,mut scene,mut sh,mut pan,sample_phone(ui.engine.EV_SCROLL,132000000,-640))
+    assert scene.frames==before_frames
+    fixture_phone_event(mut s,mut scene,mut sh,mut pan,sample_phone(ui.engine.EV_TICK,133000000))
+    assert scene.frames==before_frames+1
+    let direct=scene.scroll_of(list)
+    assert direct>60.0
+    fixture_phone_event(mut s,mut scene,mut sh,mut pan,native_phone_end(134000000,-2500))
+    for i in 0..8u64 {fixture_phone_event(mut s,mut scene,mut sh,mut pan,sample_phone(ui.engine.EV_TICK,150000000+i*16000000))}
+    let coast=scene.scroll_of(list)
+    assert coast>direct+60.0 && pan.momentum && s.task.is_none()
+    fixture_phone_event(mut s,mut scene,mut sh,mut pan,ui.engine.HostEvent {kind:ui.engine.EV_DOWN,mods:0,a:160*16,b:300*16,t_ns:280000000})
+    fixture_phone_event(mut s,mut scene,mut sh,mut pan,ui.engine.HostEvent {kind:ui.engine.EV_UP,mods:0,a:160*16,b:300*16,t_ns:300000000})
+    assert !pan.momentum && s.task.is_none() && s.view.page==.Home
+    let stopped=scene.scroll_of(list)
+    fixture_phone_event(mut s,mut scene,mut sh,mut pan,sample_phone(ui.engine.EV_TICK,320000000))
+    assert scene.scroll_of(list)==stopped
+}
+
+priv fn native_phone_end(t:u64,velocity:i32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent {kind:PHONE_TOUCH_END,mods:0,a:velocity*16,b:998000,t_ns:t}
+}
+
+priv fn measured_coast(hz:u64,velocity:i32) -> (f64,f64) {
+    let pan=PhonePan {}
+    let _=phone_pan(mut pan,sample_phone(ui.engine.EV_DOWN,100000000),false)
+    let _=phone_pan(mut pan,sample_phone(ui.engine.EV_SCROLL,116000000,-160),false)
+    let started=120000000u64
+    let _=phone_pan(mut pan,native_phone_end(started,velocity),false)
+    let distance=0i64
+    for n in 1..(hz*6) {
+        let t=started+n*1000000000/hz
+        let (step,_)=phone_pan(mut pan,sample_phone(ui.engine.EV_TICK,t),false)
+        if step is .Some(ev) {distance+=ev.b.to_i64()}
+        if !pan.momentum {return (distance.to_f64()/16.0,(t-started).to_f64()/1000000000.0)}
+    }
+    (distance.to_f64()/16.0,6.0)
+}
+
+test "native-release momentum follows UIKit rate at 60 Hz and 120 Hz independent of cadence" {
+    let drag= -1000.0*std.f64.ln(0.998)
+    for speed in [50i32,350,1000,3000,6000,9000] {
+        let (x60,t60)=measured_coast(60,-speed)
+        let (x120,t120)=measured_coast(120,-speed)
+        let expected=(speed.to_f64()-5.0)/drag
+        let duration=std.f64.ln(speed.to_f64()/5.0)/drag
+        assert std.f64.abs(x60+expected)<=0.125
+        assert std.f64.abs(x120+expected)<=0.125
+        assert std.f64.abs(x60-x120)<=0.125
+        assert std.f64.abs(t60-duration)<0.04 && std.f64.abs(t120-duration)<0.025
+    }
+    let (slow,_)=measured_coast(60,-50)
+    let (fast,_)=measured_coast(120,-6000)
+    assert slow< -20.0 && fast< -2900.0
+}
+
+test "native touch release overrides dispatch delay and late tick does not kill momentum" {
+    let pan=PhonePan {}
+    let _=phone_pan(mut pan,sample_phone(ui.engine.EV_DOWN,100000000),false)
+    let _=phone_pan(mut pan,sample_phone(ui.engine.EV_SCROLL,132000000,-32),false)
+    // Callback arrived long after the last raw wheel; the actual finger
+    // samples nevertheless had a strong velocity. Trust native sample.
+    let _=phone_pan(mut pan,native_phone_end(300000000,-6000),false)
+    assert pan.momentum && pan.velocity== -96000.0
+    let (first,_)=phone_pan(mut pan,sample_phone(ui.engine.EV_TICK,316000000),false)
+    assert first is .Some(ev) && ev.b<0
+    // A main-thread relay/render hitch longer than the old 120ms cutoff.
+    let (late,_)=phone_pan(mut pan,sample_phone(ui.engine.EV_TICK,516000000),false)
+    assert late is .Some(ev) && ev.b<0 && pan.momentum
+    assert std.f64.abs(pan.velocity-(-96000.0*std.f64.pow(0.998,216.0)))<0.01
+    let (cancel,tap)=phone_pan(mut pan,sample_phone(ui.engine.EV_DOWN,520000000),false)
+    assert cancel is .Some(ev) && ui.engine.wheel_momentum_phase(ev.mods)==.Cancelled
+    assert tap.is_some() && !pan.momentum
+    let _=phone_pan(mut pan,sample_phone(ui.engine.EV_SCROLL,536000000,-640),false)
+    let _=phone_pan(mut pan,native_phone_end(540000000,0),false)
+    assert !pan.momentum
+    let _=phone_pan(mut pan,sample_phone(ui.engine.EV_DOWN,600000000),false)
+    let _=phone_pan(mut pan,sample_phone(ui.engine.EV_SCROLL,616000000,-640),false)
+    let _=phone_pan(mut pan,native_phone_end(620000000,-6000),true)
+    assert !pan.momentum
+}

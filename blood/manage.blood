@@ -85,10 +85,23 @@ priv fn change_words(p: Project, c: Change) -> str {
     }
 }
 
+/// Stable machine IDs for the targets shown to the person. Empty means automatic.
+fn plan_targets(s: State, project: u64, plan: Plan) -> Vec<str> {
+    let targets: Vec<str> = []
+    for t in plan.tasks {
+        let dest = if !t.project.is_empty() && named_project(s, t.project) is .Some(i) { s.projects[i].id } else { project }
+        let role = if find_member(s.team, t.agent) is .Some(m) { m.name.clone() } else { "" }
+        targets.push(route_for(s, dest, role))
+    }
+    move targets
+}
+
 /// The question that covers a plan's tasks and its changes to the board.
-fn whole_question(p: Project, plan: Plan, r: Run, team: Vec<Member>) -> str {
-    if plan.board.is_empty() { return plan_question(plan, r, team) }
-    let rows: Vec<str> = [if plan.tasks.is_empty() { "Change the board like this? What it starts launches without asking again." } else { plan_question(plan, r, team) }]
+fn whole_question(p: Project, plan: Plan, r: Run, s: State) -> str {
+    let targets = plan.targets.map(|node| if node.is_empty() { "Automatic (compatible machine)" } else { worker_name(s, node) })
+    let question = if plan.tasks.is_empty() { "Change the board like this? What it starts launches without asking again." } else { plan_question(plan, r, s.team, targets) }
+    if plan.board.is_empty() { return move question }
+    let rows: Vec<str> = [question]
     if !plan.tasks.is_empty() { rows.push("Also change the board:") }
     for c in plan.board { rows.push("- ${change_words(p, c)}") }
     std.text.join(rows, "\n")
@@ -103,7 +116,7 @@ fn change_board(mut db: bsqlite.Database, s: State, i: u64, lead: Run, c: Change
     }
     let name = "T-${c.task}"
     let k = spot(p, c.task) ?? p.tasks.len()
-    if k == p.tasks.len() || away(p, k) == DELETED || p.tasks[k].kind == CHAT { return "$name is not a task of this project." }
+    if k == p.tasks.len() || away(p, k) == DELETED || p.tasks[k].kind == CHAT || p.tasks[k].kind == RECOVERY_TASK { return "$name is not a task of this project." }
     let busy = "$name has a run in progress."
     let last = last_run(p, k)
     match c.act {
@@ -118,24 +131,29 @@ fn change_board(mut db: bsqlite.Database, s: State, i: u64, lead: Run, c: Change
             let r = p.runs[j]
             if owner_asks(r) { return "$name waits for the person's own decision in Inbox." }
             if away(p, k) > 0 || (r.session.is_empty() && r.request != ASK_REQUEST) { return "$name has no session to continue." }
-            if r.request == ASK_REQUEST { return if reply_to(mut db, c.task, r, c.text, [], false)? { "Answered $name." } else { busy } }
+            if r.request == ASK_REQUEST { return if reply_to(mut db, c.task, r, c.text, [], false, "Lead")? { "Answered $name." } else { busy } }
             clear_wait(mut db, c.task)?
             let next = Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session: r.session.clone(), tree: r.tree.clone(), prompt: c.text.trim(), approved: true }
             if enqueue(mut db, c.task, next)? == 0 { busy } else { "Sent your message to $name." }
         }
         _ => {
             let r = Run { task: 0, agent: lead.agent.clone(), model: lead.model.clone(), status: "", node: lead.node.clone() }
-            if !c.agent.is_empty() { r = cast(s.team, c.agent, "") ?? move r; r.node = lead.node.clone() }
+            if !c.agent.is_empty() {
+                r = cast(s.team, c.agent, "") ?? return "$name was not started. The requested agent is no longer available."
+                r.node = if r.role.is_empty() { lead.node.clone() } else { route_for(s, p.id, r.role) }
+                if guest_of(s, r.node) > 0 { return "$name was not started. Only you can send work to a guest machine." }
+            }
             else if last_work(p, k) is .Some(j) { r = Run { task: 0, agent: p.runs[j].agent.clone(), role: p.runs[j].role.clone(), model: p.runs[j].model.clone(), status: "", node: p.runs[j].node.clone() } }
             if last is .Some(j) && unstarted(p.runs[j]) && !c.agent.is_empty() {
-                return if assign(mut db, s.team, p, p.runs[j], r)? { "Gave $name to ${run_name(r)}." } else { busy }
+                return if assign(mut db, s.team, p, p.runs[j], r, "lead assignment")? { "Gave $name to ${run_name(r)}." } else { busy }
             }
             if away(p, k) > 0 { let wrong = put_away(mut db, s, i, k, 0)?; if !wrong.is_empty() { return move wrong } }
             r.prompt = p.tasks[k].text.clone()
             r.tree = if p.tasks[k].kind == GOAL { "" } else { "*" }
             r.approved = true
             clear_wait(mut db, c.task)?
-            if enqueue(mut db, c.task, r)? == 0 { busy } else { "Started $name with ${run_name(r)}." }
+            let started = db.transaction_immediate { mut tx => enqueue(mut tx, c.task, r, .Now, "lead assignment")? }?
+            if started == 0 { busy } else { "Started $name with ${run_name(r)}." }
         }
     }
 }
@@ -202,8 +220,11 @@ fn may_go_on(mut db: bsqlite.Database, task: u64) -> bool needs { std.sys.Fs } f
 /// Whether a run only waits for its time, so the person's own message can go first.
 fn waits_only(r: Run) -> bool { r.live && r.auto && r.job.is_empty() && r.due > 0 && r.tries == 0 }
 
+// SQL equivalent of waits_only for live runs. A fix may supersede exactly what clear_wait retires.
+const WAIT_ONLY_SQL: str = "auto = 1 AND job = '' AND due > 0 AND tries = 0"
+
 fn clear_wait(mut db: bsqlite.Database, task: u64, why: str = "Not needed. You wrote first.") needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = run_sql(mut db, "UPDATE runs SET status = '$DONE', waiting = '', output = ?, live = 0 WHERE task = ? AND live = 1 AND auto = 1 AND job = '' AND due > 0 AND tries = 0", [txt(why), num(task)])?
+    let _ = run_sql(mut db, "UPDATE runs SET status = '$DONE', waiting = '', output = ?, live = 0 WHERE task = ? AND live = 1 AND $WAIT_ONLY_SQL", [txt(why), num(task)])?
 }
 
 /// What a lead sees of one task.
@@ -265,6 +286,8 @@ fn lead_context(s: State, i: u64, k: u64) -> str {
     let rows: Vec<str> = []
     let board = board_lines(p, k, true)
     if !board.is_empty() { rows.push("Tasks on the board, newest first:\n$board") }
+    let recovery = recovery_context(s,p)
+    if !recovery.is_empty() { rows.push(recovery) }
     if p.paused { rows.push("The person paused this project, so nothing starts until they resume it.") }
     let others: Vec<str> = []
     for n in 0..s.projects.len() { if n != i && s.projects[n].gone_as == 0 && others.len() < 30 { others.push(project_name(s.projects[n])) } }
@@ -312,7 +335,7 @@ test "a lead's changes are checked, shown and done" {
         assert save_projects("${s.projects[0].runs[2].job}/result", std.json.encode(told_test("Go.\n```threadlane\n{\"tasks\":[{\"title\":\"Ship API\",\"project\":\"API\"}],\"board\":[{\"act\":\"run\",\"task\":$open,\"agent\":\"Codex\"}]}\n```")))
         hub_step(mut db, mut s)?
         assert s.live[0].question.contains("Ship API (Codex, as a goal for API)") && s.live[0].question.contains("- Run T-$open \"New export\" with Codex")
-        assert answer(mut db, id, PLAN_REQUEST, true)?
+        assert fixture_answer(mut db, id, PLAN_REQUEST, true)?
         hub_step(mut db, mut s)?
         assert s.projects[1].tasks.len() == 1 && s.projects[1].tasks[0].text == "Ship API" && s.projects[1].tasks[0].kind == GOAL && s.projects[1].tasks[0].goal == chat && s.projects[0].runs[2].output.ends_with("Started T-$open with Codex.")
         assert latest(s.projects[0], 1) != "" && s.projects[0].runs[3].approved
@@ -332,7 +355,7 @@ test "a lead's changes are checked, shown and done" {
 }
 
 test "an agent comes back at its time, unless the person writes first or it never stops" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)

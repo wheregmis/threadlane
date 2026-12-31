@@ -1,8 +1,6 @@
-<p align="center">
-  <img src="blood/icon.png" width="72" alt="">
-</p>
-
-<h1 align="center">Threadlane</h1>
+<h1 align="center">
+  <img src=".github/threadlane.png" width="420" alt="Threadlane">
+</h1>
 
 <p align="center">
   <b>Your coding agents. Your machines. You approve what ships.</b><br>
@@ -29,7 +27,7 @@ For outbound remote workers without cross-network SSH access, see the [Cloudflar
 
 ## Develop
 
-Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), then run these from this folder:
+Install [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), then run these from this folder:
 
 ```sh
 make run     # build and start the app

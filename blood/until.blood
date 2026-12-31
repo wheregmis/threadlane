@@ -66,10 +66,10 @@ priv fn until_done(kind: str, name: str, raw: str) -> str {
             if state == "MERGED" || state == "CLOSED" { "#$name is ${state.lower()}. Its checks: ${check_words(n)}." }
             // Right after a push there are none yet.
             else if n.total == 0 || n.busy > 0 { "" }
-            else { "The checks of #$name have ended: ${check_words(n)}." }
+            else { "The checks of #$name have ended: ${check_words(n)}.${cancelled_text(n, read(raw, "headRefOid"))}" }
         }
         "merged" => if state == "MERGED" { "#$name was merged." } else if state == "CLOSED" { "#$name was closed without being merged." } else { "" }
-        "run" => if read(raw, "status") == "completed" { "Workflow run $name ended: ${short_label(read(raw, "conclusion"), 40)}." } else { "" }
+        "run" => if read(raw, "status") == "completed" { run_report(name, raw) } else { "" }
         _ => if read(raw, "tagName") == name && !(whole.bool_or("isDraft", true) ?? true) { "The release $name is out." } else { "" }
     }
 }
@@ -97,15 +97,23 @@ fn check_untils(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.
             let .Some(plan) = until_of(r) else { continue }
             let (kind, name) = read_until(plan.until) ?? continue
             let args: Vec<str> = match kind {
-                "run" => ["run", "view", name.clone(), "--json", "status,conclusion"]
+                "run" => ["run", "view", name.clone(), "--json", "status,conclusion,headSha,jobs"]
                 "release" => ["release", "view", name.clone(), "--json", "tagName,isDraft"]
-                _ => ["pr", "view", name.clone(), "--json", "state,statusCheckRollup"]
+                _ => ["pr", "view", name.clone(), "--json", "state,headRefOid,statusCheckRollup"]
             }
-            let got = gh(p.directory, args)
+            let repo=if kind=="checks" || kind=="merged" { github_repo(p.directory) } else { "" }
+            let got = if !repo.is_empty() {
+                let now=unix_now()
+                let number=std.json.decode<u64>(name) ?? 0
+                let c=github_refresh(s.home,repo,[number],false,now)
+                if cached_pr(c,number) is .Some(pr) && gh_fresh(pr,now) { Reply {status:DONE,output:std.json.encode(pr)} }
+                else { Reply {status:"Unavailable",output:if cached_pr(c,number) is .Some(pr) { pr.meta_problem.clone() } else { "Waiting for a fresh GitHub reading." }} }
+            } else { gh(p.directory,args) }
             let end = if got.status == DONE { until_done(kind, name, got.output) } else { "" }
             // A release that is not there yet is what it waits for, not a problem.
             let trouble = got.status != DONE && !(kind == "release" && got.output.contains("not found"))
-            let words = "${wait_words(plan.until, r.due.to_i64())}${if trouble { " Cannot look now: ${if got.status == NO_START { "gh, the GitHub CLI, is not installed." } else { headline(gh_reason(got.output), 120) }}" } else { "" }}"
+            let held = if kind == "run" && got.status == DONE && end.is_empty() { run_progress(got.output) } else { "" }
+            let words = "${wait_words(plan.until, r.due.to_i64())}${if held.is_empty() { "" } else { " $held" }}${if trouble { " Cannot look now: ${if got.status == NO_START { "gh, the GitHub CLI, is not installed." } else { headline(gh_reason(got.output), 120) }}" } else { "" }}"
             // The person may have written in the meantime. Then this run is over.
             if !end.is_empty() {
                 let _ = run_sql(mut db, "UPDATE runs SET due = ?, waiting = '', plan = '', prompt = ? WHERE id = ? AND live = 1 AND job = '' AND tries = 0", [num(unix_now().to_u64()), txt("$end\n\n${until_text(plan)}"), num(r.id)])?

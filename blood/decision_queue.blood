@@ -1,0 +1,319 @@
+namespace threadlane
+
+// AskOpen normally carries a numeric run-revision ID. These routes are consumed
+// by the desktop before a click can be forwarded or saved in a board view.
+@derive(std.Json) enum InboxRoute { AllSpaces, Find(str), Jump(str) }
+
+fn inbox_message(route: InboxRoute) -> Msg { .AskOpen(std.json.encode(route)) }
+
+fn inbox_route(msg: Msg) -> Option<InboxRoute> {
+    let .AskOpen(id) = msg else { return .None }
+    .Some(std.json.decode<InboxRoute>(id) ?? return .None)
+}
+
+// The queue is a local snapshot. Only a scoped digest travels in a click.
+// No project index, question body or permission from another space is retained.
+struct DecisionRow {
+    key: str = ""
+    space: str
+    source: str
+    project: u64
+    name: str
+    task: u64
+    run: u64 = 0
+    rev: u64 = 0
+    machine: str
+    since: u64
+    action: str
+    number: u64 = 0
+    head: str = ""
+}
+
+struct DecisionQueue {
+    showing: bool = false
+    query: str = ""
+    rows: Vec<DecisionRow> = []
+    unavailable: Vec<str> = []
+    focus: Option<DecisionRow> = .None
+}
+
+fn decision_source(root: str, name: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if !valid_label(name) { return "" }
+    let home = space_home(root, name)
+    if name != MAIN && !((std.sys.Fs.lstat("$root/spaces") ?? return "").kind is .Dir) { return "" }
+    let dir = std.sys.Fs.lstat(home) ?? return ""
+    let file = std.sys.Fs.lstat("$home/threadlane.db") ?? return ""
+    if !(dir.kind is .Dir) || dir.mode & 0o077u16 != 0 || !(file.kind is .File) || file.nlink != 1 { return "" }
+    if std.sys.Fs.exists("$home/far") ?? true {
+        let f = far_of(home) ?? return ""
+        if f.host.is_empty() || !(std.sys.Fs.read_text("$home/trouble") ?? "").is_empty() { return "" }
+        let ready = std.json.decode<Vec<str>>(std.sys.Fs.read_text("$home/mirror-ready") ?? "") ?? return ""
+        if ready.len() != 3 || ready[0] != f.host || ready[1] != f.space { return "" }
+        let age = unix_now() - (std.json.decode<i64>(ready[2]) ?? return "")
+        if age < 0 || age > 5 { return "" }
+        return std.json.encode(f)
+    }
+    if !(std.sys.Fs.exists("$home/hub.lock") ?? false) || !hub_running(home) { return "" }
+    "local"
+}
+
+// Only whole identifiers match. Multiple terms narrow a result without choosing among neighbors.
+fn decision_matches(row: DecisionRow, query: str) -> bool {
+    for term in query.trim().lower().replace("pr #", "#").split(" ") {
+        if term.is_empty() || term == "t-${row.task}" || term == "t${row.task}" { continue }
+        if row.number > 0 && (term == "#${row.number}" || term == "pr${row.number}") { continue }
+        if term.len() >= 7 && row.head.starts_with(term) { continue }
+        return false
+    }
+    true
+}
+
+fn decision_label(row: DecisionRow) -> str {
+    let pr = if row.number > 0 { " · #${row.number}" } else { "" }
+    let sha = if row.head.is_empty() { "" } else { " · ${row.head[0..10]}" }
+    "T-${row.task}$pr$sha"
+}
+
+priv fn decision_key(row: DecisionRow, directory: str, evidence: str) -> str {
+    let scope: Vec<str> = [row.space.clone(), row.source.clone(), "${row.project}", directory.clone(), "${row.task}", "${row.run}", "${row.rev}", evidence.clone()]
+    comment_body_hash(std.json.encode(scope))
+}
+
+// Approval questions contain the actual proposed head. The current branch tip can be a later revision.
+priv fn question_target(mut row: DecisionRow, text: str) {
+    let numbers: Vec<u64> = []
+    let heads: Vec<str> = []
+    for line in std.text.lines(text) {
+        let words = line.replace("?", " ").replace("@", " ").replace(",", " ").replace(":", " ").replace(")", " ").replace("(", " ").split(" ")
+        for token in words {
+            let word = if token.ends_with(".") { token[0..token.len() - 1].clone() } else { token.clone() }
+            let n = if word.starts_with("#") { std.json.decode<u64>(word[1..word.len()]) ?? 0 }
+                else if word.contains("/pull/") { pull_number(word) } else { 0 }
+            if n > 0 && !numbers.contains(n) { numbers.push(n) }
+            if valid_merge_oid(word) && !heads.contains(word) {
+                heads.push(word.clone())
+                // Draft previews put the base after the proposed head, on the same line.
+                if line.contains(" into ") && (line.starts_with("Update ") || line.starts_with("Open a draft ")) { break }
+            }
+        }
+    }
+    if numbers.len() == 1 { row.number = numbers[0] }
+    if heads.len() == 1 { row.head = heads[0].clone() }
+}
+
+fn question_row(s: State, job: Live, source: str) -> Option<DecisionRow> {
+    let p = s.projects[job.project]
+    let r = p.runs[job.index]
+    if p.gone_as != 0 || r.task >= p.tasks.len() || away(p, r.task) != 0 || !r.live || r.stop || r.request.is_empty() || job.request != r.request || job.question != r.question { return .None }
+    let row = DecisionRow { space: s.space.clone(), source: source.clone(), project: p.id, name: project_name(p),
+        task: p.tasks[r.task].id, run: r.id, rev: r.rev, since: r.since,
+        machine: task_machine_name(s.options, r.node), action: headline(ask_title(r.question), 96) }
+    question_target(mut row, r.question)
+    let evidence: Vec<str> = [r.request.clone(), r.question.clone(), r.plan.clone(), r.node.clone()]
+    row.key = decision_key(row, p.directory, std.json.encode(evidence))
+    .Some(move row)
+}
+
+fn news_row(s: State, x: Pull, source: str) -> Option<DecisionRow> {
+    if !needs_look(x) { return .None }
+    let .Some((i, k)) = task_spot(s, x.task) else { return .None }
+    let p = s.projects[i]
+    if p.gone_as != 0 || away(p, k) != 0 { return .None }
+    let row = DecisionRow { space: s.space.clone(), source: source.clone(), project: p.id, name: project_name(p),
+        task: x.task, machine: "", since: 0, number: pull_number(x.url),
+        action: if x.news.is_empty() { "Review unpublished changes" } else { "Review pull request news" } }
+    for r in p.runs {
+        if r.task == k && (x.behind == 0 || x.behind == r.id) { row.machine = task_machine_name(s.options, r.node); row.since = r.at }
+    }
+    for n in x.news {
+        let parts = n.key.split(" ")
+        if parts.len() != 2 || !one_of(["checks", "conflict"], parts[0]) || !valid_merge_oid(parts[1]) { continue }
+        if !row.head.is_empty() && row.head != parts[1] { row.head = ""; break }
+        row.head = parts[1].clone()
+    }
+    row.key = decision_key(row, p.directory, std.json.encode(x))
+    .Some(move row)
+}
+
+fn focused_ask(s: State, row: DecisionRow) -> Option<u64> {
+    if row.run == 0 || s.space != row.space { return .None }
+    for i in 0..s.live.len() {
+        let job = s.live[i]
+        if s.projects[job.project].runs[job.index].id != row.run { continue }
+        if question_row(s, job, row.source) is .Some(now) && now.key == row.key { return .Some(i) }
+    }
+    .None
+}
+
+fn focused_news(s: State, row: DecisionRow) -> Option<u64> {
+    if row.run != 0 || s.space != row.space { return .None }
+    for i in 0..s.pulls.len() {
+        if s.pulls[i].task == row.task && news_row(s, s.pulls[i], row.source) is .Some(now) && now.key == row.key { return .Some(i) }
+    }
+    .None
+}
+
+fn decision_present(s: State, row: DecisionRow) -> bool {
+    focused_ask(s, row).is_some() || focused_news(s, row).is_some()
+}
+
+fn decision_rows(root: str, name: str) -> Vec<DecisionRow> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let source = decision_source(root, name)
+    if source.is_empty() { fail bsqlite.Error.Io }
+    let home = space_home(root, name)
+    let db = bsqlite.Database.open("$home/threadlane.db")?
+    defer bsqlite.Database.close(move db)
+    if num_at(db.query("PRAGMA user_version")?, 0, 0) != SCHEMA_VERSION { fail bsqlite.Error.Unsupported }
+    let board = State { projects: [], home, space: name.clone() }
+    db.transaction { mut tx =>
+        let _ = sync_board(mut tx, mut board)?
+        let projects = tx.query("SELECT name, gone FROM projects ORDER BY id")?
+        for i in 0..board.projects.len() {
+            board.projects[i].name = text_at(projects, i, 0)
+            board.projects[i].gone_as = num_at(projects, i, 1)
+        }
+        let _ = load_options(mut tx, mut board)?
+        let _ = load_opens(mut tx, mut board)?
+        let _ = load_pulls(mut tx, mut board)?
+    }?
+    let rows: Vec<DecisionRow> = []
+    for job in board.live {
+        if question_row(board, job, source) is .Some(row) { rows.push(row.clone()) }
+    }
+    for x in board.pulls {
+        if news_row(board, x, source) is .Some(row) { rows.push(row.clone()) }
+    }
+    move rows
+}
+
+fn show_decisions(mut s: State, root: str) needs { std.sys.Fs, std.sys.Clock } {
+    if !s.desktop || s.view.page != .Inbox { return }
+    let queue = DecisionQueue { showing: true, query: s.decisions.query.clone() }
+    for name in space_names(root) {
+        let rows = decision_rows(root, name) catch { e => {
+            queue.unavailable.push(if e == .Io { name.clone() } else { "$name (${bsqlite.error_text(e)})" })
+            continue
+        } }
+        for row in rows { queue.rows.push(row.clone()) }
+    }
+    s.decisions = move queue
+    s.view.ask_ready = false
+    s.view.notice = ""
+}
+
+priv fn decision_context(row: DecisionRow, now: i64) -> str {
+    let age = if row.since == 0 { "Age unknown" } else { ago(now, row.since) }
+    let machine = if row.machine.is_empty() { "Unassigned" } else { row.machine.clone() }
+    "${row.space} · ${row.name} · $machine · $age"
+}
+
+fn decision_list(s: State, mut v: ui.View<Msg>) {
+    v.row("scope", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        button(mut v, "local", "", "This space", .Secondary, .Go(.Inbox))
+        button(mut v, "reload", "", "Refresh all spaces", .Quiet, inbox_message(.AllSpaces))
+    }
+    let field = inset(mut v)
+    v.row("find", ui.Box { style: field, h: .Fixed(40.0), align: .Center }) { mut v =>
+        entry(mut v, "identity", "T-231, #1298 or commit", s.decisions.query) { move text => inbox_message(.Find(move text)) }
+    }
+    v.scroll("decisions", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+        let found = false
+        for row in s.decisions.rows {
+            if !decision_matches(row, s.decisions.query) { continue }
+            found = true
+            let card = framed(mut v, 12.0)
+            v.col(row.key, ui.Box { style: card, gap: 6.0 }) { mut v =>
+                para(mut v, "identity", decision_label(row), strong(mut v))
+                para(mut v, "context", decision_context(row, s.now), muted(mut v))
+                para(mut v, "action", row.action, muted(mut v))
+                button(mut v, "jump", "", "Open decision", .Secondary, inbox_message(.Jump(row.key.clone())))
+            }
+        }
+        if !found { para(mut v, "empty", "No matching decisions in available spaces.", muted(mut v)) }
+        for name in s.decisions.unavailable { para(mut v, "offline-$name", "$name · Unavailable", muted(mut v)) }
+    }
+}
+
+fn focused_decision(s: State, row: DecisionRow, mut v: ui.View<Msg>) {
+    v.scroll("requests", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        if focused_ask(s, row) is .Some(i) {
+            para(mut v, "identity", "${decision_label(row)} · ${decision_context(row, s.now)}", strong(mut v))
+            if s.view.menu.kind == 0 { ask_keys(s, mut v) }
+            request_card(s, i, 1, mut v)
+        } else if focused_news(s, row) is .Some(n) {
+            para(mut v, "context", decision_context(row, s.now), muted(mut v))
+            pull_card(s, s.pulls[n], decision_label(row), mut v)
+        } else { para(mut v, "stale", STALE_DECISION, muted(mut v)) }
+    }
+}
+
+fn decision_allowed(s: State, msg: Msg, root: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !s.decisions.showing && s.decisions.focus is .None { return true }
+    let run: Option<(u64, u64)> = match msg {
+        .Answer(id, rev, _, _) | .Refuse(id, rev, _) | .Save(id, rev) | .Never(id, rev) | .Always(id, rev, _) | .Reply(id, rev, _) | .StartOnly(id, rev, _) => .Some((id, rev))
+        .FixPull(_, _) | .SkipNews(_) | .Publish(_) | .Unfollow(_, _) => .None
+        _ => return true
+    }
+    let .Some(row) = s.decisions.focus else { return false }
+    if run is .Some((id, rev)) {
+        if id != row.run || rev != row.rev { return false }
+    } else {
+        let .Some(i) = focused_news(s, row) else { return false }
+        let x = s.pulls[i]
+        let exact = match msg {
+            .FixPull(task, shown) => task == row.task && shown.len() == 1 && std.json.encode(shown[0]) == std.json.encode(x)
+            .SkipNews(key) => key == dismiss_key(x)
+            .Publish(id) => id != 0 && id == x.behind
+            .Unfollow(task, url) => task == row.task && url == x.url && x.follow
+            _ => false
+        }
+        if !exact { return false }
+    }
+    if !s.desktop || s.view.page != .Inbox || s.home != space_home(root, row.space) || !decision_present(s, row) { return false }
+    // Repeat the read before dispatch. The normal answer path still checks the revision in its transaction.
+    (decision_rows(root, row.space) ?? []).any(|x| x.key == row.key)
+}
+
+fn focus_decision(mut s: State, row: DecisionRow) -> bool {
+    if !s.desktop || !decision_present(s, row) { return false }
+    let .Some((i, _)) = task_spot(s, row.task) else { return false }
+    select_project(mut s, i)
+    navigate(mut s, .Inbox)
+    s.view.ask = if row.run == 0 { "" } else { "${row.run}-r${row.rev}" }
+    s.view.ask_ready = false
+    s.decisions = DecisionQueue { focus: .Some(row.clone()) }
+    true
+}
+
+// Validate the destination before changing the environment. A jump never creates a board,
+// picks a default folder, starts a hub or writes the last-space preference.
+fn jump_decision(mut db: bsqlite.Database, mut s: State, root: str, key: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !s.desktop || !s.decisions.showing || s.view.page != .Inbox { return }
+    let matches = s.decisions.rows.filter(|x| x.key == key && decision_matches(x, s.decisions.query))
+    if matches.len() != 1 { fail bsqlite.Error.Usage }
+    let row = matches[0]
+    if find_space(root, row.space) != .Some(row.space.clone()) || decision_source(root, row.space) != row.source { fail bsqlite.Error.Io }
+    let home = space_home(root, row.space)
+    if s.space == row.space {
+        if s.home != home { fail bsqlite.Error.Usage }
+        let _ = sync(mut db, mut s)?
+        if decision_source(root, row.space) != row.source || !focus_decision(mut s, row) { fail bsqlite.Error.Usage }
+        return
+    }
+    let other = bsqlite.Database.open_rw_trusted("$home/threadlane.db")?
+    other.set_busy_timeout(std.time.seconds(10))
+    tell_time(mut other)
+    let next = State { projects: [], home: home.clone(), space: row.space.clone(), desktop: true, light: s.light,
+        view: View { login: s.view.login }, spaces: list_spaces(root), now: unix_now(), reads: stored_reads(home),
+        settings: stored_settings(home), door: phone_door(home) }
+    try {
+        if num_at(other.query("PRAGMA user_version")?, 0, 0) != SCHEMA_VERSION { fail bsqlite.Error.Unsupported }
+        let _ = sync(mut other, mut next)?
+    } catch { e => { bsqlite.Database.close(move other); fail e } }
+    if decision_source(root, row.space) != row.source || !focus_decision(mut next, row) {
+        bsqlite.Database.close(move other)
+        fail bsqlite.Error.Usage
+    }
+    bsqlite.Database.close(std.mem.replace(mut db, move other))
+    s = move next
+}

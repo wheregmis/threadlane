@@ -1,0 +1,125 @@
+namespace threadlane
+
+// Executable design only. One disposable project, repository and routine.
+// No hub entry point or production migration. See routine-handoff.md.
+@derive(std.Json) struct FixtureFinding { issue: u64, evidence: str }
+
+priv fn fixture_binding(mut db: bsqlite.Database, workflow: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    // lead_result updates the task revision on every completion.
+    // Pin configuration, excluding failure counters and scheduling telemetry.
+    let rows = read_sql(mut db, "SELECT r.task,t.title,r.rule,r.agent,r.role,r.model,r.node FROM routines r JOIN tasks t ON t.id=r.task WHERE r.id=1 AND r.project=1 AND t.project=1 AND t.gone=0 AND t.chat=$GOAL AND r.dream=0 AND r.paused=0", [])?
+    if rows.is_empty() { return "" }
+    let parts: Vec<str> = ["${num_at(rows, 0, 0)}"]
+    for i in 1..7u64 { parts.push(text_at(rows, 0, i)) }
+    let source = std.json.encode(parts)
+    let target = workflow_revision(mut db, 1, workflow)?
+    if source.is_empty() || target.is_empty() { return "" }
+    "1:R1:$source:W$workflow:$target"
+}
+
+priv fn fixture_report(mut db: bsqlite.Database, workflow: u64, output: str, status: str = DONE) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let task = num_at(read_sql(mut db, "SELECT task FROM routines WHERE id=1", [])?, 0, 0)
+    let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", routine: 1 }, .Scheduled)?
+    assert id > 0
+    let s = State { projects: [], home: "/handoff" }
+    let _ = sync(mut db, mut s)?
+    let r = s.projects[0].runs[s.projects[0].runs.len() - 1]
+    assert r.id == id
+    db.transaction_immediate { mut tx =>
+        finish(mut tx, r, Reply { status: status.clone(), output: output.clone() })?
+        let binding = fixture_binding(mut tx, workflow)?
+        if binding.is_empty() { return }
+        let finding = std.json.decode<FixtureFinding>(output) ?? return
+        if finding.issue == 0 || finding.evidence.trim().is_empty() || std.json.encode(finding) != output { return }
+        let _ = run_sql(mut tx, "INSERT OR IGNORE INTO fixture_findings(issue, source, binding) SELECT ?,id,? FROM runs WHERE id=? AND live=0 AND stop=0 AND routine=1 AND status=? AND routine_result='meaningful' AND routine_quiet=0 AND EXISTS (SELECT 1 FROM options WHERE name='fixture-binding' AND value=?)", [num(finding.issue), txt(binding), num(id), txt(DONE), txt(binding)])?
+    }?
+}
+
+// Reopen with no in-memory cursor. A simulated loss after enqueue must roll back
+// both the workflow copy and its run, leaving the receipt eligible for retry.
+priv fn fixture_drain(workflow: u64, issue: u64, interrupt: bool = false) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_store("/handoff")?
+    defer bsqlite.Database.close(move db)
+    let s = State { projects: [], home: "/handoff" }
+    let _ = sync(mut db, mut s)?
+    db.transaction_immediate { mut tx =>
+        let binding = fixture_binding(mut tx, workflow)?
+        let rows = read_sql(mut tx, "SELECT source, queued FROM fixture_findings WHERE issue=? AND binding=? AND binding=(SELECT value FROM options WHERE name='fixture-binding')", [num(issue), txt(binding)])?
+        if rows.is_empty() { return 0u64 }
+        if num_at(rows, 0, 1) > 0 { return num_at(rows, 0, 1) }
+        if !read_sql(mut tx, "SELECT 1 FROM owners WHERE issue=? UNION ALL SELECT 1 FROM fixture_findings WHERE active=1", [num(issue)])?.is_empty() { return 0u64 }
+        if taken(s, "Local", "") >= effective_slots(s, "Local").slots { return 0u64 }
+        let w = get_workflow(mut tx, workflow)? ?? fail bsqlite.Error.Io
+        let p = s.projects[0]
+        if !workflow_launch_problem(s, p, w, false).is_empty() || workflow_next(p, w) != 0 { return 0u64 }
+        if !appoint(mut s, w.template.stages[0].agent, "") || !model_ready(mut s) { return 0u64 }
+        let source = num_at(rows, 0, 0)
+        let copy = insert_workflow(mut tx, 1, w.template, "${w.goal}\nIssue #$issue from R-1 run $source")?
+        let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), status: QUEUED, node: "Local", tree: "*", prompt: workflow_text(copy.template, copy.goal, 0), approved: mode_for(s.team, p, s.view.role) > 0 }
+        let queued = enqueue(mut tx, copy.tasks[0], run)?
+        if interrupt || queued == 0 { fail bsqlite.Error.Io }
+        if run_sql(mut tx, "UPDATE fixture_findings SET queued=?, active=1 WHERE issue=? AND queued=0", [num(queued), num(issue)])? != 1 { fail bsqlite.Error.Io }
+        queued
+    }?
+}
+
+test "routine handoff defers without work and recovers one approval-gated stage" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let target = {
+            let db = open_store("/handoff")?
+            defer bsqlite.Database.close(move db)
+            set_option(mut db, "default-mode", MODES[0])?
+            add_project(mut db, "/code")?
+            let _ = insert_routine(mut db, Routine { project: 1, rule: "every 1h", agent: "Codex", node: "Local" }, "Inspect", 1)?
+            let w = create_workflow(mut db, 1, software_workflow(), "Investigate")?
+            let target = w.tasks[0]
+            let _ = db.exec("CREATE TABLE fixture_findings(issue INTEGER PRIMARY KEY, source INTEGER UNIQUE, binding TEXT, queued INTEGER DEFAULT 0, active INTEGER DEFAULT 0)")?
+            let _ = db.exec("CREATE TABLE owners(issue INTEGER PRIMARY KEY, ref TEXT)")?
+            let report = std.json.encode(FixtureFinding { issue: 42, evidence: "repro A" })
+            fixture_report(mut db, target, report)?
+            let approved = fixture_binding(mut db, target)?
+            assert !approved.is_empty()
+            set_option(mut db, "fixture-binding", approved)?
+            fixture_report(mut db, target, report, "Failed")?
+            fixture_report(mut db, target, "Issue 42")?
+            fixture_report(mut db, target, result_marker("unchanged"))?
+            assert read_sql(mut db, "SELECT * FROM fixture_findings", [])?.is_empty()
+            fixture_report(mut db, target, report)?
+            fixture_report(mut db, target, std.json.encode(FixtureFinding { issue: 42, evidence: "new wording" }))?
+            assert fixture_binding(mut db, target)? == approved
+            assert read_sql(mut db, "SELECT * FROM fixture_findings", [])?.len() == 1
+            let _ = db.exec("INSERT INTO owners VALUES(42,'PR-8')")?
+            target
+        }
+        assert fixture_drain(target, 42)? == 0
+        {
+            let held = open_store("/handoff")?
+            defer bsqlite.Database.close(move held)
+            let _ = held.exec("DELETE FROM owners")?
+        }
+        std.sys.Fs.make_dir_all("/handoff/jobs") ?? fail bsqlite.Error.Io
+        let path = capacity_path("/handoff/jobs", "Local")
+        assert save_projects(path, std.json.encode(Capacity { slots: 0 }))
+        assert fixture_drain(target, 42)? == 0
+        assert save_projects(path, std.json.encode(Capacity { slots: 1 }))
+        assert (fixture_drain(target, 42, true) ?? 999u64) == 999
+        {
+            let before = open_store("/handoff")?
+            defer bsqlite.Database.close(move before)
+            assert read_sql(mut before, "SELECT id FROM tasks", [])?.len() == 3
+            assert read_sql(mut before, "SELECT id FROM runs WHERE routine=0", [])?.is_empty()
+        }
+        let queued = fixture_drain(target, 42)?
+        assert queued > 0 && fixture_drain(target, 42)? == queued
+        let after = open_store("/handoff")?
+        defer bsqlite.Database.close(move after)
+        fixture_report(mut after, target, std.json.encode(FixtureFinding { issue: 43, evidence: "repro B" }))?
+        assert fixture_drain(target, 43)? == 0
+        let runs = read_sql(mut after, "SELECT id,task,approved,prompt FROM runs WHERE routine=0", [])?
+        assert runs.len() == 1 && num_at(runs, 0, 0) == queued && num_at(runs, 0, 2) == 0
+        assert text_at(runs, 0, 3).contains("Issue #42")
+        let copy = get_workflow(mut after, num_at(runs, 0, 1))? ?? fail bsqlite.Error.Io
+        assert copy.tasks.len() == 2 && copy.tasks[0] != target && copy.review == 0
+        assert read_sql(mut after, "SELECT id FROM tasks", [])?.len() == 5
+    }
+}

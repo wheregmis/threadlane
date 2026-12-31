@@ -1,0 +1,379 @@
+namespace threadlane
+
+test "placement follows a one-slot SSH queue through rename and claim" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board/worker-123") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let node = "worker-123"
+        let agents: Vec<str> = ["Codex"]
+        assert save_projects(stamp_path("/board/$node", node), std.json.encode(agents))
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES(?, '')", [txt(node)])?
+        add_project(mut db, "/code")?
+        set_option(mut db, "machine-name:$node", "Office-Linux")?
+        set_option(mut db, "slots:$node", "1")?
+        set_option(mut db, "machine:1", "Local")?
+        for role in ["Reviewer", "Reporter"] {
+            set_option(mut db, role_key(1, role), node)?
+            let id = add_task(mut db, 1, role, TASK, [])?
+            assert enqueue(mut db, id, Run { task: 0, agent: "Codex", role: role.clone(), status: "", prompt: "go", tree: "*" })? > 0
+        }
+        let s = State { projects: [], home: "/board", links: "/board" }
+        hub_step(mut db, mut s)?
+        let first = s.projects[0].runs[0].job.clone()
+        let r = s.projects[0].runs[1].clone()
+        assert !first.is_empty() && r.node.is_empty() && r.job.is_empty() && r.waiting.starts_with("$node is busy")
+        let line = describe(s.projects[0], 1, s)
+        assert line.contains("Target: Office-Linux (role assignment)") && line.contains("configured slots 1 · Space tickets: 0 running, 1 reserved, 0 waiting") && line.contains("Busy") && !line.contains(node)
+        assert rename_worker(mut db, s, node, "Studio")?.is_empty()
+        let _ = sync(mut db, mut s)?
+        let history = retrace(mut db, s, s.projects[0], 1)?
+        assert history[0].contains("Target: Studio") && !history[0].contains(node)
+        pause_machine(mut db, node, true)?
+        hub_step(mut db, mut s)?
+        assert describe(s.projects[0], 1, s).contains("Machine paused")
+        pause_machine(mut db, node, false)?
+        assert save_projects("$first/result", std.json.encode(Reply { status: DONE, output: "ok" }))
+        hub_step(mut db, mut s)?
+        let second = s.projects[0].runs[1].job.clone()
+        assert !second.is_empty() && save_projects("$second/claimed", "1") && save_projects("$second/progress", AGENT_BEGAN)
+        set_option(mut db, role_key(1, "Reporter"), "Local")?
+        hub_step(mut db, mut s)?
+        let running = describe(s.projects[0], 1, s)
+        assert s.projects[0].runs[1].node == node && running.contains("Running") && running.contains("on Studio") && !running.contains("Target:")
+    }
+}
+
+test "placement keeps role limits separate from machine choice and session affinity" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        let r = Run { task: 0, agent: "Codex", status: QUEUED, role: "Reporter", live: true }
+        let s = State { projects: [Project { id: 1, tasks: [Task { id: 1 }], runs: [r.clone(), Run { task: 0, agent: "Codex", role: "Reporter", status: RUNNING, node: "Local" }] }], team: [Member { name: "Reporter", most: 1 }], live: [Live { project: 0, index: 1, dir: "/job" }], options: [Choose { name: "machine:1", value: "Local" }] }
+        r.waiting = choose(s, 0, 0).reason
+        assert run_place(s, 1, r).contains("Local (project default)") && run_place(s, 1, r).contains("Reporter already has 1 run")
+        r.node = "worker-321"
+        assert !run_place(s, 1, r).contains("run choice") && run_place(s, 1, r).contains("Machine unavailable") && !run_place(s, 1, r).contains("slots")
+        r.session = "abc"
+        assert run_place(s, 1, r).contains("existing session") && !run_place(s, 1, r).contains(r.node)
+    }
+}
+
+test "placement wraps inside actionable task and history rows at both widths" {
+    let s = State { nodes: ["Local", "worker-123"], options: [Choose { name: "machine-name:worker-123", value: "Office-Linux" }, Choose { name: role_key(1, "Reporter"), value: "worker-123" }] }
+    s.projects[0].id = 1
+    s.projects[0].directory = "/dev/threadlane"
+    s.projects[0].tasks = [Task { id: 1, text: "Report" }]
+    s.projects[0].runs = [Run { task: 0, agent: "Codex", role: "Reporter", status: QUEUED, live: true, waiting: "worker-123 is busy (1/1 slots · Resource readings stale or unavailable)" }]
+    let cmds = ui.Cmds.new<Msg>()
+    let page = ui.key("window").child("middle").child("project")
+    for width in [860.0f32, 1440.0] {
+        let w = ui.Scene.open<Msg>(4096, width, 680.0)
+        let sh = ui.Window.headless(.Dark)
+        for list in [true, false] {
+            if list { on(mut s, .Go(.Tasks), mut cmds); on(mut s, .Layout(1), mut cmds) }
+            else { on(mut s, .Go(.History), mut cmds) }
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            let base = if list { page.child("list").child("task0") } else { page.child("runs").child("run0") }
+            assert w.control(base.child("action")).is_some()
+            let .Some(row) = w.rect_of(base) else { assert false; return }
+            let .Some(detail) = w.rect_of(base.child("face").child("summary").child("detail")) else { assert false; return }
+            assert detail.w > 200.0 && detail.y > row.y && detail.y + detail.h <= row.y + row.h + 1.0
+            if width < 1000.0 { assert detail.h > 20.0 }
+        }
+    }
+}
+
+test "placement distinguishes chat defaults from an explicit choice of the same machine after reload" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        for source in ["role assignment", "project default", "run choice"] {
+            let home = "/board-$source"
+            std.sys.Fs.make_dir_all(home) ?? fail bsqlite.Error.Io
+            let db = open_store(home)?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db, "/code")?
+            let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '')", [])?
+            set_option(mut db, "machine:1", "mac")?
+            if source != "project default" { set_option(mut db, role_key(1, "Reporter"), "mac")? }
+            let s = State { projects: [], home: home.clone() }
+            let _ = sync(mut db, mut s)?
+            s.view.role = "Reporter"
+            s.target = 1
+            s.view.route_default = source != "run choice"
+            s.projects[0].draft = "Report"
+            send_chat(mut db, mut s, true)?
+            set_option(mut db, "machine:1", "Local")?
+            set_option(mut db, role_key(1, "Reporter"), "Local")?
+            let loaded = State { projects: [], home: home.clone() }
+            let _ = sync(mut db, mut loaded)?
+            let r = loaded.projects[0].runs[0]
+            assert r.node == "mac" && run_place(loaded, 1, r).contains("mac ($source)")
+        }
+    }
+}
+
+test "placement keeps saved reasons separate from a reassigned target and matches whole machine IDs" {
+    let s = State { nodes: ["Local", "mac", "macbook"], options: [Choose { name: "machine-name:mac", value: "Office" }, Choose { name: role_key(1, "Reporter"), value: "mac" }] }
+    let r = Run { task: 0, agent: "Codex", role: "Reporter", status: QUEUED, live: true }
+    for reason in ["Studio is paused", "Studio is updating", "Resource pressure: Studio: Low disk", "Benchmark running on Studio"] {
+        r.waiting = reason.clone()
+        let line = run_place(s, 1, r)
+        assert line.contains("Target: Office") && line.contains("Last check: $reason")
+    }
+    r.waiting = "Office is updating"
+    assert run_place(s, 1, r).contains("Last check: Office is updating")
+    r.waiting = "${WAIT_MACHINE}mac is updating"
+    assert run_place(s, 1, r).contains("Machine updating")
+    r.waiting = "Earlier work is on macbook. Run there, or create a new task from the merged base."
+    assert run_place(s, 1, r).contains(r.waiting)
+    s.options.push(Choose { name: "machine-name:macbook", value: "Studio" })
+    assert run_place(s, 1, r).contains("Earlier work is on Studio.")
+    r.waiting = "Codex is not available on mac"
+    assert run_place(s, 1, r).contains("Codex is not available on Office")
+    r.waiting = "This project is paused"
+    assert run_place(s, 1, r).contains(r.waiting)
+}
+
+test "placement resolves saved pressure and benchmark machine IDs after rename before dispatch" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board/worker-123") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let node = "worker-123"
+        let pool = "/board/$node"
+        let agents: Vec<str> = ["Codex"]
+        assert save_projects(stamp_path(pool, node), std.json.encode(agents))
+        assert save_projects(capacity_path(pool, node), std.json.encode(Capacity { slots: 0 }))
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES(?, '')", [txt(node)])?
+        add_project(mut db, "/code")?
+        set_option(mut db, "machine-name:$node", "Studio")?
+        set_option(mut db, "machine:1", node)?
+        let id = add_task(mut db, 1, "Report", TASK, [])?
+        assert enqueue(mut db, id, Run { task: 0, agent: "Codex", status: "", prompt: "go" })? > 0
+        let s = State { projects: [], home: "/board", links: "/board" }
+        hub_step(mut db, mut s)?
+        let saved = s.projects[0].runs[0].waiting.clone()
+        assert saved.starts_with("Resource pressure: ${WAIT_MACHINE}$node: ") && worker_wait_words(s, saved).contains("Studio")
+        let benchmark = "Benchmark measurement in progress on ${WAIT_MACHINE}$node"
+        assert worker_wait_words(s, benchmark).ends_with("on Studio")
+        assert rename_worker(mut db, s, node, "Office")?.is_empty()
+        let _ = sync(mut db, mut s)?
+        let line = describe(s.projects[0], 0, s)
+        assert line.contains("Target: Office") && line.contains("Resource pressure: Office: ") && !line.contains("Studio") && !line.contains(node)
+        assert worker_wait_words(s, benchmark).ends_with("on Office")
+        assert worker_wait_words(s, "Benchmark waiting for active jobs to drain on ${WAIT_MACHINE}worker-456").ends_with("on Removed machine")
+    }
+}
+
+test "placement keeps pause and update identity through rename, name reuse and role reassignment" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Test } {
+        for state in ["paused", "updating"] {
+            let home = "/board-$state"
+            let first = "worker-111"
+            let second = "worker-222"
+            let pool = "$home/$first"
+            std.sys.Fs.make_dir_all(pool) ?? fail bsqlite.Error.Io
+            let db = open_store(home)?
+            defer bsqlite.Database.close(move db)
+            let agents: Vec<str> = ["Codex"]
+            assert save_projects(stamp_path(pool, first), std.json.encode(agents))
+            let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES(?, ''), (?, '')", [txt(first), txt(second)])?
+            add_project(mut db, "/code")?
+            set_option(mut db, "machine-name:$first", "Studio")?
+            set_option(mut db, role_key(1, "Reporter"), first)?
+            let id = add_task(mut db, 1, "Report", TASK, [])?
+            assert enqueue(mut db, id, Run { task: 0, agent: "Codex", role: "Reporter", status: "", prompt: "go" })? > 0
+            let s = State { projects: [], home: home.clone(), links: home.clone() }
+            if state == "paused" {
+                pause_machine(mut db, first, true)?
+                hub_step(mut db, mut s)?
+            } else {
+                let lock = std.sys.Fs.try_lock_path("$pool/update.lock") ?? fail bsqlite.Error.Io
+                let .Some(guard) = move lock else { assert false; return }
+                defer guard.release()
+                hub_step(mut db, mut s)?
+            }
+            let saved = s.projects[0].runs[0].waiting.clone()
+            assert saved == "${WAIT_MACHINE}$first is $state" && describe(s.projects[0], 0, s).contains("Machine $state")
+            assert rename_worker(mut db, s, first, "Office")?.is_empty()
+            let _ = sync(mut db, mut s)?
+            assert rename_worker(mut db, s, second, "Studio")?.is_empty()
+            set_option(mut db, role_key(1, "Reporter"), second)?
+            let loaded = State { projects: [], home: home.clone(), links: home.clone() }
+            let _ = sync(mut db, mut loaded)?
+            let line = describe(loaded.projects[0], 0, loaded)
+            assert loaded.projects[0].runs[0].waiting == saved && loaded.projects[0].runs[0].node.is_empty()
+            assert line.contains("Target: Studio (role assignment)") && line.contains("Last check: Office is $state")
+            assert !line.contains("Machine $state") && !line.contains(first) && !line.contains(second)
+        }
+    }
+}
+
+test "placement commits explicit assignment with its source and rolls both back on failure" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let _ = db.exec("INSERT INTO machines(node, pool) VALUES('mac', ''), ('macbook', '')")?
+        let task = add_task(mut db, 1, "Report", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "mac" }, .Now, "project default")?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let p = s.projects[0]
+        let r = p.runs[0]
+        let to = Run { task: 0, agent: "Claude", status: "", node: "macbook" }
+        let _ = db.exec("CREATE TRIGGER reject_source BEFORE INSERT ON options WHEN NEW.name GLOB 'placement:*' BEGIN SELECT RAISE(ABORT, 'test failure'); END")?
+        assert (try assign(mut db, s.team, p, r, to)) is .Err(_)
+        let _ = db.exec("DROP TRIGGER reject_source")?
+        let after = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut after)?
+        assert after.projects[0].runs[0].agent == "Codex" && after.projects[0].runs[0].node == "mac"
+        assert option_of(after, "placement:$id:mac") == "project default"
+        assert assign(mut db, s.team, p, r, to)?
+        assert assign(mut db, s.team, p, r, Run { task: 0, agent: "Codex", status: "" })?
+        let loaded = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut loaded)?
+        assert loaded.projects[0].runs[0].node == "macbook" && option_of(loaded, "placement:$id:mac").is_empty()
+        assert describe(loaded.projects[0], 0, loaded).contains("macbook (run choice)")
+    }
+}
+
+test "placement on Home includes running Local with or without progress and keeps wait text" {
+    let s = State {}
+    let r = Run { task: 0, agent: "Codex", status: RUNNING, live: true, node: "Local" }
+    assert home_detail(s, 1, r) == "Codex on Local"
+    r.output = "first\nlast"
+    assert home_detail(s, 1, r) == "Codex on Local: last"
+    r.waiting = "Waiting for permission"
+    assert home_detail(s, 1, r) == r.waiting
+}
+
+test "placement on Home wraps a maximum length worker name at phone width" {
+    let name = "12345678901234567890123456789012"
+    let label = "$name$name$name"
+    assert label.len() == 96 && valid_worker_name(label)
+    let s = State { nodes: ["Local", "mac"], options: [Choose { name: "machine-name:mac", value: label.clone() }],
+        projects: [Project { id: 1, directory: "/code", tasks: [Task { id: 1, text: "Report" }],
+            runs: [Run { id: 1, task: 0, agent: "Codex", node: "mac", status: QUEUED, live: true, waiting: "mac is busy" }] }],
+        live: [Live { project: 0, index: 0, dir: "" }] }
+    let w = ui.Scene.open<Msg>(4096, 360.0, 740.0)
+    let sh = ui.Window.headless(.Dark)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, home_page)
+    let key = ui.key("home").child("queued").child("rows").child("run-1-0")
+    let .Some(row) = w.rect_of(key) else { assert false; return }
+    let .Some(detail) = w.rect_of(key.child("face").child("words").child("detail")) else { assert false; return }
+    assert detail.h > 40.0 && detail.y + detail.h <= row.y + row.h + 1.0
+    assert detail.x >= row.x && detail.x + detail.w <= row.x + row.w + 1.0 && row.x + row.w <= 361.0
+}
+
+test "placement distinguishes historical machine labels from tagged IDs" {
+    let s = State { nodes: ["Local", "mac"], options: [Choose { name: "machine-name:mac", value: "Office" }] }
+    assert valid_worker_name("machine=mac") && !valid_worker_name("${WAIT_MACHINE}mac")
+    for saved in ["machine=mac is paused", "machine=mac is updating", "Resource pressure: machine=mac: Low disk", "Benchmark measurement in progress on machine=mac"] {
+        assert worker_wait_words(s, saved) == saved
+        assert worker_wait_words(s, saved.replace("machine=", WAIT_MACHINE)) == saved.replace("machine=mac", "Office")
+    }
+}
+
+test "placement records the source of a new lead run through reload" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let id = add_task(mut db, 1, "Report", TASK, [])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let lead = Run { task: 0, agent: "Codex", node: "Local", status: DONE }
+        assert change_board(mut db, s, 0, lead, Change { act: "run", task: id })?.starts_with("Started")
+        let loaded = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut loaded)?
+        assert describe(loaded.projects[0], 0, loaded).contains("Local (lead assignment)")
+    }
+}
+
+test "placement survives an intervening enqueue and sessionless retry until the run ends" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        let dir = "/board/jobs/job-1"
+        std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let first = add_task(mut db, 1, "First", TASK, [])?
+        let second = add_task(mut db, 1, "Second", TASK, [])?
+        let third = add_task(mut db, 1, "Third", TASK, [])?
+        let run = Run { task: 0, agent: "Codex", node: "Local", status: QUEUED }
+        let id = enqueue(mut db, first, run, .Now, "run choice")?
+        let _ = run_sql(mut db, "UPDATE runs SET job = ?, status = ? WHERE id = ?", [txt(dir), txt(RUNNING), num(id)])?
+        assert enqueue(mut db, second, run, .Now, "lead assignment")? > 0
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        assert postpone(mut db, s, s.projects[0].runs[0], dir, Reply { status: "Failed (exit 1)", output: "HTTP 503", wait: 30 })?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs[0].session.is_empty() && describe(s.projects[0], 0, s).contains("Local (run choice)")
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = ? WHERE id = ?", [txt(DONE), num(id)])?
+        assert enqueue(mut db, third, run, .Now, "run choice")? > 0
+        let _ = sync(mut db, mut s)?
+        assert option_of(s, "placement:$id:Local").is_empty()
+    }
+}
+
+test "lead reassignment clears implicit old worker but keeps explicit run choice" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Report", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "mac" }, .Now, "lead assignment")?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let p = s.projects[0]
+        let r = p.runs[0]
+        let next = Run { task: 0, agent: "Claude", status: "", role: "Unpinned" }
+        assert assign(mut db, s.team, p, r, next, "lead assignment")?
+        let cleared = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut cleared)?
+        assert cleared.projects[0].runs[0].node.is_empty()
+        assert option_of(cleared, "placement:$id:mac").is_empty()
+        assert assign(mut db, s.team, p, r, Run { task: 0, agent: "Codex", status: "", node: "owner" })?
+        assert assign(mut db, s.team, p, r, next, "lead assignment")?
+        let retained = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut retained)?
+        assert retained.projects[0].runs[0].node == "owner"
+        assert option_of(retained, "placement:$id:owner") == "run choice"
+    }
+}
+
+test "Team placement renders role pins and project defaults at both widths" {
+    let s = State { nodes: ["Local", "mac"], team: [Member { name: "Engineer" }, Member { name: "Reporter" }],
+        options: [Choose { name: role_key(1, "Engineer"), value: "mac" }, Choose { name: "machine-name:mac", value: "Studio" }] }
+    s.projects[0].id = 1
+    s.projects[0].directory = "/code"
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Go(.Machines), mut cmds)
+    for width in [860.0f32, 1440.0] {
+        let w = ui.Scene.open<Msg>(4096, width, 1600.0)
+        let sh = ui.Window.headless(.Dark)
+        for machine in ["", "Local"] {
+            s.options = [s.options[0].clone(), s.options[1].clone(), Choose { name: "machine:1", value: machine.clone() }]
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            let nodes: Vec<ui.engine.A11yNode> = []
+            let gone: Vec<u64> = []
+            let bytes: Vec<u8> = []
+            let _ = w.a11y.pack_full(mut nodes, mut gone, mut bytes)
+            let expected = if machine.is_empty() { "Reporter · No project default" } else { "Reporter · Project default · Local" }
+            let seen: Vec<str> = []
+            for n in nodes {
+                let label = std.bytes.to_str(bytes.view_of()[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()]) ?? ""
+                if label == expected || label == "Engineer · Pinned · Studio" || label.starts_with("Existing sessions stay") {
+                    assert n.w > 0.0 && n.w <= width && n.h > 0.0
+                    seen.push(label)
+                }
+            }
+            assert seen.len() == 3
+        }
+    }
+}

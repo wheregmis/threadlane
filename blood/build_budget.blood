@@ -3,16 +3,21 @@ namespace threadlane
 // Build fan-out is separate from agent slots. Divide by the maximum admitted slots,
 // not the current queue depth: a quiet worker can admit another agent later.
 @derive(Copy) struct BuildPolicy { seats: u64 = 1, unattended: bool = false, heavy: bool = false }
-fn build_budget(stats: Resources, policy: BuildPolicy) -> u64 {
-    if stats.cores == 0 || stats.cpu > 100 || stats.cpu >= 75 || stats.memory < 1500000 { return 1 }
+fn build_budget_with(stats: Resources, policy: BuildPolicy, lim: BuildLimitPolicy) -> u64 {
+    if lim.override_jobs > 0 { return lim.override_jobs }
+    if stats.cores == 0 || stats.cpu > 100 || stats.cpu >= lim.cpu_throttle_pct || stats.memory < lim.mem_per_job_kb { return 1 }
     let total = if policy.unattended { if stats.cores > 1 { stats.cores - 1 } else { 1 } } else { if stats.cores > 1 { stats.cores / 2 } else { 1 } }
     let slots = if policy.seats == 0 || policy.seats > MAX_WORKER_SLOTS { MAX_WORKER_SLOTS } else { policy.seats }
     let cpu = total / slots
-    let memory = stats.memory / slots / 1500000
+    let memory = stats.memory / slots / lim.mem_per_job_kb
     let n = if cpu < memory { cpu } else { memory }
     if n == 0 { return 1 }
-    if !policy.heavy && n > 2 { return 2 }
-    if n > 32 { 32 } else { n }
+    if !policy.heavy && n > lim.light_cap { return lim.light_cap }
+    if n > lim.heavy_cap { lim.heavy_cap } else { n }
+}
+
+fn build_budget(stats: Resources, policy: BuildPolicy) -> u64 {
+    build_budget_with(stats, policy, BuildLimitPolicy {})
 }
 
 fn unattended_worker(s: State, node: str) -> bool { guest_of(s,node) == 0 && option_of(s, "unattended:$node") == "1" }
