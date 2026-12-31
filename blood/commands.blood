@@ -1039,7 +1039,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
             if r.task != k { continue }
             say("\n${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}  ${r.status}${run_place(s, p.id, r)}${if use_words(r.used).is_empty() { "" } else { "  ${use_words(r.used)}" }}")
             if !r.prompt.is_empty() && r.prompt != p.tasks[k].text { say("> ${if r.auto { headline(r.prompt, 160) } else { r.prompt }}") }
-            if r.lead_wait { say("Waiting for Lead"); continue }
+            if r.lead_wait { say(inventory_status(r)); continue }
             if !r.question.is_empty() { say(r.question) }
             if r.live && !r.stop && !r.request.is_empty() { say(decision_help(s, p.tasks[k], r)) }
             if !r.output.is_empty() { say(r.output) }
@@ -1175,7 +1175,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         let .Some(x) = from else { return problem(if verb == "reply" { "T-${p.tasks[k].id} has no session to continue." } else { "T-${p.tasks[k].id} has no changes to publish." }) }
         if verb == "reply" {
             let source = p.runs[x]
-            if source.lead_wait { return problem("Waiting for Lead") }
+            if source.lead_wait { return problem(inventory_status(source)) }
             if source.request != ASK_REQUEST && one_of([INTERACTIVE_YES, INTERACTIVE_NO, RECOVERY_KEEP, RECOVERY_STOP], args[2].trim()) {
                 return problem(STALE_DECISION)
             }

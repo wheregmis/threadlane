@@ -594,25 +594,29 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
         s.live[j].request = pending.request.clone()
         s.live[j].question = pending.question.clone()
         s.projects[job.project].runs[job.index].lead_wait = false
+        s.projects[job.project].runs[job.index].fact_lead = 0
         let p = s.projects[job.project]
-        if !project_fact(pending) || pending.task >= p.tasks.len() || p.tasks[pending.task].kind != TASK || away(p,pending.task) > 0 { continue }
+        if !project_fact(pending) || pending.task >= p.tasks.len() || guest_of(s,pending.node) != 0 { continue }
         let task = p.tasks[pending.task]
+        if task.kind != TASK && pending.routine == 0 { continue }
+        let target = 0u64
         for g in 0..p.tasks.len() {
-            if p.tasks[g].kind != CHAT || away(p,g) > 0 { continue }
-            if task.goal != p.tasks[g].id && task.workflow_stage.is_none() { continue }
+            if p.tasks[g].kind != CHAT || away(p,g) > 0 || away(p,pending.task) > 0 { continue }
+            if task.goal != 0 && task.goal != p.tasks[g].id { continue }
             let .Some(n) = last_work(p,g) else { continue }
             if !may_follow(s,p,p.runs[n]) { continue }
             let goal = p.tasks[g].id
-            let hide = if pending.told { lead_reads(p,pending,goal) } else {
-                may_go_on(mut db,goal)? && !read_sql(mut db,"SELECT 1 FROM tasks WHERE id = ? AND failure_count < 3",[num(goal)])?.is_empty()
-            }
-            if hide {
-                s.live[j].request = ""
-                s.live[j].question = ""
-                s.projects[job.project].runs[job.index].lead_wait = true
-            }
-            s.projects[job.project].tasks[pending.task].goal = goal
+            if pending.told {
+                if !lead_reads(p,pending,goal) { continue }
+            } else if !may_go_on(mut db,goal)? || read_sql(mut db,"SELECT 1 FROM tasks WHERE id = ? AND failure_count < 3",[num(goal)])?.is_empty() { continue }
+            target = goal
             break
+        }
+        if target > 0 || managed_fact(pending) {
+            s.live[j].request = ""
+            s.live[j].question = ""
+            s.projects[job.project].runs[job.index].lead_wait = true
+            s.projects[job.project].runs[job.index].fact_lead = target
         }
     }
     if load_notes(mut db, mut s)? { changed = true }

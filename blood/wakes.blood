@@ -75,7 +75,7 @@ Whoever gets the text knows only the task and what you write. What agents wrote 
 fn fixes_left(p: Project, k: u64) -> u64 { let n = rounds(p, k); if n >= FIX_LIMIT { 0 } else { FIX_LIMIT - n } }
 
 /// Whether the lead of this chat may act on what comes of its tasks.
-fn may_follow(s: State, p: Project, lead: Run) -> bool { lead.task < p.tasks.len() && p.tasks[lead.task].kind == CHAT && !lead.session.is_empty() && lead_starts(s, p, lead) }
+fn may_follow(s: State, p: Project, lead: Run) -> bool { lead.task < p.tasks.len() && p.tasks[lead.task].kind == CHAT && !lead.stop && guest_of(s,lead.node) == 0 && !lead.session.is_empty() && lead_starts(s, p, lead) }
 
 fn mark_told(mut db: bsqlite.Database, runs: Vec<u64>) needs { std.sys.Fs } fails { bsqlite.Error } {
     for id in runs { let _ = run_sql(mut db, "UPDATE runs SET told = 1 WHERE id = ?", [num(id)])? }
@@ -129,10 +129,12 @@ fn follow_up(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clo
             let left = FIX_LIMIT
             let slow: Vec<u64> = []
             for k in 0..p.tasks.len() {
-                if p.tasks[k].goal != p.tasks[g].id || away(p, k) > 0 { continue }
+                if away(p, k) > 0 { continue }
                 let .Some(n) = last_work(p, k) else { continue }
                 let r = p.runs[n]
-                if !r.lead_wait && p.tasks[k].workflow_stage.is_none() && !followed(p,k) { continue }
+                if r.lead_wait {
+                    if r.fact_lead != p.tasks[g].id || r.waiting == CHECK_FACT { continue }
+                } else if p.tasks[k].goal != p.tasks[g].id || (p.tasks[k].workflow_stage.is_none() && !followed(p,k)) { continue }
                 let name = tag(p, k)
                 let title = "## $name ${headline(p.tasks[k].text, 100)}"
                 let before = told.len()
@@ -234,15 +236,19 @@ fn follow_through(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut 
     for c in a.plan.board {
         let .Some(k) = spot(p, c.task) else { return false }
         let question = delivered(root, "${tag(p,k)}/")
-        let own = p.tasks[k].goal == goal && (followed(p,k) || question)
-        if p.tasks[k].kind != TASK || away(p, k) > 0 { return false }
+        // The transaction below discards a stale delivery without proposing a new board action.
+        let routed = question && (p.tasks[k].goal == 0 || p.tasks[k].goal == goal)
+        let own = routed || (p.tasks[k].goal == goal && followed(p,k))
+        if (p.tasks[k].kind != TASK && !routed) || away(p, k) > 0 { return false }
         if news && !own { why = "T-${c.task} is not a task that it started for you" }
         let asks = last_work(p, k) is .Some(j) && p.runs[j].live && p.runs[j].request == ASK_REQUEST
         if news && own && !asks && fixes_left(p, k) == 0 { why = "it has already sent work back $FIX_LIMIT times for this request" }
         let by = sent_run(s, p, k, r, c)
         if news && question && last_work(p,k) is .Some(j) {
             let child = p.runs[j]
-            if child.delegated.is_empty() && !child.session.is_empty() && c.act == "message" && c.agent.is_empty() {
+            if (child.routine > 0 || managed_fact(child)) && c.act == "message" && c.agent.is_empty() {
+                by = fact_run(p,child,"$LEAD_SAYS${c.text.trim()}\nProject context only. This answer grants no approval.")
+            } else if child.delegated.is_empty() && !child.session.is_empty() && c.act == "message" && c.agent.is_empty() {
                 by.session = child.session.clone()
                 by.delegated = ""
                 by.approved = child.approved
@@ -267,7 +273,7 @@ fn follow_through(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut 
             if news && delivered(root, "$name/") {
                 let .Some(j) = last_work(p,k) else { continue }
                 let child = p.runs[j]
-                if !child.lead_wait || !delivered(root, "${fact_key(p,child)} ") {
+                if !child.lead_wait || fact_expired(child,unix_now().to_u64()) || child.fact_lead != goal || !delivered(root, "${fact_key(p,child)} ") {
                     said.push("$name no longer has the same question.")
                     continue
                 }
@@ -282,14 +288,14 @@ fn follow_through(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut 
                 if pending.is_empty() { said.push("$name no longer has the same question."); continue }
                 if (std.json.decode<Plan>(text_at(pending, 0, 0)) ?? Plan {}).owner { said.push("$name needs the person's own decision; its question is still in Inbox."); continue }
                 if !project_fact(p.runs[j]) || !delivered(root, "${fact_key(p,p.runs[j])} ") { said.push("$name no longer has the same question."); continue }
-                if read_sql(mut tx, "$OPEN_TASK_SQL AND t.id = ? AND t.failure_count < 3 AND t.project = ? AND t.goal = ?", [num(c.task),num(p.id),num(if p.tasks[k].workflow_stage.is_some() { 0 } else { goal })])?.is_empty() { said.push("$name cannot resume automatically."); continue }
+                if read_sql(mut tx, "$OPEN_TASK_SQL AND t.id = ? AND t.failure_count < 3 AND t.project = ? AND t.goal = ?", [num(c.task),num(p.id),num(p.tasks[k].goal)])?.is_empty() { said.push("$name cannot resume automatically."); continue }
                 if words.is_empty() { said.push("$name waits for an answer, so it was not started again."); continue }
                 let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, delivered, at, auto, source, scope) SELECT id, request, question, ?, 1, ?, 1, 'Lead · automatic reply', 'This question only' FROM runs WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [txt(c.text.trim()), num(unix_now().to_u64()), num(p.runs[j].id)])?
-                asked = run_sql(mut tx, "UPDATE runs SET status = '$DONE', plan = '', request = '', question = '', live = 0 WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [num(p.runs[j].id)])? == 1
+                asked = run_sql(mut tx, "UPDATE runs SET status = '$DONE', plan = '', request = '', question = '', waiting = '', live = 0 WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [num(p.runs[j].id)])? == 1
             }
             // One that cannot start gives way to one that can.
             if last_work(p, next[n].task) is .Some(j) && p.runs[j].slow { let _ = run_sql(mut tx, "UPDATE runs SET status = '$CANCELLED', output = 'It could not start, so the lead tried another way.', waiting = '', live = 0 WHERE id = ? AND live = 1 AND job = '' AND request = ''", [num(p.runs[j].id)])? }
-            if enqueue(mut tx, c.task, next[n])? == 0 { said.push("$name is busy, so nothing was sent to it."); continue }
+            if enqueue(mut tx, c.task, next[n])? == 0 { if asked { fail bsqlite.Error.Io }; said.push("$name is busy, so nothing was sent to it."); continue }
             let _ = run_sql(mut tx, "UPDATE tasks SET reported = 0 WHERE id = ? AND goal = ?", [num(c.task), num(goal)])?
             if !asked { fixed.push(c.task) }
             said.push("${if asked { "Answered $name" } else if c.act == "run" { "Started $name again with ${run_name(next[n])}" } else { "Sent $name back to ${run_name(next[n])}" }}${if words.is_empty() { "." } else { words }}")

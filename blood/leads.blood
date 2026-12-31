@@ -180,17 +180,14 @@ fn chat_context(s: State, i: u64, r: Run) -> str needs { std.sys.Fs, std.sys.Env
     rows.push("Agents you can give tasks to: ${if who.names.is_empty() { "none" } else { std.text.join(who.names, ", ") }}. Choose one whose role in parentheses fits, and name it without its role. ${crew_notes(who)}")
     if starts { rows.push("Within approval limits, tasks you propose in answer to the person's own message start at once, and so do \"message\" and \"run\" in a board block. A plan with an agent that starts only after the person's yes waits for it as a whole. So propose them only when the person wants something done, and say how you split the work. If it is unclear what they want, ask first and leave the block out.") }
     let p = s.projects[i]
-    if r.auto && root_of(p,r).prompt.starts_with(NEWS) && p.runs.any(|q| q.lead_wait && p.tasks[q.task].goal == p.tasks[r.task].id) {
+    if r.auto && root_of(p,r).prompt.starts_with(NEWS) && p.runs.any(|q| q.lead_wait && q.fact_lead == p.tasks[r.task].id) {
         // The task asking about a PR may only be following another task's branch.
         for pull in s.pulls {
             if pull.follow || !is_open(pull) { continue }
             let .Some(k) = spot(p,pull.task) else { continue }
             if p.tasks[k].kind != TASK || away(p,k) > 0 { continue }
-            let parts = pull_path(pull.url).split("/")
-            if parts.len() != 4 { continue }
-            let repo = "${parts[0]}/${parts[1]}".lower()
-            let number = pull_number(pull.url)
-            if p.runs.any(|q| q.lead_wait && p.tasks[q.task].goal == p.tasks[r.task].id && mentions_issue(q.question,repo,number,"pull")) {
+            let .Some((repo,number)) = github_url(pull.url) else { continue }
+            if p.runs.any(|q| q.lead_wait && q.fact_lead == p.tasks[r.task].id && mentions_issue(q.question,repo,number,"pull")) {
                 rows.push("Registered task for ${pull.url}: ${tag(p,k)}. For an update, check whether that task can resume and request GitHub approval. This link grants no permission to publish.")
             }
         }
