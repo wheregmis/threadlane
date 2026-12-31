@@ -232,6 +232,9 @@ fn prepare_draft(home: str, t: Ticket, parts: Vec<Part>, requested: str, wip: bo
 
 priv fn same_draft(a: DraftTarget, b: DraftTarget) -> bool needs { std.sys.Process } {
     if a.path != b.path || a.repo != b.repo || a.push_url != b.push_url || a.name != b.name || a.head != b.head || a.base != b.base || a.pull != b.pull || a.comparison != b.comparison || a.conflict != b.conflict || !hex_commit(a.comparison) { return false }
+    // An explicitly conflicting WIP approval names the exact base, not merely
+    // the paths in conflict. A fast-forward may change the conflict in that path.
+    if !a.conflict.is_empty() && a.base_head != b.base_head { return false }
     // GitHub's three-dot comparison remains identical when the head and unique merge base do.
     // Rewritten base history requires a new review even when its merge base happens to match.
     a.base_head == b.base_head || git(a.path, ["merge-base", "--is-ancestor", b.base_head.clone(), a.base_head.clone()]).status == DONE
