@@ -431,7 +431,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             }
             // Fresh workflow attempts never reuse a prior stage worktree.
             if !r.publish && !advisory(r.delegated) && p.tasks[r.task].workflow_stage.is_some() && p.runs[j].tree=="*" {r.tree=tree_name(p.tasks[r.task].id,dir)}
-            let (flow_input,flow_problem)=workflow_dispatch_input(s,p,r,r.tree)
+            let (flow_input,flow_problem)=workflow_dispatch_input(s,p,r,r.tree,dir)
             if flow_input.is_some() && p.runs[j].tree!="*" {flow_problem="Exact workflow attempt cannot reuse an earlier branch or session. Start a fresh stage."}
             if !flow_problem.is_empty() {
                 std.sys.Fs.remove_tree(dir) ?? {}
@@ -473,7 +473,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 let won = run_sql(mut tx, "UPDATE runs SET node = ?, tree = ?, job = ?, waiting = ? WHERE id = ? AND live = 1 AND stop = 0 AND job = '' AND status = '$QUEUED' AND EXISTS($OPEN_TASK_SQL AND t.id = runs.task) AND node = ? AND agent = ? AND role = ? AND tree = ? AND session = ? AND (? = 1 OR publish = 1 OR agent <> 'Codex' OR NOT EXISTS (SELECT 1 FROM options WHERE name = 'codex-credits'))",
                     [txt(r.node), txt(r.tree), txt(dir), txt(if pick.verified_until > 0 { pick.detail.clone() } else { "" }), num(r.id), txt(original.node), txt(original.agent), txt(original.role), txt(original.tree), txt(original.session), num(if recovery { 1 } else { 0 })])? == 1
                 if won && flow_input is .Some(input) && !bind_workflow_input(mut tx,input)? {
-                    let _=run_sql(mut tx,"UPDATE runs SET job='',waiting='Exact workflow source changed; refresh the workflow before starting.' WHERE id=? AND job=?",[num(r.id),txt(dir)])?
+                    let _=run_sql(mut tx,"UPDATE runs SET job='',node=?,tree=?,waiting='Exact workflow source changed; refresh the workflow before starting.' WHERE id=? AND job=?",[txt(original.node),txt(original.tree),num(r.id),txt(dir)])?
                     return false
                 }
                 if won && !claim_queued_news(mut tx,r.id)? {
@@ -598,6 +598,9 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                     .None
                 }
             } else { .None }
+            if flow_input.is_some() {
+                prompt.push("\nExact workflow stage: return terminal work and verification evidence only. Do not propose GitHub, management, schedule, or other actions in a threadlane block. If such action is needed, report the blocker for a separate ordinary task.")
+            }
             let ticket = Ticket { grant_run: if r.node == "Local" && grant_receipt is .None && !bound_repo(r).is_empty() { r.id } else { 0 }, github_receipt: grant_receipt, access: access_rules(s, agent_index(r.agent)), review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: task_subject(r.tree), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), verified_until: pick.verified_until, revision: pick.revision.clone(), existing: !pick.revision.is_empty() || (!r.publish && (r.prompt.starts_with(HANDOFF_SCOPE) || (r.delegated=="work" && delegated_continue_marker(r.prompt,r.tree)))), publish: r.publish, github_login: planned_publisher(r), deeds: deeds_of(r), base: if flow_input is .Some(input) {workflow_marker(input)} else {base_of(p, r.task)}, workflow_input:flow_input, titles: title_prefixes(s, p.id), also, mapped:mapped.rows.clone(), model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf, owner_at: if born > 0 { born.to_u64() } else { 0 }, sandbox: sandbox_for(s, p.id, !r.delegated.is_empty()), agent_id: spec_id, agent_spec: resolved_spec, workspace_mode: workspace_mode_of(s, p.id) }
             let drafts = if wants_draft(r) { prior_drafts(p.runs, r) } else { [] }
             // Same-checkout linked publications retain the per-repository publisher.

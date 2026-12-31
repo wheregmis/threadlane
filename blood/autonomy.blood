@@ -281,10 +281,7 @@ fn review_changes(mut db: bsqlite.Database, s: State, r: Run, reply: Reply) -> b
     db.transaction_immediate { mut tx =>
         if read_sql(mut tx, "SELECT id FROM runs WHERE id = ? AND live = 1 AND stop = 0", [num(r.id)])?.is_empty() { return false }
         if !claim_current(mut tx, r)? { return false }
-        let terminal=reply.clone()
-        workflow_result(mut tx,r,mut terminal)?
-        finish(mut tx, r, terminal)?
-        if terminal.status!=DONE {return true}
+        finish(mut tx, r, reply)?
         let id = queue_change_review(mut tx,s,r,by,reply.revision,reply.review_proof)?
         let i = project_of(s,r.id) ?? return true
         save_review_outcome(mut tx,s.projects[i],r,reply.revision,if id>0 { "Queued task $id. Normal worker capacity limits apply." } else { "Skipped because the task was removed." },id,true,true,reply.review_proof)?

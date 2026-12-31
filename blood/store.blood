@@ -636,6 +636,7 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
             task.review_link = .None
             task.review_parent = .None
             task.workflow_receipt=.None
+            task.workflow_exact=false
         }
     }
     for setting in s.options {
@@ -671,7 +672,10 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
         for i in 0..s.projects.len() {
             if s.projects[i].id != w.project { continue }
             for id in w.tasks {
-                if spot(s.projects[i],id) is .Some(k) { s.projects[i].tasks[k].workflow_stage = .Some(true) }
+                if spot(s.projects[i],id) is .Some(k) {
+                    s.projects[i].tasks[k].workflow_stage = .Some(true)
+                    s.projects[i].tasks[k].workflow_exact=option_of(s,"workflow-enrolled:${w.tasks[0]}")=="1"
+                }
             }
         }
     }

@@ -260,7 +260,7 @@ fn decode_ticket(raw: str) -> Option<Ticket> {
     if t.verified_until != 0 && (t.agent != CODEX || !t.session.is_empty() || t.publish || !t.delegated.is_empty() || !t.review) { return .None }
     if t.base.starts_with(WORKFLOW_PIN) {
         let input=t.workflow_input ?? return .None
-        if !workflow_input_shape(input) || t.base!=workflow_marker(input) || input.node!=t.node || input.tree!=t.tree || t.publish || !t.review || t.existing || !t.revision.is_empty() || !t.session.is_empty() || !t.delegated.is_empty() || !t.deeds.is_empty() || !t.also.is_empty() || !t.mapped.is_empty() || !t.bases.is_empty() || (!t.workspace_mode.is_empty() && t.workspace_mode!="worktree") {return .None}
+        if !workflow_input_shape(input) || t.base!=workflow_marker(input) || input.node!=t.node || input.tree!=t.tree || t.agent>=AGENTS.len() || input.actor!=AGENTS[t.agent] || input.model!=t.model || input.place!=t.place || t.publish || !t.review || t.existing || !t.revision.is_empty() || !t.session.is_empty() || !t.delegated.is_empty() || !t.deeds.is_empty() || !t.also.is_empty() || !t.mapped.is_empty() || !t.bases.is_empty() || (!t.workspace_mode.is_empty() && t.workspace_mode!="worktree") {return .None}
     } else if t.workflow_input.is_some() {return .None}
     else if t.base.starts_with(REPAIR_BASE) {
         if !t.existing || t.session.is_empty() || review_pin(t.base[REPAIR_BASE.len()..t.base.len()].clone()).is_none() { return .None }
@@ -290,6 +290,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if std.sys.Fs.exists("$dir/result") ?? return 2u8 { return 0u8 }
     // Only one worker may claim a ticket, even if multiple hosts poll the same mount.
     if !claim(dir) { return 2u8 }
+    if t.workflow_input is .Some(input) && input.job!=(std.path.file_name(dir) ?? "") {
+        return if save_projects("$dir/result",std.json.encode(workspace_problem("Exact workflow ticket belongs to a different job. No provider started."))) {0u8} else {2u8}
+    }
     if std.sys.Fs.exists("$dir/stop") ?? false {
         return if save_projects("$dir/result", std.json.encode(Reply { status: STOPPED, output: "Stopped before launch." })) { 0u8 } else { 2u8 }
     }

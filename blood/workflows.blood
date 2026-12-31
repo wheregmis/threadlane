@@ -193,6 +193,9 @@ fn workflow_work_problem(p: Project, w: WorkflowInstance, completed: u64) -> str
         }
         previous=r.id
     }
+    if completed>0 && w.tasks.any(|id| if spot(p,id) is .Some(k) {p.tasks[k].workflow_exact} else {false}) && !workflow_receipt_chain(p,w,completed) {
+        return "Earlier workflow stages no longer have an exact handoff receipt. Their evidence is stale or unverified."
+    }
     ""
 }
 
