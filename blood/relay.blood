@@ -8,7 +8,8 @@ const MIN_RELAY_VERSION: u64 = 38
 // v47 adds checked fresh delegated continuations to v46 mapped repository tickets.
 // v48 adds trusted publisher attribution; v49 adds immutable local review pins.
 // v50 adds exact workflow stage inputs and receipts.
-const RELAY_VERSION: u64 = 50
+// v51 adds a disjoint typed verifier refusal/journal channel.
+const RELAY_VERSION: u64 = 51
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
 
@@ -24,6 +25,7 @@ fn compatible_relay(v: u64) -> bool { v >= MIN_RELAY_VERSION && v <= RELAY_VERSI
     ack: bool = false
     stop: bool = false
     @std.Json(omit_empty) cleanup: str = ""
+    @std.Json(omit_empty) verifier: Option<VerifyFrame> = .None
 }
 
 @derive(std.Json) struct Update {
@@ -40,6 +42,7 @@ fn compatible_relay(v: u64) -> bool { v >= MIN_RELAY_VERSION && v <= RELAY_VERSI
     progress: str = ""
     todo: str = ""
     @std.Json(omit_empty) cleanup: str = ""
+    @std.Json(omit_empty) verifier: Option<VerifyStatus> = .None
 }
 
 @derive(std.Json) struct Station {
@@ -66,6 +69,7 @@ fn safe_component(name: str, prefix: str) -> bool {
 
 fn valid_exchange(q: Exchange, node: str) -> bool {
     if !compatible_relay(q.version) || q.node != node { return false }
+    if q.verifier is .Some(f) { return verifier_frame_shape(q,f) }
     if q.id.is_empty() { return q.ticket.is_empty() && !q.ack && q.request.is_empty() && q.answer.is_empty() && !q.stop && q.cleanup.len() <= 8192 }
     if !q.cleanup.is_empty() { return false }
     if !safe_component(q.id, ".job-") { return false }
@@ -105,8 +109,12 @@ fn launch_remote(dir: str, node: str, at: str) -> bool needs { std.sys.Process }
     detached(cmd)
 }
 
-fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>, home: str = "", now: i64 = 0, wake: SleepWatch = SleepWatch {}, turns: str = "") -> Option<Update> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>, home: str = "", now: i64 = 0, wake: SleepWatch = SleepWatch {}, turns: str = "", verifier_build: str = WORKER_BUILD) -> Option<Update> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !valid_exchange(q, cfg.node) { return .None }
+    if q.verifier.is_some() {
+        let v=verifier_sync(q,cfg,root,now,verifier_build) ?? return .None
+        return .Some(Update {node:cfg.node.clone(),id:q.id.clone(),verifier:.Some(v)})
+    }
     let u = Update { node: cfg.node.clone(), id: q.id.clone(), installed: installed.clone() }
     if q.id.is_empty() {
         if !q.cleanup.is_empty() {
@@ -274,7 +282,7 @@ fn rpc(mut child: std.sys.IoChild, msg: Exchange) -> Option<Update> needs { std.
     }
     let text = buf.to_str() ?? return .None
     let update = std.json.decode<Update>(text) ?? return .None
-    if !compatible_relay(update.version) || update.node != msg.node || update.id != msg.id { return .None }
+    if !compatible_relay(update.version) || update.node != msg.node || update.id != msg.id || !verifier_update_shape(msg,update) { return .None }
     if !update.request.is_empty() && !safe_component(update.request, ".ask-") { return .None }
     .Some(move update)
 }
@@ -779,12 +787,12 @@ priv fn field_names(source: str, name: str) -> str {
 test "a change to what workers receive comes with a new version" {
     provide { std.sys.Host } {
         let rows: Vec<str> = ["$RELAY_VERSION"]
-        for (file, name) in [("worker", "Ticket"), ("actions", "Deed"), ("hub", "Reply"), ("relay", "Exchange"), ("relay", "Update")] {
+        for (file, name) in [("worker", "Ticket"), ("actions", "Deed"), ("hub", "Reply"), ("relay", "Exchange"), ("relay", "Update"), ("verifier_wire","VerifyRequest"), ("verifier_wire","VerifyFrame"), ("verifier_wire","VerifyStatus")] {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "50\nTicket node agent prompt session title asked review delegated tree existing publish drafts grant_run github_receipt github_login deeds model bases base also mapped place titles hours build_slots unattended heavy budget_off shelf owner_at access verified_until revision sandbox agent_id agent_spec workspace_mode workflow_input\nDeed act repo number replace title text method labels remove tag at base people comments args file to keep wip\nReply status output session changes error limit wait used quota_at quota_profile quota_bucket revision default_at windows todo refusal images_sent attribution review_proof workflow_receipt\nExchange version node id ticket request answer ack stop cleanup\nUpdate version node id installed resources capabilities measurement request question result progress todo cleanup"
-        assert compatible_relay(38) && compatible_relay(39) && compatible_relay(40) && compatible_relay(41) && compatible_relay(42) && compatible_relay(43) && compatible_relay(44) && compatible_relay(45) && compatible_relay(46) && compatible_relay(47) && compatible_relay(48) && compatible_relay(49) && !compatible_relay(37)
+        assert std.text.join(rows, "\n") == "51\nTicket node agent prompt session title asked review delegated tree existing publish drafts grant_run github_receipt github_login deeds model bases base also mapped place titles hours build_slots unattended heavy budget_off shelf owner_at access verified_until revision sandbox agent_id agent_spec workspace_mode workflow_input\nDeed act repo number replace title text method labels remove tag at base people comments args file to keep wip\nReply status output session changes error limit wait used quota_at quota_profile quota_bucket revision default_at windows todo refusal images_sent attribution review_proof workflow_receipt\nExchange version node id ticket request answer ack stop cleanup verifier\nUpdate version node id installed resources capabilities measurement request question result progress todo cleanup verifier\nVerifyRequest nonce node place repo project workflow stage task run definition receipt identity base head tree build profile recipe issued expires seconds output_bytes\nVerifyFrame op digest request\nVerifyStatus digest nonce state"
+        assert compatible_relay(38) && compatible_relay(39) && compatible_relay(40) && compatible_relay(41) && compatible_relay(42) && compatible_relay(43) && compatible_relay(44) && compatible_relay(45) && compatible_relay(46) && compatible_relay(47) && compatible_relay(48) && compatible_relay(49) && compatible_relay(50) && !compatible_relay(37)
     }
 }
 
