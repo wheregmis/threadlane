@@ -27,7 +27,7 @@ For outbound remote workers without cross-network SSH access, see the [Cloudflar
 
 ## Develop
 
-Install [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), then run these from this folder:
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), then run these from this folder:
 
 ```sh
 make run     # build and start the app

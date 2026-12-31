@@ -221,6 +221,118 @@ time.sleep(30)
                 proc.kill()
                 proc.communicate()
 
+    def test_scratch_lease_survives_killed_wrapper(self):
+        root = self.root / "owned"
+        evidence = self.root / "started"
+        self.blood.write_text("""#!/usr/bin/env python3
+import os, sys, time
+from pathlib import Path
+if sys.argv[1:3] == ["cache", "prune"]: sys.exit(0)
+db = Path(sys.argv[2])
+db.mkdir()
+(db / "generated").write_text("compiler data")
+evidence = Path(os.environ["STARTED"])
+ready = evidence.with_suffix(".tmp")
+ready.write_text(str(os.getpid()) + chr(10) + str(db))
+ready.rename(evidence)
+time.sleep(30)
+""", encoding="utf-8")
+        env = dict(self.env, STARTED=str(evidence))
+        proc = subprocess.Popen(
+            [sys.executable, "-B", str(SCRIPT), "run", "--root", str(root), "--scratch-db", "--", "blood", "test"],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        child = None
+        try:
+            deadline = time.monotonic() + 8
+            while not evidence.exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(evidence.exists())
+            pid, db = evidence.read_text().splitlines()
+            child = int(pid)
+            run = Path(db).parent
+            proc.kill()
+            proc.wait(timeout=8)
+            old = time.time() - blood_cache.SCRATCH_MAX_AGE - 60
+            os.utime(run, (old, old))
+            result = cli("run", "--root", str(root), "--", "true", env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((Path(db) / "generated").is_file(), "live orphan kept its compiler lease")
+            os.kill(child, signal.SIGTERM)
+            with (run / ".lease").open("r+") as lease:
+                deadline = time.monotonic() + 8
+                while True:
+                    try:
+                        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.02)
+            child = None
+            result = cli("run", "--root", str(root), "--", "true", env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(run.exists(), "dead orphan may be reclaimed after lease closes")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=8)
+            if child is not None:
+                try: os.kill(child, signal.SIGKILL)
+                except ProcessLookupError: pass
+
+    def test_scratch_cleanup_waits_for_lingering_descendant(self):
+        root = self.root / "owned"
+        evidence = self.root / "descendant"
+        self.blood.write_text("""#!/usr/bin/env python3
+import os, subprocess, sys
+from pathlib import Path
+if sys.argv[1:3] == ["cache", "prune"]: sys.exit(0)
+db = Path(sys.argv[2])
+db.mkdir()
+lease = (db.parent / ".lease").stat()
+for fd in range(3, 128):
+    try: st = os.fstat(fd)
+    except OSError: continue
+    if (st.st_dev, st.st_ino) == (lease.st_dev, lease.st_ino):
+        child = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(30)"],
+            pass_fds=(fd,), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        Path(os.environ["DESCENDANT"]).write_text(str(child.pid) + chr(10) + str(db))
+        sys.exit(0)
+sys.exit(9)
+""", encoding="utf-8")
+        env = dict(self.env, DESCENDANT=str(evidence))
+        child = None
+        try:
+            result = cli("run", "--root", str(root), "--scratch-db", "--", "blood", "test", env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            pid, db = evidence.read_text().splitlines()
+            child = int(pid)
+            run = Path(db).parent
+            self.assertTrue(run.exists(), "successful compiler return must not remove a descendant's live store")
+            old = time.time() - blood_cache.SCRATCH_MAX_AGE - 60
+            os.utime(run, (old, old))
+            result = cli("run", "--root", str(root), "--", "true", env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(run.exists())
+            os.kill(child, signal.SIGTERM)
+            with (run / ".lease").open("r+") as lease:
+                deadline = time.monotonic() + 8
+                while True:
+                    try:
+                        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.02)
+            child = None
+            result = cli("run", "--root", str(root), "--", "true", env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(run.exists())
+        finally:
+            if child is not None:
+                try: os.kill(child, signal.SIGKILL)
+                except ProcessLookupError: pass
+
     def test_failure_evidence_and_exit_are_preserved(self):
         root = self.root / "owned"
         evidence = self.root / "evidence.txt"
@@ -343,6 +455,50 @@ time.sleep(30)
         self.assertEqual((root / "unrelated").read_text(encoding="utf-8"), "user data")
         self.assertEqual((allow / "live" / "ignored").read_text(encoding="utf-8"), "user data\n")
 
+
+    def test_observed_compiler_store_layout_stays_narrow(self):
+        root = self.root / "owned"
+        cache = Path(cli("path", "--root", str(root), "--owned", env=self.env).stdout.strip())
+        allow = self.root / "worktrees"
+        allow.mkdir()
+        valid = self.store(cache, "1" * 32, allow / "gone")
+        unknown = self.store(cache, "2" * 32, allow / "unknown")
+        h = "a" * 64
+        files = (
+            "k2-cache/accepted-catalog", "k2-cache/HEAD", "k2-cache/cache.lock",
+            "k2-cache/checkout.index", "k2-cache/checkout.pack", "k2-cache/intern.a",
+            "k2-cache/memo.a", "k2-cache/sites", "k2-cache/spare/intern.pack",
+            "k2-cache/spare/memo.pack", "k2-cache/selected-build/HEAD",
+            f"k2-cache/selected-build/close-cache/b-{h}.bin",
+            "k2-tests/cohort/HEAD", f"k2-objects/object_receipt/{h}.glueset",
+            f"k2-objects/dev-arm64/streams/{h}.k2.receipt",
+            f"k2-objects/dev-provider/{h}/libblood_rt_dev.dylib",
+            f"k2-objects/dev-provider/{h}/receipt",
+            f"k2-objects/dev-provider/{h}.jobs.lock",
+            f"k2-objects/dev-provider/objects/{h}.o.digest",
+            f"k2-runs/{h}", "k2-runs/revocation.lock",
+            f"k2-verdicts/aa/{h}",
+        )
+        for store in (valid, unknown):
+            for name in files:
+                path = store / "f47" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("generated")
+        # A lookalike filename or unrelated user file anywhere still protects
+        # the entire store, even inside the newly recognized generated paths.
+        unrecognized = unknown / "f47/k2-objects/dev-provider/objects/notes.txt"
+        unrecognized.write_text("keep user evidence")
+        self.assertTrue(blood_cache._store_layout_known(valid))
+        self.assertFalse(blood_cache._store_layout_known(unknown))
+        self.assertFalse(blood_cache._allowed_child(
+            ("f47", "k2-verdicts", "bb"), h, False))
+        self.assertFalse(blood_cache._allowed_child(
+            ("f47", "k2-objects", "dev-arm64", "streams"), h + ".json", False))
+        report = blood_cache.cleanup_abandoned(cache, [allow], dry_run=False)
+        self.assertEqual(report["removed_stores"], ["1" * 32])
+        self.assertFalse(valid.exists())
+        self.assertEqual(unrecognized.read_text(), "keep user evidence")
+        self.assertTrue(unknown.is_dir())
 
     def test_cleanup_fails_closed_on_missing_unavailable_or_symlink_roots(self):
         root = self.root / "owned"

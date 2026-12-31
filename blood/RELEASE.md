@@ -1,6 +1,6 @@
 # Threadlane 0.2.5
 
-For Apple silicon Macs and Linux. [Installation instructions](https://github.com/wheregmis/threadlane#install). The Rust app stays on v0.1.84; Blood remains pinned to v0.0.27.
+For Apple silicon Macs and Linux. [Installation instructions](https://github.com/wheregmis/threadlane#install). The Rust app stays on v0.1.84; Blood remains pinned to v0.0.28.
 
 - Approvals now offer separate repository-scoped Ask/Allow controls for local comments, title-only edits and ordinary labels. All default to Ask; enabling a grant does not approve earlier pending decisions. Each permitted action is checked again before execution, is pinned to github.com, and can be revoked even after detaching the repository. Remote writes, commands, sensitive operations, and issue creation, PR opening or branch updates still require approval. (#1269, #1298)
 - iPhone scrolling uses touch timestamps and decaying momentum, with refresh-rate-independent handling of fast direction reversals. Simulator/native fixtures cover the correction; physical-device feel has not yet been confirmed. (#1258, #1263)

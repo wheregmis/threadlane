@@ -394,12 +394,12 @@ class UnexpectedStoreContent(RuntimeError):
 
 
 def _allowed_child(parent: tuple[str, ...], name: str, is_dir: bool) -> bool:
-    """Exact allowlist of Blood 0.0.27 generated workspace-store entries."""
+    """Exact allowlist of observed Blood 0.0.27/0.0.28 generated stores."""
     if parent == ():
         return (is_dir and name == "f47") or (not is_dir and name == "origin")
     if parent == ("f47",):
         if is_dir:
-            return name in {"k2", "k2-cache", "k2-objects", "k2-tests", "test-runs"}
+            return name in {"k2", "k2-cache", "k2-objects", "k2-tests", "test-runs", "k2-runs", "k2-verdicts"}
         return name in {".prune.lock", "k2-staged-checkout", "k2-staged-checkout.lock",
                         "k2-test.lock", "k2.init.lock"}
     if parent == ("f47", "k2") or (
@@ -408,11 +408,16 @@ def _allowed_child(parent: tuple[str, ...], name: str, is_dir: bool) -> bool:
         return not is_dir and name in K2_FILES
     if parent == ("f47", "k2-cache"):
         if is_dir:
-            return name == "presentations-v2" or name in CACHE_PHASES
+            return name in {"presentations-v2", "selected-build", "spare"} or name in CACHE_PHASES
         return (name in {"sources.stat", "staged-catalog", "staged-checkout.index",
-                         "staged-checkout.pack", "staged-sites"}
+                         "staged-checkout.pack", "staged-sites", "HEAD", "accepted-catalog",
+                         "cache.lock", "checkout.index", "checkout.pack", "intern.a", "memo.a", "sites"}
                 or bool(CHECKOUT_RE.match(name))
                 or (name.endswith(".lock") and name[:-5] in CACHE_PHASES))
+    if parent == ("f47", "k2-cache", "spare"):
+        return not is_dir and name in {"intern.pack", "memo.pack"}
+    if parent == ("f47", "k2-cache", "selected-build"):
+        return name == "close-cache" if is_dir else name in {"HEAD", "cache.lock", "intern.a", "memo.a"}
     if (len(parent) == 3 and parent[0] == "f47" and parent[1] == "k2-cache"
             and parent[2] in CACHE_PHASES):
         if is_dir:
@@ -424,10 +429,10 @@ def _allowed_child(parent: tuple[str, ...], name: str, is_dir: bool) -> bool:
             and parent[2] in CACHE_PHASES and parent[3] == "presentations-v2") or parent == ("f47", "k2-cache", "presentations-v2"):
         return not is_dir and bool(HEX64_RE.match(name))
     if parent == ("f47", "k2-tests"):
-        return is_dir and name == "bundle"
+        return is_dir and name in {"bundle", "cohort"}
     if parent == ("f47", "k2-tests", "bundle"):
         return is_dir and name == "cohort"
-    if parent == ("f47", "k2-tests", "bundle", "cohort"):
+    if parent in {("f47", "k2-tests", "bundle", "cohort"), ("f47", "k2-tests", "cohort")}:
         if is_dir:
             return name == "close-cache"
         return name in {"HEAD", "cache.lock", "intern.a", "memo.a"}
@@ -438,12 +443,31 @@ def _allowed_child(parent: tuple[str, ...], name: str, is_dir: bool) -> bool:
                                or bool(RUN_RE.match(name)))
     if parent == ("f47", "k2-objects"):
         if is_dir:
-            return name in {"object_receipt", "finished"}
+            return name in {"object_receipt", "finished", "dev-arm64", "dev-provider"}
         return bool(K2_OBJECT_RE.match(name))
     if parent == ("f47", "k2-objects", "object_receipt"):
-        return not is_dir and bool(re.fullmatch(r"[0-9a-f]{64}\.k2r", name))
+        return not is_dir and bool(re.fullmatch(r"[0-9a-f]{64}\.(?:k2r|glueset)", name))
     if parent == ("f47", "k2-objects", "finished"):
         return not is_dir and bool(HEX64_RE.match(name))
+    # Native macOS dev compiler artifacts: only the observed exact subtrees
+    # and content-hash filenames, never an arbitrary directory or extension.
+    if parent == ("f47", "k2-objects", "dev-arm64"):
+        return is_dir and name == "streams"
+    if parent == ("f47", "k2-objects", "dev-arm64", "streams"):
+        return not is_dir and bool(re.fullmatch(r"[0-9a-f]{64}\.(?:bin|k2\.(?:hot|index|receipt)|lock)", name))
+    if parent == ("f47", "k2-objects", "dev-provider"):
+        return (name == "objects" or bool(HEX64_RE.fullmatch(name))) if is_dir else bool(
+            re.fullmatch(r"[0-9a-f]{64}\.(?:jobs\.)?lock", name))
+    if parent == ("f47", "k2-objects", "dev-provider", "objects"):
+        return not is_dir and bool(re.fullmatch(r"[0-9a-f]{64}\.o(?:\.digest)?", name))
+    if parent[:3] == ("f47", "k2-objects", "dev-provider") and len(parent) == 4 and HEX64_RE.fullmatch(parent[3]):
+        return not is_dir and name in {"libblood_rt_dev.dylib", "receipt"}
+    if parent == ("f47", "k2-runs"):
+        return not is_dir and (name in {"revocation", "revocation.lock"} or bool(HEX64_RE.fullmatch(name)))
+    if parent == ("f47", "k2-verdicts"):
+        return is_dir and bool(re.fullmatch(r"[0-9a-f]{2}", name))
+    if parent[:2] == ("f47", "k2-verdicts") and len(parent) == 3:
+        return not is_dir and bool(HEX64_RE.fullmatch(name)) and name.startswith(parent[2])
     return False
 
 
@@ -587,7 +611,7 @@ def cleanup_abandoned(cache: Path, allow_roots: list[Path], dry_run: bool, *, ve
                 report["busy"] += 1
                 continue
             try:
-                # Verified with strace on Blood 0.0.27: check/test/build hold an
+                # Verified on Blood 0.0.27/Linux and 0.0.28/macOS: compiler commands hold an
                 # exclusive flock on v1/locks/<workspace>.lock for the whole
                 # operation, and cache prune holds .prune.lock exclusively.
                 # Revalidate the store, dead origin and exact generated layout
@@ -715,7 +739,7 @@ def maintain_owned(root: Path, cache: Path, max_gb: int, clean: bool, prune: boo
                 print(f"blood_cache: cache prune did not finish cleanly (exit {code})", file=sys.stderr)
 
 
-def _run_command(command: list[str], env: dict[str, str]) -> int:
+def _run_command(command: list[str], env: dict[str, str], *, pass_fds=()) -> int:
     state: dict[str, object] = {"signal": None, "child": None}
 
     def forward(signum, _frame):
@@ -733,7 +757,7 @@ def _run_command(command: list[str], env: dict[str, str]) -> int:
     child = None
     try:
         try:
-            child = subprocess.Popen(command, env=env)
+            child = subprocess.Popen(command, env=env, pass_fds=pass_fds)
         except OSError as err:
             print(f"blood_cache: cannot run {command[0]}: {err}", file=sys.stderr)
             return 127
@@ -883,15 +907,32 @@ def scratch_database(root: Path):
                 print(f"blood_cache: partial scratch cleanup skipped: {err}", file=sys.stderr)
             raise
     try:
-        yield path / "db"
+        # The actual compiler inherits this lease. Killing the wrapper must
+        # not make a still-running orphan compiler look abandoned.
+        yield path / "db", fd
     finally:
+        cleanup_fd = None
         try:
             with exclusive_lock(root / ".lock"):
-                _remove_scratch(path, expected)
+                lease_identity = _identity(os.fstat(fd))
+                os.close(fd)
+                fd = None
+                cleanup_fd = os.open(path / ".lease", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+                if (_identity(os.fstat(cleanup_fd)) == lease_identity
+                        and _identity(_lstat(path / ".lease")) == lease_identity):
+                    # A child or grandchild retaining the inherited lease
+                    # keeps the run in use even after the direct child exits.
+                    fcntl.flock(cleanup_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    _remove_scratch(path, expected)
+        except BlockingIOError:
+            pass
         except (OSError, CacheError) as err:
             print(f"blood_cache: scratch cleanup skipped: {err}", file=sys.stderr)
         finally:
-            os.close(fd)
+            if fd is not None:
+                os.close(fd)
+            if cleanup_fd is not None:
+                os.close(cleanup_fd)
 
 
 def cmd_run(args) -> int:
@@ -917,8 +958,8 @@ def cmd_run(args) -> int:
                 raise CacheError("--scratch-db requires a direct blood command without an explicit --db")
             # Do not touch a caller-selected external cache; scratch storage is owned.
             scratch_root = root if root is not None else ensure_owned_root(cache_container())[0]
-            with scratch_database(scratch_root) as db:
-                code = _run_command([command[0], "--db", str(db), *command[1:]], env)
+            with scratch_database(scratch_root) as (db, lease):
+                code = _run_command([command[0], "--db", str(db), *command[1:]], env, pass_fds=(lease,))
         else:
             if owned and root is not None:
                 with exclusive_lock(root / ".lock"):
