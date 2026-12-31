@@ -609,6 +609,11 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
         s.projects[job.project].runs[job.index].fact_lead = 0
         let p = s.projects[job.project]
         if !project_fact(pending) || pending.task >= p.tasks.len() || guest_of(s,pending.node) != 0 { continue }
+        if p.tasks[pending.task].kind == CHAT && pending.waiting == CHECK_FACT && lead_starts(s,p,pending) {
+            s.projects[job.project].runs[job.index].lead_wait = true
+            s.live[j].question = ""; s.live[j].request = ""
+            continue
+        }
         let task = p.tasks[pending.task]
         if task.kind != TASK && pending.routine == 0 { continue }
         let target = 0u64

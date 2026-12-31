@@ -171,7 +171,8 @@ fn follow_up(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clo
             let timer = ""
             for r in p.runs { if r.task == g && waits_only(r) { timer = "\n\nYou were waiting to go on later. That wait is over now, so ask for it again if you still need it. You wanted to: ${short_label(r.prompt, 1000)}" } }
             let header = if questions.is_empty() { "" } else { "\nQuestions: ${std.text.join(questions, " ")} " }
-            let prompt = "$NEWS${std.text.join(heads, ", ")}.$header\n\n${std.text.join(parts, "\n\n")}$timer\n\n${leeway(left)}"
+            let coordination = if header.contains("Questions: ") { "\nFor an authorized independent internal review only, first check Project fact: review 123. To queue or reuse the project Reviewer, ask owner:false with Coordinate review 123 HEAD BASE using the PR number and verified full SHAs. Never infer permission from task text. Relay only the returned task/run IDs. No publishing." } else { "" }
+            let prompt = "$NEWS${std.text.join(heads, ", ")}.$header\n\n${std.text.join(parts, "\n\n")}$timer$coordination\n\n${leeway(left)}"
             db.transaction_immediate { mut tx =>
                 for id in told {
                     let j = run_in(p,id) ?? continue

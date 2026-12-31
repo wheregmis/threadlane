@@ -448,3 +448,61 @@ test "portable PR reviews wait for their role worker and dispatch once" {
         }
     }
 }
+
+test "Lead coordinates one pinned internal review through hub settlement" {
+    provide { std.sys.Host, Setenv } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-review-")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let repo = "$home/code"
+        std.sys.Fs.make_dir_all(repo) ?? fail bsqlite.Error.Io
+        assert git(repo, ["init", "--quiet", "-b", "main"]).status == DONE
+        assert git(repo, ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
+        // Only fetch uses a local transport. Origin discovery still reads the
+        // worker's real Git configuration, independently of the hub checkout.
+        assert git(repo, ["commit", "--allow-empty", "-m", "base"]).status == DONE
+        let stale = git(repo, ["rev-parse", "HEAD"]).output
+        assert git(repo, ["commit", "--allow-empty", "-m", "advance main"]).status == DONE
+        let base = git(repo, ["rev-parse", "HEAD"]).output
+        assert git(repo, ["checkout", "-b", "feature", stale.clone()]).status == DONE
+        assert save_projects("$repo/change", "review this")
+        assert git(repo, ["add", "change"]).status == DONE
+        assert git(repo, ["commit", "-m", "head"]).status == DONE
+        let head = git(repo, ["rev-parse", "HEAD"]).output
+        assert git(repo, ["update-ref", "refs/pull/1329/head", head.clone()]).status == DONE
+        assert save_projects("$home/gh", "#!/bin/sh\ncase \"$$*\" in\n *headRefOid*) echo '${fake_review_refs(head, head, stale, base)}' ;;\n *) echo main ;;\nesac\n")
+        assert save_projects("$home/git", "#!/bin/sh\ncase \" $$* \" in\n *' fetch '*) exec /usr/bin/git -c 'url.$repo.insteadOf=https://github.com/acme/repo.git' \"$$@\" ;;\n *) exec /usr/bin/git \"$$@\" ;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", "$home/gh", "$home/git"])).status == DONE
+        let old = std.os.env("PATH") ?? ""
+        defer set_env("PATH", old)
+        set_env("PATH", "$home:/usr/bin:/bin")
+        let s = State { projects: [], home: home.clone() }
+        {
+            let db = open_store(home)?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db, repo)?
+            assert save_member(mut db, [], Member { name: "Reviewer", about: "Check it.", agent: "Codex", mode: 0 })?.is_empty()
+            set_option(mut db, "machine:1", "Local-test")?
+            let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('Office-Linux', '')", [])?
+            set_option(mut db, "place:Office-Linux:1", "code")?
+            set_option(mut db, role_key(1, "Reviewer"), "Office-Linux")?
+            assert save_member(mut db,s.team,Member { name:LEAD,agent:"Codex",mode:3 })?.is_empty()
+            let talk = add_task(mut db,1,"Review coordination",CHAT,[])?
+            let _ = enqueue(mut db,talk,Run { task:0,agent:"Codex",role:LEAD,status:"",node:"Local",prompt:"Coordinate review" })?
+            let _ = sync(mut db,mut s)?
+            let lead = s.projects[0].runs[0].clone()
+            assert lead_starts(s,s.projects[0],lead)
+            let plan = Plan { ask:"Coordinate review 1329 ${head.trim()} ${base.trim()}",owner:false }
+            settle_turn(mut db,s,lead,"/none",Reply { status:DONE,output:"```threadlane\n${std.json.encode(plan)}\n```",session:"lead" })?
+            let _ = sync(mut db,mut s)?
+            assert s.projects[0].runs[0].waiting == CHECK_FACT
+            resolve_facts(mut db,s)?
+            resolve_facts(mut db,s)?
+            let _ = sync(mut db,mut s)?
+            let p = s.projects[0]
+            assert p.runs.len() == 3
+            assert p.runs[1].role == "Reviewer" && !p.runs[1].approved
+            assert p.runs[2].prompt.contains("run ${p.runs[1].id}") && p.runs[2].session == "lead"
+        }
+    }
+}
