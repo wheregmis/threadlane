@@ -18,7 +18,7 @@ fn stored_review_author_digest(mut db: bsqlite.Database, id: u64) -> str needs {
 // overwrite the outcome of a newer submission or a different review task.
 fn record_task_verdict(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
     if r.stop || reply.status != DONE || !reply.changes.is_empty() { return }
-    let rows = read_sql(mut db,"SELECT t.id,t.project,t.base FROM tasks t JOIN runs r ON r.task=t.id WHERE r.id=? AND t.gone=0 AND r.delegated='review' AND r.role='Reviewer' AND r.agent=? AND r.node=? AND r.status=? AND r.live=0 AND r.stop=0 AND r.id=(SELECT MAX(id) FROM runs WHERE task=t.id AND publish=0)",[num(r.id),txt(r.agent),txt(r.node),txt(DONE)])?
+    let rows = read_sql(mut db,"SELECT t.id,t.project,t.base FROM tasks t JOIN runs r ON r.task=t.id WHERE r.id=? AND t.gone=0 AND r.delegated='review' AND r.role='Reviewer' AND r.agent=? AND r.node=? AND r.prompt=? AND r.status=? AND r.live=0 AND r.stop=0 AND r.id=(SELECT MAX(id) FROM runs WHERE task=t.id AND publish=0)",[num(r.id),txt(r.agent),txt(r.node),txt(r.prompt),txt(DONE)])?
     if rows.len()!=1 || r.role!="Reviewer" { return }
     let child=num_at(rows,0,0)
     let pin=text_at(rows,0,2)
@@ -210,6 +210,11 @@ test "dogfood a reviewer cannot release a changed author receipt at the same run
         assert saved.reviewer_run==0 && saved.verdict.is_empty()
         let _=run_sql(mut db,"UPDATE runs SET changes=?,output=? WHERE id=?",[txt("Original diff"),txt("Benign audit text"),num(a)])?
         assert stored_review_author_digest(mut db,a)?==saved.author_digest
+        let _=run_sql(mut db,"UPDATE runs SET prompt=? WHERE id=?",[txt("Changed reviewer prompt"),num(id)])?
+        record_task_verdict(mut db,by,Reply {status:DONE,revision:head.clone(),output:"Ready\nChecks: tests passed\nOriginal diff looks correct."})?
+        let stale=std.json.decode<AutoReviewOutcome>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)) ?? fail bsqlite.Error.Corrupt
+        assert stale.reviewer_run==0 && stale.verdict.is_empty()
+        let _=run_sql(mut db,"UPDATE runs SET prompt=? WHERE id=?",[txt(by.prompt),num(id)])?
         record_task_verdict(mut db,by,Reply {status:DONE,revision:head.clone(),output:"Not ready\nChecks: failed\nVague complaint"})?
         let blocked=std.json.decode<AutoReviewOutcome>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)) ?? fail bsqlite.Error.Corrupt
         assert blocked.reviewer_run==0
