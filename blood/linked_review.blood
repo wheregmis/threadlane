@@ -176,7 +176,11 @@ fn repair_checkout(home: str, cwd: str, t: Ticket) -> bool needs { std.sys.Fs, s
 
 fn current_review_pin(cwd: str, pin: str, owner_tree: str = "") -> bool needs { std.sys.Process } {
     let (repo,number,head,base) = review_pin(pin) ?? return false
-    let live = gh(cwd,["pr","view","https://github.com/$repo/pull/$number","--json","state,headRefOid,baseRefOid,headRefName,isCrossRepository"])
-    let pr = std.json.decode<GithubPull>(live.output) ?? return false
-    live.status == DONE && pr.state == "OPEN" && (owner_tree.is_empty() || (!pr.isCrossRepository && pr.headRefName == branch(owner_tree))) && pr.headRefOid == head && pr.baseRefOid == base
+    let wanted = std.json.decode<u64>(number) ?? return false
+    let url = "https://github.com/$repo/pull/$number"
+    let live = gh(cwd,pin_args(url))
+    if live.status != DONE { return false }
+    let .Some(pr) = review_live(live.output) else { return false }
+    if pr.repo.lower() != repo.lower() || pr.number != wanted || pr.url.lower() != url.lower() || pr.state != "OPEN" || pr.head != head || pr.base != base { return false }
+    owner_tree.is_empty() || (!pr.cross_repo && pr.head_branch == branch(owner_tree))
 }

@@ -348,7 +348,7 @@ priv fn inherit_details(mut p: GithubPull,old: GithubPull) {
     p.detail_problem=old.detail_problem.clone()
 }
 
-fn github_refresh(home: str,name: str,numbers: Vec<u64>,details: bool,now: i64) -> GithubCache needs { std.sys.Fs,std.sys.Process } {
+fn github_refresh(home: str,name: str,numbers: Vec<u64>,details: bool,now: i64,force: bool = false) -> GithubCache needs { std.sys.Fs,std.sys.Process } {
     let repo=name.lower()
     let c=github_cached(home,repo)
     if !outside_repo(repo) { return move c }
@@ -360,7 +360,7 @@ fn github_refresh(home: str,name: str,numbers: Vec<u64>,details: bool,now: i64) 
     let wanted: Vec<u64>=[]
     for n in numbers { if n>0 && !wanted.contains(n) { wanted.push(n) } }
     let pending: Vec<u64>=[]
-    for n in wanted { if cached_pr(c,n) is .Some(p) && (gh_fresh(p,now) || recently(p.meta_attempt,now)) { continue }; pending.push(n) }
+    for n in wanted { if !force && cached_pr(c,n) is .Some(p) && (gh_fresh(p,now) || recently(p.meta_attempt,now)) { continue }; pending.push(n) }
     let at=0u64
     while at<pending.len() {
         let batch: Vec<u64>=[]
@@ -381,7 +381,7 @@ fn github_refresh(home: str,name: str,numbers: Vec<u64>,details: bool,now: i64) 
     }
     if details {
         let need: Vec<u64>=[]
-        for n in wanted { if cached_pr(c,n) is .Some(p) && gh_fresh(p,now) && need_details(p,now) { need.push(n) } }
+        for n in wanted { if cached_pr(c,n) is .Some(p) && gh_fresh(p,now) && (force || need_details(p,now)) { need.push(n) } }
         let at=0u64
         while at<need.len() {
             let batch: Vec<u64>=[]

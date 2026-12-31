@@ -1,5 +1,6 @@
 """Use two disposable Git checkouts and a fake compiler; no real external calls."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -22,7 +23,8 @@ class Evidence(unittest.TestCase):
             compiler.write_text('#!/bin/sh\nif test "$1" = --version; then echo fixture-compiler; exit 0; fi\necho "$(cat marker): failed named test"\necho EPERM >&2\nexit 1\n')
             compiler.chmod(0o700)
             out = root / 'evidence'
-            r = subprocess.run(['python3', str(SCRIPT), '--base', str(root / 'base'), '--head', str(root / 'head'), '--blood', str(compiler), '--out', str(out), '-k', 'named test'], capture_output=True)
+            env = dict(os.environ, THREADLANE_VALIDATION_CACHE=str(root / 'blood-cache'))
+            r = subprocess.run(['python3', '-B', str(SCRIPT), '--base', str(root / 'base'), '--head', str(root / 'head'), '--blood', str(compiler), '--out', str(out), '-k', 'named test'], capture_output=True, env=env)
             self.assertEqual(r.returncode, 1, r.stderr)
             result = json.loads((out / 'summary.json').read_text())
             self.assertEqual(result['results']['base']['exit'], 1)
