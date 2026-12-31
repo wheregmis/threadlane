@@ -33,13 +33,13 @@ fn dream_of(s: State, project: u64) -> Option<Routine> {
 /// number does not say this.
 priv fn day_runs(mut db: bsqlite.Database, p: Project, task: u64) -> Vec<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = read_sql(mut db, "SELECT r.id FROM runs r JOIN runs d ON d.id = r.tidied WHERE d.task = ? AND d.status = '$DONE'", [num(task)])?
-    let read: Vec<u64> = []
-    for i in 0..rows.len() { read.push(num_at(rows, i, 0)) }
+    let read = Set.new<u64>()
+    for i in 0..rows.len() { let _ = read.insert(num_at(rows, i, 0)) }
     let out: Vec<u64> = []
     for n in 0..p.runs.len() {
         let j = p.runs.len() - 1 - n
         let r = p.runs[j]
-        if p.tasks[r.task].id != task && !r.live && !r.publish && away(p, r.task) != DELETED && !read.contains(r.id) { out.push(j) }
+        if p.tasks[r.task].id != task && p.tasks[r.task].text != DREAM_TITLE && !r.live && !r.publish && away(p, r.task) != DELETED && !read.contains(r.id) { out.push(j) }
     }
     move out
 }
@@ -47,7 +47,7 @@ priv fn day_runs(mut db: bsqlite.Database, p: Project, task: u64) -> Vec<u64> ne
 /// Changes only when a run ended or the person changed a note, so a quiet day costs nothing.
 fn dream_mark(s: State, p: Project, task: u64) -> str {
     let parts: Vec<str> = []
-    for r in p.runs { if p.tasks[r.task].id != task && !r.live && !r.publish { parts.push("${r.id}") } }
+    for r in p.runs { if p.tasks[r.task].id != task && p.tasks[r.task].text != DREAM_TITLE && !r.live && !r.publish && away(p,r.task) != DELETED && (r.role.is_empty() || learning(s,p.id,r.role)) { parts.push("${r.id}") } }
     for n in s.notes { if n.project == p.id && n.task == 0 { parts.push("${n.id} ${n.removed} ${n.text}") } }
     let all = std.bytes.of_str(std.json.encode(parts))
     std.enc.hex_str(std.crypto.sha256(all.view_of()))
@@ -56,20 +56,37 @@ fn dream_mark(s: State, p: Project, task: u64) -> str {
 fn dream_prompt(mut db: bsqlite.Database, s: State, p: Project, task: u64, run: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let rows: Vec<str> = []
     let room = DREAM_LIMIT
-    for j in day_runs(mut db, p, task)? {
+    let fresh = Set.new<u64>()
+    let pending = day_runs(mut db,p,task)?
+    let more = false
+    // Oldest first prevents a busy project starving an earlier page.
+    for n in 0..pending.len() {
+        let j = pending[pending.len() - 1 - n]
         let r = p.runs[j]
+        if !r.role.is_empty() {
+            if learning(s,p.id,r.role) {
+                let _ = fresh.insert(j)
+                let _ = run_sql(mut db,"UPDATE runs SET tidied=? WHERE id=?", [num(run),num(r.id)])?
+            }
+            continue
+        }
+        if more { continue }
         let row = "Run ${r.id} ${tag(p, r.task)} ${headline(p.tasks[r.task].text, 100)}. ${run_name(r)}, ${r.status.lower()}.\n${if r.auto { "Threadlane" } else { "The person" }} wrote:\n${short_label(r.prompt, 800)}\nThe agent answered:\n${if guest_of(s, r.node) > 0 { GUEST_NOTE } else { "" }}${short_label(r.output, 1600)}"
-        if row.len() > room { break }
+        if row.len() > room { more = true; continue }
         room -= row.len()
         rows.push(row)
         let _ = run_sql(mut db, "UPDATE runs SET tidied = ? WHERE id = ?", [num(run), num(r.id)])?
     }
+    if !fresh.is_empty() { review_roles(mut db,s,p,fresh)? }
+    if more { let _ = run_sql(mut db,"UPDATE routines SET seen='' WHERE task=? AND dream=1",[num(task)])? }
     let said: Vec<str> = []
-    for d in decisions(mut db, p.id)? { if d.task != task && !d.words.starts_with("Allowed by your settings") { said.push("- T-${d.task}: ${d.words}") } }
+    let private_tasks = Set.new<u64>()
+    for r in p.runs { if !r.role.is_empty() { let _ = private_tasks.insert(p.tasks[r.task].id) } }
+    for d in decisions(mut db, p.id)? { if d.task != task && !private_tasks.contains(d.task) && !d.words.starts_with("Allowed by your settings") { said.push("- T-${d.task}: ${d.words}") } }
     let no: Vec<str> = []
     for n in s.notes { if n.project == p.id && n.offered { no.push("- ${n.text}") } }
     let text = "$DREAM${notes_text(s, p.id)}"
-    for (title, part) in [("Rules you offered before. The person declined them or has not answered yet:", std.text.join(no, "\n")), ("What the person decided lately, newest first:", std.text.join(said, "\n")), ("What ended since the last time, newest first:", std.text.join(rows, "\n\n"))] {
+    for (title, part) in [("Rules you offered before. The person declined them or has not answered yet:", std.text.join(no, "\n")), ("What the person decided lately, newest first:", std.text.join(said, "\n")), ("What ended in this batch, oldest first:", std.text.join(rows, "\n\n"))] {
         if !part.is_empty() { text = "$text\n\n---\n$title\n$part" }
     }
     move text
@@ -92,7 +109,7 @@ fn nightly_offer(raw: str, runs: Vec<Run>) -> str {
             if ids.contains(r.id) { break }
             if token.trim().starts_with("!") { conflict = true }
             if ids.is_empty() {
-                failed = r.status == "Failed"
+                failed = r.status.starts_with("Failed")
                 task = r.task
                 original = r.prompt.clone()
             }
@@ -186,4 +203,71 @@ test "nightly sources count runs and require completed recovery" {
     assert result.contains("Verified recovery") && !result.contains("Invented")
     retry.push(Run { task: 0, agent: "Codex", id: 7, prompt: "other", status: DONE })
     assert nightly_offer("Retry|4,7", retry).is_empty()
+}
+
+test "nightly pagination drains every page and stays quiet after restart" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let task = add_task(mut db,1,"Work",TASK,[])?
+        let text = "Long request "
+        for _i in 0..7 { text = "$text$text" }
+        for _i in 0..150 { let _ = memory_fixture_run(mut db,task,"",text,DONE)? }
+        let night = add_task(mut db,1,DREAM_TITLE,TASK,[])?
+        let _ = db.exec("INSERT INTO routines(project,task,rule,agent,node,due,next,dream,seen) VALUES(1,$night,'daily 03:00','Codex','mac',0,'',1,'before')")?
+        for page in 0..3 {
+            let s = State { projects: [], home: "/board" }
+            let _ = sync(mut db,mut s)?
+            let p = s.projects[0]
+            let count = day_runs(mut db,p,night)?.len()
+            assert count > 0
+            let mark = dream_mark(s,p,night)
+            let _ = run_sql(mut db,"UPDATE routines SET seen=?",[txt(mark)])?
+            let d = memory_fixture_run(mut db,night,"","tidy",DONE)?
+            let _ = dream_prompt(mut db,s,p,night,d)?
+            let left = day_runs(mut db,p,night)?.len()
+            assert left < count
+            let _ = sync(mut db,mut s)?
+            assert (left == 0) == (page == 2)
+            assert (left == 0) == (s.routines[0].seen == dream_mark(s,s.projects[0],night))
+            if left == 0 {
+                fire_routines(mut db,s)?
+                let _ = sync(mut db,mut s)?
+                assert s.projects[0].runs.len() == 153
+            }
+        }
+    }
+}
+
+test "nightly role review rejects unrelated recoveries and never reoffers a decline" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        for name in ["Engineer","Reviewer"] { assert save_member(mut db,[],Member { name: name.clone() })?.is_empty() }
+        let a = add_task(mut db,1,"Build",TASK,[])?
+        let b = add_task(mut db,1,"Test",TASK,[])?
+        let night = add_task(mut db,1,DREAM_TITLE,TASK,[])?
+        let _ = memory_fixture_run(mut db,a,"Engineer","Build","Failed")?
+        let _ = memory_fixture_run(mut db,b,"Engineer","Build",DONE)?
+        let _ = memory_fixture_run(mut db,a,"Reviewer","Build",DONE)?
+        let _ = memory_fixture_run(mut db,a,"Engineer","Test","Failed")?
+        let _ = memory_fixture_run(mut db,a,"Engineer","Change the target",DONE)?
+        let _ = memory_fixture_run(mut db,a,"Engineer","Test",DONE)?
+        for _i in 0..3 { let _ = memory_fixture_run(mut db,a,"Engineer","Use a clean folder",DONE)? }
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db,mut s)?
+        let d = memory_fixture_run(mut db,night,"Engineer","tidy",DONE)?
+        let _ = dream_prompt(mut db,s,s.projects[0],night,d)?
+        let _ = sync(mut db,mut s)?
+        assert s.memories.len() == 1 && s.memories[0].body == "Use a clean folder"
+        assert change_memory(mut db,1,s.memories[0].id,1,"Decline","")?.is_empty()
+        let _ = memory_fixture_run(mut db,a,"Engineer","Use a clean folder",DONE)?
+        let _ = sync(mut db,mut s)?
+        let next = memory_fixture_run(mut db,night,"Engineer","tidy",DONE)?
+        let _ = dream_prompt(mut db,s,s.projects[0],night,next)?
+        let _ = sync(mut db,mut s)?
+        assert s.memories.len() == 1 && s.memories[0].state == "Declined"
+    }
 }

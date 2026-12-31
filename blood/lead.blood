@@ -244,12 +244,14 @@ priv fn interrupted_inventory(message: str, reason: str) -> str {
 
 /// Store a lead's answer. A plan keeps the run open until the person answers it.
 fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply, survey_program: str = "") needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    if !r.stop && reply.status.starts_with("Failed") {
+    let night = project_of(s,r.id) is .Some(index) && r.task < s.projects[index].tasks.len() && is_dream(s,s.projects[index].tasks[r.task].id)
+    if !night && !r.stop && reply.status.starts_with("Failed") {
         let a = read_plan(reply.output, s.team)
         if a.problem.is_empty() && a.plan.owner && !a.plan.interactive && just_asks(a.plan) && hold(mut db, s, r, dir, reply, a, WAITING)? { return }
     }
     if reply.status == DONE {
         let a = read_plan(reply.output, s.team)
+        if night { only_notes(mut a) }
         if a.problem.is_empty() {
             let current = s.clone()
             if project_of(s,r.id) is .Some(index) {
@@ -334,18 +336,15 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
         } else {
             if hold_management(mut db, s, r, dir, reply, a)? { return }
             if project_of(s, r.id) is .Some(i) && r.task < s.projects[i].tasks.len() && is_dream(s, s.projects[i].tasks[r.task].id) {
-                only_notes(mut a)
                 let evidence: Vec<Run> = []
-                let batch = read_sql(mut db, "SELECT id FROM runs WHERE tidied = ?", [num(r.id)])?
+                let batch = read_sql(mut db, "SELECT id FROM runs WHERE tidied = ? AND role = ''", [num(r.id)])?
+                let included = Set.new<u64>()
+                for j in 0..batch.len() { let _ = included.insert(num_at(batch,j,0)) }
                 for source in s.projects[i].runs {
-                    for j in 0..batch.len() {
-                        if source.id == num_at(batch, j, 0) && source.task < s.projects[i].tasks.len() {
-                            let item = source.clone()
-                            item.task = s.projects[i].tasks[source.task].id
-                            evidence.push(move item)
-                            break
-                        }
-                    }
+                    if !included.contains(source.id) || source.task >= s.projects[i].tasks.len() { continue }
+                    let item = source.clone()
+                    item.task = s.projects[i].tasks[source.task].id
+                    evidence.push(move item)
                 }
                 let offers: Vec<str> = []
                 for suggestion in a.plan.suggest {

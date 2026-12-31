@@ -325,6 +325,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
         }
         .Period(n) => { s.view.period = n; show_usage(mut s); s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)?; s.view.digest = weekly_digest(mut db, digest_bounds(s.view.use_now))? }
         .Option(name, value) => {
+            if name.starts_with("memory-paused:") && (!s.desktop || from_agent() || source != "Desktop" || far_of(s.home).is_some() || i >= s.projects.len() || !s.team.any(|m| name == memory_pause(s.projects[i].id,m.name))) { return }
             if name.starts_with("permission-review:") { save_reviewer(mut db,mut s,name,value,source)?; return }
             if name.starts_with("permission-note:") { return }
             if name == "record-recovery" {
@@ -441,6 +442,11 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             if !s.view.note_name.trim().is_empty() { s.view.notice = save_page(mut db, project, 0, NotePage { name: s.view.note_name.clone(), text: s.view.note.clone() })? }
             else if !add_note(mut db, project, 0, s.view.note, NOTE_SHOWN)? { return }
             if s.view.notice.is_empty() { s.view.note = ""; s.view.note_name = "" }
+        }
+        .MemoryChange(id, revision, action, body) => {
+            if !s.desktop || from_agent() || source != "Desktop" || far_of(s.home).is_some() || i >= s.projects.len() { return }
+            s.view.notice = change_memory(mut db, s.projects[i].id, id, revision, action, body)?
+            if s.view.notice.is_empty() { s.view.memory_id = 0; s.view.memory_text = "" }
         }
         .KeepNote(id, kept) => { if find_note(s, id) is .Some(n) { let _ = keep_note(mut db, n.project, id, kept)? } }
         .OpenNote(id) => {

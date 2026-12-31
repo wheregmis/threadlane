@@ -3,7 +3,7 @@ namespace threadlane
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
 // Older boards would try to use a stable worker ID as its hostname.
-const SCHEMA_VERSION: u64 = 41
+const SCHEMA_VERSION: u64 = 42
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -140,8 +140,7 @@ priv fn permission_table_present(mut db: bsqlite.Database) -> bool needs { std.s
     !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='permission_reviews'")?.is_empty()
 }
 
-// Keep the schema-40 role lineage readable without enabling memory use.
-// #1311 owns the feature and its subsequent schema-42 migration.
+// Compatibility tables may already exist on schema 40 and 41 boards.
 priv fn role_tables_present(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     db.query("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('role_memory','role_delivery')")?.len() == 2
 }
@@ -267,7 +266,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
         if found < 41 || !permission_table_present(mut tx)? {
             let _ = tx.exec("CREATE TABLE IF NOT EXISTS permission_reviews(run INTEGER, request TEXT, evidence TEXT NOT NULL, at INTEGER, outcome TEXT, consumed INTEGER DEFAULT 0, PRIMARY KEY(run,request))")?
         }
-        if !role_tables_present(mut tx)? {
+        if found < 42 || !role_tables_present(mut tx)? {
             let _ = tx.exec("CREATE TABLE IF NOT EXISTS role_delivery(run INTEGER NOT NULL, memory INTEGER NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(run,memory))")?
             let _ = tx.exec("CREATE TABLE IF NOT EXISTS role_memory(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, role TEXT NOT NULL COLLATE NOCASE, original TEXT NOT NULL, body TEXT NOT NULL, proof TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'Suggested', used INTEGER NOT NULL DEFAULT 0, applied INTEGER NOT NULL DEFAULT 0, history TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1, UNIQUE(project,role,original))")?
         }
@@ -683,6 +682,7 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
             s.projects[job.project].runs[job.index].fact_lead = target
         }
     }
+    if load_memories(mut db, mut s)? { changed = true }
     if load_notes(mut db, mut s)? { changed = true }
     if load_skills(mut db, mut s)? { changed = true }
     // The list of open pull requests says which projects are on GitHub.
