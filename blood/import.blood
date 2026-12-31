@@ -281,7 +281,8 @@ test "a project comes over from the Rust app once, with nothing started" {
         let s = State { projects: [] }
         let _ = sync(mut db, mut s)?
         let p = s.projects[0]
-        assert p.tasks.len() == 9 && p.tasks[0].text == "Add cart\n\nWith a total" && p.tasks[1].text == "Test cart" && p.tasks[2].text == "Old one" && p.tasks[3].text == "Dropped" && p.tasks[4].text == "Add cart\n\nWith a total" && p.tasks[5].text == "Test cart" && p.tasks[6].text == "Check orders" && p.tasks[7].text == "Bill" && p.tasks[8].text == "Check orders" && p.tasks[1].after == [p.tasks[0].id] && p.tasks[5].after == [p.tasks[4].id] && p.tasks[2].gone == ARCHIVED && p.tasks[3].gone == ARCHIVED && p.tasks[5].gone == 0
+        assert p.tasks.len() == 9 && p.tasks[0].text == "Add cart\n\nWith a total" && p.tasks[1].text == "Test cart" && p.tasks[2].text == "Old one" && p.tasks[3].text == "Dropped" && p.tasks[4].text == "Add cart\n\nWith a total" && p.tasks[5].text == "Test cart" && p.tasks[6].text == "Check orders" && p.tasks[7].text == "Bill" && p.tasks[8].text == "Check orders" && p.tasks[1].after == [p.tasks[0].id,p.tasks[2].id] && p.tasks[5].after == [p.tasks[4].id] && p.tasks[2].gone == ARCHIVED && p.tasks[3].gone == ARCHIVED && p.tasks[5].gone == 0
+        assert unmet(p,1).is_empty()
         assert p.runs.len() == 3 && p.runs[2].output == "Built it again" && p.runs[0].status == "Done" && p.runs[0].output == "Built it\n\nhttps://x/pull/1" && p.runs[0].role == "Fullstack-Developer" && s.live.is_empty()
         assert said.contains("Rust task 8 (queued)") && said.contains("fresh session") && said.contains("Last result: unavailable") && !said.contains("Rust task 7 (") && !said.contains("Rust task 10 (")
         assert said.contains("Rust task 13 (queued)") && said.contains("Last result: Tests pending") && said.contains("read-only")

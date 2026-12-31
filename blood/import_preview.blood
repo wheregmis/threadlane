@@ -213,6 +213,7 @@ priv fn import_work(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u
     let fresh: Vec<(u64, u64)> = []
     let shelved: Vec<u64> = []
     let kept = 0u64
+    let pending: Vec<(u64,str)> = []
     for i in 0..tasks.len() {
         let source = num_at(tasks, i, 0)
         let key = "task-$source"
@@ -223,12 +224,12 @@ priv fn import_work(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u
         let ended = status == "done" || status == "failed"
         let archived = num_at(tasks, i, 6) == 1
         let decision = import_decision(mut db, to, scope, key, text, choices, marks, titles.contains(text), mut said)?
-        if !ended && !archived && (decision.existing > 0 || (!choices.apply && !decision.creation.is_empty())) {
-            said.push(task_recovery(source, decision.existing, status, title, text_at(tasks, i, 4), history))
-        }
         if decision.existing > 0 {
+            if !ended && !archived { said.push(task_recovery(source,decision.existing,status,title,text_at(tasks,i,4),history)) }
             kept += 1
-            if num_at(read_sql(mut db, "SELECT gone FROM tasks WHERE id=?", [num(decision.existing)])?, 0, 0) == 0 { ids.insert(source, decision.existing) }
+            let gone = num_at(read_sql(mut db,"SELECT gone FROM tasks WHERE id=?",[num(decision.existing)])?,0,0)
+            let last = text_at(read_sql(mut db,"SELECT status FROM runs WHERE task=? AND publish=0 ORDER BY id DESC LIMIT 1",[num(decision.existing)])?,0,0)
+            if gone == 0 || (gone == ARCHIVED && status == "done" && last == DONE) { ids.insert(source,decision.existing) }
             continue
         }
         if decision.creation.is_empty() { continue }
@@ -236,31 +237,82 @@ priv fn import_work(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u
         let who: Option<Member> = if agent == 0 { .None } else { roles.lookup(agent) }
         if who is .Some(m) { said.push("$key role-$agent → ${m.name} (${m.agent})") }
         else if ended { said.push("$key blocked. Resolve role-$agent before importing the result."); continue }
-        else { said.push("$key unresolved role-$agent. Importing as an unassigned task.") }
-        said.push(decision.creation.clone())
-        if !choices.apply { continue }
-        let id = add_task(mut db, to, text, TASK, [])?
-        if !ended && !archived { said.push(task_recovery(source, id, status, title, text_at(tasks, i, 4), history)) }
-        fresh.push((source, id))
+        else { said.push("$key unresolved role-$agent. Importing as an unassigned task if dependencies are available.") }
+        pending.push((i,decision.creation))
+    }
+    // Preview and apply share the same source-identity dependency closure.
+    // Plan the dependency closure before creating anything. Archived completed
+    // history is a valid satisfied dependency; unresolved/skipped/failed archive,
+    // foreign, ambiguous and cyclic sources never make a child runnable.
+    let available = Set.new<u64>()
+    for source in ids.keys_view() { let _ = available.insert(source) }
+    let planned = Set.new<u64>()
+    let ready: Vec<(u64,str)> = []
+    for _ in 0..pending.len() {
+        let before = ready.len()
+        for (i,creation) in pending {
+            let source = num_at(tasks,i,0)
+            if planned.contains(source) { continue }
+            let missing = false
+            for j in 0..links.len() {
+                if num_at(links,j,0) == source && !available.contains(num_at(links,j,1)) { missing = true; break }
+            }
+            if missing { continue }
+            let _ = planned.insert(source)
+            if num_at(tasks,i,6) == 0 || text_at(tasks,i,3) == "done" { let _ = available.insert(source) }
+            ready.push((i,creation.clone()))
+        }
+        if ready.len() == before { break }
+    }
+    for (i,_) in pending {
+        let source = num_at(tasks,i,0)
+        if planned.contains(source) { continue }
+        for j in 0..links.len() {
+            if num_at(links,j,0) == source && !available.contains(num_at(links,j,1)) {
+                said.push("task-$source deferred: unavailable dependency task-${num_at(links,j,1)}. Resolve or restore the dependency before re-importing.")
+            }
+        }
+    }
+    // Preserve original source order in the board. All dependency edges are
+    // installed before this import transaction commits.
+    for (i,creation) in pending {
+        let source = num_at(tasks,i,0)
+        if !planned.contains(source) { continue }
+        let title = text_at(tasks,i,1).trim()
+        let goal = text_at(tasks,i,2).trim()
+        let text = if goal.is_empty() || goal == title { title.clone() } else { "$title\n\n$goal" }
+        let status = text_at(tasks,i,3)
+        let ended = status == "done" || status == "failed"
+        let archived = num_at(tasks,i,6) == 1
+        let agent = num_at(tasks,i,5)
+        let who: Option<Member> = if agent == 0 { .None } else { roles.lookup(agent) }
+        said.push(creation.clone())
+        if !choices.apply {
+            if !ended && !archived { said.push(task_recovery(source,0,status,title,text_at(tasks,i,4),history)) }
+            continue
+        }
+        let id = add_task(mut db,to,text,TASK,[])?
+        if !ended && !archived { said.push(task_recovery(source,id,status,title,text_at(tasks,i,4),history)) }
+        fresh.push((source,id))
         if archived {
             shelved.push(id)
-            let _ = run_sql(mut db, "UPDATE tasks SET gone = $ARCHIVED WHERE id = ?", [num(id)])?
-        } else { ids.insert(source, id) }
+            let _ = run_sql(mut db,"UPDATE tasks SET gone=$ARCHIVED WHERE id=?",[num(id)])?
+        }
+        if !archived || status == "done" { ids.insert(source,id) }
         if ended && who is .Some(m) {
             let _ = run_sql(mut db, "INSERT INTO runs(task, agent, role, model, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev) SELECT ?, ?, ?, ?, ?, 'Local', '', '', '', '', '', 0, ?, '', '', '', 0, 0",
                 [num(id), txt(m.agent), txt(m.name), txt(m.model), txt(if status == "done" { DONE } else { "Failed" }), txt(old_result(text_at(tasks, i, 4)))])?
         }
     }
-    for pair in fresh {
+    for (source,id) in fresh {
         let after: Vec<u64> = []
-        for i in 0..links.len() {
-            if num_at(links, i, 0) != pair.0 { continue }
-            if ids.lookup(num_at(links, i, 1)) is .Some(parent) { after.push(parent) }
-            else { said.push("task-${pair.0} omitted unavailable dependency task-${num_at(links, i, 1)}") }
+        for j in 0..links.len() {
+            if num_at(links,j,0) != source { continue }
+            after.push(ids.lookup(num_at(links,j,1)) ?? fail bsqlite.Error.Corrupt)
         }
-        if !after.is_empty() { set_after(mut db, pair.1, after)? }
-        let snapshot = imported_state(mut db, to, pair.1, false)?
-        remember_import(mut db, "$scope/task-${pair.0}", ImportMark { id: pair.1, snapshot: snapshot })?
+        if !after.is_empty() { set_after(mut db,id,after)? }
+        let snapshot = imported_state(mut db,to,id,false)?
+        remember_import(mut db,"$scope/task-$source",ImportMark {id,snapshot})?
     }
     if choices.apply {
         said.push("Tasks: ${fresh.len()} added${if kept > 0 { ", $kept already here" } else { "" }}${if shelved.is_empty() { "" } else { ". ${shelved.len()} of them are in the archive" }}.")
@@ -355,6 +407,15 @@ test "Rust preview cancels cleanly and preserves decisions and dependency identi
         assert text_at(db.query("SELECT model FROM team WHERE name='Code-Review'")?, 0, 0) == "original"
         let repeat = std.text.join(apply_import(mut db, mut old, 1, 1, "a", choices)?, "\n")
         assert repeat.contains("role-1 match → Second") && repeat.contains("Tasks: 0 added")
+        // Source task 12 is explicitly skipped. A newly imported dependent must not silently become runnable.
+        let _ = old.exec("INSERT INTO tasks VALUES(15,1,1,'Needs skipped parent','','queued',NULL,NULL)")?
+        let _ = old.exec("INSERT INTO task_dependencies VALUES(15,12)")?
+        let pending_preview = std.text.join(preview_import(mut db,mut old,1,1,"a",choices)?,"\n")
+        assert pending_preview.contains("task-15 deferred: unavailable dependency task-12")
+        let pending_apply = std.text.join(apply_import(mut db,mut old,1,1,"a",choices)?,"\n")
+        assert pending_apply.contains("task-15 deferred: unavailable dependency task-12")
+        assert db.query("SELECT id FROM tasks WHERE title='Needs skipped parent'")?.is_empty()
+        assert db.query("SELECT destination FROM rust_imports WHERE source='a/1/1/task-15'")?.is_empty()
         let _ = db.exec("UPDATE tasks SET title='Renamed' WHERE id=2")?
         let _ = old.exec("INSERT INTO tasks VALUES(14,1,1,'Next','','queued',NULL,NULL)")?
         let _ = old.exec("INSERT INTO task_dependencies VALUES(14,10)")?
@@ -370,6 +431,23 @@ test "Rust preview cancels cleanly and preserves decisions and dependency identi
         let _ = apply_import(mut db, mut old, 1, 1, "a", restore)?
         let _ = apply_import(mut db, mut old, 1, 1, "a", apply)?
         assert db.query("SELECT * FROM tasks WHERE title='Local'")?.len() == 2
+        let parent = num_at(db.query("SELECT destination FROM rust_imports WHERE source='a/1/1/task-12'")?,0,0)
+        assert parent > 0 && parent != 1
+        let child = db.query("SELECT id,after FROM tasks WHERE title='Needs skipped parent'")?
+        assert child.len()==1 && text_at(child,0,1)=="[$parent]"
+        let restored_state = State {projects:[]}
+        let _ = sync(mut db,mut restored_state)?
+        let k = spot(restored_state.projects[0],num_at(child,0,0)) ?? fail bsqlite.Error.Io
+        assert !unmet(restored_state.projects[0],k).is_empty()
+        // Forward references import in dependency order; cycles and foreign/missing parents defer transitively.
+        let _ = old.exec("INSERT INTO tasks VALUES(16,1,1,'Forward child','','queued',NULL,NULL),(17,1,1,'Forward parent','','queued',NULL,NULL),(18,1,1,'Cycle A','','queued',NULL,NULL),(19,1,1,'Cycle B','','queued',NULL,NULL),(20,1,1,'Cycle child','','queued',NULL,NULL),(21,1,1,'Foreign child','','queued',NULL,NULL),(99,2,1,'Foreign parent','','queued',NULL,NULL)")?
+        let _ = old.exec("INSERT INTO task_dependencies VALUES(16,17),(18,19),(19,18),(20,18),(21,99)")?
+        let preview2 = std.text.join(preview_import(mut db,mut old,1,1,"a",preview)?,"\n")
+        assert preview2.contains("task-18 deferred") && preview2.contains("task-19 deferred") && preview2.contains("task-20 deferred") && preview2.contains("task-21 deferred") && !preview2.contains("task-16 deferred")
+        let _ = apply_import(mut db,mut old,1,1,"a",apply)?
+        let forward = num_at(db.query("SELECT destination FROM rust_imports WHERE source='a/1/1/task-17'")?,0,0)
+        assert forward>0 && text_at(db.query("SELECT after FROM tasks WHERE title='Forward child'")?,0,0)=="[$forward]"
+        assert db.query("SELECT id FROM tasks WHERE title IN ('Cycle A','Cycle B','Cycle child','Foreign child')")?.is_empty()
         let _ = apply_import(mut db, mut old, 1, 1, "b", apply)?
         assert db.query("SELECT * FROM tasks WHERE title LIKE 'Pending%'")?.len() == 2
         assert old.query("SELECT * FROM tasks WHERE title='Pending'")?.len() == 1
