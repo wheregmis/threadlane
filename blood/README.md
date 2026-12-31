@@ -1364,6 +1364,41 @@ Whenever the compiler is needed it is downloaded and checksum-verified, dependen
 verified, selected tests execute without verdict caching, and no release binaries or signing
 material are cached.
 
+### Validation caches and temporary files
+
+`make check`, `make test`, `make build`, `scripts/build-ios.sh`, and
+`scripts/reviewer-evidence.py` route Blood through `scripts/blood_cache.py`. Its cache container is
+owned with mode 0700 and an ownership marker under
+`~/Library/Caches/threadlane-blood/validation` on macOS and
+`${XDG_CACHE_HOME:-$HOME/.cache}/threadlane-blood/validation` elsewhere, never inside a checkout
+or a shared temporary directory. Compatible checkouts reuse its object and package caches, and
+the helper runs the official `blood cache prune --max-gb 4` after each command, including after
+a failed or interrupted validation. `make prune-cache` runs that prune directly. The CI runner
+keeps its separate `$RUNNER_TEMP` cache bounded to 1 GiB.
+
+`python3 -B scripts/blood_cache.py clean-abandoned --allow-root DIR` removes only verified
+Blood workspace stores under an explicit cache whose recorded origin checkout is gone and whose
+canonical path is under a verified allowed root; active stores (held by a Blood workspace lock),
+unknown files, worktrees, patches, logs, credentials and unrelated directories stay untouched.
+Cleanup fails closed on missing or unreadable roots, inaccessible/EIO path probes, symlinked
+cache parents, and any path that resolves outside an allowed root, then revalidates under the
+workspace lock immediately before touching the store, including directory device and inode
+identities. Only entries matching Blood 0.0.27's exact generated store layout are removed.
+Unexpected files, directories, links or a concurrently replaced store are preserved by restoring
+the store or leaving it in the private `.threadlane-quarantine` directory instead of recursively
+deleting it. Locks coordinate with Blood; they are not a guarantee against arbitrary
+uncoordinated filesystem writers. Automatic sweeps require a previously observed live origin for
+that exact store and root; unknown or legacy origins are retained, including when a mount/root is
+replaced or unavailable.
+The official bounded prune still runs. For explicit `clean-abandoned` on older stores, confirm
+that the intended source volume is mounted and use `--dry-run` first. Use `--cache DIR` for an older
+explicit cache such as `/private/tmp/blood-cache-501`. Task worktrees and branches are reclaimed
+only by Threadlane's own cleanup, not by this cache helper.
+
+Scripts create disposable fixtures inside an explicitly owned directory and remove them from
+their `EXIT`/`finally` path on failure or interruption. Preserve reviewer evidence under its
+requested directory outside both worktrees and caches; do not bury it in a disposable temp path.
+
 ## Releases
 
 `gh workflow run blood.yml --ref main -f publish=true` tests `main` on every platform. If all of it passes, the

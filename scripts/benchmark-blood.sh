@@ -6,6 +6,7 @@ root=$(mktemp -d)
 first=''
 slot_owner=''
 trap 'if [[ -n "$first" ]]; then kill "$first" 2>/dev/null || true; fi; if [[ -n "$slot_owner" ]]; then kill "$slot_owner" 2>/dev/null || true; fi; rm -rf "$root"' EXIT
+trap 'exit 1' HUP INT TERM
 export THREADLANE_BLOOD_HOME="$root/board" THREADLANE_SPACES="$root/board"
 unset THREADLANE_RELAY_HOME
 app="$PWD/threadlane"

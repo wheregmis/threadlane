@@ -4,6 +4,7 @@ set -eu
 source=$(cd "$(dirname "$0")/.." && pwd)
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
+trap 'exit 1' HUP INT TERM
 mkdir -p "$root/repo/blood" "$root/repo/scripts" "$root/bin"
 cp "$source/scripts/build-blood.sh" "$root/repo/scripts/"
 cp "$source/blood/build_stamp.blood" "$root/repo/blood/"
