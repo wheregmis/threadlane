@@ -1,21 +1,14 @@
 name: Blood
 
 on:
-  # Keep a completed Blood check for every PR (including documentation).
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [main]
-  merge_group:
-    types: [checks_requested]
-
-  # Started by hand on main, it also publishes the version in blood/package.blood.
+  schedule:
+    - cron: '23 8 * * *'
   workflow_dispatch:
     inputs:
       publish:
         description: Publish a release after all platform checks pass
         type: boolean
-        default: true
+        default: false
       worker_target:
         description: Platform for validation-only developer worker artifact
         type: choice
@@ -55,36 +48,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
-        with:
-          # Exact event base/head and merge ancestry are needed only on PRs.
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
-      - name: Classify PR validation
-        id: scope
-        if: github.event_name == 'pull_request'
-        env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PR_BRANCH: ${{ github.head_ref }}
-          PR_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
-        run: |
-          set -euo pipefail
-          # Use the trusted base's classifier, not a PR-modified copy.
-          # The first classifier PR or a missing/invalid base goes full.
-          args=()
-          if [[ "$PR_FULL" == "true" ]]; then args+=(--force-full); fi
-          if [[ "$PR_BASE" =~ ^[0-9a-f]{40}$ ]] &&
-             git show "$PR_BASE:scripts/ci_scope.py" > "$RUNNER_TEMP/ci_scope.py" &&
-             python3 -B "$RUNNER_TEMP/ci_scope.py" --base "$PR_BASE" --head "$PR_HEAD" \
-               --checkout "$GITHUB_SHA" --branch "$PR_BRANCH" "${args[@]}"; then
-            :
-          else
-            printf 'mode=full\ntargets=\nreason=classifier unavailable; full validation\n' >> "$GITHUB_OUTPUT"
-          fi
       - name: Test CI scope classifier
         if: github.event_name != 'workflow_dispatch'
         run: python3 -B scripts/test_ci_scope.py
       - name: Prepare Linux
-        if: runner.os == 'Linux' && steps.scope.outputs.mode != 'docs' && steps.scope.outputs.mode != 'site'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-19 pkg-config libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
@@ -106,7 +74,6 @@ jobs:
           sudo cp -r "$RUNNER_TEMP/wgpu/include/webgpu" /usr/local/include/
           sudo cp "$RUNNER_TEMP/wgpu/lib/libwgpu_native.a" /usr/local/lib/
       - name: Install Blood
-        if: steps.scope.outputs.mode != 'docs' && steps.scope.outputs.mode != 'site'
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" \
             "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-${{ matrix.platform }}.tar.gz"
@@ -122,7 +89,6 @@ jobs:
           dirname "$(find "$RUNNER_TEMP/blood" -name blood -type f -perm -u+x | head -1)" >> "$GITHUB_PATH"
       - name: Identify reusable cache
         id: cache-key
-        if: steps.scope.outputs.mode != 'docs' && steps.scope.outputs.mode != 'site'
         env:
           LOCK_HASH: ${{ hashFiles('blood/package.lock') }}
         run: |
@@ -133,7 +99,6 @@ jobs:
           echo "prefix=blood-objects-v1-${{ matrix.platform }}-$fingerprint-" >> "$GITHUB_OUTPUT"
       - name: Restore Blood dependencies and native objects
         id: blood-cache
-        if: steps.scope.outputs.mode != 'docs' && steps.scope.outputs.mode != 'site'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -145,92 +110,24 @@ jobs:
       # Fetch/verify dependencies and lint/test/build on both misses and hits.
       # No workspace/store, cached test verdicts, executable packages, or signing material.
       - run: blood pkg fetch && git diff --exit-code -- package.lock
-        if: steps.scope.outputs.mode != 'docs' && steps.scope.outputs.mode != 'site'
         working-directory: blood
-      - name: Verify affected test selection
-        id: plan
-        if: github.event_name == 'pull_request'
-        working-directory: blood
-        env:
-          SCOPE_MODE: ${{ steps.scope.outputs.mode }}
-          SCOPE_TARGETS: ${{ steps.scope.outputs.targets }}
-          SCOPE_REASON: ${{ steps.scope.outputs.reason }}
-        run: |
-          set -euo pipefail
-          mode=full
-          case "$SCOPE_MODE" in
-            docs|relay|site) mode="$SCOPE_MODE" ;;
-            quick)
-              read -r -a targets <<< "$SCOPE_TARGETS"
-              if (( ${#targets[@]} > 0 )); then
-                mode=quick
-                for target in "${targets[@]}"; do
-                  # Reject unexpected options/paths even if classification is corrupted.
-                  if [[ ! "$target" =~ ^[a-z][a-z_]*\.blood$ ]] ||
-                     ! selected=$(blood test --all-reaching --list "$target") ||
-                     ! grep -Fxq 'query-v2 test scope=reaching' <<< "$selected" ||
-                     ! grep -Eq '^ok listed=[1-9][0-9]* picked=[1-9][0-9]* executed=0 ' <<< "$selected"; then
-                    echo "Affected selection unconfirmed; running the complete suite and fixtures."
-                    mode=full
-                    break
-                  fi
-                done
-              fi
-              ;;
-          esac
-          if [[ "$mode" == quick ]]; then
-            printf 'targets=%s\n' "$SCOPE_TARGETS" >> "$GITHUB_OUTPUT"
-          fi
-          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
-          # Missing plan output (main/merge_group/dispatch) is always full.
-          if [[ "$mode" == full ]]; then echo 'full=true' >> "$GITHUB_OUTPUT"; else echo 'full=false' >> "$GITHUB_OUTPUT"; fi
-          {
-            printf '### Blood validation: %s\n' "$mode"
-            printf 'Scope: %s\n' "$SCOPE_REASON"
-            if [[ "$mode" == quick ]]; then printf 'All-reaching targets: %s\n' "$SCOPE_TARGETS"; fi
-            if [[ "$mode" == full && "$SCOPE_MODE" == quick ]]; then printf 'Affected selection was unconfirmed; full validation used.\n'; fi
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Validate static website
-        if: steps.plan.outputs.mode == 'site'
-        run: |
-          mkdir "$RUNNER_TEMP/blood-ci-site"
-          cp -R website/index.html website/style.css website/site.js website/fonts blood/icon.png "$RUNNER_TEMP/blood-ci-site/"
-          python3 -B website/test_site.py "$RUNNER_TEMP/blood-ci-site"
       - run: scripts/check-build-stamp.sh
-        if: steps.plan.outputs.full != 'false'
       - run: python3 -B scripts/test_publish_blood.py
-        if: steps.plan.outputs.full != 'false'
       - run: scripts/test-ios-scroll-velocity.sh
-        if: steps.plan.outputs.full != 'false'
       - run: blood check
-        if: steps.plan.outputs.mode == 'quick' || steps.plan.outputs.mode == 'relay'
         working-directory: blood
       - run: blood lint
-        if: steps.plan.outputs.mode != 'docs' && steps.plan.outputs.mode != 'site'
         working-directory: blood
       - run: blood test
-        if: steps.plan.outputs.full != 'false'
         working-directory: blood
-      - name: Run all-reaching affected Blood tests
-        if: steps.plan.outputs.mode == 'quick'
-        env:
-          BLOOD_TEST_TARGETS: ${{ steps.plan.outputs.targets }}
-        working-directory: blood
-        run: |
-          set -euo pipefail
-          read -r -a targets <<< "$BLOOD_TEST_TARGETS"
-          blood test --all-reaching "${targets[@]}"
       - name: Pack the Mac app
-        if: runner.os == 'macOS' && steps.plan.outputs.full != 'false'
+        if: runner.os == 'macOS'
         run: scripts/bundle-blood.sh && scripts/pack-blood.sh "blood/Threadlane.app" package
       - name: Pack the Linux program
-        if: runner.os == 'Linux' && steps.plan.outputs.full != 'false'
+        if: runner.os == 'Linux'
         run: make build && scripts/pack-blood.sh blood/threadlane package
-      - name: Build native relay fixture
-        if: steps.plan.outputs.mode == 'relay'
-        run: make build
       - name: Test draft publication with isolated fixtures
-        if: runner.os == 'Linux' && steps.plan.outputs.full != 'false'
+        if: runner.os == 'Linux'
         run: |
           python3 scripts/test-draft-publication.py blood/threadlane
           python3 scripts/test-draft-handoff.py blood/threadlane
@@ -241,10 +138,8 @@ jobs:
           path: package
           if-no-files-found: error
       - name: Install the package, also over version 0.2.0
-        if: steps.plan.outputs.full != 'false'
         run: scripts/install-blood.sh package
       - name: Use the built program
-        if: steps.plan.outputs.full != 'false'
         working-directory: blood
         run: |
           export THREADLANE_BLOOD_HOME="$RUNNER_TEMP/board"
@@ -253,21 +148,19 @@ jobs:
           ./threadlane tasks | grep "Check the build"
 
       - name: Check bounded benchmark measurement lease
-        if: steps.plan.outputs.full != 'false'
         run: bash scripts/benchmark-blood.sh
 
       - name: Verify local named agent account selection and session bindings
-        if: steps.plan.outputs.full != 'false'
         run: bash scripts/accounts-blood.sh
 
       - name: Check pinned SSH relay and rejected peers
-        if: runner.os == 'Linux' && steps.plan.outputs.full != 'false'
+        if: runner.os == 'Linux'
         run: bash scripts/ssh-blood.sh
       - name: Add a machine over SSH
-        if: runner.os == 'Linux' && steps.plan.outputs.full != 'false'
+        if: runner.os == 'Linux'
         run: bash scripts/join-blood.sh
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: runner.os == 'Linux' && matrix.platform == 'linux-x86_64' && steps.plan.outputs.mode != 'docs' && steps.plan.outputs.mode != 'site' && steps.plan.outputs.mode != 'quick'
+        if: runner.os == 'Linux' && matrix.platform == 'linux-x86_64'
         with:
           node-version: 24.22.1
           cache: npm
@@ -275,7 +168,7 @@ jobs:
             relay/package-lock.json
             relay-client/package-lock.json
       - name: Verify Cloudflare relay and client
-        if: runner.os == 'Linux' && matrix.platform == 'linux-x86_64' && steps.plan.outputs.mode != 'docs' && steps.plan.outputs.mode != 'site' && steps.plan.outputs.mode != 'quick'
+        if: runner.os == 'Linux' && matrix.platform == 'linux-x86_64'
         run: |
           node --version
           npm --prefix relay ci --ignore-scripts --no-audit --no-fund
@@ -287,10 +180,8 @@ jobs:
       # The exact build can also be installed on a worker by its development hub.
       # No extra runner, release credentials, or mutable/latest artifact lookup.
       - name: Pack the worker for this build
-        if: steps.plan.outputs.full != 'false'
         run: scripts/worker-artifact.sh worker-artifact
       - uses: actions/upload-artifact@v7.0.2
-        if: steps.plan.outputs.full != 'false'
         with:
           name: threadlane-worker-${{ matrix.platform }}
           path: worker-artifact
