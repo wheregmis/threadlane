@@ -199,6 +199,8 @@ priv fn settle_import(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fail
         for sql in ["DELETE FROM machines", "DELETE FROM merge_queue", "DELETE FROM followups",
             "DELETE FROM merge_rules", "DELETE FROM merge_trust", "DELETE FROM limitation_grants", "UPDATE routines SET paused = 1",
             "UPDATE runs SET live = 0, status = '$STOPPED', request = '', question = '', waiting = '', job = '' WHERE live = 1"] { let _ = tx.exec(sql)? }
+        // A role-only rule was confirmed for the original board, not a copy.
+        forget_imported_comments(mut tx,0,"","")?
         retire_restored_handoffs(mut tx)?
     }?
     ""
@@ -373,6 +375,7 @@ test "spaces keep boards apart, and one can move to another computer" {
         assert set_reviewer(mut db,1,"fixture-reviewer")?.is_empty()
         let _ = db.exec("INSERT INTO merge_history(target,policy,reviewer,result) VALUES('target','policy','fixture-reviewer','recorded')")?
         let _ = db.exec("INSERT INTO rules(project,text) VALUES(1,'ordinary exported rule')")?
+        let _ = run_sql(mut db,"INSERT INTO rules(project,text) VALUES(1,?)",[txt(imported_comment_key("acme/repo",Member {name:"Engineer"}))])?
         let _ = db.exec("INSERT INTO routine_links VALUES(1,'old binding')")?
         let _ = db.exec("INSERT INTO findings(project,issue,source,binding,queued,child) VALUES(1,42,1,'pending receipt',0,0),(1,43,2,'queued receipt',7,8)")?
         // The folder leads to its space, and otherwise the last one shown counts.
@@ -390,7 +393,7 @@ test "spaces keep boards apart, and one can move to another computer" {
         assert text_at(copy.query("SELECT binding FROM retired_findings")?,0,0)=="pending receipt"
         assert text_at(copy.query("SELECT binding FROM findings")?,0,0)=="queued receipt"
         assert text_at(copy.query("SELECT result FROM merge_history")?,0,0)=="recorded"
-        assert text_at(copy.query("SELECT text FROM rules")?,0,0)=="ordinary exported rule"
+        assert copy.query("SELECT text FROM rules")?.len()==1 && text_at(copy.query("SELECT text FROM rules")?,0,0)=="ordinary exported rule" && db.query("SELECT text FROM rules")?.len()==2
         assert reviewed_enabled(mut db,1)? && trusted_id(mut db,1)? == "fixture-reviewer"
         assert db.query("SELECT routine FROM routine_links")?.len()==1 && db.query("SELECT source FROM findings")?.len()==2
         assert db.query("SELECT source FROM retired_findings")?.is_empty()

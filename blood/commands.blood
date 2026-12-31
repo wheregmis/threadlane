@@ -464,8 +464,7 @@ priv fn import_command(mut db: bsqlite.Database, mut s: State, move args: Vec<st
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let n = args.len()
     let usage = "Use threadlane import SPACE PROJECT [--preview | --apply] [task-ID=skip|restore|create] [role-ID=keep|rename:NEW|map:EXISTING|skip|restore] [routine-ID=skip|restore|create] [memory-PATH=replace]"
-    let rules_only = n == 4 && args[3] == "--preview-rules"
-    let choices = if rules_only { ImportChoices {} } else { import_choices(args) ?? return problem(usage) }
+    let choices = import_choices(args) ?? return problem(usage)
     let names: Vec<str> = []
     if n > 1 { names.push(args[1].clone()) }
     else { for entry in std.sys.Fs.list(old_spaces()) ?? [] { if !entry.name.starts_with(".") { names.push(entry.name.clone()) } } }
@@ -510,10 +509,6 @@ priv fn import_command(mut db: bsqlite.Database, mut s: State, move args: Vec<st
         let pick = 0u64
         for p in found { if p.1.lower() == args[2].trim().lower() { pick = p.0 } }
         if pick == 0 { return problem("There is no project ${args[2]} in $name. List them with: threadlane import $name") }
-        if rules_only {
-            for line in compare_rules(mut old, pick)? { say(line) }
-            continue
-        }
         let space = memory_key(real_path(from))
         if !choices.apply {
             let destination = if enter(mut s, cwd) { s.projects[s.project].id } else { 0u64 }

@@ -84,6 +84,11 @@ fn save_member_with(mut db: bsqlite.Database, reg: ProviderRegistry, team: Vec<M
     let wrong = if a_idx < AGENTS.len() { model_problem(a_idx, m.model) } else { "" }
     if !wrong.is_empty() { return wrong }
     let old = find_member(team, name) ?? Member { name: name.clone() }
+    // A confirmed legacy rule names an exact member. Even equivalent edits
+    // must not silently restore its imported authority after an identity change.
+    if find_member(load_team(mut db)?,name) is .Some(prior) && std.json.encode(prior)!=std.json.encode(Member {name:old.name.clone(),about:m.about.trim(),agent:spec.name.clone(),model:m.model.clone(),backup:m.backup.clone(),mode:m.mode,most:m.most,skills:m.skills.clone()}) {
+        forget_imported_comments(mut db,0,"",prior.name)?
+    }
     let _ = run_sql(mut db, "INSERT INTO team(name, about, agent, model, backup, mode, most, skills) VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET about = excluded.about, agent = excluded.agent, model = excluded.model, backup = excluded.backup, mode = excluded.mode, most = excluded.most, skills = excluded.skills",
         [txt(old.name), txt(m.about.trim()), txt(spec.name), txt(m.model), txt(m.backup), num(m.mode), num(m.most), txt(std.json.encode(m.skills))])?
     ""
@@ -96,6 +101,7 @@ fn save_member(mut db: bsqlite.Database, team: Vec<Member>, m: Member) -> str ne
 fn drop_member(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate { mut tx =>
         if run_sql(mut tx, "DELETE FROM team WHERE name = ?", [txt(name)])? != 1 { return false }
+        forget_imported_comments(mut tx,0,"",name)?
         let _ = run_sql(mut tx, "UPDATE role_memory SET state = 'Forgotten', revision = revision + 1 WHERE role = ? AND state IN ('Active','Suggested')", [txt(name)])?
         let tail = ":${name.lower()}"
         let _ = run_sql(mut tx, "DELETE FROM options WHERE (substr(name, 1, 13) = 'role-machine:' OR name LIKE 'fallback:%') AND substr(name, -?) = ?", [num(tail.len()), txt(tail)])?

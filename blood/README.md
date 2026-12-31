@@ -1671,3 +1671,16 @@ message regressions, budget examples, and all real host, fake-gh, SSH, SQLite,
 FFI, installer and safety checks. Do not use a model verdict to waive those.
 The regular full merge/main/release test suite still runs all these tests with
 verdict caching disabled.
+
+
+### Comparing Rust standing permissions
+
+Use `threadlane import SPACE PROJECT --preview-rules` on the owning hub in the
+mapped Blood project. It is read-only and never grants permissions. Confirm only
+one eligible exact candidate with its printed `--confirm-rule ID TOKEN`. The
+only supported mapping is an active Rust tier-2 repository-only comment rule for
+a confirmed matching role/provider and attached GitHub repository. All other
+rules remain inactive. The grant only covers ordinary task-lane comments by that
+role, never the whole project, other providers, raw gh, merge or release. Remove
+it in Approvals; changing/deleting the role, revoking comment scope, or importing
+a board copy retires it.
