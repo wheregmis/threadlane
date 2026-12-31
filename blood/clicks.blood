@@ -1142,3 +1142,69 @@ test "repository permission switches work in compact and wide Approvals without 
         }
     }
 }
+
+test "remote routine and standalone issue facts cross the worker ticket, Inbox and CLI without an owner decision" {
+    for routine in [true,false] {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost, std.sys.Stdio.Null } {
+            std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+            std.sys.Fs.make_dir_all("/pool") ?? fail bsqlite.Error.Io
+            let agents: Vec<str> = ["Codex"]
+            assert save_projects(stamp_path("/pool","remote"),std.json.encode(agents))
+            let db = open_store("/board")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO machines(node,pool) VALUES('remote','/pool')")?
+            add_project(mut db,"/mypi")?
+            add_project(mut db,"/foreign")?
+            let _ = db.exec("INSERT INTO tasks(id,project,title,rev) VALUES (218,1,'Fix #1278',0),(219,2,'Fix #1278',0),(220,1,'Fix #12780',0)")?
+            let _ = enqueue(mut db,218,Run {task:0,agent:"Codex",node:"Local",status:"",tree:"T-218-copy"})?
+            let h = Hand {s:State {home:"/board",projects:[]},high:760.0}
+            let _ = sync(mut db,mut h.s)?
+            finish(mut db,h.s.projects[0].runs[0],Reply { status:DONE, output:"Private text must stay out" })?
+            let task = if routine {
+                let _ = insert_routine(mut db,Routine {project:1,rule:"every 1h",agent:"Codex",node:"remote"},"Check issue inventory",9000000000)?
+                let _ = sync(mut db,mut h.s)?
+                assert wake(mut db,h.s,h.s.routines[0])?
+                h.s.routines[0].task
+            } else {
+                let id = add_task(mut db,1,"Inventory",TASK,[])?
+                let _ = enqueue(mut db,id,Run {task:0,agent:"Codex",node:"remote",status:"",prompt:"Check inventory"})?
+                id
+            }
+            hub_step(mut db,mut h.s)?
+            let dir = h.s.live[0].dir.clone()
+            let ticket = read_ticket(dir) ?? fail bsqlite.Error.Io
+            assert ticket.node == "remote" && ticket.prompt.contains(FACT_FORM)
+            let question = "Which mypi task owns #1278?"
+            let block = "```threadlane\n${std.json.encode(Plan {ask:question.clone(),owner:routine})}\n```"
+            let reply = Reply {status:DONE,output:"{\"type\":\"thread.started\",\"thread_id\":\"remote-session\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":${std.json.encode(block)}}}"}
+            unpack(mut reply,CODEX)
+            assert save_projects("$dir/result",std.json.encode(reply))
+            watch(mut db,h.s,h.s.projects[0].runs[1],routine)?
+            h.s = State {home:"/board",projects:[]}
+            let _ = sync(mut db,mut h.s)?
+            let held = h.s.projects[0].runs[1].clone()
+            assert waiting(h.s) == 0 && held.question == question && held.lead_wait
+            assert obey(mut db,mut h.s,["inbox"],"/mypi")? == 0
+            assert obey(mut db,mut h.s,["reply","T-$task","--decision",decision_id(held),"Override"],"/mypi")? != 0
+            h.s.view.page = .Inbox
+            let sh = ui.Window.open(1240.0,760.0,"Threadlane",.Dark,.Headless)
+            defer sh.close()
+            let scene = ui.Scene.open<Msg>(4096,1240.0,760.0)
+            look(h,mut scene,mut sh)
+            assert open_ask(h.s).is_none() && sidebar_live(h.s).asks[0] == 0 && !visible_copy(scene,question,1240.0,760.0)
+            let old = h.s.clone()
+            hub_step(mut db,mut h.s)?
+            resolve_facts(mut db,old)?
+            let _ = sync(mut db,mut h.s)?
+            assert h.s.projects[0].runs.len() == 3 && waiting(h.s) == 0
+            let next = h.s.projects[0].runs[2]
+            let resumed = read_ticket(next.job) ?? fail bsqlite.Error.Io
+            if routine { assert next.prompt.starts_with("Check issue inventory$INVENTORY_FORM") && next.prompt.ends_with(held.prompt.split(SCAN_MARK)[1]) }
+            assert resumed.node == "remote" && resumed.session == "remote-session" && next.routine == held.routine
+            let cmd = turn(resumed,"","/mypi")
+            assert cmd.args.contains("resume") && cmd.args.contains("remote-session") && cmd.args[cmd.args.len()-1] == resumed.prompt
+            assert resumed.prompt.contains("T-218 run") && resumed.prompt.contains("Done") && !resumed.prompt.contains("T-219 run") && !resumed.prompt.contains("T-220 run") && !resumed.prompt.contains("Private text must stay out")
+            assert db.query("SELECT id FROM decisions")?.is_empty() && !next.publish && !next.approved
+        }
+    }
+}

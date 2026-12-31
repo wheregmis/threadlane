@@ -50,6 +50,9 @@ const TIMED_OUT: str = "Timed out"
     @std.Json(omit_empty) delegated: str = ""
     // The project's lead has heard of its question or its end.
     told: bool = false
+    // Derived on every board sync. The held request stays intact for the hub.
+    lead_wait: bool = false
+    fact_lead: u64 = 0
     // It has heard that the run does not get on, and not yet how it ended.
     slow: bool = false
     // Empty for the CLI's own default.
@@ -452,6 +455,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             }
             if r.delegated == "work" { prompt = "$prompt\n\n$ASK_FORM\n\n$SUGGEST_FORM\n\nStay in the worktree. Do not push, publish or schedule further work directly; ask for an approved action instead." }
             if !r.publish && !night && !prompt.contains(ASK_FORM) { prompt = "$prompt\n\n$ASK_FORM" }
+            if !r.publish && !guest && !night && (p.tasks[r.task].kind == TASK || r.routine > 0) { prompt.push("\n\n$FACT_FORM") }
             // A lead that continues sees the board as it is now.
             if !r.session.is_empty() && !r.publish && (p.tasks[r.task].kind == CHAT || p.tasks[r.task].kind == GOAL) {
                 let board = if p.tasks[r.task].kind == CHAT { chat_context(s, i, r) } else { goal_context(s, i, r) }
@@ -769,6 +773,10 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
         if !r.job.is_empty() { watch(mut db, s, r, s.projects[job.project].tasks[r.task].kind == GOAL)? }
     }
     let _ = sync(mut db, mut s)?
+    if s.live.any(|job| s.projects[job.project].runs[job.index].lead_wait) {
+        resolve_facts(mut db,s)?
+        let _ = sync(mut db,mut s)?
+    }
     drain_findings(mut db,s)?
     let _ = sync(mut db,mut s)?
     if deliver_followups(mut db, s)? { let _ = sync(mut db, mut s)? }
