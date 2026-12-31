@@ -276,12 +276,17 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let mode = if t.session.is_empty() { "Start" } else { "Resume session ${t.session} with" }
     let home = std.os.env("HOME") ?? return 2u8
     let station_home = std.os.env("THREADLANE_RELAY_HOME") ?? home.clone()
+    let station_proof = ""
+    let mapped_worktree_mode = false
     if !t.mapped.is_empty() {
         let cfg = read_station(station_home,node) ?? Station {node:"",workspace:""}
         let mapped = resolve_mapped(t,cfg,cwd)
         if !mapped.problem.is_empty() { return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:mapped.problem})) { 0u8 } else { 2u8 } }
         t.also = mapped.also.clone()
-        if worker_workspace(t,detect_vcs(cwd)) is .InPlace || worker_workspace(t,detect_vcs(cwd)) is .Copy { return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"Remote linked work requires Git worktrees."})) { 0u8 } else { 2u8 } }
+        station_proof = mapped.footprint.clone()
+        let selected_mode = worker_workspace(t,detect_vcs(cwd))
+        mapped_worktree_mode = selected_mode is .Worktree
+        if selected_mode is .InPlace || selected_mode is .Copy { return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"Remote linked work requires Git worktrees."})) { 0u8 } else { 2u8 } }
     }
     let tree_lock: Option<std.sys.Fs.Lock> = if !t.tree.is_empty() && t.tree != "*" {
         let .Some(held) = tree_guard(home, t.tree, 15) else {
@@ -290,13 +295,26 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         .Some(move held)
     } else { .None }
     defer { if move tree_lock is .Some(held) { held.release() } }
-    // The copy of a finished task may have been cleaned up. Its branch has the work.
-    if t.publish && !t.tree.is_empty() && git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE {
+    if !t.mapped.is_empty() {
+        let original = mapped_work_started(home,cwd,t)
+        let continuation = !t.session.is_empty() || t.existing || original
+        let new_task = !t.publish && !continuation
+        if !mapped_station_bound(home,t,station_proof,new_task) {
+            return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"The station checkout identity differs from the original task. Restore its exact mapped checkouts; no substitute was created."})) { 0u8 } else { 2u8 }
+        }
+        if (mapped_branch_request(t) || !t.publish && mapped_worktree_mode && continuation && !t.tree.is_empty()) && !mapped_copies_exist(home,cwd,t) {
+            return if save_projects("$dir/result",std.json.encode(Reply {status:if t.publish {PUBLISH_FAILED} else {NO_START},output:"The original mapped worktrees are not all present. Restore them on this worker; no substitute was created or pushed."})) { 0u8 } else { 2u8 }
+        }
+    }
+    // Only an ordinary (non-linked) publication may reconstruct a cleaned
+    // worktree from its retained branch. Mapped tasks always require and reuse
+    // their original complete copies for branch publication.
+    if t.mapped.is_empty() && t.publish && !t.tree.is_empty() && git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE {
         let prepared = prepare(home, cwd, t.tree, [], "", "", "$dir/stop")
         if prepared.status != DONE { return if save_projects("$dir/result", std.json.encode(prepared)) { 0u8 } else { 2u8 } }
     }
     for b in t.also {
-        if t.publish && !t.tree.is_empty() && git(b.dir, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE {
+        if t.mapped.is_empty() && t.publish && !t.tree.is_empty() && git(b.dir, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE {
             let prepared = prepare(annex(home, b), b.dir, t.tree, [], "", "", "$dir/stop")
             if prepared.status != DONE { return if save_projects("$dir/result", std.json.encode(prepared)) { 0u8 } else { 2u8 } }
         }
@@ -304,7 +322,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let kept = tree_path(home, t.tree)
     let at = if !t.tree.is_empty() && (std.sys.Fs.exists("$kept/.git") ?? false) { kept } else { cwd.clone() }
     let copies = parts_of(home, t, cwd, at)
-    if !t.mapped.is_empty() && t.publish && (copies.len() != t.mapped.len() || t.tree.is_empty() || existing_copy(home,cwd,t.tree).status != DONE || t.also.any(|b| existing_copy(annex(home,b),b.dir,t.tree).status != DONE)) {
+    if !t.mapped.is_empty() && mapped_branch_request(t) && (copies.len() != t.mapped.len() || !mapped_copies_exist(home,cwd,t)) {
         return if save_projects("$dir/result",std.json.encode(Reply {status:PUBLISH_FAILED,output:"A mapped task worktree is missing or changed. Restore all original copies before publishing; nothing was pushed."})) { 0u8 } else { 2u8 }
     }
     let wanted = if t.deeds.is_empty() { Request {} } else { prepare_deeds(t, copies, home) }
@@ -365,7 +383,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if !t.mapped.is_empty() {
         let cfg = read_station(station_home,node) ?? Station {node:"",workspace:""}
         let mapped = resolve_mapped(t,cfg,cwd)
-        if !mapped.problem.is_empty() || std.json.encode(mapped.also) != std.json.encode(t.also) {
+        if !mapped.problem.is_empty() || std.json.encode(mapped.also) != std.json.encode(t.also) || mapped.footprint != station_proof || !mapped_station_bound(home,t,mapped.footprint,false) {
             return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"Linked checkout mapping changed during approval. Restore all original mappings and retry; nothing was started or pushed."})) { 0u8 } else { 2u8 }
         }
     }
@@ -402,10 +420,10 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if !t.mapped.is_empty() {
         let cfg = read_station(station_home,node) ?? Station {node:"",workspace:""}
         let mapped = resolve_mapped(t,cfg,cwd)
-        if !mapped.problem.is_empty() || std.json.encode(mapped.also) != std.json.encode(t.also) {
+        if !mapped.problem.is_empty() || std.json.encode(mapped.also) != std.json.encode(t.also) || mapped.footprint != station_proof || !mapped_station_bound(home,t,mapped.footprint,false) {
             return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"Linked checkout mapping changed while waiting for capacity. Restore the mappings and retry."})) { 0u8 } else { 2u8 }
         }
-        if !t.session.is_empty() && !t.tree.is_empty() && (existing_copy(home,cwd,t.tree).status != DONE || t.also.any(|b| existing_copy(annex(home,b),b.dir,t.tree).status != DONE)) {
+        if mapped_worktree_mode && !t.tree.is_empty() && (!t.session.is_empty() || t.existing || mapped_work_started(home,cwd,t)) && !mapped_copies_exist(home,cwd,t) {
             return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"The original multi-repository session's worktrees are not all present. Restore them on this worker; no substitute was created."})) { 0u8 } else { 2u8 }
         }
     }
@@ -484,7 +502,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if !t.mapped.is_empty() {
         let cfg = read_station(station_home,node) ?? Station {node:"",workspace:""}
         let mapped = resolve_mapped(t,cfg,cwd)
-        if !mapped.problem.is_empty() || std.json.encode(mapped.also) != std.json.encode(t.also) || parts.len() != t.mapped.len() {
+        if !mapped.problem.is_empty() || std.json.encode(mapped.also) != std.json.encode(t.also) || mapped.footprint != station_proof || !mapped_station_bound(home,t,mapped.footprint,false) || parts.len() != t.mapped.len() {
             return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"A linked mapping or worktree changed during preparation. All existing task work is retained; restore it before retrying."})) { 0u8 } else { 2u8 }
         }
     }

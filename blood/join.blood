@@ -440,6 +440,8 @@ priv fn join_steps(mut db: bsqlite.Database, home: str, mut j: Joining, trust: s
         let (url, alternate) = far_url(if from.status == DONE { from.output.clone() } else { "" })
         let roots = git(dir, ["rev-list", "--max-parents=0", "HEAD"])
         label = project_place_label(dir)
+        let previous = text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt("place:${j.host}:${j.project}")])?,0,0)
+        if !previous.is_empty() && previous != label { j.problem = "Detach the existing project mapping before changing it; live linked work must finish first."; return }
         let to = ""
         if j.folder.is_empty() { to = fetch_there(home, mut j, dir, label, seen, had) }
         else {

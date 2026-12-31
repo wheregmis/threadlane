@@ -431,9 +431,16 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             }
             // Claim the row before a worker can see the ticket, so a cancelled run never starts.
             let claimed = db.transaction_immediate { mut tx =>
+                // Linking a previously single-repository project can race
+                // with first remote admission too; never dispatch stale p.others.
+                if r.node != "Local" && text_at(read_sql(mut tx,"SELECT others FROM projects WHERE id=? AND gone=0",[num(p.id)])?,0,0) != std.json.encode(p.others) { return false }
                 if !binding.is_empty() || !prior.is_empty() {
                     let current = State {options:s.options.clone()}
-                    if load_options(mut tx,mut current)? || text_at(read_sql(mut tx,"SELECT others FROM projects WHERE id=? AND gone=0",[num(p.id)])?,0,0) != std.json.encode(p.others) { return false }
+                    if load_options(mut tx,mut current)? { return false }
+                    for b in besides(s,p) {
+                        let other = linked_project(s,b.dir) ?? return false
+                        if read_sql(mut tx,"SELECT id FROM projects WHERE id=? AND directory=? AND gone=0",[num(other.id),txt(b.dir)])?.is_empty() { return false }
+                    }
                 }
                 if pick.verified_until > 0 {
                     // Do not dispatch a stale choice after a pin, availability or quota change.

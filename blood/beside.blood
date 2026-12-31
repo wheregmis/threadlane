@@ -84,16 +84,26 @@ fn link_folder(mut db: bsqlite.Database, p: Project, folder: str) -> str needs {
     if !wrong.is_empty() { return move wrong }
     let others = p.others.clone()
     others.push(move top)
-    let _ = run_sql(mut db, "UPDATE projects SET others = ? WHERE id = ?", [txt(std.json.encode(others)), num(p.id)])?
-    ""
+    db.transaction_immediate { mut tx =>
+        if linked_remote_live(mut tx,p.id)? { return "Wait for the project's remote runs to finish before changing its linked repositories." }
+        if run_sql(mut tx,"UPDATE projects SET others=? WHERE id=? AND others=?",[txt(std.json.encode(others)),num(p.id),txt(std.json.encode(p.others))])? != 1 { return "Linked repositories changed. Refresh the project first." }
+        ""
+    }?
 }
 
 fn unlink_folder(mut db: bsqlite.Database, s: State, p: Project, name: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let left: Vec<str> = []
     for b in besides(s, p) { if b.name != name && b.dir != name { left.push(b.dir.clone()) } }
     if left.len() == p.others.len() { return "This project has no other repository $name." }
-    let _ = run_sql(mut db, "UPDATE projects SET others = ? WHERE id = ?", [txt(std.json.encode(left)), num(p.id)])?
-    ""
+    db.transaction_immediate { mut tx =>
+        if linked_remote_live(mut tx,p.id)? { return "Wait for the project's remote runs to finish before changing its linked repositories." }
+        if run_sql(mut tx,"UPDATE projects SET others=? WHERE id=? AND others=?",[txt(std.json.encode(left)),num(p.id),txt(std.json.encode(p.others))])? != 1 { return "Linked repositories changed. Refresh the project first." }
+        ""
+    }?
+}
+
+fn linked_remote_live(mut db: bsqlite.Database,project: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !read_sql(mut db,"SELECT r.id FROM runs r JOIN tasks t ON t.id=r.task WHERE t.project=? AND r.live=1 AND r.node!='' AND r.node!='Local' LIMIT 1",[num(project)])?.is_empty()
 }
 
 /// The copies that a task has in linked repositories, also in those that are no longer linked.
@@ -152,7 +162,7 @@ test "a task works in every linked repository, and its changes are one review" {
 // Remote tickets carry enrolled labels and checkout identity digests, never hub
 // folder paths. The empty part name identifies the main project.
 @derive(std.Json) struct MappedBeside { name: str = "", place: str, base: str = "", identity: str, head: str }
-struct MappedParts { rows: Vec<MappedBeside> = [], also: Vec<Beside> = [], problem: str = "" }
+struct MappedParts { rows: Vec<MappedBeside> = [], also: Vec<Beside> = [], problem: str = "", footprint: str = "" }
 
 fn linked_project(s: State, dir: str) -> Option<Project> {
     for p in s.projects { if p.directory == dir && p.gone_as == 0 { return .Some(p.clone()) } }
@@ -270,6 +280,7 @@ fn resolve_mapped(t: Ticket,cfg: Station,cwd: str) -> MappedParts needs { std.sy
     if t.node != cfg.node || !mapped_shape(t.mapped,t.place) || cfg.workspace.len() > 0 && cfg.projects.is_empty() { return MappedParts {problem:"Invalid linked checkout mapping."} }
     let out = MappedParts {}
     let common: Vec<str> = []
+    let identity: Vec<str> = []
     for row in t.mapped {
         let at = place_dir(cfg,row.place)
         let bad = MappedParts {problem:"Mapped checkout ${if row.name.is_empty() { "main project" } else { row.name.clone() }} is missing or changed. Restore its exact mapping; no task was started or published."}
@@ -280,10 +291,70 @@ fn resolve_mapped(t: Ticket,cfg: Station,cwd: str) -> MappedParts needs { std.sy
         let canonical = std.sys.Fs.resolve(shared.output) ?? return bad
         let head = git(real,["rev-parse","--verify","HEAD^{commit}"])
         if shared.status != DONE || common.contains(canonical) || mapped_identity(real) != row.identity || head.status != DONE || head.output != row.head { return bad }
+        let folder = mapping_stat(real)
+        let git_dir = mapping_stat(canonical)
+        if folder.is_empty() || git_dir.is_empty() { return bad }
+        identity.push(std.json.encode([row.name.clone(),row.place.clone(),real.clone(),canonical.clone(),folder,git_dir,row.identity.clone()].to_vec()))
         common.push(canonical)
         if !row.name.is_empty() { out.also.push(Beside {name:row.name.clone(),dir:real,base:row.base.clone()}) }
     }
+    out.footprint = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(std.json.encode(identity)).view_of()))
     move out
+}
+
+// The digest binds the path, shared Git metadata directory and the actual
+// filesystem objects. Another clone of the same repository (even at the old
+// path) cannot impersonate the original station checkout.
+priv fn mapping_stat(path: str) -> str needs { std.sys.Process } {
+    let args: Vec<str> = if std.os.macos() { ["/usr/bin/stat","-f","%d:%i",path.clone()] } else { ["/usr/bin/stat","-c","%d:%i","--",path.clone()] }
+    let got = execute(std.sys.argv_command(args))
+    let words = got.output.trim()
+    let parts = words.split(":")
+    if got.status != DONE || parts.len() != 2 { return "" }
+    let _ = std.text.parse_u64(parts[0]) ?? return ""
+    let _ = std.text.parse_u64(parts[1]) ?? return ""
+    words
+}
+
+fn mapped_branch_request(t: Ticket) -> bool {
+    t.publish && (t.deeds.is_empty() || t.deeds.any(|d| d.act == "pull_request" || d.act == "image"))
+}
+
+fn mapped_copies_exist(home: str,cwd: str,t: Ticket) -> bool needs { std.sys.Fs,std.sys.Process } {
+    if t.tree.is_empty() || existing_copy(home,cwd,t.tree).status != DONE { return false }
+    for b in t.also { if existing_copy(annex(home,b),b.dir,t.tree).status != DONE { return false } }
+    true
+}
+
+fn mapped_work_started(home: str,cwd: str,t: Ticket) -> bool needs { std.sys.Fs,std.sys.Process } {
+    if t.tree.is_empty() { return false }
+    let roots: Vec<(str,str)> = [(home.clone(),cwd.clone())]
+    for b in t.also { roots.push((annex(home,b),b.dir.clone())) }
+    for (root,dir) in roots {
+        let path = tree_path(root,t.tree)
+        if std.sys.Fs.exists(path) ?? true { return true }
+        if std.sys.Fs.exists("$path.threadlane-preparing") ?? true { return true }
+        if git(dir,["rev-parse","--verify","--quiet","refs/heads/${branch(t.tree)}"]).status == DONE { return true }
+    }
+    false
+}
+
+// Caller holds the original task's tree_guard. This record is private to the
+// station, not the ticket or agent sandbox. A missing record is only created
+// for a new task that has no prior branch or worktree on any mapped checkout.
+fn mapped_station_bound(home: str,t: Ticket,proof: str,new_task: bool) -> bool needs { std.sys.Fs } {
+    if t.mapped.is_empty() || t.tree.is_empty() { return true }
+    if !valid_label(t.tree) || proof.len() != 64 { return false }
+    let directory = "$home/.threadlane-tree-locks/.mapped"
+    if !(std.sys.Fs.exists(directory) ?? true) { std.sys.Fs.create_dir_mode(directory,448u32) ?? return false }
+    let meta = std.sys.Fs.lstat(directory) ?? return false
+    if !(meta.kind is .Dir) || meta.mode & 0o077u16 != 0 { return false }
+    let file = "$directory/${t.tree}"
+    if std.sys.Fs.exists(file) ?? true {
+        let prior = std.sys.Fs.lstat(file) ?? return false
+        return prior.kind is .File && (std.sys.Fs.read_text(file) ?? "") == proof
+    }
+    new_task && save_projects(file,proof)
 }
 
 test "remote linked mapping is all or none and preserves worktrees across disconnect" {
@@ -392,6 +463,9 @@ test "remote linked mapping is all or none and preserves worktrees across discon
         let bind = "remote-linked:office:${launched.tree}"
         assert routed.mapped.len() == 2 && routed.also.is_empty() && option_of(actual,bind) == mapped_binding(routed.mapped)
         assert !detach_place(mut db,actual,"office",2)?.is_empty()
+        assert unlink_folder(mut db,actual,actual.projects[index],"hub-api")?.contains("remote runs")
+        std.sys.Fs.make_dir_all("$home/extra")?
+        assert link_folder(mut db,actual.projects[index],"$home/extra")?.contains("remote runs")
         settle(mut db,launched,launched.job,Reply {status:DONE,output:"completed fixture work",session:"existing"})?
         let next = enqueue(mut db,task,Run {task:0,agent:"Codex",node:"office",status:"",tree:launched.tree.clone(),session:"existing",prompt:"continue"})?
         set_option(mut db,"place:office:2","new-api-map")?
@@ -424,6 +498,11 @@ test "remote linked mapping is all or none and preserves worktrees across discon
         let resolved = resolve_mapped(t,cfg,target)
         assert resolved.problem.is_empty() && resolved.also.len() == 1 && resolved.also[0].dir == linked
         t.also = resolved.also.clone()
+        {
+            let lock = tree_guard(home,t.tree,1) ?? fail bsqlite.Error.Io
+            defer lock.release()
+            assert mapped_station_bound(home,t,resolved.footprint,true)
+        }
         let main = prepare(home,target,t.tree,[],"current")
         assert main.status == DONE
         let b = t.also[0]
@@ -437,16 +516,69 @@ test "remote linked mapping is all or none and preserves worktrees across discon
         let files = read_diff(answer.changes).files
         assert files.len() == 2 && files[0].path == "new-app.txt" && files[1].path == "hub-api/new-api.txt"
         assert changed_parts(parts).len() == 2 && !(std.sys.Fs.exists("$target/new-app.txt") ?? true) && !(std.sys.Fs.exists("$linked/new-api.txt") ?? true)
+        // Same label, origin, root commits and HEAD are not enough: a distinct
+        // clone even containing the old named task branch is not the original.
+        let replacement = "$home/replacement-api"
+        assert git(home,["clone","--quiet",linked.clone(),replacement.clone()]).status == DONE
+        assert git(replacement,["branch",branch(t.tree),"refs/remotes/origin/${branch(t.tree)}"]).status == DONE
+        assert git(replacement,["remote","set-url","origin","https://github.com/fixture/api.git"]).status == DONE
+        let swapped = Station {node:"office",workspace:"",projects:[cfg.projects[0].clone(),Checkout {name:"api-map",dir:replacement.clone()}]}
+        let alternate = resolve_mapped(t,swapped,target)
+        assert alternate.problem.is_empty() && alternate.footprint != resolved.footprint
+        {
+            let lock = tree_guard(home,t.tree,1) ?? fail bsqlite.Error.Io
+            defer lock.release()
+            assert !mapped_station_bound(home,t,alternate.footprint,false) && mapped_station_bound(home,t,resolved.footprint,false)
+        }
+        let changed = "$home/changed-job"
+        std.sys.Fs.make_dir_all(changed)?
+        let publish_ticket = Ticket {publish:true,also:[],deeds:[Deed {act:"pull_request",title:"Linked changes",text:"Two repositories."}],..t.clone()}
+        assert save_projects("$changed/ticket",std.json.encode(publish_ticket)) && save_projects("$station/.threadlane-worker.json",std.json.encode(swapped))
+        let saved_home = std.os.env("HOME") ?? ""
+        set_env("HOME",home)
+        set_env("THREADLANE_RELAY_HOME",station)
+        let blocked_code = work(changed,"office",target)
+        set_env("HOME",saved_home)
+        set_env("THREADLANE_RELAY_HOME",old_station)
+        assert blocked_code == 0 && (std.sys.Fs.read_text("$changed/result") ?? "").contains("station checkout identity")
+        assert !(std.sys.Fs.exists(tree_path(annex(home,alternate.also[0]),t.tree)) ?? true) && existing_copy(annex(home,b),linked,t.tree).status == DONE
         // Publication uses the real two-target planner and pinned approval.
         // Every external Git operation is redirected to the disposable bare
         // origins, and fake gh accepts only the two fixture repositories.
         let original_git = std.sys.which("git",.AllowScripts) ?? "/usr/bin/git"
         assert save_projects("$home/git","#!/bin/sh\ncase \" $$* \" in\n *' fetch '*|*' push '*|*' ls-remote '*) exec '$original_git' -c 'url.$home/upstream-app.insteadOf=https://github.com/fixture/app.git' -c 'url.$home/upstream-api.insteadOf=https://github.com/fixture/api.git' \"$$@\" ;;\n *) exec '$original_git' \"$$@\" ;;\nesac\n")
-        assert save_projects("$home/gh","#!/bin/sh\ncase \" $$* \" in\n *'pr list'*'github.com/fixture/app '*|*'pr list'*'github.com/fixture/api '*) echo '[]' ;;\n *'pr create'*'github.com/fixture/app '*) echo app >> '$home/published'; echo 'https://github.com/fixture/app/pull/7' ;;\n *'pr create'*'github.com/fixture/api '*) echo api >> '$home/published'; echo 'https://github.com/fixture/api/pull/8' ;;\n *) exit 1 ;;\nesac\n")
+        assert save_projects("$home/gh","#!/bin/sh\ncase \" $$* \" in\n *'repo view'*) case $$PWD in *worker-app) echo fixture/app;; *worker-api) echo fixture/api;; *) exit 1;; esac ;;\n *'api repos/fixture/api/issues/8 '*) echo '{\"title\":\"Fixture issue\"}' ;;\n *'pr list'*'github.com/fixture/app '*|*'pr list'*'github.com/fixture/api '*) echo '[]' ;;\n *'pr create'*'github.com/fixture/app '*) echo app >> '$home/published'; echo 'https://github.com/fixture/app/pull/7' ;;\n *'pr create'*'github.com/fixture/api '*) echo api >> '$home/published'; echo 'https://github.com/fixture/api/pull/8' ;;\n *) exit 1 ;;\nesac\n")
         assert execute(std.sys.argv_command(["/bin/chmod","700","$home/git","$home/gh"])).status == DONE
         let old_path = std.os.env("PATH") ?? ""
         defer set_env("PATH",old_path)
         set_env("PATH","$home:/usr/bin:/bin")
+        // Lead/Chat has no worktree. Typed read/comment/label operations still
+        // resolve their linked checkout and reach ordinary owner approval; no
+        // branch or draft is required. A synthetic denial avoids all writes.
+        let ordinary = Ticket {tree:"",publish:true,also:[],deeds:[Deed {act:"gh",repo:b.name.clone(),args:["issue","list"]},Deed {act:"comment",repo:b.name.clone(),number:8,text:"Fixture comment"},Deed {act:"label",repo:b.name.clone(),number:8,labels:["bug"]}],..t.clone()}
+        assert !mapped_branch_request(ordinary)
+        let ordinary_job = "$home/ordinary-job"
+        std.sys.Fs.make_dir_all(ordinary_job)?
+        assert save_projects("$ordinary_job/ticket",std.json.encode(ordinary)) && save_projects("$station/.threadlane-worker.json",std.json.encode(cfg))
+        set_env("THREADLANE_RELAY_HOME",station)
+        scope {
+            let answer = fork {
+                let pending_job = Live {project:0,index:0,dir:ordinary_job.clone()}
+                for _ in 0..200u64 {
+                    pending(mut pending_job)
+                    if !pending_job.request.is_empty() || (std.sys.Fs.exists("$ordinary_job/result") ?? false) { break }
+                    std.sys.Clock.sleep(std.time.millis(50))
+                }
+                if !pending_job.request.is_empty() { assert save_projects("${pending_job.request}/answer","deny") }
+                else { assert save_projects("$ordinary_job/stop","") }
+                pending_job.question
+            }
+            let ended = work(ordinary_job,"office",target)
+            let prompt = std.tasks.Task.join_ok(move answer)
+            assert ended == 0 && prompt.contains("fixture/api") && prompt.contains("Fixture comment") && prompt.contains("issue list")
+        }
+        set_env("THREADLANE_RELAY_HOME",old_station)
+        assert (std.sys.Fs.read_text("$ordinary_job/result") ?? "").contains("Declined")
         let plan = prepare_draft(home,t,parts,"")
         assert plan.problem.is_empty() && plan.targets.len() == 2 && plan.targets[0].repo == "fixture/app" && plan.targets[1].repo == "fixture/api"
         assert plan.note.contains(plan.targets[0].head) && plan.note.contains(plan.targets[1].head)
