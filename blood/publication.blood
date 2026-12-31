@@ -225,6 +225,7 @@ fn prepare_draft(home: str, t: Ticket, parts: Vec<Part>, requested: str, wip: bo
         }
         plan.targets.push(move target)
     }
+    if plan.targets.len()>1 { plan.note="${plan.note} Linked draft descriptions include generated references to previously opened drafts." }
     if !requested.is_empty() { plan.note = "${plan.note} Review the comparison against the requested base before approving." }
     plan.note = "${plan.note}${push_note(work)}"
     move plan
@@ -270,7 +271,7 @@ fn publish(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, reques
     for n in 0..plan.targets.len() { if !same_draft(plan.targets[n], approved.targets[n]) { return changed } }
     let urls: Vec<str> = []
     for target in plan.targets {
-        let made = publish_one(target, title, "$body${if urls.is_empty() { "" } else { "\n\nGoes with ${std.text.join(urls, " and ")}" }}")
+        let made = publish_one(target, title, "$body${if urls.is_empty() { "" } else { "\n\nGoes with ${std.text.join(urls, " and ")}" }}",t.github_login)
         if made.status != DONE {
             let open = ""
             for url in urls { open = "$open$PULL_LINE$url\n" }
@@ -281,12 +282,15 @@ fn publish(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, reques
     Reply { status: DONE, output: std.text.join(urls, "\n") }
 }
 
-priv fn publish_one(target: DraftTarget, title: str, body: str) -> Reply needs { std.sys.Process } {
+priv fn publish_one(target: DraftTarget, title: str, body: str, login: str) -> Reply needs { std.sys.Process } {
+    let changed=Reply { status:PUBLISH_FAILED,output:"Cannot confirm the approved GitHub publisher. No further publication was made." }
+    if !login.is_empty() && verified_publisher(target.path,"gh")!=login {return changed}
     let pushed = git(target.path, ["push", "--quiet", "--no-follow-tags", "--recurse-submodules=no", target.push_url.clone(), "${target.head}:refs/heads/${target.name}"])
     if pushed.status != DONE {
         return Reply { status: PUBLISH_FAILED, output: "Push of ${target.name} for base ${target.base} failed. Your work is kept locally. Resolve the push error and request publication again. ${short_label(pushed.output, 600)}" }
     }
     if !target.pull.is_empty() { return Reply { status: DONE, output: target.pull.clone() } }
+    if !login.is_empty() && verified_publisher(target.path,"gh")!=login {return Reply {status:PUBLISH_FAILED,output:"Cannot confirm the approved GitHub publisher after pushing the branch. No draft was opened."}}
     let made = gh(target.path, ["pr", "create", "--repo", "github.com/${target.repo}", "--draft", "--head", target.name.clone(), "--base", target.base.clone(), "--title", title.trim(), "--body", body.clone()])
     if made.status == DONE { return made }
     Reply { status: PUBLISH_FAILED, output: "Pushed ${target.name}, but could not confirm a draft into ${target.base}. Request publication again to check for an existing draft before creating one. ${gh_reason(made.output)}" }

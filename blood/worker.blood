@@ -246,6 +246,7 @@ fn decode_ticket(raw: str) -> Option<Ticket> {
     let t = std.json.decode<Ticket>(raw) ?? return .None
     let custom_ok = if t.agent_spec is .Some(spec) { !spec.builtin && valid_agent_spec(spec) } else { false }
     if (!custom_ok && t.agent >= AGENTS.len()) || t.owner_at > 253402300799 || t.session.starts_with("-") || !valid_model(t.model) || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
+    if !t.github_login.is_empty() && (!t.publish || !valid_publisher(t.github_login)) {return .None}
     if t.github_receipt is .Some(rc) {
         if !t.mapped.is_empty() && t.deeds.any(|d| d.act == "pull_request") { return .None }
         if !valid_receipt_shape(rc) || !t.publish || t.grant_run != 0 || rc.node != t.node || rc.tree != t.tree || t.agent >= AGENTS.len() || rc.agent != AGENTS[t.agent] { return .None }
@@ -656,6 +657,11 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         reply.default_at = if workspace_empty(reply) { unix_now() } else { started_at }
     }
     if !note.is_empty() { reply.output = "$note${reply.output}" }
+    // Only the runtime, outside the provider stream, observes the actual
+    // launcher and authenticated github.com publisher before the owner preview.
+    if reply.status==DONE && (!reply.changes.is_empty() || reply.output.contains("\"github\"") || t.prompt.contains(VERDICT_FORM)) {
+        reply.attribution=.Some(worker_attribution(t,place))
+    }
     if save_projects("$dir/result", std.json.encode(reply)) { 0u8 } else { 2u8 }
 }
 

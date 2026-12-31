@@ -1720,3 +1720,7 @@ rules remain inactive. The grant only covers ordinary task-lane comments by that
 role, never the whole project, other providers, raw gh, merge or release. Remove
 it in Approvals; changing/deleting the role, revoking comment scope, or importing
 a board copy retires it.
+
+### Native agent GitHub attribution
+
+Threadlane adds a visible attribution footer to new native agent-authored draft descriptions, comments and review feedback before the approval preview. It uses the completed worker's recorded launcher and model (including supported OpenCode provider/model names) and the verified github.com publisher when known. If that account was not verified, the footer says so; an approved verified publisher must still match when the worker writes. The same author evidence is used if you subsequently approve an agent's generated draft wording from Inbox. Bot commands, owner-only missing-field repairs, outside-project privacy-preserving reports, and existing/manual or third-party posts are not re-signed. A direct GitHub CLI action outside Threadlane is not a native Threadlane publication. Hub and worker relay 48 carry the trusted execution evidence.

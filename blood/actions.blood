@@ -217,7 +217,7 @@ const GH_ONLY: str = "It runs gh issue, pr, label, release, run and workflow com
 // These read a file or the environment, open a browser or an editor, or name another repository.
 const GH_FLAGS: [str; 18] = ["--jq", "-q", "--", "--repo", "--hostname", "--web", "--editor", "--body-file", "--notes-file", "--template", "--field", "--checkout", "--recover", "-R", "-w", "-e", "-F", "-T"]
 // Links are fine only as `--body=...` and the like, because `gh` follows a link to any repository. In a word of its own, only `gh` knows what it is.
-const GH_TEXT: [str; 4] = ["--body", "--title", "--notes", "--description"]
+const GH_TEXT: [str; 5] = ["--body", "--title", "--notes", "--description", "--comment"]
 
 const DEED_FORM: str = "If the work needs a change on GitHub, do not make it yourself. Ask for it by ending your reply with one block in exactly this form. The person sees all of it and decides, and it is done in this order:
 ```threadlane
@@ -468,17 +468,42 @@ fn deeds_text(deeds: Vec<Deed>, about: Vec<str> = []) -> str {
     std.text.join(rows, "\n")
 }
 
+// This evidence is constructed by the trusted worker after its turn, not
+// parsed from provider output. Persist only public execution labels and login.
+@derive(std.Json) struct AgentAttribution {
+    agent: str = ""
+    model: str = ""
+    login: str = ""
+}
+
+const AGENT_FOOTER: str = "🤖 [Threadlane](https://wheregmis.github.io/threadlane/)"
+
 priv fn public_label(value: str) -> str {
-    if value.len() > 80 { return "" }
+    if value.len() > 80 || !draft_public_safe("Public label",value) { return "" }
     for c in value.chars() {
-        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == ' ' || c == '-' || c == '.') { return "" }
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == ' ' || c == '-' || c == '.' || c == '_') { return "" }
     }
     value.trim()
 }
 
+priv fn public_model(agent: str,value: str) -> str {
+    let model=value.split("#")[0].clone()
+    let plain=public_label(model)
+    if !plain.is_empty() { return plain }
+    // OpenCode selects a known provider/model pair, not an arbitrary path.
+    let fields=model.split("/")
+    if agent!="OpenCode" || fields.len()!=2 || model.len()>80 || model.contains("..") || model.contains(" ") || !valid_model(model) || !draft_public_safe("Public model",model) { return "" }
+    if !one_of(["opencode","opencode-go"],fields[0]) || fields.any(|x| public_label(x).is_empty()) { return "" }
+    model
+}
+
+fn valid_publisher(login: str) -> bool {
+    valid_label(login) && !login.contains("_") && login.len() <= 39 && !login.starts_with("-") && !login.ends_with("-")
+}
+
 // A custom launcher can ignore a configured model entirely. Only describe
 // arguments that this job's recorded launcher actually received.
-priv fn executed_author(r: Run, launch: Option<Ticket>) -> Run {
+fn executed_author(r: Run, launch: Option<Ticket>) -> Run {
     let author = Run { task: r.task, status: DONE, agent: "", role: r.role.clone() }
     let .Some(ticket) = launch else { return move author }
     if ticket.agent_spec is .Some(spec) && !spec.builtin {
@@ -493,26 +518,63 @@ priv fn executed_author(r: Run, launch: Option<Ticket>) -> Run {
     move author
 }
 
-priv fn agent_footer(r: Run, login: str, links: bool = true) -> str {
-    let parts: Vec<str> = [if links { "🤖 [Threadlane](https://wheregmis.github.io/threadlane/)" } else { "🤖 Threadlane" }]
+fn worker_attribution(t: Ticket, dir: str) -> AgentAttribution needs { std.sys.Process } {
+    let author=executed_author(Run {task:0,status:DONE,agent:""},.Some(t.clone()))
+    AgentAttribution {agent:public_label(author.agent),model:public_model(author.agent,author.model),login:verified_publisher(dir,"gh")}
+}
+
+fn attribution_key(run: u64) -> str { "agent-attribution:$run" }
+fn recorded_attribution(s: State, run: u64) -> Option<AgentAttribution> { .Some(std.json.decode<AgentAttribution>(option_of(s,attribution_key(run))) ?? return .None) }
+
+fn stamped_author(r: Run, stamp: Option<AgentAttribution>) -> Run {
+    let a=stamp ?? AgentAttribution {}
+    Run {task:r.task,agent:public_label(a.agent),model:public_model(a.agent,a.model),role:r.role.clone(),status:DONE}
+}
+
+fn stamped_login(stamp: Option<AgentAttribution>) -> str {
+    let a=stamp ?? AgentAttribution {}
+    if valid_publisher(a.login) { a.login.clone() } else { "" }
+}
+
+fn public_author_name(r: Run) -> str {
+    let role=public_label(r.role)
+    let provider=public_label(r.agent)
+    if role.is_empty() { return if provider.is_empty() {"Threadlane agent"} else {provider} }
+    if provider.is_empty() { role.clone() } else { "$role ($provider)" }
+}
+
+fn supplied_footer(text: str) -> bool { text.contains("🤖 [Threadlane]") || text.contains("🤖 Threadlane") || text.contains("🤖 Opened by Threadlane") }
+
+fn agent_footer(r: Run, login: str) -> str {
+    let parts: Vec<str> = [AGENT_FOOTER.clone()]
     let role = public_label(r.role)
     if !role.is_empty() { parts.push("($role)") }
     let provider = public_label(r.agent)
-    let model = public_label(r.model.split("#")[0])
+    let model = public_model(r.agent,r.model)
     if !provider.is_empty() { parts.push("· $provider") }
     if !model.is_empty() { parts.push("· $model") }
     // Keep the login out of mention detection for scoped comment grants.
-    if valid_label(login) && !login.contains("_") && login.len() <= 39 && !login.starts_with("-") && !login.ends_with("-") {
-        parts.push(if links { "acting for [$login](https://github.com/$login)" } else { "acting for $login" })
-    }
+    if valid_publisher(login) { parts.push("acting for [$login](https://github.com/$login)") }
+    else { parts.push("· publisher not verified") }
     std.text.join(parts, " ")
 }
 
-priv fn signed_body(body: str, footer: str) -> str {
+// Only a canonical, trailing visible signature from our own frozen request
+// is split from an image caption or the prior public draft suggestion.
+fn split_footer(body: str) -> (str,str) {
+    if body.starts_with(AGENT_FOOTER) && !body.contains("\n") { return ("",body.clone()) }
+    let at=body.rfind("\n\n$AGENT_FOOTER") ?? return (body.clone(),"")
+    let tail=body[at+2..body.len()].clone()
+    if tail.contains("\n") { return (body.clone(),"") }
+    (body[0..at].clone(),tail)
+}
+
+fn signed_body(body: str, footer: str, commands: bool = true) -> str {
     let start = body.trim()
     let first = start.split(" ")[0].lower()
-    if start.is_empty() || rabbit_command(body) || !start.contains("\n") && (first.starts_with("/") && !first[1..first.len()].contains("/") || first.starts_with("@") && (first.ends_with("bot") || first.ends_with("ai") || first == "@codex" || first == "@claude")) { return body.clone() }
-    if body.ends_with("\n\n$footer") { return body.clone() }
+    if commands && (start.is_empty() || rabbit_command(body) || !start.contains("\n") && (first.starts_with("/") && !first[1..first.len()].contains("/") || first.starts_with("@") && (first.ends_with("bot") || first.ends_with("ai") || first == "@codex" || first == "@claude"))) { return body.clone() }
+    if body==footer || body.ends_with("\n\n$footer") { return body.clone() }
+    if start.is_empty() { return footer.clone() }
     "$body\n\n$footer"
 }
 
@@ -525,29 +587,47 @@ priv fn conversational_write(d: Deed) -> bool {
     one_of(["close", "reopen"], d.args[1]) && d.args.any(|arg| arg == "--comment" || arg.starts_with("--comment="))
 }
 
-// Only fresh agent output crosses this boundary. Persist the result for approval and replay.
-priv fn attribute_deeds(mut deeds: Vec<Deed>, author: Run, login: str) {
+fn attributed_write(d: Deed) -> bool {
+    one_of(["pull_request","issue","image","verdict"],d.act) || conversational_write(d) || (d.act=="gh" && d.args.len()>=2 && d.args[0]=="issue" && d.args[1]=="create")
+}
+
+// Only fresh agent output crosses this boundary. Freeze the complete signed
+// payload before approval and receipt creation; never sign in the write path.
+fn attribute_deeds(mut deeds: Vec<Deed>, author: Run, login: str) {
     let footer = agent_footer(author, login)
-    let plain = agent_footer(author, login, false)
     for i in 0..deeds.len() {
         let d = deeds[i].clone()
-        if !conversational_write(d) { continue }
+        if !attributed_write(d) { continue }
         if d.act != "gh" {
-            deeds[i].text = signed_body(d.text, footer)
+            deeds[i].text = signed_body(d.text, footer, one_of(["comment","resolve"],d.act))
             continue
         }
-        let body = d.args[1] == "comment" || d.args[0] == "pr" && d.args[1] == "review"
-        // Separate CLI values must pass the existing URL guard.
-        for j in 2..d.args.len() {
-            let arg = d.args[j]
-            let flag = arg.split("=")[0]
-            if !(body && (flag == "--body" || flag == "-b") || !body && flag == "--comment") { continue }
-            if arg == flag && j + 1 < d.args.len() && (!d.args[j + 1].starts_with("-") || d.args[j + 1].starts_with("- ")) {
-                deeds[i].args[j + 1] = signed_body(d.args[j + 1], plain)
-            } else if arg.starts_with("$flag=") {
-                deeds[i].args[j] = "$flag=${signed_body(arg[flag.len() + 1..arg.len()].clone(), if flag == "--body" { footer } else { plain })}"
+        let body = one_of(["comment","review","create"],d.args[1])
+        let words: Vec<str> = []
+        let j=0u64
+        let supplied=false
+        while j<d.args.len() {
+            let arg=d.args[j]
+            let flag=arg.split("=")[0]
+            if j<2 || !(body && (flag=="--body" || flag=="-b") || !body && flag=="--comment") { words.push(arg.clone()); j+=1;continue }
+            supplied=true
+            let normal=if body {"--body"} else {"--comment"}
+            if arg==flag && j+1<d.args.len() && (!d.args[j+1].starts_with("-") || d.args[j+1].starts_with("- ")) {
+                let value=d.args[j+1]
+                let signed=signed_body(value,footer,!value.trim().is_empty() && (d.args[1]=="comment" || d.args[1]=="review" || !body))
+                if value==signed {words.push(arg.clone());words.push(value.clone())} else {words.push("$normal=$signed")}
+                j+=2;continue
             }
+            if arg.starts_with("$flag=") {
+                let value=arg[flag.len()+1..arg.len()].clone()
+                let signed=signed_body(value,footer,!value.trim().is_empty() && (d.args[1]=="comment" || d.args[1]=="review" || !body))
+                words.push(if value==signed {arg.clone()} else {"$normal=$signed"})
+                j+=1;continue
+            }
+            words.push(arg.clone());j+=1
         }
+        if !supplied && one_of(["review","create"],d.args[1]) { words.push("--body=$footer") }
+        deeds[i].args=move words
     }
 }
 
@@ -556,24 +636,38 @@ test "agent GitHub attribution freezes execution details and preserves commands"
     let footer = agent_footer(r, "shared-login")
     assert footer.contains("(Reviewer) · Claude · opus acting for [shared-login](https://github.com/shared-login)")
     let unsafe_run = Run { role: "@owner", model: "/private/token", ..r.clone() }
-    assert agent_footer(unsafe_run, "x](bad)") == "🤖 [Threadlane](https://wheregmis.github.io/threadlane/) · Claude"
+    assert agent_footer(unsafe_run, "x](bad)") == "$AGENT_FOOTER · Claude · publisher not verified"
+    assert public_author_name(unsafe_run)=="Claude"
+    assert public_model("OpenCode","internal/customer-x").is_empty()
+    assert public_model("OpenCode","opencode/deepseek-v4.1-flash-free")=="opencode/deepseek-v4.1-flash-free"
+    let injected=Run {task:1,status:DONE,agent:"/private/token",role:"@owner",model:"/private/model"}
+    assert public_author_name(injected)=="Threadlane agent" && agent_footer(injected,"x](bad)")=="$AGENT_FOOTER · publisher not verified"
     let unchanged: Vec<Deed> = [Deed { act: "edit", number: 7, text: "Manual" }, Deed { act: "comment", number: 7, text: "@coderabbitai review" }, Deed { act: "resolve", comments: [1] }]
     let before = std.json.encode(unchanged)
     attribute_deeds(mut unchanged, r, "shared-login")
     assert std.json.encode(unchanged) == before
     let list: Vec<Deed> = [Deed { act: "gh", args: ["pr", "review", "9", "--body", "- Finding"] }]
     attribute_deeds(mut list, r, "")
-    assert list[0].args[4].starts_with("- Finding\n\n🤖 Threadlane")
+    assert list[0].args[3].starts_with("--body=- Finding\n\n$AGENT_FOOTER") && list[0].args[3].contains("publisher not verified")
     let original = "  **Finding**  \n\n<!-- receipt -->"
     let deeds: Vec<Deed> = [Deed { act: "comment", number: 3, text: original.clone() }, Deed { act: "gh", args: ["pr","review","3","--approve","--body=Looks good"] }, Deed { act: "gh", args: ["issue","comment","3","-b","Hello"] }]
     attribute_deeds(mut deeds, r, "shared-login")
     assert deeds[0].text == "$original\n\n$footer"
     assert deeds[1].args[4] == "--body=Looks good\n\n$footer"
-    assert deeds[2].args[4].contains("Hello\n\n🤖 Threadlane")
+    assert deeds[2].args[3] == "--body=Hello\n\n$footer"
     assert deeds_problem(deeds).is_empty()
     let frozen = std.json.encode(deeds)
     attribute_deeds(mut deeds, r, "shared-login")
     assert std.json.encode(deeds) == frozen
+    let bare: Vec<Deed>=[Deed {act:"gh",args:["pr","review","3","--approve"]}]
+    attribute_deeds(mut bare,r,"shared-login")
+    assert bare[0].args[4]=="--body=$footer" && deeds_problem(bare).is_empty()
+    let external: Vec<Deed>=[Deed {act:"report",to:"other/project",title:"External report",text:"No private author information."}]
+    let unchanged_report=std.json.encode(external)
+    attribute_deeds(mut external,r,"shared-login")
+    assert std.json.encode(external)==unchanged_report
+    assert split_footer("Caption\n\n$footer")==("Caption",footer.clone())
+    assert split_footer(footer)==("",footer.clone())
     let edited: Vec<Deed> = [Deed { act: "gh", args: ["pr", "comment", "3", "--edit-last=true", "--body=Human"] }, Deed { act: "gh", args: ["issue", "comment", "3", "--delete-last"] }]
     let manual = std.json.encode(edited)
     attribute_deeds(mut edited, r, "shared-login")
@@ -590,17 +684,19 @@ test "agent GitHub attribution freezes execution details and preserves commands"
 fn fresh_deeds_problem(deeds: Vec<Deed>) -> str {
     for d in deeds {
         if d.method == PLACEHOLDER_EDIT { return "Only a person can choose the explicit placeholder repair." }
-        if conversational_write(d) && (d.text.contains("🤖 [Threadlane]") || d.text.contains("🤖 Threadlane") || d.args.any(|arg| arg.contains("🤖 [Threadlane]") || arg.contains("🤖 Threadlane"))) {
+        if attributed_write(d) && (supplied_footer(d.text) || d.args.any(|arg| supplied_footer(arg))) {
             return "Remove the supplied Threadlane footer. The hub adds attribution before approval."
         }
     }
     deeds_problem(deeds)
 }
 
-priv fn verified_publisher(dir: str, program: str) -> str needs { std.sys.Process } {
-    let user = grant_api(dir, ["api", "user", "--jq", "select(.html_url == (\"https://github.com/\" + .login)) | .login"], false, program)
+fn verified_publisher(dir: str, program: str) -> str needs { std.sys.Process } {
+    let cmd=gh_command(dir,["api","--hostname","github.com","user","--jq","select(.html_url == (\"https://github.com/\" + .login)) | .login"],if program=="gh" {.None} else {.Some(["GH_HOST=other.invalid"])},program)
+    std.sys.timeout(mut cmd,10000000000)
+    let user=execute(cmd)
     let login = user.output.trim()
-    if user.status != DONE || !valid_label(login) || login.contains("_") || login.len() > 39 || login.starts_with("-") || login.ends_with("-") { return "" }
+    if user.status != DONE || !valid_publisher(login) { return "" }
     login.clone()
 }
 
@@ -615,6 +711,8 @@ test "GitHub publisher changes and outages stop a signed write before dispatch" 
         let tmp = std.test.TempDir.with_prefix("threadlane-publisher-")?
         defer tmp.close_quiet()
         let dir = tmp.path().clone()
+        assert git(dir,["init","-q"]).status==DONE
+        assert git(dir,["remote","add","origin","https://github.com/acme/repo.git"]).status==DONE
         let previous = Run { task: 1, agent: "Claude", role: "Reviewer", model: "old", status: DONE }
         let fallback = Ticket { node: "Remote", agent: CODEX, prompt: "", model: "new#high" }
         assert save_projects("$dir/ticket", std.json.encode(fallback))
@@ -625,7 +723,7 @@ test "GitHub publisher changes and outages stop a signed write before dispatch" 
         let ignored = executed_author(previous, .Some(fallback))
         assert ignored.agent == "Custom" && ignored.model.is_empty()
         let fake = "$dir/gh"
-        assert save_projects(fake, "#!/bin/sh\ncase \"$$*\" in\n'api user --jq '*) cat login ;;\n*) echo \"$$*\" >> writes ;;\nesac\n")
+        assert save_projects(fake, "#!/bin/sh\ncase \"$$*\" in\n'api --hostname github.com user --jq '*) cat login ;;\n*) echo \"$$*\" >> writes ;;\nesac\n")
         assert execute(std.sys.argv_command(["/bin/chmod", "700", fake.clone()])).status == DONE
         let run = Run { task: 1, agent: "Codex", status: DONE }
         let deeds: Vec<Deed> = [Deed { act: "comment", number: 9, text: "Hello" }]
@@ -646,11 +744,91 @@ test "GitHub publisher changes and outages stop a signed write before dispatch" 
     }
 }
 
+
+test "remote Go Flash attribution freezes exact native PR comment review and inline reply payloads" {
+    provide { std.sys.Host, Setenv } {
+        let tmp=std.test.TempDir.with_prefix("threadlane-attribution-fixture-")?
+        defer tmp.close_quiet()
+        let home=tmp.path().clone()
+        let dir="$home/code"
+        let bare="$home/fake-origin.git"
+        let fake="$home/gh"
+        assert execute(std.sys.argv_command(["git","init","-q",dir.clone()])).status==DONE
+        assert execute(std.sys.argv_command(["git","init","--bare","-q",bare.clone()])).status==DONE
+        assert git(dir,["commit","--allow-empty","-m","fixture-only"]).status==DONE
+        let head=git(dir,["rev-parse","HEAD"]).output
+        let base="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        assert git(dir,["remote","add","origin","https://github.com/acme/repo.git"]).status==DONE
+        assert save_projects("$dir/login","wheregmis")
+        assert save_projects("$dir/issue","{\"title\":\"Fixture PR\",\"pull_request\":{}}")
+        assert save_projects("$dir/pull","{\"state\":\"open\",\"head\":{\"ref\":\"threadlane/T-1-copy\",\"sha\":\"$head\",\"repo\":{\"full_name\":\"acme/repo\"}},\"base\":{\"ref\":\"main\",\"sha\":\"$base\"}}")
+        assert save_projects("$dir/threads","PRRT_fixture\t101\tfile.blood (reviewer: finding)\n")
+        assert save_projects(fake,"#!/bin/sh\nset -eu\ncase \"$$*\" in\n'api --hostname github.com user --jq '*) cat login;;\n'repo view '*) echo acme/repo;;\n'pr create '*) while [ \"$$#\" -gt 0 ]; do if [ \"$$1\" = --body ]; then shift; printf '%s' \"$$1\" > pr-body; break; fi; shift; done; echo https://github.com/acme/repo/pull/7;;\n'pr review '*) for arg in \"$$@\"; do case \"$$arg\" in --body=*) printf '%s' \"$${arg#--body=}\" > review-body;; esac; done;;\n*addPullRequestReviewThreadReply*) for arg in \"$$@\"; do case \"$$arg\" in body=*) printf '%s' \"$${arg#body=}\" > inline-body;; esac; done; if test -f flip-after-inline; then printf other-account > login; fi; echo '{}';;\n*resolveReviewThread*) printf resolved > resolved; echo '{}';;\n*graphql*) cat threads;;\n*repos/acme/repo/pulls/7*) cat pull;;\n*repos/acme/repo/issues/7/comments*) for arg in \"$$@\"; do case \"$$arg\" in body=*) printf '%s' \"$${arg#body=}\" > comment-body;; esac; done; echo https://github.com/acme/repo/issues/7#issuecomment-1;;\n*repos/acme/repo/issues/7*) cat issue;;\n*) exit 9;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status==DONE
+        let old=std.os.env("PATH") ?? ""
+        defer set_env("PATH",old)
+        set_env("PATH","$home:/usr/bin:/bin")
+        let db=open_store("$home/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,dir)?
+        let task=add_task(mut db,1,"Fixture only",TASK,[])?
+        let id=enqueue(mut db,task,Run {task:0,agent:"OpenCode",role:"Backend Developer",node:"office",model:"opencode-go/deepseek-v4.1-flash",status:"",tree:"T-1-copy"})?
+        let s=State {home:"$home/board",projects:[]}
+        let _=sync(mut db,mut s)?
+        let prior=s.projects[0].runs[run_in(s.projects[0],id) ?? fail bsqlite.Error.Io]
+        let t=Ticket {node:"office",review:true,agent:OPENCODE,model:"opencode-go/deepseek-v4.1-flash",prompt:"Fixture only",tree:"T-1-copy"}
+        let stamp=worker_attribution(t,dir)
+        assert stamp.login=="wheregmis" && stamp.agent=="OpenCode" && stamp.model=="opencode-go/deepseek-v4.1-flash"
+        let footer=agent_footer(executed_author(prior,.Some(t.clone())),stamp.login)
+        assert footer=="$AGENT_FOOTER (Backend Developer) · OpenCode · opencode-go/deepseek-v4.1-flash acting for [wheregmis](https://github.com/wheregmis)"
+        let job="$home/job"
+        std.sys.Fs.make_dir_all(job)?
+        assert save_projects("$job/ticket",std.json.encode(t))
+        let requests: Vec<Deed>=[Deed {act:"pull_request",title:"Fixture draft title",text:"Fixture PR description."},Deed {act:"gh",args:["pr","review","7","--comment","--body","Fixture review body."]},Deed {act:"resolve",number:7,comments:[101],text:"Fixture inline reply."},Deed {act:"comment",number:7,text:"Fixture ordinary comment."}]
+        hand_over(mut db,s,prior,job,Reply {status:DONE,output:"Fixture",attribution:.Some(stamp)},Answer {message:"",plan:Plan {github:requests}})?
+        let _=sync(mut db,mut s)?
+        let queued=s.projects[0].runs[s.projects[0].runs.len()-1]
+        let frozen=deeds_of(queued)
+        assert queued.publish && planned_publisher(queued)=="wheregmis" && frozen.len()==4 && frozen[0].text=="Fixture PR description.\n\n$footer"
+        assert recorded_attribution(s,id) is .Some(saved) && saved.login=="wheregmis" && saved.model=="opencode-go/deepseek-v4.1-flash"
+        // Actual native final PR writer uses a disposable local bare origin.
+        // Fake gh records its exact --body; no real GitHub write can occur.
+        let target=DraftTarget {path:dir.clone(),repo:"acme/repo",push_url:bare.clone(),name:"fixture",head:head.clone(),base:"main"}
+        assert save_projects("$dir/login","other-account")
+        assert publish_one(target,frozen[0].title,frozen[0].text,planned_publisher(queued)).status==PUBLISH_FAILED
+        assert !(std.sys.Fs.exists("$dir/pr-body")??true) && git(bare,["rev-parse","--verify","refs/heads/fixture"]).status!=DONE
+        assert save_projects("$dir/login","wheregmis")
+        assert publish_one(target,frozen[0].title,frozen[0].text,planned_publisher(queued)).status==DONE
+        assert std.sys.Fs.read_text("$dir/pr-body")?=="Fixture PR description.\n\n$footer"
+        // Review and inline reply go through real prepare/perform against fake gh.
+        let talks=Ticket {node:"office",agent:OPENCODE,review:true,publish:true,prompt:"Fixture",github_login:planned_publisher(queued),deeds:frozen[1..frozen.len()].to_vec()}
+        let copies=only(dir,dir)
+        let q=prepare_deeds(talks,copies)
+        assert q.problem.is_empty() && q.question.contains("Fixture review body.") && q.question.contains("Fixture inline reply.") && q.question.contains(footer)
+        assert save_projects("$dir/login","other-account")
+        assert perform_with_gh(home,talks,q,copies,fake).status==DEED_FAILED
+        assert !(std.sys.Fs.exists("$dir/review-body")??true) && !(std.sys.Fs.exists("$dir/inline-body")??true)
+        assert save_projects("$dir/login","wheregmis")
+        assert perform_with_gh(home,talks,q,copies,fake).status==DONE
+        assert std.sys.Fs.read_text("$dir/review-body")?=="Fixture review body.\n\n$footer"
+        assert std.sys.Fs.read_text("$dir/inline-body")?=="Fixture inline reply.\n\n$footer"
+        assert std.sys.Fs.read_text("$dir/comment-body")?=="Fixture ordinary comment.\n\n$footer"
+        std.sys.Fs.remove("$dir/resolved")?
+        assert save_projects("$dir/flip-after-inline","1")
+        let only_inline=Ticket {deeds:[talks.deeds[1].clone()],..talks.clone()}
+        let prepared=prepare_deeds(only_inline,copies)
+        assert prepared.problem.is_empty()
+        let stopped=perform_with_gh(home,only_inline,prepared,copies,fake)
+        assert stopped.status==DEED_FAILED && stopped.output.contains("after a reply was sent")
+        assert !(std.sys.Fs.exists("$dir/resolved")??true)
+    }
+}
+
 /// End the agent's run and queue what it asked for, as a run that waits for the person. Both land together.
 fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply, move a: Answer) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let login = ""
-    if r.node == "Local" && a.plan.github.any(|d| conversational_write(d)) {
-        login = verified_publisher(dir, "gh")
+    if a.plan.github.any(|d| attributed_write(d)) {
+        login = if r.node=="Local" { verified_publisher(dir,"gh") } else { stamped_login(reply.attribution) }
     }
     a.plan.github_login = login.clone()
     // Normalize partial-work disclosure before building the exact approval receipt.
@@ -666,6 +844,18 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
         }
     }
     attribute_deeds(mut a.plan.github, executed_author(r, read_ticket(dir)), login)
+    // Inventory proposals are validated one by one and queued in bounded
+    // batches below; do not impose the worker's per-ticket limit on the hub.
+    let problem=""
+    if proposal_batch(a.plan.github) {
+        for deed in a.plan.github { let bad=deeds_problem([deed.clone()]); if !bad.is_empty() { problem=bad; break } }
+    } else { problem=deeds_problem(a.plan.github) }
+    if !problem.is_empty() {
+        reply.status=DEED_FAILED
+        reply.output="The attributed public request is not valid. $problem Nothing was queued."
+        settle(mut db,r,dir,reply)?
+        return
+    }
     let words = deeds_text(a.plan.github)
     reply.output = if a.message.trim().is_empty() { "Asked for on GitHub:\n$words" } else { a.message.clone() }
     // Keep unprepared requests until the worker can identify the repository
@@ -1152,9 +1342,9 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>, home: str = "") -> Request needs 
         let dir = if name.is_empty() { copies[0].path.clone() } else { "" }
         for b in t.also { if b.name == name { dir = b.dir.clone() } }
         if dir.is_empty() { return Request { problem: "This project has no other repository $name here." } }
-        if granted_ticket(t) {
+        if granted_ticket(t) || !t.github_login.is_empty() {
             let repo = github_repo(dir)
-            if !outside_repo(repo) { return Request { problem: "Cannot verify the granted GitHub origin." } }
+            if !outside_repo(repo) { return Request { problem: "Cannot verify the approved github.com origin." } }
             known.push((name.clone(), dir, repo))
             continue
         }
@@ -1180,7 +1370,10 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>, home: str = "") -> Request needs 
         for n in 0..known.len() { if d.act != "pull_request" && known[n].0 == d.repo { at = n } }
         if d.act == "label_unlabelled" && d.at != known[at].2.lower() { return Request { problem: "The repository changed since the issue survey." } }
         let granted = granted_ticket(t)
-        let s = see(known[at].1, known[at].2, d, t.titles, granted)
+        // The extra flag pins API reads to github.com, not permission authority.
+        let pinned=attributed_write(d) && !t.github_login.is_empty()
+        let s = see(known[at].1, known[at].2, d, t.titles, granted || pinned)
+        if pinned && s.problem.is_empty() && verified_publisher(known[at].1,"gh")!=t.github_login { return Request {problem:"Cannot confirm the GitHub publisher for this request. Request fresh approval."} }
         if granted && s.problem.is_empty() {
             let updating = !t.drafts.is_empty()
             let action = github_action(d, d.repo, updating)
@@ -1290,7 +1483,7 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
             rows.push("GitHub permission expired, revoked or target changed before ${deed_words(d)}. Remaining actions stopped.")
             return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n") }
         }
-        if !t.github_login.is_empty() && conversational_write(d) && verified_publisher(q.seen[i].dir, program) != t.github_login {
+        if !t.github_login.is_empty() && attributed_write(d) && (github_repo(q.seen[i].dir).lower()!=q.seen[i].repo.lower() || verified_publisher(q.seen[i].dir, program) != t.github_login) {
             return Reply { status: DEED_FAILED, output: "Cannot confirm the approved GitHub account. Remaining actions stopped." }
         }
         if !job.is_empty() && q.update.url.is_empty() && !consume_permission(job,t,q.question) {
@@ -1452,11 +1645,12 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
     let dir = q.seen[i].dir.clone()
     let at = "repos/${q.seen[i].repo}"
     let granted = granted_ticket(t)
+    let pinned = attributed_write(d) && !t.github_login.is_empty()
     match d.act {
         "pull_request" => if !t.drafts.is_empty() { send_update(home, t, d.title, d.text, copies, q.update, d.wip, job, q.question) } else { publish(home, t, d.title, d.text, copies, d.base, q.draft, d.wip) }
-        "comment" => if rabbit_request(d) { post_rabbit(home, q.seen[i], d, program) } else { post_comment(dir, at, d, program, granted) }
-        "image" => post_image(copies[0].path, q.seen[i].repo, d, q.seen[i].sha, if d.number == 0 { opened } else { d.number })
-        "issue" | "report" => grant_api(dir, ["api", "$at/issues", "-f", "title=${d.title}", "-f", "body=${d.text}", "--jq", ".html_url"], granted, program)
+        "comment" => if rabbit_request(d) { post_rabbit(home, q.seen[i], d, program) } else { post_comment(dir, at, d, program, granted || pinned) }
+        "image" => post_image(copies[0].path, q.seen[i].repo, d, q.seen[i].sha, if d.number == 0 { opened } else { d.number },t.github_login)
+        "issue" | "report" => grant_api(dir, ["api", "$at/issues", "-f", "title=${d.title}", "-f", "body=${d.text}", "--jq", ".html_url"], granted || pinned, program)
         "ready" => {
             let current = see(dir, q.seen[i].repo, d, t.titles, granted, program)
             if !current.problem.is_empty() { return Reply { status: DEED_FAILED, output: current.problem.clone() } }
@@ -1498,17 +1692,19 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
         }
         "verdict" => post_verdict(home, t, q.seen[i], program)
         "resolve" => {
-            let current = see(dir, q.seen[i].repo, d, t.titles, granted, program)
+            let current = see(dir, q.seen[i].repo, d, t.titles, granted || pinned, program)
             if !current.problem.is_empty() || current.sha != q.seen[i].sha || current.branch != q.seen[i].branch || current.base != q.seen[i].base || current.base_sha != q.seen[i].base_sha || current.threads != q.seen[i].threads {
                 return Reply { status: DEED_FAILED, output: "The pull request head, base or review threads changed after you were asked, so no review thread was resolved." }
             }
             for id in q.seen[i].threads.split(" ") {
                 if !valid_thread_id(id) { return Reply { status: DEED_FAILED, output: "The review thread source could not be verified." } }
                 if !d.text.trim().is_empty() {
-                    let said = grant_api(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!,$$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$$id,body:$$body}){comment{id}}}", "-f", "id=$id", "-f", "body=${d.text}"], granted, program)
+                    if !t.github_login.is_empty() && verified_publisher(dir,program)!=t.github_login { return Reply {status:DEED_FAILED,output:"Cannot confirm the approved GitHub publisher. Further replies stopped."} }
+                    let said = grant_api(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!,$$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$$id,body:$$body}){comment{id}}}", "-f", "id=$id", "-f", "body=${d.text}"], granted || pinned, program)
                     if said.status != DONE { return move said }
                 }
-                let done = grant_api(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!){resolveReviewThread(input:{threadId:$$id}){thread{id}}}", "-f", "id=$id"], granted, program)
+                if pinned && verified_publisher(dir,program)!=t.github_login { return Reply {status:DEED_FAILED,output:"Cannot confirm the approved GitHub publisher after a reply was sent. Further thread changes stopped."} }
+                let done = grant_api(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!){resolveReviewThread(input:{threadId:$$id}){thread{id}}}", "-f", "id=$id"], granted || pinned, program)
                 if done.status != DONE { return move done }
             }
             Reply { status: DONE, output: "" }
@@ -1517,7 +1713,7 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
         "gh" => {
             let args = d.args.clone()
             args.push("--repo")
-            args.push(q.seen[i].repo.clone())
+            args.push(if pinned {"github.com/${q.seen[i].repo}"} else {q.seen[i].repo.clone()})
             let cmd = gh_command(dir, args, .Some(if program == "gh" { gh_env() } else { [] }), program)
             run_gh_action(cmd, args[0] == "pr" && args[1] == "checks" && reads_github(t.deeds))
         }

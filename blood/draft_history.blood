@@ -260,6 +260,7 @@ fn send_update(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, ap
     if !job.is_empty() && !consume_permission(job,t,update_question(now,t,question,parts)) {
         return Reply {status:DEED_FAILED,output:"Permission review changed before the draft update."}
     }
+    if !t.github_login.is_empty() && verified_publisher(parts[0].path,"gh")!=t.github_login { return Reply {status:PUBLISH_FAILED,output:"Cannot confirm the approved GitHub publisher. Nothing was pushed."} }
     // Push a pinned object ID only. Never let a new checkout or a moving HEAD
     // decide the source, or fall back to creation after a failed update.
     // The exact lease closes the race between rechecking and sending. The
@@ -276,6 +277,7 @@ fn send_update(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, ap
         return Reply { status: "Publish failed", output: failed }
     }
     if !now.replacement_base.is_empty() {
+        if !t.github_login.is_empty() && verified_publisher(parts[0].path,"gh")!=t.github_login { return Reply {status:PUBLISH_FAILED,output:"Cannot confirm the approved GitHub publisher. No replacement draft was opened."} }
         let made = gh(parts[0].path, ["pr", "create", "--repo", "github.com/${now.repo}", "--draft", "--head", now.name.clone(), "--base", now.replacement_base.clone(), "--title", title.trim(), "--body", body.clone()])
         let (repo, _) = github_url(made.output) ?? ("", 0u64)
         if made.status != DONE || repo != now.repo || made.output == now.url {

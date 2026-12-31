@@ -230,7 +230,9 @@ priv fn completed_inbox_review(mut tx: bsqlite.Database, project: u64, pin: str,
     let plan = std.json.decode<Plan>(text_at(evidence,0,0)) ?? return 0
     if result.is_empty() || !is_verdict(plan.github) { return 0 }
     let d = plan.github[0]
-    if review_pin_text(d)!=pin || d.method!=result || d.text!=output.trim() { return 0 }
+    // New verdicts freeze a signed body while the completed reviewer run
+    // preserves its original output. Verify the footer before comparing.
+    if !review_attribution_ok(d) || review_pin_text(d)!=pin || d.method!=result || split_footer(d.text).0!=output.trim() { return 0 }
     num_at(rows,0,0)
 }
 

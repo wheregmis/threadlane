@@ -562,8 +562,13 @@ test "remote receipt is scoped expiring and hub recheck denies revoked authority
         let .Some(rc) = bound_receipt(live) else { assert false; return }
         assert rc.node == "Office-Linux" && live.approved && rc.scopes == ["issue"]
         let q = Request { seen: [Seen { dir: dir.clone(), repo: "acme/repo" }] }
-        let ticket = Ticket { node: "Office-Linux", agent: 0, prompt: "", review: true, tree: live.tree.clone(), publish: true, github_receipt: .Some(rc.clone()), deeds: deeds.clone() }
+        let frozen=deeds_of(live)
+        // The receipt covers the hub-frozen agent publication including the
+        // watermark. The unsigned model proposal is not approved bytes.
+        assert frozen.len()==1 && split_footer(frozen[0].text).0==deeds[0].text && split_footer(frozen[0].text).1.contains(AGENT_FOOTER)
+        let ticket = Ticket { node: "Office-Linux", agent: 0, prompt: "", review: true, tree: live.tree.clone(), publish: true, github_receipt: .Some(rc.clone()), deeds: frozen }
         assert receipt_ticket_problem(ticket).is_empty() && receipt_local_ok(ticket, q, 0)
+        assert !receipt_ticket_problem(Ticket {deeds:deeds.clone(),..ticket.clone()}).is_empty()
         // A ticket cannot widen or move the receipt to another worker/repo/expiry.
         assert !receipt_local_ok(Ticket { node: "Other", ..ticket.clone() }, q, 0)
         let expired = Ticket { github_receipt: .Some(GithubReceipt { expires: 1, ..rc.clone() }), ..ticket.clone() }
@@ -743,7 +748,11 @@ test "durable local receipt rechecks current policy worker branch and revocation
         // Add the exact owner decision that hub watch records for this grant.
         let _ = run_sql(mut db, "INSERT INTO decisions(run, request, question, answer, delivered, auto, source, scope) VALUES(?, '/r', 'Do this?', 'allow', 1, 1, ?, '/acme/repo · labels, issue, ready')", [num(live.id), txt(GRANT_SOURCE)])?
         let seen = Seen { dir: dir.clone(), repo: "acme/repo", branch: "threadlane-blood/T-1-copy" }
-        let t = Ticket { node: "Local", agent: 0, prompt: "", tree: live.tree.clone(), publish: true, github_receipt: .Some(rc.clone()), deeds: deeds.clone() }
+        let frozen=deeds_of(live)
+        assert frozen.len()==3 && split_footer(frozen[1].text).0==deeds[1].text && split_footer(frozen[1].text).1.contains(AGENT_FOOTER)
+        assert std.json.encode(frozen[0])==std.json.encode(deeds[0]) && std.json.encode(frozen[2])==std.json.encode(deeds[2])
+        let t = Ticket { node: "Local", agent: 0, prompt: "", tree: live.tree.clone(), publish: true, github_receipt: .Some(rc.clone()), deeds: frozen }
+        assert !receipt_ticket_problem(Ticket {deeds:deeds.clone(),..t.clone()}).is_empty()
         let q = Request { seen: [seen.clone(), seen.clone(), seen.clone()] }
         assert live.job == job && live.live && live.publish && rc.run == live.id
         assert !read_sql(mut db, "SELECT id FROM decisions WHERE run = ? AND answer = 'allow' AND source = ?", [num(live.id), txt(GRANT_SOURCE)])?.is_empty()

@@ -91,7 +91,7 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
     // as an automatic reviewer, without acquiring the automatic verdict identity.
     let pin=text_at(read_sql(mut db,"SELECT t.base FROM tasks t JOIN runs r ON r.task=t.id WHERE r.id=?",[num(r.id)])?,0,0)
     if !r.publish && r.delegated.is_empty() && review_pin(pin).is_some() {
-        if propose_verdict(mut db,s,r,reply)? { discard(dir); return }
+        if propose_verdict(mut db,s,r,reply,dir)? { discard(dir); return }
         if !r.stop && (reply.status==DONE || reply.status.starts_with("Failed")) {
             let a=read_plan(reply.output,s.team)
             if a.problem.is_empty() && just_asks(a.plan) && !a.plan.interactive {
@@ -111,7 +111,7 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
         let a = read_plan(reply.output, s.team)
         if a.problem.is_empty() && a.plan.owner && !a.plan.interactive && just_asks(a.plan) && hold(mut db, s, r, dir, reply, a, WAITING)? { return }
     }
-    if propose_verdict(mut db,s,r,reply)? { discard(dir); return }
+    if propose_verdict(mut db,s,r,reply,dir)? { discard(dir); return }
     if advisory(r.delegated) {
         if reply.status == DONE {
             let a = read_plan(reply.output, s.team)

@@ -16,6 +16,17 @@ fn review_body(d: Deed) -> str {
     "${review_heading(d.at,d.base)}\n\n${d.method}\n\n${d.title}\n\n${d.text}\n\n${review_marker(review_pin_text(d))}"
 }
 
+// Only the hub creates a verdict. The new tag binds its generated footer
+// to the frozen review body; an old unsigned verdict must not contain a
+// supplied signature, and a second visible signature is never allowed.
+fn review_attribution_ok(d: Deed) -> bool {
+    let (body,footer)=split_footer(d.text)
+    if supplied_footer(body) { return false }
+    if d.tag.is_empty() { return footer.is_empty() }
+    if footer.is_empty() || d.tag!=permission_digest(footer) { return false }
+    !supplied_footer(footer[AGENT_FOOTER.len()..footer.len()].clone())
+}
+
 @derive(std.Json) struct ReviewViewer { login: str, node_id: str, type: str }
 @derive(std.Json) struct ReviewTarget {
     state: str
@@ -59,12 +70,14 @@ priv fn review_identity(dir: str, d: Deed, program: str) -> Seen needs { std.sys
 
 fn preview_verdict(t: Ticket, dir: str, program: str) -> Request needs { std.sys.Process } {
     let d = t.deeds[0]
+    if !review_attribution_ok(d) { return Request {problem:"The review contains supplied or changed agent attribution. Request a fresh review."} }
     if !t.publish || !t.review || t.node != "Local" || !t.delegated.is_empty() || t.base != review_pin_text(d) || review_pin(t.base).is_none() || github_repo(dir).lower() != d.to || !one_of(["Changes requested","Approved"],d.method) {
         return Request { problem: "The review does not match this checkout and pull request." }
     }
     let target = review_identity(dir,d,program)
     if !target.problem.is_empty() { return Request { problem:target.problem.clone() } }
     let as_user = read(target.subject,"login")
+    if !t.github_login.is_empty() && t.github_login != as_user { return Request {problem:"The approved GitHub publisher changed. Request the review again."} }
     Request { question:"Submit GitHub review ${target.about} as @$as_user on ${d.to}#${d.number}?\n\n${review_body(d)}", seen:[target] }
 }
 
@@ -88,7 +101,7 @@ priv fn review_receipt(target: Seen, d: Deed, program: str) -> Reply needs { std
 
 fn post_verdict(home: str, t: Ticket, target: Seen, program: str) -> Reply needs { std.sys.Process, std.sys.Fs } {
     let blocked = Reply { status:DEED_FAILED, output:"Review blocked. The identity, commits or previous delivery need verification." }
-    if !is_verdict(t.deeds) || t.base != review_pin_text(t.deeds[0]) { return blocked }
+    if !is_verdict(t.deeds) || !review_attribution_ok(t.deeds[0]) || t.base != review_pin_text(t.deeds[0]) || (!t.github_login.is_empty() && t.github_login!=read(target.subject,"login")) { return blocked }
     let d = t.deeds[0]
     let path = "$home/review-${comment_body_hash(t.base)}"
     let lock = std.sys.Fs.try_lock_path("$path.lock") ?? return blocked

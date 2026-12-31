@@ -162,7 +162,10 @@ fn draft_suggested(s: State, p: Project, k: u64, r: Run, partial: bool) -> Draft
     let out = DraftWording { task: p.tasks[k].id, run: r.id, tree: r.tree.clone(), node: r.node.clone(), partial }
     let prefixes = title_prefixes(s, p.id)
     if draft_author_deed(p, r) is .Some(deed) {
-        out.text = deed.text.trim()
+        // Public text from a prior native request already carries the frozen
+        // footer. Keep the editable summary separate from new attribution.
+        let (body,_)=split_footer(deed.text)
+        out.text = body.trim()
         out.base = deed.base.clone()
         out.replace = deed.replace
         out.wip = deed.wip
@@ -461,8 +464,9 @@ test "draft publication freezes exact owner metadata and marks partial work" {
         add_project(mut db, "/code")?
         let task = add_task(mut db, 1, "Update export", TASK, [])?
         let diff = "diff --git a/src/export.blood b/src/export.blood\n@@ -0,0 +1 @@\n+x\n"
-        let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "T-1-copy" })?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", role:"Backend Developer", status: "", node: "office", tree: "T-1-copy" })?
         let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = ?, changes = ?, routine_result = ? WHERE id = ?", [txt(DONE), txt(diff), txt("partial"), num(id)])?
+        set_option(mut db,attribution_key(id),std.json.encode(AgentAttribution {agent:"OpenCode",model:"opencode-go/deepseek-v4.1-flash",login:"wheregmis"}))?
         let s = State { home: "/board", projects: [] }
         let _ = sync(mut db, mut s)?
         let j = run_in(s.projects[0], id) ?? fail bsqlite.Error.Io
@@ -472,6 +476,7 @@ test "draft publication freezes exact owner metadata and marks partial work" {
         assert queued.publish && deeds_of(queued).len() == 1
         let exact = deeds_of(queued)[0]
         assert exact.title == "Update export.blood" && exact.text.starts_with(PARTIAL_WORK_NOTE) && exact.text.contains("1 changed file")
+        assert planned_publisher(queued)=="wheregmis" && exact.text.ends_with(agent_footer(Run {task:0,agent:"OpenCode",role:"Backend Developer",model:"opencode-go/deepseek-v4.1-flash",status:DONE},"wheregmis"))
         // Later owner field edits do not change metadata already queued for approval.
         update_draft_wording(mut db, mut s, task, draft_identity(draft_wording_for_task(s,task)), false, "A newer summary after queueing.")?
         assert deeds_of(s.projects[0].runs[s.projects[0].runs.len() - 1])[0].text == exact.text
@@ -497,7 +502,7 @@ test "draft publication keeps author target metadata" {
         let _ = sync(mut db, mut s)?
         let queued = s.projects[0].runs[s.projects[0].runs.len() - 1]
         let exact = deeds_of(queued)[0]
-        assert exact.title == "Owner edited title" && exact.text == "Owner public summary." && exact.base == "release" && exact.replace == 9 && exact.wip
+        assert exact.title == "Owner edited title" && exact.text == "Owner public summary." && planned_publisher(queued).is_empty() && exact.base == "release" && exact.replace == 9 && exact.wip
     }
 }
 

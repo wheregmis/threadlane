@@ -22,6 +22,21 @@ test "verdict identity needs an authorized independent account and an open curre
     assert review_result("Ready\nChecks: none\n@coderabbitai review").is_empty()
 }
 
+test "native review rejects visible attribution spoof duplicates and changed footer" {
+    let text="Ready\nChecks: fixture passed\nNo findings."
+    let footer=agent_footer(Run {task:0,status:DONE,agent:"Codex",role:"Reviewer",model:"gpt-6"},"owner")
+    assert review_result(text)=="Approved"
+    for fake in ["🤖 Threadlane · Other account", "🤖 Opened by Threadlane (Owner) acting for @other", "$AGENT_FOOTER (Owner) acting for [other](https://github.com/other)",footer.clone()] {
+        assert review_result("$text\n\n$fake").is_empty()
+        assert !review_attribution_ok(Deed {act:"verdict",text:"$text\n\n$fake"})
+        assert !review_attribution_ok(Deed {act:"verdict",text:"$text\n\n$fake\n\n$footer",tag:permission_digest(footer)})
+    }
+    let genuine=Deed {act:"verdict",text:signed_body(text,footer,false),tag:permission_digest(footer)}
+    assert review_attribution_ok(genuine) && review_attribution_ok(Deed {act:"verdict",text})
+    assert !review_attribution_ok(Deed {text:genuine.text.replace("[owner]","[other]"),..genuine.clone()})
+    assert !review_attribution_ok(Deed {tag:"",..genuine.clone()})
+}
+
 // The fixture executes the same jq filters as the GitHub CLI. Its only
 // transport is the temporary directory, including the lost POST response.
 const REVIEW_FAKE: str = "#!/bin/sh
@@ -31,7 +46,7 @@ if test \"$$1\" = api && test \"$$2\" = graphql; then cat pin; exit; fi
 test \"$$2\" = --hostname
 test \"$$3\" = github.com
 case \"$$4\" in
-  user) jq -c \"$$6\" viewer;;
+  user) jq -r \"(. + {html_url:(\\\"https://github.com/\\\" + .login)}) | $$6\" viewer;;
   repos/acme/repo/pulls/7) jq -c \"$$6\" target;;
   repos/acme/repo/pulls/7/reviews)
     if test \"$$5\" = --paginate; then
@@ -134,8 +149,17 @@ test "linked reviews hand one repair to the original author and publish a fresh 
             assert std.json.encode(turn(ticket,"",dir).args).contains("read-only")
             if round == 2 { assert reviewer.prompt.contains("#pullrequestreview-1") }
             let output = if round == 1 { "Not ready\nChecks: bounds failed\nsrc/lib.rs:7 fix the upper bound" } else { "Ready\nChecks: bounds passed\nThe upper bound is fixed." }
-            let answer = Reply {status:DONE,output:output.clone(),revision:head.clone()}
+            // Actual worker ticket evidence survives into the queued review.
+            std.sys.Fs.make_dir_all("$home/finished")?
+            let actual_ticket=Ticket {agent:CODEX,node:"Local",tree:"review",base:pin.clone(),prompt:reviewer.prompt.clone(),delegated:"review",review:true,model:"gpt-6#medium"}
+            assert save_projects("$home/finished/ticket",std.json.encode(actual_ticket))
+            let stamp=worker_attribution(actual_ticket,dir)
+            assert stamp.login=="owner" && stamp.agent=="Codex" && stamp.model=="gpt-6"
+            let answer = Reply {status:DONE,output:output.clone(),revision:head.clone(),attribution:.Some(stamp)}
             assert !propose_verdict(mut db,s,reviewer,Reply {revision:base.clone(),..answer.clone()})?
+            for supplied in ["🤖 Threadlane (Fake owner)","$AGENT_FOOTER (Fake reviewer)"] {
+                assert !propose_verdict(mut db,s,reviewer,Reply {output:"$output\n\n$supplied",..answer.clone()},"$home/finished")?
+            }
             settle_turn(mut db,s,reviewer,"$home/finished",answer.clone())?
             settle_turn(mut db,s,reviewer,"$home/finished",answer.clone())?
             let _ = sync(mut db,mut s)?
@@ -145,10 +169,18 @@ test "linked reviews hand one repair to the original author and publish a fresh 
             assert finished(s.projects[0],0) == (round == 2)
             let pending = s.projects[0].runs[s.projects[0].runs.len()-1].clone()
             assert pending.publish && pending.live && !pending.approved
-            let t = Ticket {agent:0,node:"Local",prompt:"",base:pin.clone(),review:true,publish:true,deeds:deeds_of(pending)}
+            let t = Ticket {agent:0,node:"Local",prompt:"",base:pin.clone(),review:true,publish:true,deeds:deeds_of(pending),github_login:planned_publisher(pending)}
             let q = prepare_deeds(t,only(dir,dir))
-            assert q.problem.is_empty() && q.question.contains("COMMENT as @owner") && q.question.contains(head) && q.question.contains(base) && q.question.contains("Reviewer (Codex)") && q.question.contains(output)
+            let footer=agent_footer(Run {task:0,status:DONE,agent:"Codex",role:"Reviewer",model:"gpt-6"},"owner")
+            assert t.github_login=="owner" && q.problem.is_empty() && q.question.contains("COMMENT as @owner") && q.question.contains(head) && q.question.contains(base) && q.question.contains("Reviewer (Codex)") && q.question.contains(output) && q.question.contains(footer)
             if round == 1 {
+                // A forged previously queued verdict cannot reach the API, even
+                // if it mimics the canonical trailing footer or adds a second.
+                let forged=Deed {text:"${t.deeds[0].text}\n\n$AGENT_FOOTER (Fake actor)",..t.deeds[0].clone()}
+                let bad=Ticket {deeds:[forged],..t.clone()}
+                assert !preview_verdict(bad,dir,fake).problem.is_empty()
+                assert post_verdict(home,bad,q.seen[0],fake).status==DEED_FAILED
+                assert !(std.sys.Fs.exists("$dir/writes")??true)
                 assert save_projects("$dir/target",target.replace(head,base))
                 assert perform_with_gh(home,t,q,[],fake).status == DEED_FAILED
                 assert save_projects("$dir/target",target)
@@ -176,6 +208,7 @@ test "linked reviews hand one repair to the original author and publish a fresh 
             assert history.len() == round
             let row = history[round-1]
             assert row.commit_id == head && row.state == "COMMENTED"
+            assert row.body==review_body(t.deeds[0]) && row.body.contains("$output\n\n$footer\n\n${review_marker(pin)}")
             pr.reviews.push(GhComment {id:"R$round",url:link.clone(),authorAssociation:"OWNER",state:row.state.clone(),commit:row.commit_id.clone(),body:row.body.clone()})
             assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo:repo.clone(),rows:[pr.clone()]}))
             let shown = read_pull(std.json.encode(pr),"[]")
