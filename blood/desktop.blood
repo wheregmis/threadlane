@@ -1288,6 +1288,9 @@ test "the window queues work, keeps one chat session and orders tasks" {
         settle(mut db, Run { id: 1, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "ok", session: "s-1", changes: "diff --git a/x b/x\n@@ -0,0 +1 @@\n+x" })?
         let _ = sync(mut db, mut s)?
         act(mut db, mut s, .Publish(1))?
+        assert s.projects[0].runs.len() == 1 && s.view.notice.contains("PR T-")
+        s.view.follow = "PR T-${s.projects[0].tasks[s.projects[0].runs[0].task].id}\nKeep chat sessions together\nPartial session support."
+        act(mut db, mut s, .Publish(1))?
         assert s.projects[0].runs[1].publish && s.projects[0].runs[1].live
         // Chat: the second message waits for the first answer, then resumes that session.
         on(mut s, .Go(.Chat), mut cmds)
