@@ -1,0 +1,87 @@
+namespace threadlane
+
+// Persist evidence in the same transaction as completion. A late reply cannot
+// overwrite the outcome of a newer submission or a different review task.
+fn record_task_verdict(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if r.stop || reply.status != DONE || !reply.changes.is_empty() { return }
+    let rows = read_sql(mut db,"SELECT t.id,t.after FROM tasks t JOIN runs r ON r.task=t.id WHERE r.id=? AND t.gone=0",[num(r.id)])?
+    let after = std.json.decode<Vec<u64>>(text_at(rows,0,1)) ?? return
+    if after.len() != 1 { return }
+    let key = "auto-review-outcome:${after[0]}"
+    let link = std.json.decode<AutoReviewOutcome>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)) ?? return
+    if link.queued != num_at(rows,0,0) || link.head.is_empty() || link.head != reply.revision { return }
+    let lines = reply.output.trim().split("\n")
+    if lines.len() < 3 || !lines[1].starts_with("Checks: ") || lines[1].trim() == "Checks:" || reply.output.contains("```threadlane") { return }
+    let first = lines[0].trim()
+    if first != "Ready" && first != "Not ready" { return }
+    link.reviewed_head = reply.revision.clone()
+    link.verdict = first.clone()
+    link.reviewer_run = r.id
+    set_option(mut db,key,std.json.encode(link))?
+}
+
+// A completed worker process alone never releases a downstream task.
+fn review_phase(p: Project, k: u64) -> str {
+    let .Some(link) = p.tasks[k].review_link else { return "" }
+    let .Some(j) = last_work(p,k) else { return "" }
+    let author = p.runs[j]
+    if author.live || author.status != DONE { return "" }
+    if author.id != link.run { return "In review · stale" }
+    if link.queued == 0 { return "In review · blocked" }
+    let .Some(child) = spot(p,link.queued) else { return "In review · blocked" }
+    let .Some(at) = last_work(p,child) else { return "In review · queued" }
+    let by = p.runs[at]
+    if child == k || by.delegated != "review" || by.role.is_empty() || by.role == author.role { return "In review · blocked" }
+    if by.live {
+        if !by.waiting.is_empty() { return "In review · waiting for worker" }
+        if by.status == RUNNING { return "In review · running" }
+        return "In review · queued"
+    }
+    if by.status != DONE || link.reviewer_run != by.id || link.head.is_empty() { return "In review · blocked" }
+    if link.reviewed_head != link.head { return "In review · stale" }
+    if link.verdict == "Ready" { return "" }
+    if link.verdict == "Not ready" { return "In review · changes requested" }
+    "In review · blocked"
+}
+
+test "the review child can start while ordinary dependents wait for the exact verdict" {
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let link = AutoReviewOutcome { run:11, queued:2, head:head.clone() }
+    let p = Project { tasks:[
+        Task { id:1, review_link:.Some(link.clone()) },
+        Task { id:2, after:[1], review_parent:.Some(1) },
+        Task { id:3, after:[1] }
+    ], runs:[
+        Run { id:11, task:0, agent:"Codex", node:"Local", status:DONE },
+        Run { id:12, task:1, agent:"Claude", role:"Reviewer", delegated:"review", node:"Local", status:QUEUED, live:true }
+    ] }
+    assert unmet(p,1).is_empty() && unmet(p,2) == "T-1"
+    assert state(p,0) == "In review · queued"
+    p.runs[1].waiting = "No capacity"
+    assert state(p,0) == "In review · waiting for worker"
+    p.runs[1].waiting = ""
+    p.runs[1].status = RUNNING
+    assert state(p,0) == "In review · running"
+    p.runs[1].live = false
+    p.runs[1].status = "Launch failed"
+    assert state(p,0) == "In review · blocked" && !finished(p,0)
+    p.runs[1].status = DONE
+    assert !finished(p,0)
+    link.reviewer_run = 12
+    link.reviewed_head = head.clone()
+    link.verdict = "Not ready"
+    p.tasks[0].review_link = .Some(link.clone())
+    assert state(p,0) == "In review · changes requested" && !finished(p,0)
+    link.verdict = "Ready"
+    p.tasks[0].review_link = .Some(link.clone())
+    assert state(p,0) == DONE && unmet(p,2).is_empty()
+    p.runs[0].role = "Reviewer"
+    assert !finished(p,0)
+    p.runs[0].role = ""
+    link.head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    p.tasks[0].review_link = .Some(link.clone())
+    assert state(p,0) == "In review · stale" && !finished(p,0)
+    p.tasks[0].review_link = .None
+    p.tasks[1].review_parent = .None
+    assert finished(p,0)
+}

@@ -25,6 +25,10 @@ priv fn task_outcome(p: Project, r: Run) -> str {
     if r.publish && !r.live && r.status == DONE && last_work(p,r.task) is .Some(j) && unfinished(p.runs[j]) {
         return inventory_status(p.runs[j])
     }
+    if r.status == DONE {
+        let phase = review_phase(p,r.task)
+        if !phase.is_empty() { return phase }
+    }
     inventory_status(r)
 }
 
@@ -32,6 +36,7 @@ priv fn task_outcome(p: Project, r: Run) -> str {
 fn tag(p: Project, k: u64) -> str { if k < p.tasks.len() { "T-${p.tasks[k].id}" } else { "T-${k + 1}" } }
 
 fn column(status: str) -> u64 {
+    if status == "In review" || status.starts_with("In review · ") { return 4 }
     match status {
         "Running" | "Declining" => 1u64
         "Done" | "Checked, no change" => 3
@@ -269,6 +274,7 @@ priv fn board_tasks(p: Project) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
     for k in 0..p.tasks.len() {
         // An ordinary or unsaid chat never appears in the board; skip its run-history scan.
         if p.tasks[k].kind == RECOVERY_TASK || (p.tasks[k].kind == CHAT && p.tasks[k].gone == 0) { continue }
+        if p.tasks[k].review_parent.is_some() { continue }
         let gone = away(p, k)
         if gone == 0 { open.push(k) }
         else if gone == LATER { later.push(k) }
@@ -303,7 +309,8 @@ fn board(s: State, mut v: ui.View<Msg>) {
     if s.view.layout == 2 && !phone(mut v) { graph(p, mut v); return }
     let info = task_displays(p, s.now, s)
     let workflows = project_workflows(s, p.id)
-    if s.view.layout == 1 || phone(mut v) {
+    let reviewing = open.any(|k| column(info[k].status) == 4)
+    if s.view.layout == 1 || phone(mut v) || (reviewing && v.width() < 1200.0) {
         let cards = phone(mut v)
         v.scroll("list", ui.Box { h: .Fill, w: .Fill, gap: if cards { 8.0 } else { 0.0 } }) { mut v =>
             // One limit for all three parts, so a long list is short to draw and its end is near.
@@ -320,21 +327,22 @@ fn board(s: State, mut v: ui.View<Msg>) {
         }
         return
     }
-    let lanes: Vec<Vec<u64>> = [[], [], [], []]
+    let lanes: Vec<Vec<u64>> = [[], [], [], [], []]
     for k in ordered_tasks(p, open, workflows) { lanes[column(info[k].status)].push(k) }
     let lane = v.style(ui.Style { bg: .Some(rgb(v, LANE)), radius: 11.0, pad: ui.Insets.all(8.0) })
     v.row("lanes", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
-        for i in 0..4u64 {
+        for i in [0u64, 1, 4, 2, 3] {
+            if i == 4 && !reviewing { continue }
             v.col(LANES[i], ui.Box { w: .Fill, h: .Fill, style: lane, gap: 8.0 }) { mut v =>
                 v.row("title", ui.Box { align: .Center, gap: 7.0, h: .Fixed(28.0), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
-                    let dot = v.style(ui.Style { bg: .Some(rgb(v, [MUTED, BLUE, AMBER, GREEN][i])), radius: 4.0 })
+                    let dot = v.style(ui.Style { bg: .Some(rgb(v, [MUTED, BLUE, AMBER, GREEN, BLUE][i])), radius: 4.0 })
                     v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot })
                     let name = strong(mut v)
                     let quiet = meta(mut v)
                     v.text("lane", LANES[i], name)
                     v.text("count", "${lanes[i].len()}", quiet)
                 }
-                if lanes[i].is_empty() { para(mut v, "none", ["New tasks wait here.", "Nothing is running.", "Nothing needs you.", "Nothing is finished yet."][i], v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(v, FAINT)), pad: ui.Insets.xy(6.0, 4.0) })); return }
+                if lanes[i].is_empty() { para(mut v, "none", ["New tasks wait here.", "Nothing is running.", "Nothing needs you.", "Nothing is finished yet.", ""][i], v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(v, FAINT)), pad: ui.Insets.xy(6.0, 4.0) })); return }
                 v.scroll("cards", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }) { mut v =>
                     let room = 50 * (s.view.more + 1)
                     for n in 0..lanes[i].len() {
@@ -1113,7 +1121,9 @@ test "a new checkout renders an empty state and newly created cards are actionab
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert w.control(body.child("empty").child("create").child("action")).is_some()
     let left = 0.0f32
-    for i in 0..4u64 {
+    assert column("In review · waiting for worker") == 4
+    assert w.rect_of(body.child("lanes").child("In review")).is_none()
+    for i in 0..5u64 {
         s.projects[0].tasks.push(Task { text: "Run check $i" })
         if i > 0 {
             s.projects[0].runs.push(Run { task: i, agent: "Claude", node: "Local", status: LANES[i] })
@@ -1121,7 +1131,7 @@ test "a new checkout renders an empty state and newly created cards are actionab
     }
     w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    for i in 0..4u64 {
+    for i in [0u64, 1, 4, 2, 3] {
         let id = body.child("lanes").child(LANES[i]).child("cards").child("task$i").child("action")
         assert w.control(id).is_some()
         let .Some(rect) = w.rect_of(id) else { assert false; return }
