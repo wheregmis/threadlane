@@ -59,10 +59,13 @@ fn reconcile_linked_review(mut db: bsqlite.Database, s: State, task: u64, repo: 
             if !read_sql(mut tx,"SELECT id FROM tasks WHERE project=? AND base=?",[num(p.id),txt(pin)])?.is_empty() { return }
             let current = read_sql(mut tx,"SELECT MAX(id) FROM runs WHERE task=? AND publish=0 AND NOT EXISTS(SELECT 1 FROM runs WHERE task=? AND live=1)",[num(task),num(task)])?
             if num_at(current,0,0) != author.id { return }
+            let key="auto-review-outcome:$task"
+            let saved=std.json.decode<AutoReviewOutcome>(text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)) ?? AutoReviewOutcome {}
+            let exact_author = !saved.author_digest.is_empty() && saved.author_digest==stored_review_author_digest(mut tx,author.id)?
             let title = "Review $repo#${pr.number} for T-$task at ${short_label(pr.headRefOid,12)}"
             // Upgrade an untouched queued review of this very commit. Never
             // retarget a running checkout or overwrite a manually revised run.
-            if outcome.run == author.id && outcome.head == pr.headRefOid && outcome.queued > 0 && spot(p,outcome.queued) is .Some(at) && last_work(p,at) is .Some(j) {
+            if exact_author && saved.run==outcome.run && saved.head==outcome.head && saved.queued==outcome.queued && saved.reviewer_run==0 && outcome.run == author.id && outcome.head == pr.headRefOid && outcome.queued > 0 && spot(p,outcome.queued) is .Some(at) && last_work(p,at) is .Some(j) {
                 let old = p.runs[j]
                 let prior_task = p.tasks[at]
                 let prior_title = "Review ${tag(p,k)}: ${short_label(subject(p.tasks[k].text),90)}"
@@ -76,9 +79,15 @@ fn reconcile_linked_review(mut db: bsqlite.Database, s: State, task: u64, repo: 
                     }
                 }
             }
+            // A legacy publication or externally moved head still gets an exact PR review.
+            // It is not evidence that the author's local work was reviewed.
             let id = add_task(mut tx,p.id,title,TASK,[])?
             let _ = run_sql(mut tx,"UPDATE tasks SET base=? WHERE id=?",[txt(pin),num(id)])?
             if enqueue(mut tx,id,by)? == 0 { fail bsqlite.Error.Io }
+            if exact_author && saved.run==author.id && saved.head==pr.headRefOid && saved.reviewer_run==0 {
+                saved.queued=id
+                set_option(mut tx,key,std.json.encode(saved))?
+            }
         }?
         return
     }

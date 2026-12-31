@@ -185,6 +185,7 @@ fn stage_paused(output: str) -> bool {
 }
 
 fn finished(p: Project, k: u64) -> bool {
+    if !review_phase(p,k).is_empty() { return false }
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
         if r.task == k && !r.publish { return r.status == DONE && !unfinished(r) && (p.tasks[k].workflow_stage.is_none() || !stage_paused(r.output)) }
@@ -560,6 +561,7 @@ fn finish(mut db: bsqlite.Database, r: Run, reply: Reply, pending_action: bool =
     let (kind, quiet, output) = if r.publish && r.routine > 0 { ("intermediate", true, reply.output.clone()) } else { classify_routine(mut db, r, reply)? }
     let finished = run_sql(mut db, "UPDATE runs SET waiting = '', failure = ?, status = ?, output = ?, session = ?, changes = ?, routine_result = ?, routine_quiet = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
         [txt(lead_failure(reply)), txt(reply.status), txt(output), txt(session), txt(reply.changes), txt(kind), num(if quiet { 1 } else { 0 }), num(r.id)])?
+    if finished == 1 && r.delegated == "review" { record_task_verdict(mut db,r,reply)? }
     if finished == 1 { settle_news_fix(mut db, r, reply)? }
     if finished == 1 && r.publish { remember_image_receipts(mut db, r, reply.images_sent)? }
     if finished == 1 && !r.publish && r.routine > 0 && reply.status == DONE {
@@ -829,6 +831,7 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     }
     if s.supervised == 0 || s.sleep.last < s.supervised || s.sleep.last - s.supervised >= 60000000000 {
         s.supervised = s.sleep.last
+        if retry_unqueued_reviews(mut db,s)?>0 { let _=sync(mut db,mut s)? }
         supervise_stalls(mut db, s)?
         let _ = sync(mut db, mut s)?
     }
@@ -1168,6 +1171,7 @@ test "the hub fills slots in order, holds dependent tasks and passes on one answ
         assert save_projects(stamp_path("/pool", "mac"), std.json.encode(agents))
         let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?
         add_project(mut db, "/code")?
+        set_option(mut db,"auto-reviews:1","0")?
         let one = add_task(mut db, 1, "Build it", TASK, [])?
         let two = add_task(mut db, 1, "Test it", TASK, [one])?
         let three = add_task(mut db, 1, "Other work", TASK, [])?
