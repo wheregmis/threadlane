@@ -63,8 +63,8 @@ class CacheTests(unittest.TestCase):
 
     def store(self, cache: Path, name: str, physical: Path | str, *, origin=json.dumps, payload: bytes = b"x" * 4096) -> Path:
         store = cache / "v1" / "ws" / name
-        (store / "f47").mkdir(parents=True, exist_ok=True)
-        (store / "f47" / "blob").write_bytes(payload)
+        (store / "f47" / "k2").mkdir(parents=True, exist_ok=True)
+        (store / "f47" / "k2" / "HEAD").write_bytes(payload)
         if callable(origin):
             text = origin({"version": 1, "kind": 0, "slot": None, "physical_path": str(physical)})
         else:
@@ -344,6 +344,111 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(report["removed"], 0)
         self.assertTrue(unknown_origin.is_dir() and wrong_kind.is_dir())
         self.assertEqual(user_note.read_text(encoding="utf-8"), "keep")
+
+
+    def test_cleanup_preserves_unexpected_files_and_store_in_quarantine(self):
+        root = self.root / "owned"
+        cache = Path(cli("path", "--root", str(root), "--owned", env=self.env).stdout.strip())
+        allow = self.root / "worktrees"
+        allow.mkdir()
+        clean = self.store(cache, "1" * 32, allow / "gone-clean")
+        root_note = self.store(cache, "2" * 32, allow / "gone-root")
+        (root_note / "user-note.txt").write_text("keep root note\n", encoding="utf-8")
+        nested_note = self.store(cache, "3" * 32, allow / "gone-nested")
+        (nested_note / "f47" / "user-note.txt").write_text("keep nested note\n", encoding="utf-8")
+        (nested_note / "f47" / "k2-cache").mkdir(exist_ok=True)
+        (nested_note / "f47" / "k2-cache" / "user-note.lock").write_text("keep note\n", encoding="utf-8")
+        unknown_dir = self.store(cache, "4" * 32, allow / "gone-dir")
+        (unknown_dir / "f47" / "user-dir").mkdir()
+        (unknown_dir / "f47" / "user-dir" / "data").write_text("keep dir\n", encoding="utf-8")
+        result = cli("clean-abandoned", "--root", str(root), "--allow-root", str(allow),
+                     "--json", env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["removed"], 1)
+        self.assertEqual(report["removed_stores"], ["1" * 32])
+        self.assertEqual(report["kept"], 3)
+        self.assertEqual(report["quarantined_stores"], [])
+        self.assertFalse(clean.exists())
+        for store, relative, expected in (
+            (root_note, "user-note.txt", "keep root note\n"),
+            (nested_note, "f47/user-note.txt", "keep nested note\n"),
+            (unknown_dir, "f47/user-dir/data", "keep dir\n"),
+        ):
+            self.assertTrue((store / relative).is_file())
+            self.assertEqual((store / relative).read_text(encoding="utf-8"), expected)
+        quarantine = cache / blood_cache.QUARANTINE_NAME
+        self.assertFalse(quarantine.exists() and any(quarantine.iterdir()))
+
+    def test_cleanup_preserves_concurrently_replaced_store(self):
+        for replace_late in (False, True):
+            with self.subTest(replace_late=replace_late):
+                root = self.root / f"owned-{replace_late}"
+                cache = Path(cli("path", "--root", str(root), "--owned", env=self.env).stdout.strip())
+                allow = self.root / f"worktrees-{replace_late}"
+                allow.mkdir()
+                name = "5" * 32
+                physical = allow / "gone"
+                store = self.store(cache, name, physical)
+                backup = self.root / f"original-{replace_late}"
+
+                if replace_late:
+                    real_make_dir = blood_cache._make_dir
+
+                    def swap_before_rename(path, label, private=True):
+                        if getattr(path, "name", "") == blood_cache.QUARANTINE_NAME:
+                            os.rename(store, backup)
+                            self.store(cache, name, physical, payload=b"replacement")
+                            blood_cache._make_dir = real_make_dir
+                        return real_make_dir(path, label, private=private)
+
+                    patcher = mock.patch.object(blood_cache, "_make_dir", side_effect=swap_before_rename)
+                else:
+                    real_try = blood_cache.try_store_lock
+
+                    def swap_before_lock(cache_arg, lock_name):
+                        if lock_name == name:
+                            os.rename(store, backup)
+                            self.store(cache, name, physical, payload=b"replacement")
+                            blood_cache.try_store_lock = real_try
+                        return real_try(cache_arg, lock_name)
+
+                    patcher = mock.patch.object(blood_cache, "try_store_lock", side_effect=swap_before_lock)
+
+                with patcher:
+                    report = blood_cache.cleanup_abandoned(cache, [allow], False)
+                self.assertEqual(report["removed"], 0)
+                self.assertEqual(report["kept"], 1)
+                self.assertEqual(report["quarantined_stores"], [])
+                self.assertTrue(store.is_dir())
+                self.assertEqual((store / "f47" / "k2" / "HEAD").read_bytes(), b"replacement")
+                self.assertTrue(backup.is_dir())
+                quarantine = cache / blood_cache.QUARANTINE_NAME
+                self.assertFalse(quarantine.exists() and any(quarantine.iterdir()))
+
+    def test_cleanup_preserves_file_added_after_validation(self):
+        root = self.root / "owned-race"
+        cache = Path(cli("path", "--root", str(root), "--owned", env=self.env).stdout.strip())
+        allow = self.root / "worktrees-race"
+        allow.mkdir()
+        name = "6" * 32
+        store = self.store(cache, name, allow / "gone")
+        real_make_dir = blood_cache._make_dir
+
+        def add_note_during_removal(path, label, private=True):
+            if getattr(path, "name", "") == blood_cache.QUARANTINE_NAME:
+                (store / "user-note.txt").write_text("late note\n", encoding="utf-8")
+            return real_make_dir(path, label, private=private)
+
+        with mock.patch.object(blood_cache, "_make_dir", side_effect=add_note_during_removal):
+            report = blood_cache.cleanup_abandoned(cache, [allow], False)
+        self.assertEqual(report["removed"], 0)
+        self.assertEqual(report["kept"], 1)
+        self.assertEqual(report["quarantined_stores"], [])
+        self.assertTrue(store.is_dir())
+        self.assertEqual((store / "user-note.txt").read_text(encoding="utf-8"), "late note\n")
+        quarantine = cache / blood_cache.QUARANTINE_NAME
+        self.assertFalse(quarantine.exists() and any(quarantine.iterdir()))
 
     def test_cleanup_requires_allow_root_and_respects_ownership_marker(self):
         root = self.root / "owned"

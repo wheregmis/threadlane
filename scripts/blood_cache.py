@@ -18,12 +18,12 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 MARKER = ".threadlane-owned"
 MARKER_TEXT = "threadlane validation cache v1\n"
@@ -31,6 +31,15 @@ CACHE_NAME = "blood"
 DEFAULT_MAX_GB = 4
 STORE_NAME = re.compile(r"^[0-9a-f]{32}$")
 ORIGIN_LIMIT = 65536
+QUARANTINE_NAME = ".threadlane-quarantine"
+CACHE_PHASES = frozenset({"build", "check", "test", "run", "dev", "release"})
+K2_FILES = frozenset({"HEAD", "backing.seal", "journal", "objects", "owner", "owner.info"})
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+CHECKOUT_RE = re.compile(r"^checkout-(?:root|store)\.[A-Za-z0-9._-]+$")
+RUN_RE = re.compile(r"^run-[0-9]+\.json$")
+CLOSE_CACHE_RE = re.compile(r"^[bckmntu]-[0-9a-f]{64}(?:-[0-9]+)?(?:-[0-9a-f]{64})?\.bin$")
+K2_OBJECT_RE = re.compile(
+    r"^(?:[a-z][a-z0-9-]*(?:-[0-9a-f]{16,})+(?:-[0-9]+)?|scan-table)\.v[0-9]+(?:\.[a-z0-9]+)?$")
 
 
 class CacheError(RuntimeError):
@@ -379,6 +388,128 @@ def _write_witnesses(path: Path, values: dict) -> None:
             tmp.unlink()
 
 
+class UnexpectedStoreContent(RuntimeError):
+    pass
+
+
+def _allowed_child(parent: tuple[str, ...], name: str, is_dir: bool) -> bool:
+    """Exact allowlist of Blood 0.0.27 generated workspace-store entries."""
+    if parent == ():
+        return (is_dir and name == "f47") or (not is_dir and name == "origin")
+    if parent == ("f47",):
+        if is_dir:
+            return name in {"k2", "k2-cache", "k2-objects", "k2-tests", "test-runs"}
+        return name in {".prune.lock", "k2-staged-checkout", "k2-staged-checkout.lock",
+                        "k2-test.lock", "k2.init.lock"}
+    if parent == ("f47", "k2") or (
+            len(parent) == 4 and parent[0] == "f47" and parent[1] == "k2-cache"
+            and parent[2] in CACHE_PHASES and parent[3] == "cursor"):
+        return not is_dir and name in K2_FILES
+    if parent == ("f47", "k2-cache"):
+        if is_dir:
+            return name == "presentations-v2" or name in CACHE_PHASES
+        return (name in {"sources.stat", "staged-catalog", "staged-checkout.index",
+                         "staged-checkout.pack", "staged-sites"}
+                or bool(CHECKOUT_RE.match(name))
+                or (name.endswith(".lock") and name[:-5] in CACHE_PHASES))
+    if (len(parent) == 3 and parent[0] == "f47" and parent[1] == "k2-cache"
+            and parent[2] in CACHE_PHASES):
+        if is_dir:
+            return name in {"close-cache", "cursor", "presentations-v2"}
+        return (name in {"cache.lock", "checkout.index", "checkout.pack", "cursor.init.lock",
+                         "intern.a", "memo.a", "selection.index", "sites", "sources.stat"}
+                or (name.endswith(".lock") and name[:-5] in CACHE_PHASES))
+    if (len(parent) == 4 and parent[0] == "f47" and parent[1] == "k2-cache"
+            and parent[2] in CACHE_PHASES and parent[3] == "presentations-v2") or parent == ("f47", "k2-cache", "presentations-v2"):
+        return not is_dir and bool(HEX64_RE.match(name))
+    if parent == ("f47", "k2-tests"):
+        return is_dir and name == "bundle"
+    if parent == ("f47", "k2-tests", "bundle"):
+        return is_dir and name == "cohort"
+    if parent == ("f47", "k2-tests", "bundle", "cohort"):
+        if is_dir:
+            return name == "close-cache"
+        return name in {"HEAD", "cache.lock", "intern.a", "memo.a"}
+    if parent and parent[-1] == "close-cache":
+        return not is_dir and (name == "close-cache.lock" or bool(CLOSE_CACHE_RE.match(name)))
+    if parent == ("f47", "test-runs"):
+        return not is_dir and (name in {"run.lock", "timings.lock", "timings.json"}
+                               or bool(RUN_RE.match(name)))
+    if parent == ("f47", "k2-objects"):
+        if is_dir:
+            return name in {"object_receipt", "finished"}
+        return bool(K2_OBJECT_RE.match(name))
+    if parent == ("f47", "k2-objects", "object_receipt"):
+        return not is_dir and bool(re.fullmatch(r"[0-9a-f]{64}\.k2r", name))
+    if parent == ("f47", "k2-objects", "finished"):
+        return not is_dir and bool(HEX64_RE.match(name))
+    return False
+
+
+def _store_layout_known(store: Path) -> bool:
+    try:
+        st = _lstat(store)
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+            return False
+
+        def walk(path: Path, parent: tuple[str, ...]) -> bool:
+            with os.scandir(path) as scanned:
+                entries = sorted(scanned, key=lambda e: e.name)
+            for entry in entries:
+                est = _lstat(entry.path)
+                if est.st_uid != os.getuid() or stat.S_ISLNK(est.st_mode):
+                    return False
+                is_dir = stat.S_ISDIR(est.st_mode)
+                if not is_dir and not stat.S_ISREG(est.st_mode):
+                    return False
+                if not _allowed_child(parent, entry.name, is_dir):
+                    return False
+                if is_dir and not walk(Path(entry.path), parent + (entry.name,)):
+                    return False
+            return True
+
+        return walk(store, ())
+    except OSError:
+        return False
+
+
+def _remove_known_tree(path: Path, parent: tuple[str, ...] = ()) -> None:
+    with os.scandir(path) as scanned:
+        entries = sorted(scanned, key=lambda e: e.name)
+    for entry in entries:
+        try:
+            est = _lstat(entry.path)
+        except OSError as err:
+            raise UnexpectedStoreContent(f"store entry changed: {entry.path}: {err}") from err
+        if est.st_uid != os.getuid() or stat.S_ISLNK(est.st_mode):
+            raise UnexpectedStoreContent(f"unexpected store entry: {entry.path}")
+        is_dir = stat.S_ISDIR(est.st_mode)
+        if not is_dir and not stat.S_ISREG(est.st_mode):
+            raise UnexpectedStoreContent(f"unexpected store entry: {entry.path}")
+        if not _allowed_child(parent, entry.name, is_dir):
+            raise UnexpectedStoreContent(f"unexpected store entry: {entry.path}")
+        if is_dir:
+            _remove_known_tree(Path(entry.path), parent + (entry.name,))
+            os.rmdir(entry.path)
+        else:
+            os.unlink(entry.path)
+
+
+def _restore_quarantine(quarantine: Path, store: Path) -> bool:
+    try:
+        _lstat(store)
+        return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    try:
+        os.rename(quarantine, store)
+        return True
+    except OSError:
+        return False
+
+
 def _tree_bytes(path: Path) -> int:
     def fail(err: OSError) -> None:
         raise err
@@ -393,6 +524,13 @@ def _tree_bytes(path: Path) -> int:
 
 
 def cleanup_abandoned(cache: Path, allow_roots: list[Path], dry_run: bool, *, verified_only: bool = False) -> dict:
+    """Remove only verified dead stores matching Blood's exact generated layout.
+
+    Coordinates with Blood's prune/workspace locks. Unexpected content or a
+    concurrently replaced store is preserved (restored or left quarantined),
+    never recursively deleted. This is not a guarantee against arbitrary
+    uncoordinated filesystem writers.
+    """
     roots = _validate_allowed_roots(allow_roots)
     cache = absolute(cache)
     _owned_dir(cache, "compiler cache", mode_check=True)
@@ -402,7 +540,7 @@ def cleanup_abandoned(cache: Path, allow_roots: list[Path], dry_run: bool, *, ve
         report = {
             "ok": True, "dry_run": bool(dry_run), "cache": str(cache),
             "scanned": 0, "removed": 0, "kept": 0, "busy": 0,
-            "freed_bytes": 0, "removed_stores": [],
+            "freed_bytes": 0, "removed_stores": [], "quarantined_stores": [],
         }
         v1 = cache / "v1"
         if _owned_dir(v1, "cache v1", missing_ok=True, mode_check=False) is None:
@@ -437,10 +575,10 @@ def cleanup_abandoned(cache: Path, allow_roots: list[Path], dry_run: bool, *, ve
                     next_witnesses[entry.name] = existing
                 # Automatic sweeps need evidence this *store* previously had a live
                 # source under the same root identity. Legacy/unseen origins are kept.
-                if existing is None or _origin_witness(store,roots,st,present_only=False) != existing:
+                if existing is None or _origin_witness(store, roots, st, present_only=False) != existing:
                     report["kept"] += 1
                     continue
-            if not _store_eligible(store, roots):
+            if not _store_eligible(store, roots) or not _store_layout_known(store):
                 report["kept"] += 1
                 continue
             lock = try_store_lock(cache, entry.name)
@@ -451,7 +589,8 @@ def cleanup_abandoned(cache: Path, allow_roots: list[Path], dry_run: bool, *, ve
                 # Verified with strace on Blood 0.0.27: check/test/build hold an
                 # exclusive flock on v1/locks/<workspace>.lock for the whole
                 # operation, and cache prune holds .prune.lock exclusively.
-                # Revalidate the store and its dead origin under those locks.
+                # Revalidate the store, dead origin and exact generated layout
+                # under those locks before touching the directory.
                 try:
                     current = _lstat(store)
                 except OSError:
@@ -459,35 +598,59 @@ def cleanup_abandoned(cache: Path, allow_roots: list[Path], dry_run: bool, *, ve
                     continue
                 if (not stat.S_ISDIR(current.st_mode) or stat.S_ISLNK(current.st_mode)
                         or current.st_uid != os.getuid()
-                        or (current.st_dev, current.st_ino) != (st.st_dev, st.st_ino)):
+                        or _identity(current) != _identity(st)):
                     report["kept"] += 1
                     continue
-                if not _store_eligible(store, roots):
+                if not _store_eligible(store, roots) or not _store_layout_known(store):
                     report["kept"] += 1
                     continue
+                if verified_only and _origin_witness(store, roots, current, present_only=False) != witnesses.get(entry.name):
+                    report["kept"] += 1
+                    continue
+                if dry_run:
+                    try:
+                        size = _tree_bytes(store)
+                    except OSError:
+                        report["kept"] += 1
+                        continue
+                    report["removed"] += 1
+                    report["freed_bytes"] += size
+                    report["removed_stores"].append(entry.name)
+                    continue
+                quarantine_root = cache / QUARANTINE_NAME
                 try:
-                    size = _tree_bytes(store)
-                    if not _store_eligible(store, roots) or _identity(_lstat(store)) != _identity(st):
-                        report["kept"] += 1
-                        continue
-                    if verified_only and _origin_witness(store, roots, st, present_only=False) != witnesses.get(entry.name):
-                        report["kept"] += 1
-                        continue
-                    if not dry_run:
-                        shutil.rmtree(store)
-                        next_witnesses.pop(entry.name, None)
+                    _make_dir(quarantine_root, "quarantine directory", private=True)
+                    quarantine = quarantine_root / f"{entry.name}-{os.getpid()}-{time.time_ns()}"
+                    os.rename(store, quarantine)
                 except OSError:
                     report["kept"] += 1
                     continue
-                report["removed"] += 1
-                report["freed_bytes"] += size
-                report["removed_stores"].append(entry.name)
+                removed = False
+                try:
+                    moved = _lstat(quarantine)
+                    if _identity(moved) != _identity(current):
+                        raise UnexpectedStoreContent("store was replaced during removal")
+                    if not _store_layout_known(quarantine):
+                        raise UnexpectedStoreContent("unexpected files appeared in store")
+                    size = _tree_bytes(quarantine)
+                    _remove_known_tree(quarantine)
+                    os.rmdir(quarantine)
+                    removed = True
+                except (OSError, UnexpectedStoreContent):
+                    if not _restore_quarantine(quarantine, store):
+                        report["quarantined_stores"].append(str(quarantine))
+                    report["kept"] += 1
+                    continue
+                if removed:
+                    report["removed"] += 1
+                    report["freed_bytes"] += size
+                    report["removed_stores"].append(entry.name)
+                    next_witnesses.pop(entry.name, None)
             finally:
                 _close_store_lock(lock)
         if verified_only and not dry_run:
-            _write_witnesses(witness_path,next_witnesses)
+            _write_witnesses(witness_path, next_witnesses)
         return report
-
 
 def _prune_command(cache: Path, max_gb: int, dry_run: bool, json_output: bool) -> list[str]:
     cmd = ["blood", "cache", "prune", "--max-gb", str(max_gb)]
