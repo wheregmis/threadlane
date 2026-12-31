@@ -422,7 +422,8 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             let key = "remote-linked:${r.node}:${r.tree}"
             let binding = mapped_binding(mapped.rows)
             let prior = if r.node == "Local" || r.tree.is_empty() { "" } else { option_of(s,key) }
-            let wrong = if !mapped.problem.is_empty() { mapped.problem.clone() } else if !prior.is_empty() && prior != binding { "The original linked checkout mapping changed. Restore every mapping on the original worker before continuing." } else if !binding.is_empty() && prior.is_empty() && !r.tree.is_empty() && (!r.session.is_empty() || r.publish || r.prompt.starts_with(HANDOFF_SCOPE)) { "Existing work has no verified original multi-repository mapping. Do not replay it; review the original worktrees first." } else { "" }
+            let existing_linked = !r.session.is_empty() || r.publish || r.tries > 0 || r.prompt.starts_with(HANDOFF_SCOPE) || p.runs.any(|old| old.id != r.id && old.node == r.node && old.tree == r.tree)
+            let wrong = if !mapped.problem.is_empty() { mapped.problem.clone() } else if !prior.is_empty() && prior != binding { "The original linked checkout mapping changed. Restore every mapping on the original worker before continuing." } else if !binding.is_empty() && prior.is_empty() && !r.tree.is_empty() && existing_linked { "Existing work has no verified original multi-repository mapping. Do not replay it; review the original worktrees first." } else { "" }
             if !wrong.is_empty() {
                 std.sys.Fs.remove_tree(dir) ?? {}
                 let _ = run_sql(mut db,"UPDATE runs SET waiting=? WHERE id=? AND live=1 AND job=''",[txt(wrong),num(r.id)])?
