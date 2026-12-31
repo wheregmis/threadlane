@@ -22,8 +22,14 @@ priv fn review_owner(p: Project, k: u64, pr: GithubPull) -> Option<Run> {
     let j = last_work(p,k) ?? return .None
     let author = p.runs[j]
     if author.live || author.status != DONE || author.tree.is_empty() || branch(author.tree) != pr.headRefName { return .None }
+    // Ask publication history which draft a new update would target. An old
+    // success can still be in the cache after a replacement or supersession.
+    let next = author.clone()
+    for r in p.runs { if r.id >= next.id { next.id = r.id + 1 } }
+    let drafts = prior_drafts(p.runs,next)
+    if drafts.len() != 1 || drafts[0].url != pr.url || drafts[0].pending { return .None }
     for run in p.runs {
-        if run.task == k && run.publish && !run.live && run.status == DONE && same_copy(run,author) && opened_pulls(run.output).contains(pr.url) {
+        if run.task == k && wants_draft(run) && !run.live && run.status == DONE && same_copy(run,author) && opened_pulls(run.output).contains(pr.url) {
             return .Some(author.clone())
         }
     }
@@ -139,7 +145,7 @@ fn verified_repair(s: State, p: Project, author: Run, shown: Pull) -> bool needs
         if fields.len() != 3 || shown.follow || shown.task != p.tasks[author.task].id { return false }
         let (repo,number) = github_url(shown.url) ?? return false
         let pr = cached_pr(github_cached(s.home,repo),number) ?? return false
-        if fields[1] != linked_pin(repo,pr) || pr.url != shown.url { return false }
+        if fields[1] != linked_pin(repo,pr) || pr.url != shown.url || review_owner(p,author.task,pr).is_none() { return false }
         let outcome = std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:${shown.task}")) ?? return false
         if outcome.head != pr.headRefOid || outcome.run != author.id { return false }
         let matched = false

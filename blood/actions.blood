@@ -691,7 +691,6 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
         }
         rows.push(match d.act {
             "pull_request" => "$PULL_LINE${r.output.replace("\n", "\n$PULL_LINE")}"
-            "verdict" => "$REVIEW_POSTED${r.output}"
             "comment" => "Commented: ${r.output}"
             "issue" | "report" => "Opened an issue: ${r.output}"
             "image" => "Showed ${d.file}: ${r.output}"
@@ -702,6 +701,7 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
             "edit" => "Changed #${d.number}."
             "assign" => "Changed who is assigned to #${d.number}."
             "review" => "Asked ${std.text.join(d.people, ", ")} to review #${d.number}."
+            "verdict" => "$REVIEW_POSTED${r.output}"
             "resolve" => "Resolved the review threads on #${d.number}."
             "retry_job" => "Requested retry of job ${d.args[0]}. Check GitHub for its new attempt; a successful retry request is not a passed check."
             "gh" => "Ran gh ${shell_line(d.args)}${if r.output.is_empty() { "" } else { "\n${short_label(r.output, if reads_github([d.clone()]) { 20000 } else { 2000 })}" }}"

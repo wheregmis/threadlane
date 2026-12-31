@@ -172,6 +172,11 @@ test "linked reviews hand one repair to the original author and publish a fresh 
             if round == 1 {
                 std.sys.Fs.remove("$dir/lost")?
                 assert shown.news.len() == 1 && shown.news[0].text.contains("src/lib.rs:7")
+                let replaced = s.projects[0].clone()
+                let newer = "https://github.com/$repo/pull/9999"
+                replaced.runs.push(Run {id:sent+1000, task:0, agent:"Codex", status:DONE, publish:true, tree:tree.clone(), node:"Local", output:"$PULL_LINE$newer\nSuperseded merged draft: $url"})
+                assert review_owner(replaced,0,pr).is_none()
+                assert !verified_repair(s,replaced,author,shown)
                 let stale = GithubPull {baseRefOid:head.clone(),..pr.clone()}
                 assert read_pull(std.json.encode(stale),"[]").news.is_empty()
                 assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo:repo.clone(),rows:[stale.clone()]}))
