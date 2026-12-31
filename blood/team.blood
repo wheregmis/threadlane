@@ -357,17 +357,6 @@ fn tray(mut v: ui.View<Msg>, choices: |mut ui.View<Msg>| -> ()) {
     v.row("tray", ui.Box { w: .Hug, gap: 2.0, style: st }) { mut v => choices(mut v) }
 }
 
-/// The team as a row of choices, for places without room for a list.
-fn team_pills(s: State, mut v: ui.View<Msg>) {
-    let at = 0u64
-    while at < s.team.len() {
-        v.row("team$at", ui.Box { gap: 2.0, align: .Center }) { mut v =>
-            for n in at..s.team.len() { if n < at + 4 { pill(mut v, short_label(s.team[n].name, 20), s.view.role == s.team[n].name, .Role(s.team[n].name.clone()), if narrow(mut v) { "" } else { s.team[n].name.clone() }) } }
-        }
-        at += 4
-    }
-}
-
 test "a member brings its CLI, model and role, and a backup takes over at a limit" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io

@@ -437,10 +437,6 @@ test "quota preserves exhaustion and discards expired balances" {
     assert quota_words(Limits {}, 100).contains("unavailable")
 }
 
-fn span_words(seconds: i64) -> str {
-    if seconds >= 172800 { "${seconds / 86400} days" } else if seconds >= 7200 { "${seconds / 3600} hours" } else { "${seconds / 60 + 1} min" }
-}
-
 test "each CLI's report is read, and session totals count once" {
     let codex = Reply { status: "Done", output: "{\"type\":\"thread.started\",\"thread_id\":\"t\"}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":49542,\"cached_input_tokens\":24761,\"output_tokens\":10}}" }
     unpack(mut codex, 0)
