@@ -286,6 +286,7 @@ fn start_asked(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut a: 
         if run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto, delivered, source, scope) SELECT id, '$PLAN_REQUEST', ?, 'allow', ?, 1, 1, 'Automatic · Lead chat plan', 'This plan only' FROM runs WHERE id = ? AND live = 1 AND stop = 0", [txt(plan_question(plan, r, s.team, shown)), num(unix_now().to_u64()), num(r.id)])? != 1 { return false }
         let done = reply.clone()
         done.output = a.message.clone()
+        if !claim_current(mut tx, r)? { return false }
         finish(mut tx, r, done)?
         let made = start_steps(mut tx, s, p.id, chat, r, plan)?
         let _ = run_sql(mut tx, "UPDATE runs SET plan = ? WHERE id = ?", [txt(std.json.encode(Plan { made })), num(r.id)])?
@@ -435,7 +436,7 @@ test "messages sent during an answer go in together after it, in the same sessio
         assert topic(s.projects[0], 0) == "Add export" && latest(s.projects[0], 0) == RUNNING
         // It waits, also while the agent goes on by itself.
         assert !take_turns(mut db, s)?
-        finish(mut db, first, Reply { status: DONE, output: "Reading", session: "s-1" })?
+        finish(mut db, s.projects[0].runs[0], Reply { status: DONE, output: "Reading", session: "s-1" })?
         let more = enqueue(mut db, 1, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", session: "s-1", prompt: "Here it is", auto: true })?
         let _ = sync(mut db, mut s)?
         assert more > 0 && !take_turns(mut db, s)?

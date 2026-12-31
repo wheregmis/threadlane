@@ -1,15 +1,271 @@
 namespace threadlane
 
 const GRANT_SOURCE: str = "Automatic · GitHub owner grant"
+const RECEIPT_SOURCE: str = "github-receipt:"
+const RECEIPT_TTL: u64 = 900
+const RECHECK_PREFIX: str = "Recheck GitHub owner grant "
+const LEGACY_SCOPES: [str; 3] = ["comment", "title", "labels"]
 
-fn grantable(scope: str) -> bool { scope == "comment" || scope == "title" || scope == "labels" }
+/// Durable, repository/project scoped authority for one publish run. The ticket
+/// carries a copy for remote workers; the hub keeps the same record in options
+/// and rechecks current rules, policy, worker, branch and head for every effect.
+@derive(std.Json) struct GithubReceipt {
+    project: u64 = 0
+    run: u64 = 0
+    node: str = ""
+    agent: str = ""
+    role: str = ""
+    tree: str = ""
+    repo: str = ""
+    repos: Vec<str> = []
+    scopes: Vec<str> = []
+    digest: str = ""
+    nonce: str = ""
+    expires: u64 = 0
+}
+
+fn grantable(scope: str) -> bool { one_of(GITHUB_SCOPES, scope) }
+
+fn receipt_digest(deeds: Vec<Deed>) -> str { hash_of(std.json.encode(deeds)) }
+
+fn receipt_key(run: u64) -> str { "${RECEIPT_SOURCE}${run}" }
+
+fn save_receipt(mut db: bsqlite.Database, receipt: GithubReceipt) needs { std.sys.Fs } fails { bsqlite.Error } {
+    set_option(mut db, receipt_key(receipt.run), std.json.encode(receipt))?
+}
+
+fn load_receipt(mut db: bsqlite.Database, run: u64) -> Option<GithubReceipt> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt(receipt_key(run))])?
+    if rows.len() != 1 { return .None }
+    let rc = std.json.decode<GithubReceipt>(text_at(rows, 0, 0)) ?? return .None
+    if rc.run != run || rc.project == 0 || rc.repo.is_empty() || rc.repos.is_empty() || rc.scopes.is_empty() || rc.digest.is_empty() || rc.nonce.is_empty() || rc.expires == 0 { return .None }
+    .Some(move rc)
+}
+
+fn valid_receipt_shape(rc: GithubReceipt) -> bool {
+    rc.project > 0 && rc.run > 0 && !rc.node.is_empty() && !rc.agent.is_empty() &&
+    outside_repo(rc.repo) && rc.repos.len() > 0 && rc.repos.len() <= 8 && rc.scopes.len() > 0 && rc.scopes.len() <= GITHUB_SCOPES.len() &&
+    !rc.digest.is_empty() && !rc.nonce.is_empty() && rc.expires > 0 && rc.repos.contains(rc.repo)
+}
+
+fn deed_repo_dir(s: State, p: Project, d: Deed) -> str {
+    let name = d.repo.clone()
+    let dir = if name.is_empty() { p.directory.clone() } else { "" }
+    for b in besides(s, p) { if b.name == name { dir = b.dir.clone() } }
+    move dir
+}
+
+fn receipt_scope_allowed(mut db: bsqlite.Database, s: State, p: Project, role: str, repo: str, scope: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
+    if !grantable(scope) || !outside_repo(repo) || !github_write_allowed(s, p.id, role) { return false }
+    if !grant_targets(s, p).contains(repo) { return false }
+    let rows = read_sql(mut db, "SELECT id FROM rules WHERE project = ? AND text = ?", [num(p.id), txt("github:$repo:$scope")])?
+    rows.len() == 1
+}
+
+fn receipt_need(s: State, p: Project, r: Run, d: Deed) -> (str, str) needs { std.sys.Process } {
+    let dir = deed_repo_dir(s, p, d)
+    if dir.is_empty() { return ("", "") }
+    let repo = github_repo(dir).lower()
+    if !outside_repo(repo) { return ("", "") }
+    let updating = github_updating(p, r)
+    if d.act == "pull_request" && (r.tree.is_empty() || r.tree == "*") { return ("", "") }
+    let scope = github_scope(d, d.repo, updating)
+    (repo, scope)
+}
+
+fn build_receipt(mut db: bsqlite.Database, s: State, p: Project, r: Run, deeds: Vec<Deed>, run_id: u64) -> Option<GithubReceipt> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if deeds.is_empty() || run_id == 0 || p.paused || p.gone_as != 0 || !r.delegated.is_empty() || mode_for(s.team, p, r.role) == 0 || mode_for_with(s, p, r.role) == 0 || !switched_off(p, r.agent, r.role).is_empty() || !github_write_allowed(s, p.id, r.role) { return .None }
+    let repos: Vec<str> = []
+    let scopes: Vec<str> = []
+    for d in deeds {
+        let (repo, scope) = receipt_need(s, p, r, d)
+        if !outside_repo(repo) || !grantable(scope) { return .None }
+        if !receipt_scope_allowed(mut db, s, p, r.role, repo, scope)? { return .None }
+        if !repos.contains(repo) { repos.push(repo.clone()) }
+        if !scopes.contains(scope) { scopes.push(scope.clone()) }
+    }
+    if repos.is_empty() || scopes.is_empty() { return .None }
+    let primary = repos[0].clone()
+    let rc = GithubReceipt { project: p.id, run: run_id, node: r.node.clone(), agent: r.agent.clone(), role: r.role.clone(), tree: r.tree.clone(), repo: primary, repos, scopes, digest: receipt_digest(deeds), nonce: hash_of("${run_id}:${p.id}:${r.id}"), expires: unix_now().to_u64() + RECEIPT_TTL }
+    .Some(move rc)
+}
+
+/// Recheck a stored receipt against current rules, policy, worker, branch and
+/// exact deed hash. Expired, widened or changed receipts fail closed.
+fn receipt_current(mut db: bsqlite.Database, s: State, p: Project, r: Run, rc: GithubReceipt) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !valid_receipt_shape(rc) || rc.project != p.id || rc.run != r.id || rc.node != r.node || rc.agent != r.agent || rc.role != r.role || rc.tree != r.tree { return false }
+    if p.paused || p.gone_as != 0 || !r.publish || !r.live || r.stop || r.delegated != "" || r.tree == "*" { return false }
+    if mode_for(s.team, p, r.role) == 0 || mode_for_with(s, p, r.role) == 0 || !switched_off(p, r.agent, r.role).is_empty() || !github_write_allowed(s, p.id, r.role) { return false }
+    if rc.expires <= unix_now().to_u64() { return false }
+    let deeds = deeds_of(r)
+    if deeds.is_empty() || rc.digest != receipt_digest(deeds) { return false }
+    let repos: Vec<str> = []
+    let scopes: Vec<str> = []
+    for d in deeds {
+        let (repo, scope) = receipt_need(s, p, r, d)
+        if !outside_repo(repo) || !grantable(scope) { return false }
+        if !rc.repos.contains(repo) || !rc.scopes.contains(scope) { return false }
+        if !receipt_scope_allowed(mut db, s, p, r.role, repo, scope)? { return false }
+        if !repos.contains(repo) { repos.push(repo.clone()) }
+        if !scopes.contains(scope) { scopes.push(scope.clone()) }
+    }
+    if std.json.encode(rc.repos) != std.json.encode(repos) || std.json.encode(rc.scopes) != std.json.encode(scopes) { return false }
+    rc.repo == repos[0]
+}
+
+fn receipt_effect_ok(mut db: bsqlite.Database, s: State, p: Project, r: Run, index: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(rc) = load_receipt(mut db, r.id)? else { return false }
+    if !receipt_current(mut db, s, p, r, rc)? { return false }
+    let deeds = deeds_of(r)
+    if index >= deeds.len() { return false }
+    let (repo, scope) = receipt_need(s, p, r, deeds[index])
+    if !outside_repo(repo) || !grantable(scope) { return false }
+    if !rc.repos.contains(repo) || !rc.scopes.contains(scope) { return false }
+    receipt_scope_allowed(mut db, s, p, r.role, repo, scope)?
+}
+
+/// A receipt run may only auto-answer the exact publish batch question or a
+/// per-effect hub recheck. Everything else stays a manual owner question.
+fn publish_question_allowed(mut db: bsqlite.Database, s: State, r: Run, question: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !r.publish { return r.approved && r.delegated.is_empty() }
+    if read_only_github_request(r) { return true }
+    if !r.approved || !r.delegated.is_empty() || !r.live || r.stop { return false }
+    let .Some(k) = project_of(s, r.id) else { return false }
+    let p = s.projects[k]
+    if question.starts_with(RECHECK_PREFIX) {
+        let .Some((index, digest, nonce)) = receipt_recheck_index(question) else { return false }
+        let .Some(rc) = load_receipt(mut db, r.id)? else { return false }
+        if rc.digest != digest || rc.nonce != nonce { return false }
+        return receipt_effect_ok(mut db, s, p, r, index)?
+    }
+    if !question.starts_with("Do this on GitHub in ") || !question.contains(" from ${r.node}?") { return false }
+    let .Some(rc) = load_receipt(mut db, r.id)? else {
+        // Legacy in-flight local grant: only the original three narrow scopes.
+        if r.node != "Local" { return false }
+        let repo = bound_repo(r)
+        if repo.is_empty() { return false }
+        let updating = github_updating(p, r)
+        for d in deeds_of(r) { if !legacy_ticket_scope_ok(d, updating) { return false } }
+        return batch_permission(mut db, s, p, r, deeds_of(r))? == repo
+    }
+    receipt_current(mut db, s, p, r, rc)?
+}
+
+fn legacy_ticket_scope_ok(d: Deed, updating: bool) -> bool {
+    one_of(LEGACY_SCOPES, github_scope(d, d.repo, updating))
+}
+
+fn ticket_owns_branch(t: Ticket, head_branch: str) -> bool {
+    if head_branch.is_empty() { return false }
+    if !t.tree.is_empty() && branch(t.tree) == head_branch { return true }
+    for x in t.drafts { if branch(x.tree) == head_branch { return true } }
+    false
+}
+
+fn resolve_base_matches(t: Ticket, base: str) -> bool {
+    if t.base.is_empty() || t.base == "current" || t.base.starts_with("pull/") || t.base.starts_with("repair:") { return true }
+    let expected = if t.base.starts_with("origin/") { t.base[7..t.base.len()].clone() }
+        else if t.base.starts_with("refs/heads/") { t.base[11..t.base.len()].clone() }
+        else { t.base.clone() }
+    if !valid_ref(expected) { return true }
+    expected == base
+}
+
+/// A granted resolve must stay on the current agent-owned PR, exact head and
+/// base, with thread ids derived from that PR's review comments.
+fn resolve_seen_ok(t: Ticket, seen: Seen) -> bool {
+    ticket_owns_branch(t, seen.branch) && !seen.threads.is_empty() && valid_merge_oid(seen.sha) &&
+    valid_ref(seen.base) && valid_merge_oid(seen.base_sha) && resolve_base_matches(t, seen.base)
+}
+
+fn granted_ticket(t: Ticket) -> bool { t.grant_run != 0 || t.github_receipt is .Some(_) }
+
+fn receipt_ticket_problem(t: Ticket) -> str needs { std.sys.Clock } {
+    let .Some(rc) = t.github_receipt else { return "" }
+    if !valid_receipt_shape(rc) || !t.publish || t.grant_run != 0 || rc.node != t.node || rc.tree != t.tree || rc.agent.is_empty() || t.agent >= AGENTS.len() || rc.agent != AGENTS[t.agent] { return "GitHub permission receipt is invalid for this worker." }
+    if rc.expires <= unix_now().to_u64() { return "GitHub owner permission receipt expired. Review and request the action again." }
+    if t.deeds.is_empty() || rc.digest != receipt_digest(t.deeds) { return "GitHub permission receipt does not match this request." }
+    let updating = !t.drafts.is_empty()
+    for d in t.deeds {
+        let scope = github_scope(d, d.repo, updating)
+        if !grantable(scope) || !rc.scopes.contains(scope) { return "This GitHub action is not covered by the owner receipt." }
+    }
+    ""
+}
+
+fn receipt_local_ok(t: Ticket, q: Request, i: u64) -> bool needs { std.sys.Clock, std.sys.Process } {
+    if !receipt_ticket_problem(t).is_empty() { return false }
+    let .Some(rc) = t.github_receipt else { return false }
+    if q.seen.len() != t.deeds.len() || i >= t.deeds.len() { return false }
+    let updating = !t.drafts.is_empty()
+    let needed_scopes: Vec<str> = []
+    let needed_repos: Vec<str> = []
+    for n in 0..t.deeds.len() {
+        let d = t.deeds[n]
+        let repo = q.seen[n].repo.lower()
+        if !outside_repo(repo) || github_repo(q.seen[n].dir).lower() != repo { return false }
+        let scope = github_scope(d, d.repo, updating)
+        if !grantable(scope) { return false }
+        if scope == "resolve" && !resolve_seen_ok(t, q.seen[n]) { return false }
+        if !needed_scopes.contains(scope) { needed_scopes.push(scope.clone()) }
+        if !needed_repos.contains(repo) { needed_repos.push(repo.clone()) }
+    }
+    if std.json.encode(rc.scopes) != std.json.encode(needed_scopes) || rc.repos.len() != needed_repos.len() { return false }
+    for repo in needed_repos { if !rc.repos.contains(repo) { return false } }
+    if !rc.repos.contains(q.seen[i].repo.lower()) { return false }
+    let scope = github_scope(t.deeds[i], t.deeds[i].repo, updating)
+    if scope == "ready" && !ticket_owns_branch(t, q.seen[i].branch) { return false }
+    true
+}
+
+fn receipt_recheck_question(i: u64, rc: GithubReceipt) -> str { "${RECHECK_PREFIX}${i} ${rc.digest} ${rc.nonce}" }
+
+fn receipt_recheck_index(question: str) -> Option<(u64, str, str)> {
+    if !question.starts_with(RECHECK_PREFIX) { return .None }
+    let rest = question[RECHECK_PREFIX.len()..question.len()].clone()
+    let parts = rest.split(" ")
+    if parts.len() != 3 { return .None }
+    let index = std.text.parse_u64(parts[0]) ?? return .None
+    if parts[1].is_empty() || parts[2].is_empty() { return .None }
+    .Some((index, parts[1].clone(), parts[2].clone()))
+}
+
+// Space, project and member policy layers all apply. The most restrictive
+// explicit gate wins; Allow or no gate leaves the repository rule in charge.
+fn github_write_gate(s: State, project: u64, role: str) -> Option<Gate> {
+    let layers: Vec<str> = [option_of(s, "policy")]
+    if project > 0 { layers.push(option_of(s, "policy:$project")) }
+    if !role.is_empty() { layers.push(option_of(s, "policy-member:${role.lower()}")) }
+    let deny = false
+    let ask = false
+    let allow = false
+    for raw in layers {
+        if raw.is_empty() { continue }
+        let prof = std.json.decode<PolicyProfile>(raw) ?? continue
+        if prof.github_writes is .Some(.Deny) { deny = true }
+        else if prof.github_writes is .Some(.Ask) { ask = true }
+        else if prof.github_writes is .Some(.Allow) { allow = true }
+    }
+    if deny { return .Some(.Deny) }
+    if ask { return .Some(.Ask) }
+    if allow { return .Some(.Allow) }
+    .None
+}
+
+fn github_write_allowed(s: State, project: u64, role: str) -> bool {
+    match github_write_gate(s, project, role) {
+        .Some(.Deny) => false
+        .Some(.Ask) => false
+        _ => true
+    }
+}
 
 fn grant_targets(s: State, p: Project) -> Vec<str> needs { std.sys.Process } {
     let repos: Vec<str> = []
-    let main = github_repo(p.directory)
+    let main = github_repo(p.directory).lower()
     if !main.is_empty() { repos.push(main.clone()) }
     for b in besides(s, p) {
-        let repo = github_repo(b.dir)
+        let repo = github_repo(b.dir).lower()
         if !repo.is_empty() && !repos.contains(repo) { repos.push(repo.clone()) }
     }
     move repos
@@ -25,41 +281,126 @@ fn visible_targets(s: State, p: Project) -> Vec<str> needs { std.sys.Process } {
     move repos
 }
 
+/// Revoking a repository rule also revokes every durable receipt for that
+// project and repository. Re-granting later cannot revive an older request.
+priv fn drop_receipts_for_repo(mut db: bsqlite.Database, project: u64, repo: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = read_sql(mut db, "SELECT name, value FROM options WHERE name LIKE ?", [txt("${RECEIPT_SOURCE}%")])?
+    for i in 0..rows.len() {
+        let rc = std.json.decode<GithubReceipt>(text_at(rows, i, 1)) ?? continue
+        if rc.project == project && rc.repos.contains(repo) {
+            let _ = run_sql(mut db, "DELETE FROM options WHERE name = ?", [txt(text_at(rows, i, 0))])?
+        }
+    }
+}
+
 fn change_github(mut db: bsqlite.Database, s: State, p: Project, repo: str, scope: str, allow: bool) -> bool needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
-    let repo = repo.lower()
-    if !grantable(scope) || !outside_repo(repo) || (allow && !grant_targets(s, p).contains(repo)) { return false }
-    let sql = if allow { "INSERT OR IGNORE INTO rules(project, text) VALUES(?, ?)" } else { "DELETE FROM rules WHERE project = ? AND text = ?" }
-    let _ = run_sql(mut db, sql, [num(p.id), txt("github:$repo:$scope")])?
+    let clean = repo.lower()
+    if !grantable(scope) || !outside_repo(clean) || (allow && !grant_targets(s, p).contains(clean)) { return false }
+    db.transaction_immediate { mut tx =>
+        let sql = if allow { "INSERT OR IGNORE INTO rules(project, text) VALUES(?, ?)" } else { "DELETE FROM rules WHERE project = ? AND text = ?" }
+        let _ = run_sql(mut tx, sql, [num(p.id), txt("github:$clean:$scope")])?
+        if !allow { drop_receipts_for_repo(mut tx, p.id, clean)? }
+    }?
     true
 }
 
+/// Owner-only opt-in preset: adds or revokes every supported repository action
+/// for one attached repository, and nothing else.
+fn change_github_preset(mut db: bsqlite.Database, s: State, p: Project, repo: str, allow: bool) -> bool needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
+    let clean = repo.lower()
+    if !outside_repo(clean) || (allow && !grant_targets(s, p).contains(clean)) { return false }
+    db.transaction_immediate { mut tx =>
+        for scope in GITHUB_SCOPES {
+            if allow { let _ = run_sql(mut tx, "INSERT OR IGNORE INTO rules(project, text) VALUES(?, ?)", [num(p.id), txt("github:$clean:$scope")])? }
+            else { let _ = run_sql(mut tx, "DELETE FROM rules WHERE project = ? AND text = ?", [num(p.id), txt("github:$clean:$scope")])? }
+        }
+        if !allow { drop_receipts_for_repo(mut tx, p.id, clean)? }
+    }?
+    true
+}
+
+/// Owner-only routine PR preset: only ordinary project PR actions, never merge,
+/// release, labels, issues, ready, deletes, security or force-push. Turning the
+/// preset off removes only its own grants and still revokes repo receipts.
+fn change_github_routine_preset(mut db: bsqlite.Database, s: State, p: Project, repo: str, allow: bool) -> bool needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
+    let clean = repo.lower()
+    if !outside_repo(clean) || (allow && !grant_targets(s, p).contains(clean)) { return false }
+    db.transaction_immediate { mut tx =>
+        for scope in ROUTINE_PR_SCOPES {
+            if allow { let _ = run_sql(mut tx, "INSERT OR IGNORE INTO rules(project, text) VALUES(?, ?)", [num(p.id), txt("github:$clean:$scope")])? }
+            else { let _ = run_sql(mut tx, "DELETE FROM rules WHERE project = ? AND text = ?", [num(p.id), txt("github:$clean:$scope")])? }
+        }
+        if !allow { drop_receipts_for_repo(mut tx, p.id, clean)? }
+    }?
+    true
+}
+
+fn change_github_routine(mut db: bsqlite.Database, s: State, p: Project, repo: str, allow: bool) -> bool needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
+    change_github_routine_preset(mut db, s, p, repo, allow)?
+}
+
+fn change_github_pr_preset(mut db: bsqlite.Database, s: State, p: Project, repo: str, allow: bool) -> bool needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
+    change_github_routine_preset(mut db, s, p, repo, allow)?
+}
+
+/// Whether the task already has a published draft, so publication updates an
+/// existing agent-owned branch instead of opening a new draft.
+fn github_updating(p: Project, r: Run) -> bool {
+    let max_id = 0u64
+    for x in p.runs { if x.id > max_id { max_id = x.id } }
+    let current = r.clone()
+    current.task = r.task
+    current.publish = true
+    current.id = if r.publish { r.id } else { max_id + 1 }
+    !prior_drafts(p.runs, current).is_empty()
+}
+
 fn batch_permission(mut db: bsqlite.Database, s: State, p: Project, r: Run, deeds: Vec<Deed>) -> str needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
-    if deeds.is_empty() || p.paused || p.gone_as != 0 || mode_for(s.team, p, r.role) == 0 || mode_for_with(s, p, r.role) == 0 || !switched_off(p, r.agent, r.role).is_empty() { return "" }
-    let name = deeds[0].repo
-    let dir = if name.is_empty() { p.directory.clone() } else { "" }
-    for b in besides(s, p) { if b.name == name { dir = b.dir.clone() } }
-    if dir.is_empty() { return "" }
-    let repo = github_repo(dir)
-    if !outside_repo(repo) { return "" }
+    if deeds.is_empty() || p.paused || p.gone_as != 0 || !r.delegated.is_empty() || mode_for(s.team, p, r.role) == 0 || mode_for_with(s, p, r.role) == 0 || !switched_off(p, r.agent, r.role).is_empty() || !github_write_allowed(s, p.id, r.role) { return "" }
+    let updating = github_updating(p, r)
+    let repo = ""
     for d in deeds {
-        let scope = github_scope(d, name)
+        let name = d.repo.clone()
+        let dir = if name.is_empty() { p.directory.clone() } else { "" }
+        for b in besides(s, p) { if b.name == name { dir = b.dir.clone() } }
+        if dir.is_empty() { return "" }
+        let target = github_repo(dir).lower()
+        if !outside_repo(target) { return "" }
+        let scope = github_scope(d, name, updating)
         if !grantable(scope) { return "" }
-        let rows = read_sql(mut db, "SELECT id FROM rules WHERE project = ? AND text = ?", [num(p.id), txt("github:$repo:$scope")])?
+        let rows = read_sql(mut db, "SELECT id FROM rules WHERE project = ? AND text = ?", [num(p.id), txt("github:$target:$scope")])?
         if rows.len() != 1 { return "" }
+        if repo.is_empty() { repo = target.clone() } else if repo != target { return "" }
     }
     move repo
 }
 
+fn bound_receipt(r: Run) -> Option<GithubReceipt> {
+    if !r.publish || !r.delegated.is_empty() { return .None }
+    let plan = std.json.decode<Plan>(r.plan) ?? return .None
+    plan.github_receipt
+}
+
 fn bound_repo(r: Run) -> str {
-    if !r.publish || r.node != "Local" || !r.delegated.is_empty() { return "" }
+    if !r.publish || !r.delegated.is_empty() { return "" }
     let plan = std.json.decode<Plan>(r.plan) ?? return ""
+    if plan.github_receipt is .Some(rc) { return rc.repo.clone() }
     plan.github_bound.clone()
 }
 
-// Only a local worker can consult the owner's board. Re-read the live run and
-// policy before every effect, including the second write of an approved batch.
+// Local workers consult the board directly. Remote workers validate the
+// scoped, expiring receipt and ask the hub to recheck revocation and current
+// policy before every external effect. Neither trusts agent text or raw gh.
 fn still_granted(job: str, t: Ticket, q: Request, i: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    if t.node != "Local" || q.seen.len() != t.deeds.len() || i >= t.deeds.len() { return false }
+    if q.seen.len() != t.deeds.len() || i >= t.deeds.len() { return false }
+    if t.node != "Local" {
+        if job.is_empty() || !receipt_local_ok(t, q, i) { return false }
+        let .Some(rc) = t.github_receipt else { return false }
+        let answer = ask(job, receipt_recheck_question(i, rc), 300)
+        return answer == "allow"
+    }
+    let run_id = if t.grant_run != 0 { t.grant_run } else { match t.github_receipt { .Some(rc) => rc.run, .None => return false } }
+    if job.is_empty() { return false }
     let pool = std.path.parent(job) ?? return false
     let root = std.path.parent(pool) ?? return false
     if pool != "$root/jobs" { return false }
@@ -67,14 +408,26 @@ fn still_granted(job: str, t: Ticket, q: Request, i: u64) -> bool needs { std.sy
     defer bsqlite.Database.close(move db)
     let s = State { home: root.clone(), projects: [] }
     let _ = sync(mut db, mut s)?
-    let answers = read_sql(mut db, "SELECT id FROM decisions WHERE run = ? AND answer = 'allow' AND source = ?", [num(t.grant_run), txt(GRANT_SOURCE)])?
+    let answers = read_sql(mut db, "SELECT id FROM decisions WHERE run = ? AND answer = 'allow' AND source = ?", [num(run_id), txt(GRANT_SOURCE)])?
     if answers.is_empty() { return false }
-    let .Some(k) = project_of(s, t.grant_run) else { return false }
+    let .Some(k) = project_of(s, run_id) else { return false }
     let p = s.projects[k]
     for r in p.runs {
-        if r.id != t.grant_run || !r.live || r.stop || r.job != job || std.json.encode(deeds_of(r)) != std.json.encode(t.deeds) { continue }
+        if r.id != run_id || !r.live || r.stop || r.job != job || std.json.encode(deeds_of(r)) != std.json.encode(t.deeds) { continue }
+        if t.github_receipt is .Some(ticket_rc) {
+            let .Some(stored) = bound_receipt(r) else { return false }
+            let .Some(durable) = load_receipt(mut db, r.id)? else { return false }
+            if std.json.encode(stored) != std.json.encode(ticket_rc) || std.json.encode(durable) != std.json.encode(stored) { return false }
+            if !receipt_current(mut db, s, p, r, stored)? { return false }
+            if !receipt_local_ok(t, q, i) { return false }
+            if !stored.repos.contains(q.seen[i].repo.lower()) { return false }
+            return true
+        }
+        // Legacy board receipt: only the original three narrow scopes remain valid.
         let repo = bound_repo(r)
-        if repo.is_empty() || q.seen[i].repo.lower() != repo || github_repo(q.seen[i].dir) != repo { return false }
+        if repo.is_empty() || q.seen[i].repo.lower() != repo || github_repo(q.seen[i].dir).lower() != repo { return false }
+        let updating = github_updating(p, r)
+        for d in t.deeds { if !legacy_ticket_scope_ok(d, updating) { return false } }
         return batch_permission(mut db, s, p, r, t.deeds)? == repo
     }
     false

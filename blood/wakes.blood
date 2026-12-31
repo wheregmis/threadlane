@@ -154,7 +154,7 @@ fn follow_up(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clo
                     }
                     continue
                 }
-                if !r.told && column(r.status) == 2 && !one_of([CANCELLED, STOPPED, DECLINED], r.status) {
+                if !r.told && failed_status(r.status) && !one_of([CANCELLED, STOPPED, DECLINED], r.status) {
                     heads.push("$name failed")
                     parts.push("$title\nStatus: ${r.status}\n${short_label(r.output, 3000)}")
                     told.push(r.id)
@@ -323,7 +323,7 @@ test "the lead answers a question, has findings fixed and checked again, and sto
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
         add_project(mut db, "/code")?
-        for name in [LEAD, "Engineer"] { assert save_member(mut db, [], Member { name: name.clone(), agent: "Codex", mode: 3 })?.is_empty() }
+        for name in [LEAD, "Engineer","Reviewer"] { assert save_member(mut db, [], Member { name: name.clone(), agent: "Codex", mode: 3 })?.is_empty() }
         let talk = add_task(mut db, 1, "Add export", CHAT, [])?
         let _ = enqueue(mut db, talk, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", prompt: "Add export as CSV" })?
         let s = State { projects: [], home: "/board" }
@@ -352,11 +352,11 @@ test "the lead answers a question, has findings fixed and checked again, and sto
         // Findings go back twice. A review that says it is ready wakes nobody.
         for n in 0..3u64 {
             let work = s.projects[0].runs[last_work(s.projects[0], 1) ?? 0].clone()
-            settle_turn(mut db, s, work, "/none", Reply { status: DONE, output: "Built", session: "b", changes: "diff" })?
+            settle_turn(mut db, s, work, "/none", Reply { status: DONE, output: "Built", session: "b", changes: "diff", revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" })?
             let _ = sync(mut db, mut s)?
             let check = s.projects[0].runs[review_of(s.projects[0], 1) ?? 0].clone()
             assert check.prompt.contains("\"Not ready\"")
-            settle_turn(mut db, s, check, "/none", Reply { status: DONE, output: "**Not ready**\nexport.ts:3 loses quotes" })?
+            settle_turn(mut db, s, check, "/none", Reply { status: DONE, output: "Not ready\nChecks: export test failed\nexport.ts:3 loses quotes",revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" })?
             let _ = sync(mut db, mut s)?
             follow_up(mut db, s)?
             let _ = sync(mut db, mut s)?
@@ -377,6 +377,7 @@ test "the report waits for reviews, a failure can be tried again, and other task
         defer bsqlite.Database.close(move db)
         add_project(mut db, "/code")?
         assert save_member(mut db, [], Member { name: LEAD, agent: "Codex", mode: 3 })?.is_empty()
+        assert save_member(mut db, [], Member { name: "Reviewer", agent: "Codex", mode: 3 })?.is_empty()
         let talk = add_task(mut db, 1, "Add export", CHAT, [])?
         let _ = enqueue(mut db, talk, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", prompt: "Add export" })?
         let s = State { projects: [], home: "/board" }
@@ -405,12 +406,12 @@ test "the report waits for reviews, a failure can be tried again, and other task
         assert again.delegated == "work" && again.tree == "*" && again.live && lead_turn(s).output.contains("Started T-$build again")
         let _ = run_sql(mut db, "UPDATE runs SET tree = 'T-2-x' WHERE id = ?", [num(again.id)])?
         let _ = sync(mut db, mut s)?
-        settle_turn(mut db, s, s.projects[0].runs[4].clone(), "/none", Reply { status: DONE, output: "Built", changes: "diff" })?
+        settle_turn(mut db, s, s.projects[0].runs[4].clone(), "/none", Reply { status: DONE, output: "Built", changes: "diff",revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" })?
         let _ = sync(mut db, mut s)?
         report_goals(mut db, s)?
         let _ = sync(mut db, mut s)?
         assert !lead_turn(s).live
-        settle_turn(mut db, s, s.projects[0].runs[review_of(s.projects[0], 1) ?? 0].clone(), "/none", Reply { status: DONE, output: "Ready\nAll good" })?
+        settle_turn(mut db, s, s.projects[0].runs[review_of(s.projects[0], 1) ?? 0].clone(), "/none", Reply { status: DONE, output: "Ready\nChecks: export tests passed\nAll good",revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" })?
         let _ = sync(mut db, mut s)?
         follow_up(mut db, s)?
         let _ = sync(mut db, mut s)?

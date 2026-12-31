@@ -141,6 +141,8 @@ test "linked reviews hand one repair to the original author and publish a fresh 
             let _ = sync(mut db,mut s)?
             assert linked_review_words(s.projects[0],pin).contains("pending publication")
             assert s.live.len() == 1
+            assert s.projects[0].tasks[round].after.is_empty()
+            assert finished(s.projects[0],0) == (round == 2)
             let pending = s.projects[0].runs[s.projects[0].runs.len()-1].clone()
             assert pending.publish && pending.live && !pending.approved
             let t = Ticket {agent:0,node:"Local",prompt:"",base:pin.clone(),review:true,publish:true,deeds:deeds_of(pending)}
@@ -247,3 +249,46 @@ test "linked reviews hand one repair to the original author and publish a fresh 
 }
 
 @derive(std.Json) struct ReviewFixture { state:str, commit_id:str, body:str }
+
+test "dogfood legacy published work still gets commit-pinned review without local outcome receipt" {
+    provide { std.sys.Host } {
+        let tmp=std.test.TempDir.with_prefix("threadlane-legacy-review-")?
+        defer tmp.close_quiet()
+        let home=tmp.path()
+        let dir="$home/code"
+        std.sys.Fs.make_dir_all(dir)?
+        assert git(dir,["init","--quiet","--initial-branch=main"]).status==DONE
+        assert git(dir,["remote","add","origin","https://github.com/acme/repo.git"]).status==DONE
+        assert git(dir,["commit","--quiet","--allow-empty","-m","base"]).status==DONE
+        let base=git(dir,["rev-parse","HEAD"]).output
+        assert git(dir,["commit","--quiet","--allow-empty","-m","published"]).status==DONE
+        let head=git(dir,["rev-parse","HEAD"]).output
+        let repo="acme/repo"
+        let url="https://github.com/$repo/pull/7"
+        let tree="T-1-author"
+        let db=open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,dir)?
+        let _=db.exec("UPDATE projects SET mode=3")?
+        assert save_member(mut db,[],Member {name:"Reviewer",about:"Check it.",agent:"Codex",mode:3})?.is_empty()
+        let task=add_task(mut db,1,"Prior published work",TASK,[])?
+        let a=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Local",tree:tree.clone(),session:"prior-session",status:""})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,changes=? WHERE id=?",[txt(DONE),txt("Prior change"),num(a)])?
+        let sent=enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",tree:tree.clone(),node:"Local",publish:true})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,output=? WHERE id=?",[txt(DONE),txt("$PULL_LINE$url"),num(sent)])?
+        let _=run_sql(mut db,"INSERT INTO pulls(task,url,state) VALUES(?,?,'OPEN')",[num(task),txt(url)])?
+        let s=State {home:home.clone(),projects:[]}
+        let pr=GithubPull {number:7,state:"OPEN",url:url.clone(),headRepository:repo.clone(),headRefName:branch(tree),isCrossRepository:false,ownership_hold:"",baseRefOid:base.clone(),headRefOid:head.clone()}
+        pr.meta_at=unix_now()
+        pr.detail_at=pr.meta_at
+        pr.detail_mark=detail_mark(pr)
+        let _=sync(mut db,mut s)?
+        assert option_of(s,"auto-review-outcome:$task").is_empty()
+        reconcile_linked_review(mut db,s,task,repo,pr)?
+        reconcile_linked_review(mut db,s,task,repo,pr)?
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].tasks.len()==2
+        assert s.projects[0].tasks[1].base==linked_pin(repo,pr)
+        assert s.projects[0].runs[last_work(s.projects[0],1) ?? fail bsqlite.Error.Io].role=="Reviewer"
+    }
+}

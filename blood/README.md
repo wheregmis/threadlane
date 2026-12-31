@@ -523,14 +523,29 @@ To keep an agent out of one project, switch it off under **Approvals**, or with
 `threadlane project off codex`. It gets no new work there, a lead does not plan with it,
 and it does not step in for another agent. What it is doing goes on.
 
-GitHub changes ask by default. In Approvals → GitHub, the owner can allow comments,
-title-only edits and label changes for each attached GitHub repository. Run
-`threadlane approvals github` to list settings or `threadlane approvals github owner/repo comment allow`
-to change one. Use `title` or `labels` for the other scopes and `ask` to revoke.
-Only Local runs above Ask can use a grant. Revocation stops subsequent automatic
-writes. Existing manual requests keep their original approval path. Agent questions also wait, except those the
-lead can answer in Auto. The automatic review on GitHub requests is a rules-based warning about the proposed actions.
-It cannot approve them.
+GitHub changes ask by default. In Approvals → GitHub, the owner can explicitly allow
+each supported action per attached repository: `comment`, `title`, `labels`, `issue`,
+`open` (draft pull request), `update` (push to an existing agent-owned branch), `ready`
+(mark ready and request reviewers), `resolve` (reply to and resolve exact review threads
+on the current agent-owned PR at its exact head and base), `merge`, and `release`
+(semantic version tag at a checked commit). The opt-in **Routine PR actions** preset
+enables only `comment`, `title`, `open`, `update` and `resolve` for one repository; it
+never enables merge, release, labels, issues, ready, deletes, security or force-push.
+The separate **Allow all supported repo actions** preset explicitly turns on all ten for
+one repository. Nothing is granted by default and revoking one scope or a preset takes
+effect before the next external effect. Run `threadlane approvals github` to list
+settings, or `threadlane approvals github owner/repo merge allow`. Use `routine` for the
+ordinary PR preset, `all` for the full preset, and `ask` to revoke. Every grant is scoped to that repository and project only: it
+is not unrestricted shell or network access and does not allow raw `gh`, deletes,
+credential or security changes, force-push, or edits outside the listed action shapes.
+Only Local or remote runs above Ask with fresh policy and worker evidence can use a grant;
+a scoped expiring receipt is rechecked against current policy, worker, branch and head
+before each external effect, and revocation stops subsequent automatic writes. Merge also
+requires current exact-head CI, an independent exact-head approval and protected branch
+rules. Release tags require a semantic version and checked commit and never auto-run raw
+`gh release` commands. Existing manual requests keep their original approval path. Agent
+questions also wait, except those the lead can answer in Auto. The automatic review on
+GitHub requests is a rules-based warning about the proposed actions. It cannot approve them.
 
 Agents cannot approve or start work in your name. The system lets Claude and
 OpenCode, and everything they start, write only to their copy of the project, temporary

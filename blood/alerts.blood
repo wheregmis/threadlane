@@ -33,10 +33,19 @@ extern service NoticeSys {
 // How long a question waits before its one reminder.
 const REMIND: i64 = 600
 
+/// Whether a live job currently carries a real owner decision request.
+/// Internal Lead fact waits and stopped runs are not owner decisions.
+fn owner_request(s: State, job: Live) -> bool {
+    if job.request.is_empty() { return false }
+    if job.project >= s.projects.len() || job.index >= s.projects[job.project].runs.len() { return true }
+    let r = s.projects[job.project].runs[job.index]
+    !r.lead_wait && !r.stop
+}
+
 /// How many things wait for the person.
 fn waiting(s: State) -> u64 {
     let count = 0u64
-    for job in s.live { if !job.request.is_empty() { count += 1 } }
+    for job in s.live { if owner_request(s, job) { count += 1 } }
     for p in s.pulls { if needs_look(p) || repair_intent_for_pull(s, p) is .Some(_) { count += 1 } }
     count
 }
@@ -141,7 +150,7 @@ fn announce(mut s: State, now: i64) -> (Vec<Alert>, Vec<str>) {
             let fast = r.routine > 0 && s.routine_known && r.id > s.routine_cursor
             if active.contains(r.id) || (!fast && !previous.contains(r.id)) || r.routine_quiet || r.status == CANCELLED || r.status == DECLINED || r.status == STOPPED { continue }
             // Manual successful results have the existing in-app badge, not a new toast.
-            if column(r.status) != 2 && !(r.routine > 0 && r.status == DONE) { continue }
+            if !failed_status(r.status) && !(r.routine > 0 && r.status == DONE) { continue }
             post.push(Alert { id: "end-${p.tasks[r.task].id}", title: "${project_name(p)}: ${routine_words(r)}", body: "${task_name(p, r.task)}\n${headline(r.output, 300)}" })
         } }
         s.routine_cursor = newest

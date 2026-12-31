@@ -1,6 +1,6 @@
 namespace threadlane
 
-const LANES: [str; 4] = ["To do", "Running", "Needs you", "Done"]
+const LANES: [str; 5] = ["To do", "Running", "Needs you", "Done", "In review"]
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, Setenv, NoticeSys } {
@@ -148,7 +148,7 @@ fn sidebar_live(s: State) -> SidebarLive {
         if job.project >= s.projects.len() { continue }
         let known = job.index < s.projects[job.project].runs.len()
         let idle = known && before_start(s.projects[job.project].runs[job.index].status)
-        if !job.request.is_empty() { asks[job.project] += 1 } else if !idle { running[job.project] = true }
+        if owner_request(s, job) { asks[job.project] += 1 } else if !idle { running[job.project] = true }
         if !job.dir.is_empty() && known && !idle {
             let _ = busy.insert(s.projects[job.project].runs[job.index].node.clone())
         }
@@ -226,8 +226,8 @@ fn going(s: State) -> Vec<u64> {
             let p = s.projects[job.project]
             let r = p.runs[job.index]
             if r.status == NEXT || dormant(p, r) { continue }
-            if job.request.is_empty() && p.tasks[r.task].kind == CHAT { continue }
-            let place = if !job.request.is_empty() { 0u64 } else if before_start(r.status) { 2 } else { 1 }
+            if !owner_request(s, job) && p.tasks[r.task].kind == CHAT { continue }
+            let place = if owner_request(s, job) { 0u64 } else if before_start(r.status) { 2 } else { 1 }
             if place == turn { out.push(n) }
         }
     }

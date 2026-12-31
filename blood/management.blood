@@ -269,6 +269,7 @@ fn hold_management(mut db: bsqlite.Database,s: State,r: Run,dir: str,reply: Repl
         if wrong.is_empty() && question.is_empty() { wrong = "Cannot verify the binding and repository. Review the current configuration again." }
         if !wrong.is_empty() {
             let done = Reply { output:"${a.message}\n\nThreadlane did not save anything: $wrong", ..reply.clone() }
+            if !claim_current(mut tx, r)? { return false }
             finish(mut tx,r,done)?
             if project > 0 && change_reviewer(s,r,reply.changes) is .Some(by) { let _ = queue_change_review(mut tx,s,r,by)? }
             return true
@@ -644,6 +645,7 @@ test "a fast approved worker result keeps its management card and original code 
             set_option(mut db,"auto-workers:1","1")?
             if outcome=="decline without review" { set_option(mut db,"auto-reviews:1","0")? }
             assert save_member(mut db,[],Member {name:"Engineer",agent:"Codex",model:"gpt-6#medium",mode:3})?.is_empty()
+            assert save_member(mut db,[],Member {name:"Reviewer",agent:"Codex",mode:3})?.is_empty()
             let goal = add_task(mut db,1,"Improve the product",GOAL,[])?
             let task = add_task(mut db,1,"Implement export",TASK,[],goal)?
             let run = enqueue(mut db,task,Run {task:0,agent:"Codex",role:"Engineer",model:"gpt-6#medium",node:"mac",status:"",prompt:"Implement export",delegated:"work",tree:"*"})?

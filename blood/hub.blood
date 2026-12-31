@@ -185,6 +185,7 @@ fn stage_paused(output: str) -> bool {
 }
 
 fn finished(p: Project, k: u64) -> bool {
+    if !review_phase(p,k).is_empty() { return false }
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
         if r.task == k && !r.publish { return r.status == DONE && !unfinished(r) && (p.tasks[k].workflow_stage.is_none() || !stage_paused(r.output)) }
@@ -395,7 +396,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
     let r = p.runs[j].clone()
     let born = if owner_started(r) { num_at(read_sql(mut db, "SELECT COALESCE(MIN(at), 0) FROM steps WHERE run = ?", [num(r.id)])?, 0, 0).to_i64() } else { 0 }
     let pick = choose(s, i, j, born)
-    if !pick.node.is_empty() && pick.node != "Local" && !bound_repo(r).is_empty() { return }
+    if !pick.node.is_empty() && pick.node != "Local" && !bound_repo(r).is_empty() && bound_receipt(r) is .None { return }
     let pool = if pick.node == "Local" { "${s.home}/jobs" } else { route(s, pick.node) }
     if pick.reason.is_empty() {
         if pick.node == "Local" { std.sys.Fs.make_dir_all(pool) ?? {} }
@@ -512,7 +513,31 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             let reg = load_registry(s)
             let resolved_spec = resolve_agent(reg, r.agent)
             let spec_id = if resolved_spec is .Some(sp) { sp.id.clone() } else { r.agent.lower() }
-            let ticket = Ticket { grant_run: if !bound_repo(r).is_empty() { r.id } else { 0 }, access: access_rules(s, agent_index(r.agent)), review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: task_subject(r.tree), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), verified_until: pick.verified_until, revision: pick.revision.clone(), existing: !pick.revision.is_empty() || (!r.publish && r.prompt.starts_with(HANDOFF_SCOPE)), publish: r.publish, github_login: planned_publisher(r), deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf, owner_at: if born > 0 { born.to_u64() } else { 0 }, sandbox: sandbox_for(s, p.id, !r.delegated.is_empty()), agent_id: spec_id, agent_spec: resolved_spec, workspace_mode: workspace_mode_of(s, p.id) }
+            // Renew only an existing receipt: new owner rules enabled after the
+            // request never widen or activate an earlier action.
+            let prior_receipt = bound_receipt(r)
+            let plan_old = std.json.decode<Plan>(r.plan) ?? Plan {}
+            let grant_receipt: Option<GithubReceipt> = if prior_receipt is .Some(old) {
+                let renewed = old.clone()
+                renewed.expires = unix_now().to_u64() + RECEIPT_TTL
+                let stored_match = match load_receipt(mut db, r.id)? {
+                    .Some(durable) => std.json.encode(durable) == std.json.encode(old),
+                    .None => false
+                }
+                if stored_match && receipt_current(mut db, s, p, r, renewed)? {
+                    save_receipt(mut db, renewed.clone())?
+                    let plan_next = Plan { github_receipt: .Some(renewed.clone()), ..plan_old.clone() }
+                    r.plan = std.json.encode(plan_next)
+                    let _ = run_sql(mut db, "UPDATE runs SET plan = ?, approved = 1 WHERE id = ? AND live = 1 AND stop = 0 AND job = ?", [txt(r.plan.clone()), num(r.id), txt(dir)])?
+                    .Some(renewed)
+                } else {
+                    let plan_next = Plan { github_receipt: .None, github_bound: "", ..plan_old.clone() }
+                    r.plan = std.json.encode(plan_next)
+                    let _ = run_sql(mut db, "UPDATE runs SET plan = ?, approved = 0 WHERE id = ? AND live = 1 AND stop = 0 AND job = ?", [txt(r.plan.clone()), num(r.id), txt(dir)])?
+                    .None
+                }
+            } else { .None }
+            let ticket = Ticket { grant_run: if r.node == "Local" && grant_receipt is .None && !bound_repo(r).is_empty() { r.id } else { 0 }, github_receipt: grant_receipt, access: access_rules(s, agent_index(r.agent)), review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: task_subject(r.tree), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), verified_until: pick.verified_until, revision: pick.revision.clone(), existing: !pick.revision.is_empty() || (!r.publish && r.prompt.starts_with(HANDOFF_SCOPE)), publish: r.publish, github_login: planned_publisher(r), deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf, owner_at: if born > 0 { born.to_u64() } else { 0 }, sandbox: sandbox_for(s, p.id, !r.delegated.is_empty()), agent_id: spec_id, agent_spec: resolved_spec, workspace_mode: workspace_mode_of(s, p.id) }
             let drafts = if wants_draft(r) { prior_drafts(p.runs, r) } else { [] }
             // Same-checkout linked publications retain the per-repository publisher.
             if ticket.also.is_empty() || drafts.any(|x| x.node != r.node || x.tree != r.tree) || ticket.deeds.any(|d| d.replace > 0) {
@@ -560,6 +585,7 @@ fn finish(mut db: bsqlite.Database, r: Run, reply: Reply, pending_action: bool =
     let (kind, quiet, output) = if r.publish && r.routine > 0 { ("intermediate", true, reply.output.clone()) } else { classify_routine(mut db, r, reply)? }
     let finished = run_sql(mut db, "UPDATE runs SET waiting = '', failure = ?, status = ?, output = ?, session = ?, changes = ?, routine_result = ?, routine_quiet = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
         [txt(lead_failure(reply)), txt(reply.status), txt(output), txt(session), txt(reply.changes), txt(kind), num(if quiet { 1 } else { 0 }), num(r.id)])?
+    if finished == 1 && r.delegated == "review" { record_task_verdict(mut db,r,reply)? }
     if finished == 1 { settle_news_fix(mut db, r, reply)? }
     if finished == 1 && r.publish { remember_image_receipts(mut db, r, reply.images_sent)? }
     if finished == 1 && !r.publish && r.routine > 0 && reply.status == DONE {
@@ -578,8 +604,12 @@ fn finish(mut db: bsqlite.Database, r: Run, reply: Reply, pending_action: bool =
 
 /// Store a result, then drop the job folder. The folder stays if the store fails.
 fn settle(mut db: bsqlite.Database, r: Run, dir: str, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
-    db.transaction_immediate { mut tx => finish(mut tx, r, reply)? }?
-    discard(dir)
+    let finished = db.transaction_immediate { mut tx =>
+        if !claim_current(mut tx, r)? { return false }
+        finish(mut tx, r, reply)?
+        true
+    }?
+    if finished { discard(dir) }
 }
 
 // The file behind a lock on "lock" in a job folder.
@@ -605,29 +635,41 @@ fn run_in(p: Project, id: u64) -> Option<u64> {
     .None
 }
 
+/// One watcher at a time handles a worker result. The OS releases this claim
+/// on a crash, so the durable receipt and exact run/job/tries checks recover it.
+priv fn result_guard(home: str, r: Run, dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    if home.is_empty() || dir.is_empty() { return .None }
+    let locks = "$home/result-claims"
+    std.sys.Fs.make_dir_all(locks) ?? return .None
+    std.sys.Fs.try_lock_path("$locks/${r.id}-${r.tries}-${identity_hash(dir)}") ?? .None
+}
+
 fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let dir = r.job.clone()
     // Look before reading the result: a worker saves its result first and only then lets go.
     let gone = r.node == "Local" && abandoned(dir)
     let raw = std.sys.Fs.read_text("$dir/result") ?? ""
     if !raw.is_empty() {
+        let .Some(claim) = result_guard(s.home, r, dir) else { return }
+        defer claim.release()
         let reply = std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." }
         if r.node != "Local" { temper(mut reply) }
-        if r.status == APPROVED && !r.waiting.is_empty() { let _ = run_sql(mut db, "UPDATE runs SET waiting = '' WHERE id = ? AND live = 1 AND job = ?", [num(r.id), txt(dir)])? }
+        if !note_use(mut db, s.home, r, reply, dir)? { return }
+        if r.status == APPROVED && !r.waiting.is_empty() { let _ = run_sql(mut db, "UPDATE runs SET waiting = '' WHERE id = ? AND live = 1 AND job = ? AND tries = ?", [num(r.id), txt(dir), num(r.tries)])? }
         if reply.output.contains("report_threadlane_limitation") {
             if project_of(s, r.id) is .Some(i) && can_report_limitation(s, s.projects[i], r) {
                 let answer = read_plan(reply.output, s.team)
                 if answer.problem.is_empty() { capture_limitation(mut db, s.projects[i].id, r.id, answer.plan.report_threadlane_limitation)? }
             }
         }
-        note_use(mut db, s.home, r, reply)?
         note_access(mut db, r, reply)?
         save_todo(mut db, r, reply.todo)?
         if !r.publish && r.agent == "Codex" && workspace_empty(reply) {
             let i = project_of(s, r.id) ?? fail bsqlite.Error.Io
             let task = s.projects[i].tasks[r.task].id
             reply.output.push("\n\nHeld · Codex shared workspace credits exhausted on ${worker_name(s, r.node)} · run ${r.id}. Check with the workspace owner. Keep the original session and edits. Verify worktree, revision and prior external actions before continuing.")
-            db.transaction_immediate { mut tx =>
+            let saved = db.transaction_immediate { mut tx =>
+                if !claim_current(mut tx, r)? { return false }
                 if valid_merge_oid(reply.revision) && guest_of(s, r.node) == 0 {
                     if !reply.session.is_empty() && r.node != "Local" && !r.role.is_empty() && option_of(s, fallback_key(s.projects[i].id, r.role)) == r.node {
                         reply.output.push("\n\nOnly after independently verifying a clean matching Local Mac worktree and no prior external effects, enter this exact first line in the reply box, followed by new instructions on the next line:\n${review_line(r.id, reply.revision)}")
@@ -636,11 +678,12 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
                 }
                 if s.projects[i].tasks[r.task].kind != CHAT { set_option(mut tx, "interrupted:$task", "${r.id}")? }
                 finish(mut tx, r, reply)?
+                true
             }?
-            discard(dir)
+            if saved { discard(dir) }
             return
         }
-        note_limit(mut db, r, reply)?
+        if !note_limit_current(mut db, r, reply, dir)? { return }
         if reply.status == ACCOUNT_WAIT && reply.limit && r.tries >= LIMIT_TRIES {
             reply.status = ACCOUNT_BLOCKED
             reply.output = "The account retry limit was reached; review and resume explicitly.\n${reply.output}"
@@ -686,7 +729,20 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     let covered = !job.request.is_empty() && project_of(s, r.id) is .Some(i) && (r.delegated.is_empty() || can_delegate(s, s.projects[i], r)) && granted(s, s.projects[i], r.role, job.question)
     let delegated = r.request.is_empty() && !r.delegated.is_empty() && job.question.starts_with("Start ${agent_words(r.agent, r.model)} on ${r.node} in a worktree of ") && project_of(s, r.id) is .Some(i) && can_delegate(s, s.projects[i], r)
     let format_start = !job.request.is_empty() && format_launch_allowed(mut db,r,job.question)?
-    if !r.stop && option_of(s, "credit-run") != "${r.id}" && !job.request.is_empty() && (covered || delegated || format_start || (r.approved && r.delegated.is_empty())) {
+    let auto_start = r.approved && r.delegated.is_empty()
+    let auto_publish = r.publish && auto_start
+    let publish_ok = if r.publish && !job.request.is_empty() { publish_question_allowed(mut db, s, r, job.question)? } else { false }
+    // A revoked or expired receipt stops remaining remote actions immediately
+    // instead of parking a hidden recheck question for the owner.
+    if !r.stop && r.publish && auto_publish && !job.request.is_empty() && job.question.starts_with(RECHECK_PREFIX) && !publish_ok {
+        let note = "GitHub permission expired, revoked or action changed. Remaining actions stopped."
+        let answer = "deny\n$note"
+        if !(std.sys.Fs.exists("${job.request}/answer") ?? false) { let _ = save_projects("${job.request}/answer", answer.clone()) }
+        let _ = run_sql(mut db, "INSERT INTO decisions(run, request, question, answer, delivered, at, auto, source, scope) SELECT id, ?, ?, ?, 1, ?, 1, ?, 'This GitHub batch only' FROM runs WHERE id = ? AND live = 1 AND stop = 0 AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.run = runs.id AND d.request = ?)",
+            [txt(job.request.clone()), txt(job.question.clone()), txt(answer.clone()), num(unix_now().to_u64()), txt(GRANT_SOURCE.clone()), num(r.id), txt(job.request.clone())])?
+        return
+    }
+    if !r.stop && option_of(s, "credit-run") != "${r.id}" && !job.request.is_empty() && (covered || delegated || format_start || (if r.publish { publish_ok } else { auto_start })) {
         // Pressing Send in Chat was the person's own yes, unless the project starts everything by itself. A retry is Threadlane's.
         let sent = !r.publish && !r.auto && r.tries == 0 && project_of(s, r.id) is .Some(i) && s.projects[i].tasks[r.task].kind == CHAT && mode_for(s.team, s.projects[i], r.role) == 0
         // Describe the grant consumed here. A queued start can outlive a settings change.
@@ -697,7 +753,10 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
             } else { ("Automatic · Always allowed", rule_scope(job.question)) }
         } else if delegated { ("Automatic · delegated start", "This launch only") }
         else if format_start { (FORMAT_START_SOURCE.clone(), "Existing launch policy only") }
-        else if !bound_repo(r).is_empty() { (GRANT_SOURCE.clone(), "${bound_repo(r)} · ${r.prompt}") }
+        else if !bound_repo(r).is_empty() {
+            if bound_receipt(r) is .Some(rc) { (GRANT_SOURCE.clone(), "${rc.repo} · ${std.text.join(rc.scopes, ", ")} · ${r.prompt}") }
+            else { (GRANT_SOURCE.clone(), "${bound_repo(r)} · ${r.prompt}") }
+        }
         else if r.publish && reads_github(deeds_of(r)) { ("Automatic · read-only GitHub", "This GitHub batch only") }
         else if r.tries > 0 { ("Automatic · retry", "This launch only") }
         else if sent { ("Chat send", "This launch only") }
@@ -829,6 +888,7 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     }
     if s.supervised == 0 || s.sleep.last < s.supervised || s.sleep.last - s.supervised >= 60000000000 {
         s.supervised = s.sleep.last
+        if retry_unqueued_reviews(mut db,s)?>0 { let _=sync(mut db,mut s)? }
         supervise_stalls(mut db, s)?
         let _ = sync(mut db, mut s)?
     }
@@ -1063,6 +1123,112 @@ fn discard(dir: str) needs { std.sys.Fs } {
     std.sys.Fs.remove_tree(dir) ?? {}
 }
 
+test "a superseded result cannot record a provider cooldown for its previous agent or node" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = "/board/jobs/.job-limit-race"
+        let next = "/board/jobs/.job-limit-next"
+        std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Quota race", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", status: "", node: "Local", prompt: "x", tree: "*" })?
+        let _ = run_sql(mut db, "UPDATE runs SET job = ?, status = ? WHERE id = ?", [txt(dir), txt(RUNNING), num(id)])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let stale = s.projects[0].runs[0].clone()
+        let limit_reply = Reply { status: "Failed (exit 1)", output: "Free usage limit reached", session: "quota-race-s", limit: true, wait: 600, used: Used { input: 12, output: 2 } }
+        // Accounting succeeded for the current execution before another actor superseded it.
+        assert note_use(mut db, s.home, stale, limit_reply, dir)?
+        let _ = run_sql(mut db, "UPDATE runs SET job = ?, tries = 1, agent = 'Claude', node = 'Office-Linux' WHERE id = ?", [txt(next), num(id)])?
+        // The late cooldown write must fail closed and leave both scopes unheld.
+        assert !note_limit_current(mut db, stale, limit_reply, dir)?
+        let after = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut after)?
+        assert !limited(after, "OpenCode", "Local") && !limited(after, "Claude", "Office-Linux")
+        assert option_of(after, "limit:OpenCode@Local").is_empty() && option_of(after, "limit:Claude@Office-Linux").is_empty()
+        let spent = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(id)])?, 0, 0)) ?? Spent {}
+        assert spent.sum.input == 12 && spent.sum.output == 2
+        // A current result still records the same scope and cooldown duration.
+        let current = Run { id, task: 0, agent: "Claude", status: RUNNING, node: "Office-Linux", job: next.clone(), tries: 1 }
+        let now = unix_now().to_u64()
+        assert note_limit_current(mut db, current, Reply { status: "Failed (exit 1)", output: "usage limit", session: "quota-race-s", limit: true, wait: 600 }, next)?
+        let check = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut check)?
+        let until = std.json.decode<u64>(option_of(check, "limit:Claude@Office-Linux")) ?? 0
+        assert until >= now + 600 && until <= unix_now().to_u64() + 600
+        assert option_of(check, "limit:OpenCode@Local").is_empty()
+        assert !limited(check, "OpenCode", "Local") && limited(check, "Claude", "Office-Linux")
+    }
+}
+
+test "two watchers claim one retry result and a stale replay cannot overwrite it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = "/board/jobs/.job-race"
+        let retry = "/board/jobs/.job-race-2"
+        std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Retry race", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", status: "", node: "Local", prompt: "x", tree: "*" })?
+        let _ = run_sql(mut db, "UPDATE runs SET job = ?, status = ? WHERE id = ?", [txt(dir), txt(RUNNING), num(id)])?
+        let limited = Reply { status: "Failed (exit 1)", output: "Free usage limit reached", session: "race-s", limit: true, wait: 600, used: Used { input: 30, output: 3 } }
+        assert save_projects("$dir/result", std.json.encode(limited))
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let r = s.projects[0].runs[0].clone()
+        // Watcher one claimed the job and charged its result, then paused before settlement.
+        {
+            let .Some(held) = result_guard(s.home, r, dir) else { assert false; return }
+            defer held.release()
+            let _ = note_use(mut db, s.home, r, limited, dir)?
+            // Watcher two sees the same durable result but cannot process it concurrently.
+            watch(mut db, s, r, false)?
+            assert std.sys.Fs.exists("$dir/result") ?? false
+            let row = read_sql(mut db, "SELECT status, job, tries, live FROM runs WHERE id = ?", [num(id)])?
+            assert text_at(row, 0, 0) == RUNNING && text_at(row, 0, 1) == dir && num_at(row, 0, 2) == 0 && num_at(row, 0, 3) == 1
+        }
+        // Watcher one resumes: usage stays charged once and the retry posts once.
+        watch(mut db, s, r, false)?
+        let after = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut after)?
+        let waiting = after.projects[0].runs[0].clone()
+        assert waiting.live && waiting.status == QUEUED && waiting.job.is_empty() && waiting.tries == 1 && waiting.due > unix_now().to_u64()
+        let spent = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(id)])?, 0, 0)) ?? Spent {}
+        assert spent.sum.input == 30 && spent.sum.output == 3
+        // A duplicate watcher with the stale job must not settle the queued retry.
+        watch(mut db, after, r, false)?
+        let stale = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut stale)?
+        let kept = stale.projects[0].runs[0].clone()
+        assert kept.live && kept.status == QUEUED && kept.job.is_empty() && kept.tries == 1 && kept.due == waiting.due && kept.waiting == waiting.waiting
+        // The retry result is a new job and counts its identical turn separately.
+        std.sys.Fs.make_dir_all(retry) ?? fail bsqlite.Error.Io
+        let _ = run_sql(mut db, "UPDATE runs SET job = ?, status = ? WHERE id = ?", [txt(retry), txt(RUNNING), num(id)])?
+        let done = Reply { status: DONE, output: "ok", session: "race-s", used: Used { input: 30, output: 3 } }
+        assert save_projects("$retry/result", std.json.encode(done))
+        let next_state = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut next_state)?
+        let next = next_state.projects[0].runs[0].clone()
+        assert next.job == retry && next.tries == 1
+        watch(mut db, next_state, next, false)?
+        let final_state = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut final_state)?
+        let finished_run = final_state.projects[0].runs[0].clone()
+        assert finished_run.status == DONE && !finished_run.live && finished_run.tries == 1
+        let final_spent = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(id)])?, 0, 0)) ?? Spent {}
+        assert final_spent.sum.input == 60 && final_spent.sum.output == 6
+        // A duplicate of the finished retry cannot reopen or recharge it.
+        watch(mut db, final_state, next, false)?
+        let final_check = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut final_check)?
+        assert final_check.projects[0].runs[0].status == DONE && !final_check.projects[0].runs[0].live
+        let checked = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(id)])?, 0, 0)) ?? Spent {}
+        assert checked.sum.input == 60 && checked.sum.output == 6
+    }
+}
+
 test "a legacy run can still be opened without a worker or session" {
     let raw = "{\"task\":0,\"agent\":\"Codex\",\"status\":\"Done\",\"output\":\"ok\"}"
     let run = std.json.decode<Run>(raw) ?? Run { task: 1, agent: "", status: "" }
@@ -1168,6 +1334,7 @@ test "the hub fills slots in order, holds dependent tasks and passes on one answ
         assert save_projects(stamp_path("/pool", "mac"), std.json.encode(agents))
         let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?
         add_project(mut db, "/code")?
+        set_option(mut db,"auto-reviews:1","0")?
         let one = add_task(mut db, 1, "Build it", TASK, [])?
         let two = add_task(mut db, 1, "Test it", TASK, [one])?
         let three = add_task(mut db, 1, "Other work", TASK, [])?
