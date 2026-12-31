@@ -640,7 +640,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
             if saved { discard(dir) }
             return
         }
-        note_limit(mut db, r, reply)?
+        if !note_limit(mut db, r, reply, dir)? { return }
         if reply.status == ACCOUNT_WAIT && reply.limit && r.tries >= LIMIT_TRIES {
             reply.status = ACCOUNT_BLOCKED
             reply.output = "The account retry limit was reached; review and resume explicitly.\n${reply.output}"
@@ -1059,6 +1059,45 @@ fn discard(dir: str) needs { std.sys.Fs } {
         if entry.name != "ticket" && entry.name != "result" && entry.name != "claimed" && entry.name != LOCK_FILE && entry.name != "holding" && entry.name != "stop" && entry.name != "progress" && entry.name != "todo" && entry.name != "shelf" { return }
     }
     std.sys.Fs.remove_tree(dir) ?? {}
+}
+
+test "a superseded result cannot record a provider cooldown for its previous agent or node" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = "/board/jobs/.job-limit-race"
+        let next = "/board/jobs/.job-limit-next"
+        std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Quota race", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", status: "", node: "Local", prompt: "x", tree: "*" })?
+        let _ = run_sql(mut db, "UPDATE runs SET job = ?, status = ? WHERE id = ?", [txt(dir), txt(RUNNING), num(id)])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let stale = s.projects[0].runs[0].clone()
+        let limit_reply = Reply { status: "Failed (exit 1)", output: "Free usage limit reached", session: "quota-race-s", limit: true, wait: 600, used: Used { input: 12, output: 2 } }
+        // Accounting succeeded for the current execution before another actor superseded it.
+        assert note_use(mut db, s.home, stale, limit_reply, dir)?
+        let _ = run_sql(mut db, "UPDATE runs SET job = ?, tries = 1, agent = 'Claude', node = 'Office-Linux' WHERE id = ?", [txt(next), num(id)])?
+        // The late cooldown write must fail closed and leave both scopes unheld.
+        assert !note_limit(mut db, stale, limit_reply, dir)?
+        let after = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut after)?
+        assert !limited(after, "OpenCode", "Local") && !limited(after, "Claude", "Office-Linux")
+        assert option_of(after, "limit:OpenCode@Local").is_empty() && option_of(after, "limit:Claude@Office-Linux").is_empty()
+        let spent = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(id)])?, 0, 0)) ?? Spent {}
+        assert spent.sum.input == 12 && spent.sum.output == 2
+        // A current result still records the same scope and cooldown duration.
+        let current = Run { id, task: 0, agent: "Claude", status: RUNNING, node: "Office-Linux", job: next, tries: 1 }
+        let now = unix_now().to_u64()
+        assert note_limit(mut db, current, Reply { status: "Failed (exit 1)", output: "usage limit", session: "quota-race-s", limit: true, wait: 600 })?
+        let check = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut check)?
+        let until = std.json.decode<u64>(option_of(check, "limit:Claude@Office-Linux")) ?? 0
+        assert until >= now + 600 && until <= unix_now().to_u64() + 600
+        assert option_of(check, "limit:OpenCode@Local").is_empty()
+        assert !limited(check, "OpenCode", "Local") && limited(check, "Claude", "Office-Linux")
+    }
 }
 
 test "two watchers claim one retry result and a stale replay cannot overwrite it" {

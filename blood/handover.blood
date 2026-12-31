@@ -12,8 +12,16 @@ const HANDED_TEXT: u64 = 40000
 const HANDED_ASKS: u64 = 30
 
 /// Remember until when a CLI has no quota left on a machine, so that nobody runs into the same limit again.
-fn note_limit(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    if reply.limit && reply.wait > 0 { set_option(mut db, "limit:${r.agent}@${r.node}", "${unix_now().to_u64() + reply.wait}")? }
+/// Revalidate the exact execution in the same transaction as the cooldown write:
+/// a result superseded after usage accounting must not hold another agent or node.
+fn note_limit(mut db: bsqlite.Database, r: Run, reply: Reply, job: str = "") -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let attempt = if job.is_empty() { r.job.clone() } else { job.clone() }
+    if attempt.is_empty() || attempt != r.job { return false }
+    db.transaction_immediate { mut tx =>
+        if read_sql(mut tx, "SELECT 1 FROM runs WHERE id=? AND live=1 AND job=? AND tries=? AND agent=? AND node=?", [num(r.id), txt(attempt), num(r.tries), txt(r.agent), txt(r.node)])?.is_empty() { return false }
+        if reply.limit && reply.wait > 0 { set_option(mut tx, "limit:${r.agent}@${r.node}", "${unix_now().to_u64() + reply.wait}")? }
+        true
+    }?
 }
 
 fn limited(s: State, agent: str, node: str) -> bool needs { std.sys.Clock } {
