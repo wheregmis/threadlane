@@ -3,7 +3,7 @@ namespace threadlane
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
 // Older boards would try to use a stable worker ID as its hostname.
-const SCHEMA_VERSION: u64 = 39
+const SCHEMA_VERSION: u64 = 40
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -241,6 +241,12 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
                 let _ = run_sql(mut tx,"INSERT INTO findings VALUES(?,?,?,?,?,?,?)",[num(num_at(rows,i,0)),txt(b.repo.lower()),num(num_at(rows,i,1)),num(num_at(rows,i,2)),txt(binding),num(num_at(rows,i,4)),num(num_at(rows,i,5))])?
             }
         }
+        if found < 40 {
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS limitation_events(run INTEGER PRIMARY KEY, project INTEGER NOT NULL, kind TEXT NOT NULL)")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS limitations(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, kind TEXT NOT NULL, version TEXT NOT NULL, detail TEXT NOT NULL, verified INTEGER DEFAULT 0, result TEXT DEFAULT 'Private draft', url TEXT DEFAULT '', due INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0, sending INTEGER DEFAULT 0, UNIQUE(project,kind))")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS limitation_sources ON limitation_events(project,kind)")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS limitation_grants(project INTEGER, scope TEXT, PRIMARY KEY(project,scope))")?
+        }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
@@ -323,8 +329,8 @@ fn enqueue(mut db: bsqlite.Database, task: u64, r: Run, turn: Turn = .Now, sourc
     let next = turn is .Next
     // The person's own default. A session goes on with the model it has.
     let usual = if r.model.is_empty() && r.session.is_empty() && !r.publish { text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("model:${r.agent}")])?, 0, 0) } else { r.model.clone() }
-    let made = run_sql(mut db, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, approved, model, role, auto, due, delegated, routine, rev) SELECT ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '', ?, 1, ?, ?, ?, ?, ?, ?, ?, 0 WHERE EXISTS($OPEN_TASK_SQL AND t.id = ?1) AND NOT EXISTS(SELECT 1 FROM runs WHERE task = ? AND live = 1 AND (status = '$NEXT') = ?) AND NOT EXISTS(SELECT 1 FROM tasks WHERE id = ? AND failure_count >= 3 AND ? = 1)",
-        [num(task), txt(r.agent), txt(if next { NEXT } else { QUEUED }), txt(r.node), txt(r.session), txt(r.prompt), txt(r.tree), txt(if r.auto { r.changes.clone() } else { "" }), num(if r.publish { 1 } else { 0 }), txt(r.waiting), num(if r.approved { 1 } else { 0 }), txt(usual), txt(r.role), num(if r.auto || turn is .Scheduled { 1 } else { 0 }), num(r.due), txt(r.delegated), num(r.routine), num(task), num(if next { 1 } else { 0 }), num(task), num(if turn is .Scheduled || r.auto { 1 } else { 0 })])?
+    let made = run_sql(mut db, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, approved, model, role, auto, due, delegated, routine, plan, rev) SELECT ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '', ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 0 WHERE EXISTS($OPEN_TASK_SQL AND t.id = ?1) AND NOT EXISTS(SELECT 1 FROM runs WHERE task = ? AND live = 1 AND (status = '$NEXT') = ?) AND NOT EXISTS(SELECT 1 FROM tasks WHERE id = ? AND failure_count >= 3 AND ? = 1)",
+        [num(task), txt(r.agent), txt(if next { NEXT } else { QUEUED }), txt(r.node), txt(r.session), txt(r.prompt), txt(r.tree), txt(if r.auto { r.changes.clone() } else { "" }), num(if r.publish { 1 } else { 0 }), txt(r.waiting), num(if r.approved { 1 } else { 0 }), txt(usual), txt(r.role), num(if r.auto || turn is .Scheduled { 1 } else { 0 }), num(r.due), txt(r.delegated), num(r.routine), txt(if r.publish { r.plan.clone() } else { "" }), num(task), num(if next { 1 } else { 0 }), num(task), num(if turn is .Scheduled || r.auto { 1 } else { 0 })])?
     if made == 0 { return 0 }
     let id = db.last_insert_rowid().to_u64()
     // Display metadata only. A resolved chat default can have the same node as
@@ -376,10 +382,10 @@ fn decision_id(r: Run) -> str { "${r.id}-r${r.rev}" }
 const STALE_DECISION: str = "This decision changed or closed. Check Inbox for the current decision."
 
 /// Record an answer for the hub to deliver. It counts only for the question that is still open.
-fn answer(mut db: bsqlite.Database, run: u64, rev: u64, request: str, ok: bool, note: str = "", source: str = "", rule: str = "") -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn answer(mut db: bsqlite.Database, run: u64, rev: u64, request: str, ok: bool, note: str = "", source: str = "", rule: str = "", wake_home: str = "") -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     // An agent's question needs words, see reply_to.
     if request.is_empty() || request == ASK_REQUEST { return false }
-    db.transaction_immediate { mut tx =>
+    let committed = db.transaction_immediate { mut tx =>
         let made = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, source, scope) SELECT id, request, question, ?, ?, ?, CASE WHEN request = '$PLAN_REQUEST' THEN 'This plan only' WHEN publish = 1 AND plan = '' THEN 'This draft PR only' WHEN publish = 1 THEN 'This GitHub batch only' ELSE ? END FROM runs WHERE id = ? AND rev = ? AND request = ? AND live = 1 AND stop = 0",
             [txt(if ok && request == PLAN_REQUEST && (note == "later" || !only_of(note).is_empty()) { note.clone() } else if ok { "allow" } else if note.trim().is_empty() { "deny" } else { "$DENY_NOTE${short_label(note.trim(), 2000)}" }), num(unix_now().to_u64()), txt(source), txt(if rule.is_empty() { "This request only" } else { rule_scope(rule) }), num(run), num(rev), txt(request)])?
         if made == 1 {
@@ -388,6 +394,11 @@ fn answer(mut db: bsqlite.Database, run: u64, rev: u64, request: str, ok: bool, 
         }
         made == 1
     }?
+    // The decision row owns delivery. Coalesce hints across writers after commit.
+    if committed && !wake_home.is_empty() {
+        let _ = save_projects("$wake_home/decision-ready", "$run-r$rev")
+    }
+    committed
 }
 
 const TAKEN: str = "Taken back"
@@ -498,7 +509,7 @@ fn load_machines(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys
 }
 
 /// Load what other processes, or this one, wrote since the last call.
-priv fn sync_board(mut tx: bsqlite.Database,mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+fn sync_board(mut tx: bsqlite.Database,mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let changed = load_followups(mut tx,mut s)?
 
     let rows = read_sql(mut tx, "SELECT id, directory, title, draft, task_draft, messages, decision FROM projects WHERE id > ? ORDER BY id", [num(s.seen_project)])?
@@ -577,6 +588,7 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
         // A decision updates its run revision. Refresh visible run history when another window or a linked board answers it.
         if s.view.page == .History && s.project < s.projects.len() { s.view.decided = run_decisions(mut db, s.projects[s.project].id)? }
     }
+    if load_limitations(mut db, mut s)? { changed = true }
     if load_options(mut db, mut s)? { changed = true }
     for setting in s.options {
         if !setting.name.starts_with("workflow:") { continue }
@@ -592,23 +604,35 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
     if load_rules(mut db, mut s)? { changed = true }
     for j in 0..s.live.len() {
         let job = s.live[j].clone()
-        if job.request != ASK_REQUEST { continue }
+        if s.projects[job.project].runs[job.index].request != ASK_REQUEST { continue }
+        let pending = s.projects[job.project].runs[job.index].clone()
+        // The Lead can finish without touching the child. Restore the card even on an incremental sync.
+        s.live[j].request = pending.request.clone()
+        s.live[j].question = pending.question.clone()
+        s.projects[job.project].runs[job.index].lead_wait = false
+        s.projects[job.project].runs[job.index].fact_lead = 0
         let p = s.projects[job.project]
-        let pending = p.runs[job.index]
-        if pending.task >= p.tasks.len() || p.tasks[pending.task].workflow_stage.is_none() { continue }
-        let fact = std.json.decode<Plan>(pending.plan) ?? continue
-        if fact.owner || fact.interactive || !just_asks(fact) { continue }
+        if !project_fact(pending) || pending.task >= p.tasks.len() || guest_of(s,pending.node) != 0 { continue }
+        let task = p.tasks[pending.task]
+        if task.kind != TASK && pending.routine == 0 { continue }
+        let target = 0u64
         for g in 0..p.tasks.len() {
-            if p.tasks[g].kind != CHAT || away(p,g) > 0 { continue }
+            if p.tasks[g].kind != CHAT || away(p,g) > 0 || away(p,pending.task) > 0 { continue }
+            if task.goal != 0 && task.goal != p.tasks[g].id { continue }
             let .Some(n) = last_work(p,g) else { continue }
             if !may_follow(s,p,p.runs[n]) { continue }
             let goal = p.tasks[g].id
-            if !pending.told || p.runs[n].live && p.runs[n].auto && root_of(p,p.runs[n]).prompt.contains("\n## ${tag(p,pending.task)} ") {
-                s.live[j].request = ""
-                s.live[j].question = ""
-            }
-            s.projects[job.project].tasks[pending.task].goal = goal
+            if pending.told {
+                if !lead_reads(p,pending,goal) { continue }
+            } else if !may_go_on(mut db,goal)? || read_sql(mut db,"SELECT 1 FROM tasks WHERE id = ? AND failure_count < 3",[num(goal)])?.is_empty() { continue }
+            target = goal
             break
+        }
+        if target > 0 || managed_fact(pending) {
+            s.live[j].request = ""
+            s.live[j].question = ""
+            s.projects[job.project].runs[job.index].lead_wait = true
+            s.projects[job.project].runs[job.index].fact_lead = target
         }
     }
     if load_notes(mut db, mut s)? { changed = true }
@@ -638,7 +662,7 @@ fn spot(p: Project, id: u64) -> Option<u64> {
     .None
 }
 
-priv fn task_spot(s: State, id: u64) -> Option<(u64, u64)> {
+fn task_spot(s: State, id: u64) -> Option<(u64, u64)> {
     for n in 0..s.projects.len() { if spot(s.projects[n], id) is .Some(k) { return .Some((n, k)) } }
     .None
 }

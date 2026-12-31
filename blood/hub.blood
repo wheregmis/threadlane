@@ -50,6 +50,9 @@ const TIMED_OUT: str = "Timed out"
     @std.Json(omit_empty) delegated: str = ""
     // The project's lead has heard of its question or its end.
     told: bool = false
+    // Derived on every board sync. The held request stays intact for the hub.
+    lead_wait: bool = false
+    fact_lead: u64 = 0
     // It has heard that the run does not get on, and not yet how it ended.
     slow: bool = false
     // Empty for the CLI's own default.
@@ -443,6 +446,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             let night = !r.publish && is_dream(s, p.tasks[r.task].id)
             if night { prompt = dream_prompt(mut db, s, p, p.tasks[r.task].id, r.id)? }
             if !night && r.session.is_empty() && !r.publish && !guest { prompt = "$prompt${notes_text(s, p.id)}${past_text(s, p, j)}" }
+            if r.session.is_empty() && can_report_limitation(s, p, r) { prompt.push(limitation_prompt(mut db, p.id)?) }
             let shelf: Vec<Paper> = if r.publish || guest { [] } else { pages_for(mut db, p.id)? }
             if !r.publish && !guest {
                 let (told, files) = skills_for(mut db, s, r.role)?
@@ -460,6 +464,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             }
             if r.delegated == "work" { prompt = "$prompt\n\n$ASK_FORM\n\n$SUGGEST_FORM\n\nStay in the worktree. Do not push, publish or schedule further work directly; ask for an approved action instead." }
             if !r.publish && !night && !prompt.contains(ASK_FORM) { prompt = "$prompt\n\n$ASK_FORM" }
+            if !r.publish && !guest && !night && (p.tasks[r.task].kind == TASK || r.routine > 0) { prompt.push("\n\n$FACT_FORM") }
             // A lead that continues sees the board as it is now.
             if !r.session.is_empty() && !r.publish && (p.tasks[r.task].kind == CHAT || p.tasks[r.task].kind == GOAL) {
                 let board = if p.tasks[r.task].kind == CHAT { chat_context(s, i, r) } else { goal_context(s, i, r) }
@@ -504,11 +509,11 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             let reg = load_registry(s)
             let resolved_spec = resolve_agent(reg, r.agent)
             let spec_id = if resolved_spec is .Some(sp) { sp.id.clone() } else { r.agent.lower() }
-            let ticket = Ticket { grant_run: if !bound_repo(r).is_empty() { r.id } else { 0 }, access: access_rules(s, agent_index(r.agent)), review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: task_subject(r.tree), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), verified_until: pick.verified_until, revision: pick.revision.clone(), existing: !pick.revision.is_empty() || (!r.publish && r.prompt.starts_with(HANDOFF_SCOPE)), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf, owner_at: if born > 0 { born.to_u64() } else { 0 }, sandbox: sandbox_for(s, p.id, !r.delegated.is_empty()), agent_id: spec_id, agent_spec: resolved_spec, workspace_mode: workspace_mode_of(s, p.id) }
+            let ticket = Ticket { grant_run: if !bound_repo(r).is_empty() { r.id } else { 0 }, access: access_rules(s, agent_index(r.agent)), review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: task_subject(r.tree), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), verified_until: pick.verified_until, revision: pick.revision.clone(), existing: !pick.revision.is_empty() || (!r.publish && r.prompt.starts_with(HANDOFF_SCOPE)), publish: r.publish, github_login: planned_publisher(r), deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf, owner_at: if born > 0 { born.to_u64() } else { 0 }, sandbox: sandbox_for(s, p.id, !r.delegated.is_empty()), agent_id: spec_id, agent_spec: resolved_spec, workspace_mode: workspace_mode_of(s, p.id) }
             if !option_of(s,"automatic-fix:${r.id}").is_empty() {
                 let batch = std.json.decode<Vec<Pull>>(option_of(s,"news-fix:${r.id}")) ?? []
                 let (repo,_) = github_url(batch[0].url) ?? fail bsqlite.Error.Io
-                ticket.base = "repair:${repair_head(batch[0])}:$repo"
+                ticket.base = "auto-repair:${repair_head(batch[0])}:$repo"
                 ticket.existing = true
                 ticket.also = []
             }
@@ -516,6 +521,15 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             // Same-checkout linked publications retain the per-repository publisher.
             if ticket.also.is_empty() || drafts.any(|x| x.node != r.node || x.tree != r.tree) || ticket.deeds.any(|d| d.replace > 0) {
                 ticket.drafts = move drafts
+            }
+            let shown = std.json.decode<Vec<Pull>>(option_of(s,"news-fix:${r.id}")) ?? []
+            for x in shown {
+                for n in x.news {
+                    if !n.key.starts_with("review ") { continue }
+                    let fields = n.key.split(" ")
+                    ticket.base = if fields.len() == 3 { "$REPAIR_BASE${fields[1]}" } else { REPAIR_BASE.clone() }
+                    ticket.existing = true
+                }
             }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
                 else if r.node == "Local" && !launch(dir, p.directory) { if std.sys.Fs.exists(p.directory) ?? false { "Threadlane could not start its own program for this. Quit Threadlane, open it again, and send this again." } else { "The project's folder is not there: ${p.directory}. Put it back, or add the project from its new place." } }
@@ -604,6 +618,12 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         let reply = std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." }
         if r.node != "Local" { temper(mut reply) }
         if r.status == APPROVED && !r.waiting.is_empty() { let _ = run_sql(mut db, "UPDATE runs SET waiting = '' WHERE id = ? AND live = 1 AND job = ?", [num(r.id), txt(dir)])? }
+        if reply.output.contains("report_threadlane_limitation") {
+            if project_of(s, r.id) is .Some(i) && can_report_limitation(s, s.projects[i], r) {
+                let answer = read_plan(reply.output, s.team)
+                if answer.problem.is_empty() { capture_limitation(mut db, s.projects[i].id, r.id, answer.plan.report_threadlane_limitation)? }
+            }
+        }
         note_use(mut db, s.home, r, reply)?
         note_access(mut db, r, reply)?
         save_todo(mut db, r, reply.todo)?
@@ -752,6 +772,12 @@ fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock
         let active = !read_sql(mut db, "SELECT 1 FROM runs WHERE id = ? AND live = 1 AND stop = 0 AND request = ''", [num(num_at(rows, i, 3))])?.is_empty()
         if active && (std.sys.Fs.exists(path) ?? false) && (std.sys.Fs.read_text("$path/question") ?? "") == text_at(rows, i, 4) {
             let answer = text_at(rows, i, 2)
+            if answer == "allow" && project_of(s,num_at(rows,i,3)) is .Some(pi) && run_in(s.projects[pi],num_at(rows,i,3)) is .Some(ri) {
+                let deeds = deeds_of(s.projects[pi].runs[ri])
+                if is_verdict(deeds) && deeds[0].args.len() == 1 && !deeds[0].args[0].is_empty() && trusted_id(mut db,s.projects[pi].id)? != deeds[0].args[0] {
+                    answer = "deny\nReviewer authorization changed. Refresh the review."
+                }
+            }
             if answer == "allow" && !option_of(s, "codex-credits").is_empty() {
                 let run = num_at(rows, i, 3)
                 if project_of(s, run) is .Some(project) && run_in(s.projects[project], run) is .Some(index) {
@@ -778,6 +804,10 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
         if !r.job.is_empty() { watch(mut db, s, r, s.projects[job.project].tasks[r.task].kind == GOAL)? }
     }
     let _ = sync(mut db, mut s)?
+    if s.live.any(|job| s.projects[job.project].runs[job.index].lead_wait) {
+        resolve_facts(mut db,s)?
+        let _ = sync(mut db,mut s)?
+    }
     drain_findings(mut db,s)?
     let _ = sync(mut db,mut s)?
     if deliver_followups(mut db, s)? { let _ = sync(mut db, mut s)? }
@@ -821,6 +851,13 @@ fn reap() needs { std.sys.ProcSys } {
     loop { if (std.sys.ProcSys.wait(-1, mut status, std.sys.WNOHANG) ?? 0) <= 0 { return } }
 }
 
+fn decision_ready(home: str) -> bool needs { std.sys.Fs } {
+    let path = "$home/decision-ready"
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    std.sys.Fs.remove(path) ?? return false
+    true
+}
+
 /// The background process that starts queued runs. One per account, whatever windows are open.
 fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let home = base_dir()
@@ -847,6 +884,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
     let linked: Vec<str> = []
     let first = true
     let polled = 0i64
+    let reporting = 0i64
     let merging = 0i64
     let listed = 0i64
     let fired = 0i64
@@ -854,6 +892,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
     let resourced = 0i64
     let awake = 0i64
     let tidied = 0i64
+    let reclaimed = 0i64
     let cleaned = 0i64
     let backed = 0i64
     let asked = 0i64
@@ -898,6 +937,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
             if snapshot_due(home, backed) { let _ = detached(std.sys.argv_command([exe.clone(), "--backup"])) }
         }
         if unix_now() - tidied >= 600 { tidied = unix_now(); if (tidy(mut db, s) ?? 0) > 0 { sweep_later("archived") } }
+        if idle_reclaim_due(s.free, s.disk_total, reclaimed, unix_now()) { reclaimed = unix_now(); sweep_later("idle") }
         if unix_now() - awake >= AWAKE_STEP { awake = unix_now(); hold_awake(s) }
         if first {
             first = false
@@ -918,6 +958,12 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
         if has_pulls(s) && unix_now() - polled >= PULL_WAIT {
             polled = unix_now()
             let _ = detached(std.sys.argv_command([exe.clone(), "--pulls"]))
+        }
+        if unix_now() - reporting >= 60 {
+            reporting = unix_now()
+            if limitation_due(mut db, reporting.to_u64()) ?? false {
+                let _ = detached(std.sys.argv_command([exe.clone(), "--limitations"]))
+            }
         }
         if merge_pending(s,unix_now()) && unix_now() - merging >= MERGE_QUEUE_WAIT {
             merging = unix_now()
@@ -960,7 +1006,15 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
             return 0u8
         }
         reap()
-        std.sys.Clock.sleep(std.time.millis(if s.live.is_empty() { 500 } else { 250 }))
+        if s.live.is_empty() {
+            std.sys.Clock.sleep(std.time.millis(500))
+        } else {
+            // Bound filesystem probes even when the marker cannot be removed.
+            for _ in 0..5u64 {
+                if decision_ready(home) { break }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+        }
     }
 }
 
@@ -1148,10 +1202,15 @@ test "the hub fills slots in order, holds dependent tasks and passes on one answ
         let revised = s.projects[0].runs[1].clone()
         assert revised.question == "Start revised work?" && revised.rev != first.rev
         assert !answer(mut db, r.id, first.rev, q, true)?
-        assert answer(mut db, r.id, revised.rev, q, true)?
+        assert answer(mut db, r.id, revised.rev, q, true, "", "", "", s.home)?
+        assert decision_ready(s.home) && !decision_ready(s.home)
+        // Simulate loss of the hint before dispatch. Only SQLite survives.
         assert !answer(mut db, r.id, revised.rev, q, false)?
         hub_step(mut db, mut s)?
         assert (std.sys.Fs.read_text("$q/answer") ?? "") == "allow" && s.projects[0].runs[1].request.is_empty()
+        std.sys.Fs.remove("$q/answer") ?? fail bsqlite.Error.Io
+        deliver(mut db, s)?
+        assert !(std.sys.Fs.exists("$q/answer") ?? true)
         std.sys.Fs.remove_tree(q) ?? fail bsqlite.Error.Io
         // Its result frees the slot, and the run that was queued first goes next.
         assert save_projects("${r.job}/result", std.json.encode(Reply { status: "Done", output: "ok", session: "s-1", changes: "+line" }))

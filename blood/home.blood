@@ -39,7 +39,7 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
                     let job = s.live[n]
                     let p = s.projects[job.project]
                     let r = p.runs[job.index]
-                    event(mut v, "run-${r.id}-${job.index}", p, r.task, home_detail(s, p.id, r), r.status, "", .Open(job.project, r.task))
+                    event(mut v, "run-${r.id}-${job.index}", p, r.task, home_detail(s, p.id, r), inventory_status(r), "", .Open(job.project, r.task))
                 }
             }
         }
@@ -58,6 +58,7 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
 }
 
 fn home_detail(s: State, project: u64, r: Run) -> str {
+    if r.lead_wait { return run_name(r) }
     if pending_placement(r) { return placed_worker(s, project, r) }
     if !r.waiting.is_empty() { return worker_wait_words(s, r.waiting) }
     let who = placed_worker(s, project, r)
@@ -375,7 +376,7 @@ test "archived chat queue stays dormant across refresh and restart" {
         assert id > 0
         assert sync(mut db, mut s)?
         assert !put_away(mut db, s, 0, 0, ARCHIVED)?.is_empty()
-        assert home_jobs(s, true).len() == 1 && going(s).len() == 1
+        assert home_jobs(s, true).len() == 1 && going(s).is_empty()
         let _ = run_sql(mut db, "UPDATE runs SET live=0, status='$DONE' WHERE id=?", [num(id)])?
         assert sync(mut db, mut s)?
         assert put_away(mut db, s, 0, 0, ARCHIVED)?.is_empty()
@@ -401,7 +402,7 @@ test "archived chat queue stays dormant across refresh and restart" {
         assert sync(mut db, mut fresh)?
         assert (take_turns(mut db, fresh) ?? false)
         assert sync(mut db, mut fresh)?
-        assert home_jobs(fresh, true).len() == 1 && going(fresh).len() == 1
+        assert home_jobs(fresh, true).len() == 1 && going(fresh).is_empty()
     }
 }
 

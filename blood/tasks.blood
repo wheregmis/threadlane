@@ -6,6 +6,8 @@ const DELETED: u64 = 2
 // Below the first, new runs wait. Below the second, the window warns.
 const DISK_STOP: u64 = 2000000
 const DISK_WARN: u64 = 10000000
+// Under disk pressure, idle task copies are reclaimed at most this often.
+const RECLAIM_WAIT: i64 = 3600
 
 fn away(p: Project, k: u64) -> u64 {
     if k >= p.tasks.len() { return 0 }
@@ -108,26 +110,52 @@ fn set_base(mut db: bsqlite.Database, project: u64, base: str) -> str needs { st
 /// Agents' copies of projects on this computer, as the last look left them.
 @derive(Copy, std.Json) struct Copies { count: u64 = 0, kb: u64 = 0, removed: u64 = 0, kept: u64 = 0, checked: bool = false }
 
-fn free_kb(path: str) -> u64 needs { std.sys.Process } {
+fn disk_space(path: str) -> (u64, u64) needs { std.sys.Process } {
     let cmd = std.sys.argv_command(["/bin/df", "-Pk", path.clone()])
     cmd.stdout = .Capture
     let r = execute(cmd)
-    if r.status == DONE { df_free(r.output) } else { 0 }
+    if r.status == DONE { df_space(r.output) } else { (0, 0) }
 }
 
-/// The free space in the last line of `df -Pk`. The columns are counted from the end, because a name can hold spaces.
-priv fn df_free(text: str) -> u64 {
+fn free_kb(path: str) -> u64 needs { std.sys.Process } { disk_space(path).0 }
+
+/// The free and total space in the last line of `df -Pk`. The columns are counted from the end, because a name can hold spaces.
+priv fn df_space(text: str) -> (u64, u64) {
     let words: Vec<str> = []
     let line = ""
     for next in std.text.lines(text.trim()) { line = next.clone() }
     for w in line.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
-    for n in 1..words.len() { if words[n].ends_with("%") { return std.json.decode<u64>(words[n - 1]) ?? 0 } }
-    0
+    for n in 1..words.len() {
+        if words[n].ends_with("%") {
+            let free = std.json.decode<u64>(words[n - 1]) ?? 0
+            let total = if n >= 3 { std.json.decode<u64>(words[n - 3]) ?? 0 } else { 0 }
+            return (free, total)
+        }
+    }
+    (0, 0)
+}
+
+priv fn df_free(text: str) -> u64 { df_space(text).0 }
+
+/// Whether free space is below the warning mark, or the disk is at least 95% full.
+/// Unknown readings never ask for removal.
+fn disk_reclaim_needed(free: u64, total: u64) -> bool {
+    if free == 0 { return false }
+    if free < DISK_WARN { return true }
+    total > 0 && free * 100 <= total * 5
+}
+
+/// Idle copies may be reclaimed under disk pressure, at most once an hour.
+fn idle_reclaim_due(free: u64, total: u64, last: i64, now: i64) -> bool {
+    if !disk_reclaim_needed(free, total) { return false }
+    last <= 0 || now < last || now - last >= RECLAIM_WAIT
 }
 
 /// Note the free space for the window and for this hub's next runs.
 fn watch_disk(mut s: State) needs { std.sys.Process, std.sys.Fs } {
-    s.free = free_kb(s.home)
+    let (free, total) = disk_space(s.home)
+    s.free = free
+    s.disk_total = total
     let _ = save_projects("${s.home}/disk", "${s.free}")
 }
 
@@ -285,9 +313,21 @@ test "a task can be changed, given away, archived and deleted, but not while it 
     }
 }
 
-test "free space is read from the end of the line" {
+test "free space is read from the end of the line and triggers idle reclamation under pressure" {
+    let (free, total) = df_space("Filesystem 1024-blocks Used Available Capacity Mounted on\nmap auto home 971350180 1000 4155212 95% /System/Volumes/My Data\n")
+    assert free == 4155212 && total == 971350180
     assert df_free("Filesystem 1024-blocks Used Available Capacity Mounted on\nmap auto home 971350180 1000 4155212 95% /System/Volumes/My Data\n") == 4155212
     assert size_words(4155212) == "4.1 GB" && size_words(4155) == "4 MB"
+    assert !disk_reclaim_needed(0, 0) && !disk_reclaim_needed(0, 100000000)
+    assert disk_reclaim_needed(DISK_WARN - 1, 100000000)
+    assert !disk_reclaim_needed(11000000, 100000000)
+    assert !disk_reclaim_needed(11000000, 0)
+    assert disk_reclaim_needed(20000000, 400000000)
+    assert !disk_reclaim_needed(20000001, 400000000)
+    assert idle_reclaim_due(5000000, 100000000, 0, 1000)
+    assert !idle_reclaim_due(5000000, 100000000, 1000, 2000)
+    assert idle_reclaim_due(5000000, 100000000, 1000, 1000 + RECLAIM_WAIT)
+    assert !idle_reclaim_due(80000000, 400000000, 0, 1000)
 }
 
 test "a task starts from the chosen branch, and its removed copy comes back" {

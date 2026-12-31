@@ -128,14 +128,14 @@ class Publication(unittest.TestCase):
         return [args for line in log.read_text().splitlines()
                 if (args := json.loads(line))[:2] == ["pr", "create"]] if log.exists() else []
 
-    def attempt(self, *, typed=False, base=None, answer=None, while_waiting=None):
+    def attempt(self, *, title=TITLE, summary="Partial mapping.", base=None, answer=None, while_waiting=None):
         self.attempts += 1
         job = self.root / f".job-{self.attempts}"
         job.mkdir()
         ticket = dict(node="Local", agent=0, tree="child", prompt="Private fixture instructions",
                       publish=True, review=True, base=PARENT)
-        if typed:
-            deed = dict(act="pull_request", title=TITLE, text="Fixture")
+        if title is not None:
+            deed = dict(act="pull_request", title=title, text=summary)
             if base:
                 deed["base"] = base
             ticket["deeds"] = [deed]
@@ -152,7 +152,7 @@ class Publication(unittest.TestCase):
                         self.assertIsNotNone(answer, f"Unexpected approval question: {question}")
                         self.assertIn(self.head, question)
                         self.assertNotIn(ticket["prompt"], question)
-                        self.assertIn(TITLE if typed else "Draft title: Threadlane task", question)
+                        self.assertIn(f"Publish the task branch: {title}\n   {summary}", question)
                         target = base or PARENT
                         self.assertIn(f"into {target} at {self.remote_ref(target)}", question)
                         if while_waiting:
@@ -166,19 +166,32 @@ class Publication(unittest.TestCase):
             self.assertEqual(bool(question), answer is not None, question)
         return json.loads((job / "result").read_text())
 
+    def assert_published(self, result):
+        self.assertEqual(result["status"], "Done", result)
+        self.assertEqual(result["output"], f"Draft pull request: {PULL}")
+
     def test_manual_draft_keeps_instructions_private(self):
         self.git("push", "-q", "origin", PARENT)
-        self.assertEqual(self.attempt(answer="allow")["output"], PULL)
+        self.assert_published(self.attempt(answer="allow"))
         create, = self.writes()
-        self.assertEqual(create[create.index("--title") + 1], "Threadlane task")
-        self.assertEqual(create[create.index("--body") + 1], "")
+        self.assertEqual(create[create.index("--title") + 1], TITLE)
+        self.assertEqual(create[create.index("--body") + 1], "Partial mapping.")
+
+    def test_missing_or_placeholder_wording_stops_before_approval(self):
+        self.git("push", "-q", "origin", PARENT)
+        for title, summary in ((None, ""), ("Threadlane task", "Summary"), ("t-219", "Summary"), ("Threadlane task T-219", "Summary"),
+                               ("threadlane task t-219", "Summary"), (TITLE, "  ")):
+            with self.subTest(title=title):
+                result = self.attempt(title=title, summary=summary)
+                self.assertIn("descriptive title", result["output"])
+                self.assertEqual(self.remote_ref(CHILD), "")
+                self.assertEqual(self.writes(), [])
 
     def test_missing_and_stale_base_never_publish(self):
         self.git("update-ref", f"refs/remotes/origin/{PARENT}", self.parent_sha)
-        for typed in (False, True):
-            result = self.attempt(typed=typed)
-            self.assertIn(f"Base {PARENT} is missing on origin", result["output"])
-            self.assertIn("separate approved request", result["output"])
+        result = self.attempt()
+        self.assertIn(f"Base {PARENT} is missing on origin", result["output"])
+        self.assertIn("separate approved request", result["output"])
         self.assertEqual(self.remote_ref(PARENT), "")
         self.assertEqual(self.remote_ref(CHILD), "")
         self.assertEqual(self.writes(), [])
@@ -186,7 +199,7 @@ class Publication(unittest.TestCase):
 
     def test_base_exists_but_does_not_cover_local_parent(self):
         self.git("push", "-q", "origin", f"main:refs/heads/{PARENT}")
-        result = self.attempt(typed=True)
+        result = self.attempt()
         self.assertIn("starting history", result["output"])
         self.assertEqual(self.remote_ref(PARENT), self.main_sha)
         self.assertEqual(self.remote_ref(CHILD), "")
@@ -199,13 +212,13 @@ class Publication(unittest.TestCase):
         hook = self.remote / "hooks" / "pre-receive"
         hook.write_text("#!/bin/sh\nexit 1\n")
         hook.chmod(0o700)
-        result = self.attempt(typed=True, answer="allow")
+        result = self.attempt(answer="allow")
         self.assertIn(f"Push of {CHILD} for base {PARENT} failed", result["output"])
         self.assertEqual(self.remote_ref(CHILD), "")
         self.assertEqual(self.writes(), [])
         hook.unlink()
         (self.root / "lost-create-response").touch()
-        result = self.attempt(typed=True, answer="allow")
+        result = self.attempt(answer="allow")
         self.assertIn("could not confirm a draft", result["output"])
         create, = self.writes()
         self.assertEqual(create[create.index("--title") + 1], TITLE)
@@ -214,10 +227,10 @@ class Publication(unittest.TestCase):
         self.git("add", "more.txt", cwd=self.child)
         self.git("commit", "-qm", "follow-up", cwd=self.child)
         self.head = self.git("rev-parse", "HEAD", cwd=self.child)
-        self.assertEqual(self.attempt(answer="allow")["output"], PULL)
+        self.assert_published(self.attempt(answer="allow"))
         self.assertEqual(self.remote_ref(CHILD), self.head)
         self.assertEqual(self.remote_ref(PARENT), self.parent_sha)
-        self.assertEqual(self.attempt(answer="allow")["output"], PULL)
+        self.assert_published(self.attempt(answer="allow"))
         self.assertEqual(len(self.writes()), 1)
 
     def test_base_disappears_while_review_waits(self):
@@ -241,11 +254,11 @@ class Publication(unittest.TestCase):
         self.assertEqual(self.writes(), [])
 
     def test_reviewed_base_change_requires_isolating_child_commits(self):
-        self.assertIn("starting history", self.attempt(typed=True, base="main")["output"])
+        self.assertIn("starting history", self.attempt(base="main")["output"])
         self.git("rebase", "--onto", "main", PARENT, cwd=self.child)
         self.head = self.git("rev-parse", "HEAD", cwd=self.child)
-        result = self.attempt(typed=True, base="main", answer="allow")
-        self.assertIn(PULL, result["output"])
+        result = self.attempt(base="main", answer="allow")
+        self.assert_published(result)
         self.assertEqual(self.remote_ref(PARENT), "")
         self.assertEqual(self.git("diff", "--name-only", "main...HEAD", cwd=self.child), "child.txt")
 

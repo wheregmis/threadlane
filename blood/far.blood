@@ -349,6 +349,9 @@ fn mirror(name: str, owner: u64, once: bool) -> str needs { std.sys.Fs, std.sys.
             // The window goes on once everything it may now point at is here.
             if !p.done.is_empty() && !id.is_empty() { let _ = save_projects("$calls/$id.done", p.done) }
             if p.more { continue }
+            // A locked mirror may still be waiting for SSH. Only a complete reply proves freshness.
+            let ready: Vec<str> = [f.host.clone(), f.space.clone(), "${unix_now()}"]
+            let _ = save_projects("$home/mirror-ready", std.json.encode(ready))
             if once { child.abort(); return "" }
             for _ in 0..14u64 {
                 let waits = false
@@ -431,7 +434,7 @@ fn for_board(msg: Msg) -> bool {
             | .Resume(_, _) | .QueueFollowup(_) | .WithdrawFollowup(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(_) | .HoldAll(_) | .Run
             | .ChatReply(_, _) | .Submit | .AddRepos(_) | .MainRepo(_) | .MakeProject | .After(_) | .Plan | .Stop(_) | .StopAll(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .RoutineNotify(_, _) | .SaveProject | .PutProject(_)
             | .UpdateCli(_) | .SaveCli | .Option(_, _) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _, _) | .Mode(_) | .Always(_, _, _) | .Merge | .MergeRule(_, _) | .CancelMerge(_) | .CloseFlag(_, _)
-            | .GithubGrant(_, _, _, _) | .Forget(_) | .Login | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .AddNote
+            | .Limitation(_, _, _, _) | .GithubGrant(_, _, _, _) | .Forget(_) | .Login | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .AddNote
             | .RevertPage(_, _) | .SaveDraft | .KeepNote(_, _) | .ReviewNews(_, _) | .CancelFix(_, _) | .FixPull(_, _) | .SkipNews(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep
             | .SyncModels | .Period(_) | .SaveBase => true
         .MachineHost(_) | .MachineName(_) | .WorkerLabel(_) | .WorkerArtifacts(_) | .MachineFolder(_) | .Asked | .SpaceHost(_) | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .SureDelete(_) | .Scan
