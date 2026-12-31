@@ -472,6 +472,13 @@ priv fn advance_merge(mut db: bsqlite.Database, home: str, old: MergeIntent, now
         let _ = replace_merge(mut db,final_q,result)?
         return
     }
+    if final_mode==EVIDENCE_LOCAL {
+        let mapping=local_evidence_mapping_problem(mut db,m)?
+        if !mapping.is_empty() {
+            let _=replace_merge(mut db,final_q,retry_merge(final_q,mapping,write_now))?
+            return
+        }
+    }
     if !final_q.reviewerId.is_empty() {
         let denial = routine_evidence(m,[final_q.reviewerId.clone()],final_q.policy,fake)
         record_review(mut db,m,final_q.policy,final_q.reviewerId,if denial.is_empty() {"Revalidated"} else { denial.clone() })?
@@ -495,7 +502,7 @@ priv fn advance_merge(mut db: bsqlite.Database, home: str, old: MergeIntent, now
             let mode_now = merge_evidence_mode(mut tx,m.project)?
             let ev_now = merge_local_evidence(mut tx,m)?
             let problem = if ev_now is .Some(ev) { validate_local_evidence(ev,m,merge_author(final.output),unix_now().to_u64()) } else { "Local evidence missing." }
-            if mode_now != EVIDENCE_LOCAL || !problem.is_empty() { return false }
+            if mode_now != EVIDENCE_LOCAL || !problem.is_empty() || !local_evidence_mapping_problem(mut tx,m)?.is_empty() { return false }
         }
         replace_merge(mut tx,final_q,send)?
     }?
@@ -960,6 +967,10 @@ priv fn batch_problem(mut db: bsqlite.Database, home: str, c: BatchCandidate, no
     let fresh = fresh_merge(home,m,fake)
     if fresh.status != DONE { return "Cannot read the current GitHub checks." }
     let (mode, local) = merge_evidence_state(mut db,m)?
+    if mode==EVIDENCE_LOCAL {
+        let mapping=local_evidence_mapping_problem(mut db,m)?
+        if !mapping.is_empty() {return mapping}
+    }
     let q = MergeIntent {approved:m.clone(),reviewerId:c.reviewer.clone(),policy:c.policy.clone(),at:now,deadline:now+REVIEW_BATCH_LIFE,evidenceMode:if mode == EVIDENCE_LOCAL { mode.clone() } else { "" }}
     if merge_preflight(q,fresh.output,now,mode,local) is .Some(result) { return result.reason.clone() }
     let names = m.repo.split("/")
