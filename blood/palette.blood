@@ -133,7 +133,7 @@ fn palette(s: State, mut v: ui.View<Msg>) {
         v.list("rows", ui.Box { h: .Fixed(seen) }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW - top, sticky: .None, count: rows.len() }) { mut v =>
             for n in first..end { act_row(mut v, "row$n", rows[n], n == s.view.menu.at) }
         }
-        v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise } => .Send(.MenuScroll(top + if precise { dy } else { dy * ROW })), _ => .Pass } }
+        v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise, .. } => .Send(.MenuScroll(top + if precise { dy } else { dy * ROW })), _ => .Pass } }
     }
 }
 

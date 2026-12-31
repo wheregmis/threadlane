@@ -1,6 +1,6 @@
 # Threadlane in Blood
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.27. From this folder on Apple Silicon with Xcode Command Line Tools installed, run
+Install [Blood](https://github.com/anomalyco/blood) 0.0.28. From this folder on Apple Silicon with Xcode Command Line Tools installed, run
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -1369,7 +1369,7 @@ PRs, pushes and merge groups do not trigger Blood. Ordinary PRs require no hoste
 check. Main retains deletion and force-push protection.
 
 Validate the exact PR head in a clean checkout. Record the head SHA and current main SHA.
-In `blood/`, use the compiler pinned in `package.blood` (0.0.27), export
+In `blood/`, use the compiler pinned in `package.blood` (0.0.28), export
 `BLOOD_NO_VERDICT_CACHE=1` and run `blood check`, `blood lint` and `blood test`.
 Run impacted native worker tests on matching platforms and attach results to the PR.
 Obtain independent review of the exact head against current main. Refresh evidence
@@ -1401,7 +1401,7 @@ unknown files, worktrees, patches, logs, credentials and unrelated directories s
 Cleanup fails closed on missing or unreadable roots, inaccessible/EIO path probes, symlinked
 cache parents, and any path that resolves outside an allowed root, then revalidates under the
 workspace lock immediately before touching the store, including directory device and inode
-identities. Only entries matching Blood 0.0.27's exact generated store layout are removed.
+identities. Only entries matching the audited Blood 0.0.27 generated store layout (Blood 0.0.28 retains the store/cache ABI) are removed.
 Unexpected files, directories, links or a concurrently replaced store are preserved by restoring
 the store or leaving it in the private `.threadlane-quarantine` directory instead of recursively
 deleting it. Locks coordinate with Blood; they are not a guarantee against arbitrary
@@ -1611,7 +1611,7 @@ boards do not inherit grants or unconsumed automatic execution receipts.
 
 ### Bounded verification pilot
 
-The test-only `verify` dependency is pinned to the same Blood v0.0.27 release
+The test-only `verify` dependency is pinned to the same Blood v0.0.28 release
 as the compiler, and has no runtime capability grant. Run the pure pilot with:
 
 ```sh

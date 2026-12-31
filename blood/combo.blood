@@ -205,7 +205,7 @@ priv fn menu_list(s: State, mut v: ui.View<Msg>, now: str, up: bool, wide: bool,
             v.list("rows", ui.Box { h: .Fixed(seen) }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW - top, sticky: .None, count: rows.len() }) { mut v =>
                 for n in first..end { menu_row(mut v, "row$n", row_label(s, kind, rows[n]), rows[n] == now, n == s.view.menu.at, .MenuPick(rows[n].clone())) }
             }
-            v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise } => .Send(.MenuScroll(top + if precise { dy } else { dy * ROW })), _ => .Pass } }
+            v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise, .. } => .Send(.MenuScroll(top + if precise { dy } else { dy * ROW })), _ => .Pass } }
         }
         if up { v.spacer("above", .Fixed(1.0), .Fixed(30.0)) }
     }
