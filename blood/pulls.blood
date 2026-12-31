@@ -64,7 +64,7 @@ priv fn feedback_key(raw: str) -> str {
     let id = read(raw,"id")
     let at = read(raw,"updatedAt")
     let version = if at.is_empty() { id.clone() } else { "$id $at" }
-    if read(raw,"state") != "CHANGES_REQUESTED" && review_message(read(raw,"body")) { "review-info $version" } else { move id }
+    if read(raw,"state") != "CHANGES_REQUESTED" && review_message(read(raw,"body")) { "review-info $version" } else if !at.is_empty() { "feedback $version" } else { move id }
 }
 
 /// Whether a pull request waits for the person.
@@ -76,7 +76,7 @@ fn inbox_reviewer(s: State, p: Project, pull: Pull) -> str {
     if !switched_off(p,m.agent,m.name).is_empty() || m.agent=="Antigravity" { return "" }
     if !pull.follow {
         let author=p.runs[last_work(p,k) ?? return ""]
-        if author.role==m.name { return "" }
+        if author.role.lower()==m.name.lower() { return "" }
     }
     m.name.clone()
 }
@@ -462,6 +462,25 @@ fn without_publication_images(mut db: bsqlite.Database, repo: str, mut p: Github
     p.comments = move comments
 }
 
+// Bind a legacy dismissal to the known cached revision before refreshing.
+// A bare ID must never suppress every later edit of the same comment.
+priv fn bind_receipts(mut db: bsqlite.Database, task: u64, url: str, prior: GithubPull) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let row=read_sql(mut tx,"SELECT seen FROM pulls WHERE task=? AND url=?",[num(task),txt(url)])?
+        let seen=std.json.decode<Vec<str>>(text_at(row,0,0)) ?? []
+        let changed=false
+        for group in [prior.comments.clone(),prior.reviews.clone()] {
+            for c in group {
+                if c.id.is_empty() || c.updatedAt.is_empty() || !c.kind.is_empty() || !seen.contains(c.id) { continue }
+                seen.retain(|id| id!=c.id)
+                seen.push(feedback_key(std.json.encode(c)))
+                changed=true
+            }
+        }
+        if changed { let _=run_sql(mut tx,"UPDATE pulls SET seen=? WHERE task=? AND url=?",[txt(std.json.encode(seen)),num(task),txt(url)])? }
+    }?
+}
+
 priv fn refresh_pulls(mut db: bsqlite.Database, home: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
     find_pulls(mut db)?
     let rows=db.query("SELECT task,url,state,follow FROM pulls WHERE state NOT IN ('MERGED','CLOSED') AND task NOT IN (SELECT id FROM tasks WHERE gone > 0 OR project IN (SELECT id FROM projects WHERE gone > 0)) ORDER BY task")?
@@ -475,6 +494,13 @@ priv fn refresh_pulls(mut db: bsqlite.Database, home: str) needs { std.sys.Fs, s
         let numbers: Vec<u64>=[]
         for i in 0..rows.len() {
             if github_url(text_at(rows,i,1)) is .Some((r,n)) && r==repo && !numbers.contains(n) { numbers.push(n) }
+        }
+        let prior=github_cached(home,repo)
+        for i in 0..rows.len() {
+            let url=text_at(rows,i,1)
+            if github_url(url) is .Some((r,n)) && r==repo && cached_pr(prior,n) is .Some(old) && old.url==url {
+                bind_receipts(mut db,num_at(rows,i,0),url,old)?
+            }
         }
         cache.push(github_refresh(home,repo,numbers,true,now))
     }
@@ -714,20 +740,43 @@ priv fn claim_pull_fix(mut db: bsqlite.Database, mut s: State, task: u64, shown:
         if queue_in_tx(mut db, mut s, i, k, run)? {
             clear_repair_intent(mut db, task)?
             let id = num_at(read_sql(mut db, "SELECT id FROM runs WHERE task = ? AND live = 1 AND status != '$NEXT' ORDER BY id DESC LIMIT 1", [num(task)])?, 0, 0)
-            if id > 0 { set_option(mut db, "news-fix:$id", std.json.encode(shown))? }
-            for x in shown { if !x.news.is_empty() { news_taken(mut db, x)? } }
+            if id > 0 {
+                set_option(mut db, "news-fix:$id", std.json.encode(shown))?
+                set_option(mut db, "news-taken:$id", "pending")?
+            }
         }
         return
     }
 }
 
-// If the requested Fix cannot launch, unconsume its exact events so the next
-// complete GitHub read will offer current work again. Never replay old PR text.
+// Only a successful first claim consumes pending feedback. A retry keeps
+// the original pinned ticket evidence without consuming a second batch.
+fn claim_queued_news(mut db: bsqlite.Database, id: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = "news-taken:$id"
+    if text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt(key)])?,0,0)!="pending" { return true }
+    let raw = text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("news-fix:$id")])?, 0, 0)
+    let shown = std.json.decode<Vec<Pull>>(raw) ?? fail bsqlite.Error.Io
+    for p in shown {
+        if p.news.is_empty() { continue }
+        let rows = read_sql(mut db, "SELECT news FROM pulls WHERE task=? AND url=? AND state='OPEN' AND follow=?", [num(p.task),txt(p.url),num(if p.follow { 1 } else { 0 })])?
+        let pending = std.json.decode<Vec<News>>(text_at(rows,0,0)) ?? []
+        if !p.news.all(|n| pending.any(|x| x.key==n.key && x.text==n.text)) { return false }
+    }
+    for p in shown { if !p.news.is_empty() { news_taken(mut db,p)? } }
+    set_option(mut db,key,"")?
+    true
+}
+
+// A failed launch releases only consumed events for the next fresh reading.
 fn settle_news_fix(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
     let key = "news-fix:${r.id}"
     let raw = text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt(key.clone())])?, 0, 0)
     if raw.is_empty() { return }
+    let receipt = "news-taken:${r.id}"
+    let taken = text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(receipt)])?,0,0)
+    // Older queues consumed the whole batch when enqueued.
     let shown = std.json.decode<Vec<Pull>>(raw) ?? []
+    if taken=="pending" { set_option(mut db,receipt,"")?; set_option(mut db,key,"")?; return }
     if !r.began && reply.status != DONE {
         for p in shown {
             let rows = read_sql(mut db, "SELECT seen FROM pulls WHERE task = ? AND url = ?", [num(p.task), txt(p.url)])?
@@ -922,7 +971,8 @@ test "an explicit pull fix replaces a scheduled wake but not a claimed run or re
         assert runs.len() == 2 && !runs[0].live && runs[0].status == DONE
         assert runs[1].live && !runs[1].auto && !runs[1].approved && runs[1].due == 0
         assert runs[1].prompt.contains("Check failed") && runs[1].session == "s-1"
-        assert s.pulls[0].news.is_empty() && pull_busy(s, task)
+        assert s.pulls[0].news.len()==1 && pull_busy(s, task)
+        assert claim_queued_news(mut db,runs[1].id)?
         // The second client still has the original news after the first fix finishes.
         let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE' WHERE task = ?", [num(task)])?
         fix_pull(mut db, mut other, task)?
@@ -995,6 +1045,10 @@ test "news waits until it is fixed or dismissed, and goes to the same session" {
         let r = s.projects[0].runs[2]
         let run_id = r.id
         assert r.session == "s-1" && r.tree == "T-1-a" && !r.approved && !r.publish && r.prompt.contains("One") && !r.prompt.contains("Two")
+        assert s.pulls[0].news.len()==2
+        assert claim_queued_news(mut db,run_id)?
+        assert claim_queued_news(mut db,run_id)?
+        let _ = sync(mut db,mut s)?
         assert s.pulls[0].news.len() == 1 && s.pulls[0].news[0].key == "b"
         // It cannot be handed over while the task runs, so it stays.
         fix_pull(mut db, mut s, task)?
@@ -1007,7 +1061,13 @@ test "news waits until it is fixed or dismissed, and goes to the same session" {
         fix_pull(mut db, mut s, task)?
         let _ = sync(mut db, mut s)?
         assert s.projects[0].runs.len() == 4 && s.projects[0].runs[3].prompt.contains("Two")
-        assert s.pulls[0].news.is_empty()
+        assert s.pulls[0].news.len()==1
+        let queued=s.projects[0].runs[3].id
+        assert stop_run(mut db,queued)?
+        let _ = sync(mut db,mut s)?
+        assert s.pulls[0].news.len()==1 && s.pulls[0].news[0].key=="b"
+        assert option_of(s,"news-fix:$queued").is_empty() && option_of(s,"news-taken:$queued").is_empty()
+        settle_news(mut db,s.pulls[0])?
         store_pull(mut db, read)?
         // Someone else opened one for the same branch. One from a fork is not the task's.
         let rows: Vec<str> = []
@@ -1299,6 +1359,36 @@ test "image receipt filtering preserves edited comments, replies, other authors,
     }
 }
 
+test "queued repair cancellation preserves newer news and an independent dismissal" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let task=add_task(mut db,1,"Watch",TASK,[])?
+        let url="https://github.com/a/b/pull/7"
+        let _=run_sql(mut db,"INSERT INTO pulls(task,url) VALUES(?,?)",[num(task),txt(url)])?
+        let a=Pull {task,url,state:"OPEN",news:[News {key:"a",text:"First"}]}
+        let both=a.clone()
+        both.news.push(News {key:"b",text:"Later"})
+        for dismiss in [false,true] {
+            let id=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Local",status:"",prompt:"Fix"})?
+            set_option(mut db,"news-fix:$id",std.json.encode([a.clone()].to_vec()))?
+            set_option(mut db,"news-taken:$id","pending")?
+            store_pull(mut db,both)?
+            if dismiss {
+                settle_news(mut db,a)?
+                assert !claim_queued_news(mut db,id)?
+            }
+            assert stop_run(mut db,id)?
+            let s=State {home:"/board",projects:[]}
+            let _=sync(mut db,mut s)?
+            assert s.pulls[0].news.any(|n| n.key=="b")
+            assert s.pulls[0].news.any(|n| n.key=="a")!=dismiss
+        }
+    }
+}
+
 test "failed pre-launch Fix allows fresh PR news again without replaying old text" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
@@ -1417,6 +1507,13 @@ test "review requests and clean status never hide mixed findings or edited comme
         let head = "cb8cc7938de07190696e8ecdfd646a1ca0f9e6d7"
         let raw = fixture_meta(1299,head,0,false).replace("\"reviewDecision\":\"CHANGES_REQUESTED\"","\"reviewRequests\":{\"totalCount\":1}")
         let pr = parse_meta(github_repo_row(fixture_graph([raw]),1299),"acme/repo",1299,100) ?? fail bsqlite.Error.Io
+        pr.comments=[GhComment {id:"legacy",authorAssociation:"OWNER",updatedAt:"v1",body:"Fix A"}]
+        let _=run_sql(mut db,"UPDATE pulls SET seen=? WHERE task=?",[txt(std.json.encode(["legacy"].to_vec())),num(task)])?
+        bind_receipts(mut db,task,url,pr)?
+        let legacy=std.json.decode<Vec<str>>(text_at(read_sql(mut db,"SELECT seen FROM pulls WHERE task=?",[num(task)])?,0,0)) ?? []
+        assert legacy.contains(feedback_key(std.json.encode(pr.comments[0])))
+        pr.comments[0].updatedAt="v2"
+        assert !legacy.contains(feedback_key(std.json.encode(pr.comments[0])))
         let request = "Could the independent reviewer please review commit $head and leave a verdict here? CI passed."
         pr.comments = [GhComment {id:"C",authorAssociation:"OWNER",updatedAt:"v1",body:request.clone()}]
         pr.reviews = [GhComment {id:"R",authorAssociation:"MEMBER",state:"COMMENTED",body:"No findings."}]

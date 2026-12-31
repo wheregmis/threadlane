@@ -154,7 +154,7 @@ fn reply_recovery(mut db: bsqlite.Database, task: u64, r: Run, text: str, direct
         }
         if text.trim() == RECOVERY_STOP {
             if !recoverable_cancel(g) { return false }
-            for x in g.items { let _ = cancel(mut tx, x.run)? }
+            for x in g.items { let _ = cancel_in_tx(mut tx, x.run)? }
         }
         close_recovery(mut tx, r.id, text.trim(), false, source)?
         true

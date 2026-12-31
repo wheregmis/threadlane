@@ -106,7 +106,16 @@ priv fn follow_command(mut db: bsqlite.Database, mut s: State, verb: str, move a
         return 0u8
     }
     if verb == "review" {
-        let id = review_pull(mut db, mut s, i, args[1], if n == 3 { args[2].clone() } else { "" })?
+        let name=if n==3 { args[2].clone() } else { "" }
+        let url=thread_url(args[1])
+        let notices=s.pulls.filter(|x| x.url==url && x.state=="OPEN" && !x.news.is_empty() && spot(s.projects[i],x.task).is_some())
+        let id=if name=="--inbox" || (name.lower()=="reviewer" && !notices.is_empty()) {
+            if notices.len()!=1 || repairable(notices[0]) || inbox_reviewer(s,s.projects[i],notices[0]).is_empty() {
+                return problem("Refresh Inbox and check the distinct Reviewer and current feedback.")
+            }
+            let target=inbox_target(s,i,url) ?? return problem("Open the linked repository as a project with a distinct Reviewer.")
+            review_pull(mut db,mut s,target,url,"Reviewer",.Some(notices[0].clone()))?
+        } else { review_pull(mut db,mut s,i,url,name)? }
         if id == 0 { return problem(s.view.notice) }
         if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
         say("Queued as T-$id.")
@@ -588,7 +597,10 @@ fn reply_guidance(s: State, task: Task, r: Run) -> str {
 priv fn pull_actions(s: State, p: Pull) -> str {
     let task = p.task
     if !repairable(p) {
-        if is_pull(p.url) { return "No repair needed. Independent review: threadlane review ${p.url} Reviewer | dismiss T-$task" }
+        if is_pull(p.url) {
+            if !s.projects.any(|owner| !inbox_reviewer(s,owner,p).is_empty()) { return "Configure a distinct Reviewer in Team or dismiss T-$task." }
+            return "No repair needed. Independent review: threadlane review ${p.url} --inbox | dismiss T-$task"
+        }
         return "No repair needed. Dismiss with: threadlane dismiss T-$task"
     }
     if pull_busy(s, task) { return "Run in progress. Dismiss with: threadlane dismiss T-$task" }
@@ -1144,7 +1156,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
             return 0u8
         }
         if !open.any(|x| repairable(x)) {
-            s.view.notice = "No repair needed. Choose Review for independent review of the current head."
+            s.view.notice = if open.any(|x| is_pull(x.url) && !x.news.is_empty()) { "No repair needed. Choose Review for independent review of the current head." } else { "No repair needed. Dismiss this issue notice." }
             return problem(s.view.notice)
         }
         fix_pull(mut db, mut s, p.tasks[k].id, true)?
@@ -1187,7 +1199,9 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         if verb == "stop" {
             if p.tasks[k].kind == RECOVERY_TASK { return problem("Answer the recovery decision in Inbox; it is not a running task.") }
             if !stop_run(mut db, r.id)? { return problem("T-${p.tasks[k].id} has nothing to stop.") }
-            let _ = ensure_hub(s.home)
+            if !ensure_hub(s.home) && !read_sql(mut db,"SELECT 1 FROM runs WHERE id=? AND live=1 AND stop=1",[num(r.id)])?.is_empty() {
+                return problem("Stop recorded, but the hub could not start to deliver it.")
+            }
             say("Stopping. The agent's edits stay in its worktree.")
             return 0u8
         }

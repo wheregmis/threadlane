@@ -594,6 +594,9 @@ test "a linked Fix click claims only the news displayed before delivery" {
         assert host.projects[0].runs.len() == 2
         let run = host.projects[0].runs[1]
         assert !run.approved && run.prompt.contains("Original") && !run.prompt.contains("Later")
+        assert host.pulls[0].news.len()==2
+        assert claim_queued_news(mut there,run.id)?
+        let _=sync(mut there,mut host)?
         assert host.pulls[0].news.len() == 1 && host.pulls[0].news[0].key == "c"
     }
 }

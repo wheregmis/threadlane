@@ -229,12 +229,17 @@ priv fn review(mut db: bsqlite.Database, mut s: State, i: u64, name: str, title:
     s.view.notice = ""
     db.transaction_immediate { mut tx =>
         if source is .Some(pull) {
-            let current=read_sql(mut tx,"SELECT p.state,p.news,p.follow FROM pulls p JOIN tasks t ON t.id=p.task WHERE p.task=? AND p.url=? AND t.project=? AND t.gone=0",[num(pull.task),txt(pull.url),num(s.projects[i].id)])?
+            let current=read_sql(mut tx,"SELECT p.state,p.news,p.follow,t.project,o.others FROM pulls p JOIN tasks t ON t.id=p.task JOIN projects o ON o.id=t.project JOIN projects d ON d.id=? AND d.directory=? WHERE p.task=? AND p.url=? AND t.gone=0 AND o.gone=0 AND d.gone=0",[num(s.projects[i].id),txt(s.projects[i].directory),num(pull.task),txt(pull.url)])?
+            let linked=std.json.decode<Vec<str>>(text_at(current,0,4)) ?? []
+            if num_at(current,0,3)!=s.projects[i].id && !linked.contains(s.projects[i].directory) {
+                s.view.notice="The linked repository changed. Refresh Inbox."
+                return 0
+            }
             let news=std.json.decode<Vec<News>>(text_at(current,0,1)) ?? []
-            let member=read_sql(mut tx,"SELECT agent FROM team WHERE name='Reviewer'",[])?
+            let member=read_sql(mut tx,"SELECT agent FROM team WHERE name='Reviewer' COLLATE NOCASE",[])?
             let owner=read_sql(mut tx,"SELECT role FROM runs WHERE task=? AND publish=0 ORDER BY id DESC LIMIT 1",[num(pull.task)])?
             if current.len()!=1 || text_at(current,0,0)!="OPEN" || news.is_empty() || std.json.encode(news)!=std.json.encode(pull.news) || repairable(Pull {news}) ||
-                r.role!="Reviewer" || text_at(member,0,0)!=r.agent || (num_at(current,0,2)==0 && (owner.is_empty() || text_at(owner,0,0)==r.role)) {
+                r.role.lower()!="reviewer" || member.len()!=1 || text_at(member,0,0)!=r.agent || (num_at(current,0,2)==0 && (owner.is_empty() || text_at(owner,0,0).lower()==r.role.lower())) {
                 s.view.notice="Inbox feedback or independent reviewer changed. Refresh and request review again."
                 return 0
             }
@@ -324,6 +329,9 @@ test "a followed thread tells only what is new, and a review goes back to its au
         // It has no agent yet, so its news starts one.
         fix_pull(mut db, mut s, task)?
         let _ = sync(mut db, mut s)?
+        assert !s.pulls[0].news.is_empty()
+        assert claim_queued_news(mut db,s.projects[0].runs[0].id)?
+        let _=sync(mut db,mut s)?
         assert s.projects[0].runs[0].tree == "*" && s.projects[0].runs[0].prompt.contains("New") && s.pulls[0].news.is_empty()
         let done = read_thread("{\"state\":\"CLOSED\",\"comments\":[{\"id\":\"C4\",\"author\":{\"login\":\"ana\"},\"authorAssociation\":\"OWNER\",\"body\":\"Done\"}]}", "[]", url)
         done.task = task
@@ -453,11 +461,15 @@ test "portable PR reviews wait for their role worker and dispatch once" {
         assert review_pull(mut db, mut s, 0, "https://github.com/acme/repo/pull/7", "Reviewer")? == 2
         assert text_at(read_sql(mut db, "SELECT waiting FROM runs WHERE id = ? AND job = '' AND node = ''", [num(r.id)])?, 0, 0).contains("not available")
         s.nodes = ["Local-test", "Office-Linux"]
+        s.projects[0].runs[1].session="old-review"
+        s.projects[0].runs[1].tries=1
+        s.projects[0].runs[1].node="Office-Linux"
+        let _=run_sql(mut db,"UPDATE runs SET session='old-review',tries=1,node='Office-Linux' WHERE id=?",[num(r.id)])?
         dispatch(mut db, s, 0, 1)?
         let job = text_at(read_sql(mut db, "SELECT job FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)
         let ticket = read_ticket(job) ?? fail bsqlite.Error.Io
         assert ticket.node == "Office-Linux" && ticket.place == "code" && ticket.base == "pull/7/$head/$base/acme/repo" && !ticket.publish
-        assert ticket.delegated == "review" && r.delegated.is_empty()
+        assert ticket.delegated == "review" && ticket.session.is_empty() && r.delegated.is_empty()
         assert text_at(read_sql(mut db,"SELECT delegated FROM runs WHERE id=?",[num(r.id)])?,0,0).is_empty()
         // A second dispatcher still sees the queued snapshot.
         dispatch(mut db, s, 0, 1)?

@@ -432,7 +432,11 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             for n in 0..s.projects.len() {
                 if spot(s.projects[n],task).is_some() {
                     if inbox_reviewer(s,s.projects[n],pull[0]).is_empty() { s.view.notice="Configure a distinct Reviewer in Team before reviewing this notice."; return }
-                    if n!=s.project { select_project(mut s,n) }
+                    let target = inbox_target(s,n,url) ?? {
+                        s.view.notice="Open the linked repository as a project with a distinct Reviewer before reviewing this pull request."
+                        return
+                    }
+                    if target!=s.project { select_project(mut s,target) }
                     if s.desktop {
                         if s.pending_review.is_some() { s.view.notice="Already checking a pull request."; return }
                         board_action(mut db,mut s,.ReviewLink(url.clone()),source)?
@@ -442,7 +446,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
                             q.news_key=dismiss_key(pull[0])
                             s.pending_review=.Some(q)
                         }
-                    } else { if review_pull(mut db,mut s,n,url,"Reviewer",.Some(pull[0].clone()))?>0 { navigate(mut s,.Tasks) } }
+                    } else { if review_pull(mut db,mut s,target,url,"Reviewer",.Some(pull[0].clone()))?>0 { navigate(mut s,.Tasks) } }
                     return
                 }
             }
@@ -749,7 +753,7 @@ fn poll_review(mut db: bsqlite.Database, mut s: State, mut child: Option<std.sys
     let source: Option<Pull>=.None
     if q.news_task>0 {
         let _=sync(mut db,mut s)?
-        let matching=s.pulls.filter(|p| p.task==q.news_task && p.url==q.url && p.state=="OPEN" && !p.news.is_empty() && !repairable(p) && dismiss_key(p)==q.news_key && !inbox_reviewer(s,s.projects[i],p).is_empty())
+        let matching=s.pulls.filter(|p| p.task==q.news_task && p.url==q.url && p.state=="OPEN" && !p.news.is_empty() && !repairable(p) && dismiss_key(p)==q.news_key && s.projects.any(|owner| !inbox_reviewer(s,owner,p).is_empty() && (owner.id==q.project || owner.others.contains(q.dir))))
         if s.projects[i].id!=q.project || matching.len()!=1 {
             s.view.notice="Inbox feedback or reviewer changed while checking GitHub. Refresh and request review again."
             return false
@@ -1450,6 +1454,22 @@ test "the window queues work, keeps one chat session and orders tasks" {
 }
 
 
+// A pinned review runs only in an open project whose origin matches the PR.
+// Never route a notice to an unrelated project merely because its origin matches.
+priv fn inbox_target(s: State, owner: u64, url: str) -> Option<u64> needs { std.sys.Process } {
+    let (repo,_) = github_url(url) ?? return .None
+    let p = s.projects[owner]
+    if github_repo(p.directory)==repo { return .Some(owner) }
+    let target: Option<u64> = .None
+    for i in 0..s.projects.len() {
+        let q = s.projects[i]
+        if q.gone_as!=0 || !p.others.contains(q.directory) || github_repo(q.directory)!=repo { continue }
+        if target.is_some() || project_reviewer(s,q).lower()!="reviewer" { return .None }
+        target=.Some(i)
+    }
+    target
+}
+
 test "desktop review waits for delayed GitHub pins without blocking input or duplicating work" {
     provide { std.sys.Host, Setenv } {
         let tmp = std.test.TempDir.with_prefix("threadlane-review-link-")?
@@ -1528,12 +1548,35 @@ test "desktop review waits for delayed GitHub pins without blocking input or dup
         act(mut db,mut s,.ReviewNews(author,url.clone()))?
         while s.pending_review.is_some() && std.sys.Clock.now()-start<6000000000 { let _=poll_review(mut db,mut s,mut child,mut out)? }
         assert s.view.notice.contains("Queued a review") && s.projects[0].tasks.len()==3 && s.projects[0].runs[s.projects[0].runs.len()-1].role=="Reviewer"
-        act(mut db, mut s, .ReviewLink(url))?
+        assert pull_actions(s,notice).contains("--inbox")
+        let _=run_sql(mut db,"UPDATE runs SET role='reviewer' WHERE id=?",[num(author_run)])?
+        let _=sync(mut db,mut s)?
+        assert !pull_actions(s,notice).contains("--inbox")
+        assert follow_command(mut db,mut s,"review",["review",url.clone(),"--inbox"],repo)?!=0u8
+        let _=run_sql(mut db,"UPDATE runs SET role='Developer' WHERE id=?",[num(author_run)])?
+        let _=sync(mut db,mut s)?
+        act(mut db, mut s, .ReviewLink(url.clone()))?
         assert !poll_review(mut db, mut s, mut child, mut out)?
         assert git(repo, ["remote", "set-url", "origin", "https://github.com/acme/other.git"]).status == DONE
         while s.pending_review.is_some() && std.sys.Clock.now() - start < 6000000000 {
             assert !poll_review(mut db, mut s, mut child, mut out)?
         }
         assert s.view.notice.contains("origin") && s.projects[0].tasks.len() == 3
+        let _=db.exec("UPDATE team SET name='reviewer' WHERE name='Reviewer'")?
+        let side="$home/side"
+        assert git(home,["init","--quiet",side.clone()]).status==DONE
+        assert git(side,["remote","add","origin","https://github.com/acme/repo.git"]).status==DONE
+        add_project(mut db,side)?
+        let _=sync(mut db,mut s)?
+        assert inbox_target(s,0,url).is_none()
+        let _=run_sql(mut db,"UPDATE projects SET others=? WHERE id=1",[txt(std.json.encode([side.clone()].to_vec()))])?
+        let _=sync(mut db,mut s)?
+        assert inbox_target(s,0,url)==.Some(1u64)
+        assert save_projects("$side/release","go")
+        act(mut db,mut s,.ReviewNews(author,url.clone()))?
+        assert s.pending_review.is_some()
+        while s.pending_review.is_some() && std.sys.Clock.now()-start<10000000000 { let _=poll_review(mut db,mut s,mut child,mut out)? }
+        let _=sync(mut db,mut s)?
+        assert s.projects[1].tasks.len()==1 && s.projects[1].runs[0].role=="reviewer" && s.projects[1].tasks[0].base=="pull/7/$head/$base/acme/repo"
     }
 }

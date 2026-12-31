@@ -426,6 +426,12 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 let recovery = recovery_until(s, p, original) > 0
                 let won = run_sql(mut tx, "UPDATE runs SET node = ?, tree = ?, job = ?, waiting = ? WHERE id = ? AND live = 1 AND stop = 0 AND job = '' AND status = '$QUEUED' AND EXISTS($OPEN_TASK_SQL AND t.id = runs.task) AND node = ? AND agent = ? AND role = ? AND tree = ? AND session = ? AND (? = 1 OR publish = 1 OR agent <> 'Codex' OR NOT EXISTS (SELECT 1 FROM options WHERE name = 'codex-credits'))",
                     [txt(r.node), txt(r.tree), txt(dir), txt(if pick.verified_until > 0 { pick.detail.clone() } else { "" }), num(r.id), txt(original.node), txt(original.agent), txt(original.role), txt(original.tree), txt(original.session), num(if recovery { 1 } else { 0 })])? == 1
+                if won && !claim_queued_news(mut tx,r.id)? {
+                    // The worker has no ticket yet. Withdraw only our own claim.
+                    let _ = run_sql(mut tx,"UPDATE runs SET job='' WHERE id=? AND job=?",[num(r.id),txt(dir)])?
+                    let _ = cancel_in_tx(mut tx,r.id)?
+                    return false
+                }
                 if won && recovery {
                     set_option(mut tx, "credit-review", "")?
                     set_option(mut tx, "credit-run", "${r.id}")?
@@ -439,7 +445,10 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             // The claim is committed, but s.live still describes the queue before dispatch.
             r.job = dir.clone()
             // Constrain the worker without granting the stored run automatic verdict authority.
-            if !r.publish && r.delegated.is_empty() && review_pin(p.tasks[r.task].base).is_some() { r.delegated = "review" }
+            if !r.publish && review_pin(p.tasks[r.task].base).is_some() {
+                if r.delegated.is_empty() { r.delegated = "review" }
+                if r.delegated=="review" { r.session="" }
+            }
             let prompt = if r.tries > 0 && !r.session.is_empty() { "$CONTINUE${r.prompt}" } else if r.publish || p.tasks[r.task].kind != GOAL || !r.session.is_empty() { wake_prompt(r) } else {
                 let who = crew(s, p, r, auto_enabled(s, p.id, "plans") && can_delegate(s, p, r) && !r.auto)
                 let board = lead_context(s, i, r.task)
