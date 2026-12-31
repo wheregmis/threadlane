@@ -410,9 +410,15 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
                 }
                 root = made.output.clone()
                 place = std.path.normalize("$root/${prefix.output}")
+                let start_note = git(cwd, ["config", "--get", "branch.${branch(t.tree)}.threadlane-base-note"]).output
+                if !start_note.is_empty() { note = "$start_note\n" }
                 for b in t.also {
                     let more = if t.existing { existing_copy(annex(home, b), b.dir, t.tree) } else { prepare(annex(home, b), b.dir, t.tree, t.bases, b.base, "", "$dir/stop") }
-                    if more.status == DONE { continue }
+                    if more.status == DONE {
+                        let extra = git(more.output, ["config", "--get", "branch.${branch(t.tree)}.threadlane-base-note"]).output
+                        if !extra.is_empty() { note = "$note$extra\n" }
+                        continue
+                    }
                     more.output = "${b.name}: ${more.output}"
                     return if save_projects("$dir/result", std.json.encode(more)) { 0u8 } else { 2u8 }
                 }
@@ -450,6 +456,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         let exe = own_path()
         hook_settings(exe, dir, edit, open, write_also)
     } else { "" }
+    if !note.is_empty() { t.prompt = "$note${t.prompt}" }
     let cmd = turn(t, settings, place, open, write_also)
     if !t.budget_off {
         let budget = build_budget(read_resources(place), BuildPolicy { seats: t.build_slots, unattended: t.unattended, heavy: t.heavy })
