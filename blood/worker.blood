@@ -53,6 +53,7 @@ namespace threadlane
     @std.Json(omit_empty) agent_id: str = ""
     agent_spec: Option<AgentSpec> = .None
     @std.Json(omit_empty) workspace_mode: str = ""
+    @std.Json(omit_empty) workflow_input: Option<WorkflowStageInput> = .None
 }
 
 // Remote mappings outside Git are explicitly offered as read-only by enrollment.
@@ -257,7 +258,11 @@ fn decode_ticket(raw: str) -> Option<Ticket> {
     if scoped_existing && !t.existing { return .None }
     if !t.revision.is_empty() && (!t.existing || !valid_merge_oid(t.revision) || t.verified_until <= 0 || !t.session.is_empty() || !t.also.is_empty() || t.node != "Local") { return .None }
     if t.verified_until != 0 && (t.agent != CODEX || !t.session.is_empty() || t.publish || !t.delegated.is_empty() || !t.review) { return .None }
-    if t.base.starts_with(REPAIR_BASE) {
+    if t.base.starts_with(WORKFLOW_PIN) {
+        let input=t.workflow_input ?? return .None
+        if !workflow_input_shape(input) || t.base!=workflow_marker(input) || input.node!=t.node || input.tree!=t.tree || t.publish || !t.review || t.existing || !t.revision.is_empty() || !t.session.is_empty() || !t.delegated.is_empty() || !t.deeds.is_empty() || !t.also.is_empty() || !t.mapped.is_empty() || !t.bases.is_empty() || (!t.workspace_mode.is_empty() && t.workspace_mode!="worktree") {return .None}
+    } else if t.workflow_input.is_some() {return .None}
+    else if t.base.starts_with(REPAIR_BASE) {
         if !t.existing || t.session.is_empty() || review_pin(t.base[REPAIR_BASE.len()..t.base.len()].clone()).is_none() { return .None }
     } else if t.base.starts_with(LOCAL_REVIEW) {
         let (_,author,_)=local_review_pin(t.base) ?? return .None
@@ -527,6 +532,10 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         }
     }
     let author_proof=if !advisory(t.delegated) && ws_mode is .Worktree && t.also.is_empty() && !root.is_empty() { review_checkout_proof(home,cwd,t.tree) } else { ReviewProof {} }
+    let workflow_start=if t.workflow_input.is_some() {workflow_worker_start(home,cwd,t,author_proof)} else {""}
+    if t.workflow_input.is_some() && workflow_start.is_empty() {
+        return if save_projects("$dir/result",std.json.encode(workspace_problem("Exact workflow initial checkout could not be verified."))) {0u8} else {2u8}
+    }
     let parts = if root.is_empty() || (ws_mode is .InPlace) || (ws_mode is .Copy) { only(cwd, place) } else { parts_of(home, t, cwd, root) }
     // A run without a worktree copy reads/uses the linked folders directly.
     if root.is_empty() || (ws_mode is .InPlace) || (ws_mode is .Copy) { for b in t.also { parts.push(Part { name: b.name.clone(), cwd: b.dir.clone(), path: b.dir.clone() }) } }
@@ -671,6 +680,11 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if reply.status==DONE && !advisory(t.delegated) && !reply.changes.trim().is_empty() && !t.tree.is_empty() && t.also.is_empty() && ws_mode is .Worktree {
         reply.revision=clean_revision(home,cwd,t.tree)
         if local_source_matches(home,cwd,t.tree,reply.revision,author_proof) { reply.review_proof=author_proof.clone() }
+    }
+    reply.workflow_receipt=.None
+    if reply.status==DONE && t.workflow_input.is_some() {
+        reply.workflow_receipt=workflow_worker_finish(home,cwd,t,workflow_start,author_proof,reply.changes)
+        if reply.workflow_receipt.is_none() {reply.status="Workflow handoff unverified";reply.output="The exact workflow checkout or preceding source changed. No stage receipt accepted.\n${reply.output}"}
     }
     if workspace_empty(reply) && t.agent == CODEX && !root.is_empty() && t.also.is_empty() && selected.name.is_empty() && t.delegated.is_empty() && reply.status.starts_with("Failed") {
         reply.revision = clean_revision(home, cwd, t.tree)

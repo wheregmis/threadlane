@@ -265,6 +265,7 @@ fn verified_review_checkout(home: str,cwd: str,t: Ticket) -> bool needs {std.sys
 
 fn worker_checkout(home: str, cwd: str, t: Ticket, prefix: Reply, stop: str = "") -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     if prepare_stopped(stop) { return stopped_prepare() }
+    if t.workflow_input.is_some() {return workflow_worker_checkout(home,cwd,t,stop)}
     if local_review_pin(t.base).is_some() { return local_review_checkout(home,cwd,t,stop) }
     if !t.base.starts_with("pull/") {
         if prefix.status != DONE { return Reply { status: DONE, output: "" } }
@@ -369,7 +370,7 @@ priv fn commit_prepare(cwd: str, common: str, name: str, path: str, pending: str
 }
 
 /// Check out the task's own branch, reusing it on later runs. The output is the worktree root.
-fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str = "", stop: str = "", review_baseline: str = "") -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str = "", stop: str = "", review_baseline: str = "", fresh_only: bool = false) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let path = tree_path(home, tree)
     if !review_baseline.is_empty() && (!valid_merge_oid(base) || !valid_merge_oid(review_baseline) || !bases.is_empty()) { return workspace_problem("Invalid immutable review commits.") }
     if !valid_label(tree) { return workspace_problem("Invalid task worktree name.") }
@@ -383,6 +384,7 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str
     defer lock.release()
     if prepare_stopped(stop) { return stopped_prepare() }
     let pending = "$path.threadlane-preparing"
+    if fresh_only && ((std.sys.Fs.exists(path) ?? true) || (std.sys.Fs.exists(pending) ?? true) || git(cwd,["rev-parse","--verify","--quiet","refs/heads/${branch(tree)}"]).status==DONE) {return workspace_problem("Exact workflow attempt already has a checkout or branch. Start a fresh stage.")}
     if std.sys.Fs.exists(pending) ?? true {
         let checked = exact_copy(home, cwd, tree)
         let clean = git(path, ["status", "--porcelain"])

@@ -186,10 +186,12 @@ priv fn workflow_card(s: State, p: Project, w: WorkflowInstance, local: bool, mu
         let stale=review.is_some() && workflow_review_stale(p,w)
         let status = if stale {"Stale evidence"} else if review is .Some(k) { state(p, k) } else { "Not requested" }
         let last_stage = w.template.stages[w.template.stages.len() - 1]
-        let review_node = workflow_stage_node(s.team, last_stage.agent, s, p.id)
+        let review_node = if workflow_review_source(p,w) is .Some(k) && last_work(p,k) is .Some(n) {p.runs[n].node.clone()} else {workflow_stage_node(s.team,last_stage.agent,s,p.id)}
         workflow_node(mut v, "review", WorkflowNode { number: "R", title: "Independent review", detail: workflow_actor_words(s.team, w.template.reviewer, s, p.id, true, review_node), status, open: if review is .Some(k) { .Some(Msg.Open(s.project, k)) } else { .None } })
         workflow_arrow(mut v, "decision-arrow")
         workflow_node(mut v, "approval", WorkflowNode { number: "✓", title: "Your decision", detail: "Inspect evidence, open PR, approve any merge", status: "Manual" })
+        let timing=workflow_review_timing(p,w)
+        if !timing.is_empty() {para(mut v,"review-timing",timing,meta(mut v))}
         if valid && stale { para(mut v,"stale-review","Earlier review is stale or its source is unverified. Inspect current stage evidence before requesting another review.",face(mut v,12.0,ui.FACE_REGULAR,AMBER)) }
 
     }

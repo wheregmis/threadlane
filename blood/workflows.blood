@@ -201,9 +201,8 @@ fn workflow_work_problem(p: Project, w: WorkflowInstance, completed: u64) -> str
 fn workflow_review_source_problem(p: Project,w: WorkflowInstance) -> str {
     if w.tasks.is_empty() { return "Stage missing." }
     let k=spot(p,w.tasks[w.tasks.len()-1]) ?? return "Stage missing."
-    let at=last_work(p,k) ?? return "The final stage has no finished work to review."
-    let r=p.runs[at]
-    if r.changes.trim().is_empty() {
+    let _=last_work(p,k) ?? return "The final stage has no finished work to review."
+    if workflow_review_source(p,w).is_none() {
         return "The final stage has no immutable author checkpoint. Threadlane cannot prove which earlier commit it checked. Publish the exact implementation as a pull request and choose Review there."
     }
     ""
@@ -211,7 +210,7 @@ fn workflow_review_source_problem(p: Project,w: WorkflowInstance) -> str {
 
 fn workflow_review_stale(p: Project,w: WorkflowInstance) -> bool {
     if !workflow_matches(p,w) || !workflow_work_problem(p,w,w.tasks.len()).is_empty() || !workflow_review_source_problem(p,w).is_empty() { return true }
-    let k=spot(p,w.tasks[w.tasks.len()-1]) ?? return true
+    let k=workflow_review_source(p,w) ?? return true
     let at=last_work(p,k) ?? return true
     let source=p.runs[at]
     let child=spot(p,w.review) ?? return true
@@ -219,12 +218,24 @@ fn workflow_review_stale(p: Project,w: WorkflowInstance) -> bool {
     let checked=last_work(p,child) ?? return true
     let by=p.runs[checked]
     let link=p.tasks[k].review_link ?? return true
+    if !workflow_receipt_chain(p,w,w.tasks.len()) && w.tasks.any(|id| if spot(p,id) is .Some(k) && last_work(p,k) is .Some(at) {p.runs[at].id>=by.id} else {true}) {return true}
     if by.id<=source.id || link.run!=source.id || link.author_digest.is_empty() || link.author_digest!=review_author_digest(source) || (link.queued!=w.review && link.publication_review!=w.review) || by.delegated!="review" || by.role!="Reviewer" || by.role==source.role { return true }
     if review_pin(p.tasks[child].base) is .Some((_,_,head,_)) { return head!=link.head }
     if local_review_pin(p.tasks[child].base) is .Some((head,tree,proof)) {
         return head!=link.head || tree!=source.tree || by.node!=source.node || proof.base!=link.proof.base || proof.identity!=link.proof.identity
     }
     true
+}
+
+fn workflow_review_timing(p:Project,w:WorkflowInstance) -> str {
+    if !workflow_receipt_chain(p,w,w.tasks.len()) || workflow_review_stale(p,w) {return ""}
+    let k=spot(p,w.review) ?? return ""
+    let at=last_work(p,k) ?? return ""
+    let status=p.runs[at]
+    if w.tasks.any(|id| if spot(p,id) is .Some(j) && last_work(p,j) is .Some(n) {p.runs[n].id>status.id} else {false}) {
+        return "This exact code review predates the final verification; no fresh post-check verdict was requested."
+    }
+    ""
 }
 
 priv fn workflow_stop(p: Project, w: WorkflowInstance) -> str {
@@ -251,6 +262,8 @@ priv fn workflow_status(p: Project, w: WorkflowInstance) -> str {
         if spot(p, w.review) is .Some(k) {
             let stale=workflow_review_stale(p,w)
             rows.push("Review T-${w.review}: ${state(p, k)}. ${if stale { "Earlier review is stale; request a new one." } else { "Inspect findings before deciding whether to publish." }}")
+            let timing=workflow_review_timing(p,w)
+            if !timing.is_empty() {rows.push(timing)}
         }
         else { rows.push("The earlier review is missing. Request a new one.") }
     }
@@ -267,7 +280,7 @@ priv fn workflow_status(p: Project, w: WorkflowInstance) -> str {
 const WORKFLOW_CHANGED: str = "A workflow stage is missing, archived or changed. Inspect its ordinary tasks; this workflow no longer matches its saved template."
 
 fn workflow_queued(task: u64, review: bool) -> str {
-    if review { "Review queued as T-$task. Inspect findings and approve any GitHub changes separately." }
+    if review { "Review task T-$task. Inspect its status and evidence; approve any GitHub changes separately." }
     else { "Queued T-$task. Inspect its result before starting another stage. Normal project approvals apply." }
 }
 
@@ -348,8 +361,9 @@ fn launch_workflow(mut db: bsqlite.Database, s: State, id: u64, project: u64, re
         if !fresh.view.notice.is_empty() { return (fresh.view.notice.clone(), 0) }
         return ("", w.tasks[next])
     }
-    let k = spot(p, w.tasks[w.tasks.len() - 1]) ?? return ("Stage missing.", 0)
-    let task = review_task(mut db, mut fresh, i, k, w.template.reviewer)?
+    let k = workflow_review_source(p,w) ?? return ("No exact author checkpoint. Publish the exact implementation and choose Review.",0)
+    let tail:Option<WorkflowReceipt>=if workflow_receipt_chain(p,w,w.tasks.len()) {current_workflow_receipt(p,w,w.tasks.len()-1)} else {.None}
+    let task = review_task(mut db, mut fresh, i, k, w.template.reviewer,tail)?
     if task == 0 { return (fresh.view.notice.clone(), 0) }
     w.review = task
     set_option(mut db, workflow_key(id), std.json.encode(w))?

@@ -114,6 +114,7 @@ const TIMED_OUT: str = "Timed out"
     @std.Json(omit_empty) images_sent: Vec<ImageReceipt> = []
     @std.Json(omit_empty) attribution: Option<AgentAttribution> = .None
     review_proof: ReviewProof = ReviewProof {}
+    @std.Json(omit_empty) workflow_receipt: Option<WorkflowReceipt> = .None
 }
 
 fn tree_name(task: u64, job: str) -> str {
@@ -428,6 +429,16 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 r.tree = task_tree(p, r.task, r.node)
                 if r.tree.is_empty() { r.tree = tree_name(p.tasks[r.task].id, dir) }
             }
+            // Fresh workflow attempts never reuse a prior stage worktree.
+            if !r.publish && !advisory(r.delegated) && p.tasks[r.task].workflow_stage.is_some() && p.runs[j].tree=="*" {r.tree=tree_name(p.tasks[r.task].id,dir)}
+            let (flow_input,flow_problem)=workflow_dispatch_input(s,p,r,r.tree)
+            if flow_input.is_some() && p.runs[j].tree!="*" {flow_problem="Exact workflow attempt cannot reuse an earlier branch or session. Start a fresh stage."}
+            if !flow_problem.is_empty() {
+                std.sys.Fs.remove_tree(dir) ?? {}
+                let _=run_sql(mut db,"UPDATE runs SET waiting=? WHERE id=? AND live=1 AND job=''",[txt(flow_problem),num(r.id)])?
+                return
+            }
+            if flow_input.is_some() {bases=[]}
             let mapped = mapped_parts(s,p,r.node)
             let key = "remote-linked:${r.node}:${r.tree}"
             let binding = mapped_binding(mapped.rows)
@@ -461,6 +472,10 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 let recovery = recovery_until(s, p, original) > 0
                 let won = run_sql(mut tx, "UPDATE runs SET node = ?, tree = ?, job = ?, waiting = ? WHERE id = ? AND live = 1 AND stop = 0 AND job = '' AND status = '$QUEUED' AND EXISTS($OPEN_TASK_SQL AND t.id = runs.task) AND node = ? AND agent = ? AND role = ? AND tree = ? AND session = ? AND (? = 1 OR publish = 1 OR agent <> 'Codex' OR NOT EXISTS (SELECT 1 FROM options WHERE name = 'codex-credits'))",
                     [txt(r.node), txt(r.tree), txt(dir), txt(if pick.verified_until > 0 { pick.detail.clone() } else { "" }), num(r.id), txt(original.node), txt(original.agent), txt(original.role), txt(original.tree), txt(original.session), num(if recovery { 1 } else { 0 })])? == 1
+                if won && flow_input is .Some(input) && !bind_workflow_input(mut tx,input)? {
+                    let _=run_sql(mut tx,"UPDATE runs SET job='',waiting='Exact workflow source changed; refresh the workflow before starting.' WHERE id=? AND job=?",[num(r.id),txt(dir)])?
+                    return false
+                }
                 if won && !claim_queued_news(mut tx,r.id)? {
                     // The worker has no ticket yet. Withdraw only our own claim.
                     let _ = run_sql(mut tx,"UPDATE runs SET job='' WHERE id=? AND job=?",[num(r.id),txt(dir)])?
@@ -583,7 +598,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                     .None
                 }
             } else { .None }
-            let ticket = Ticket { grant_run: if r.node == "Local" && grant_receipt is .None && !bound_repo(r).is_empty() { r.id } else { 0 }, github_receipt: grant_receipt, access: access_rules(s, agent_index(r.agent)), review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: task_subject(r.tree), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), verified_until: pick.verified_until, revision: pick.revision.clone(), existing: !pick.revision.is_empty() || (!r.publish && (r.prompt.starts_with(HANDOFF_SCOPE) || (r.delegated=="work" && delegated_continue_marker(r.prompt,r.tree)))), publish: r.publish, github_login: planned_publisher(r), deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, mapped:mapped.rows.clone(), model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf, owner_at: if born > 0 { born.to_u64() } else { 0 }, sandbox: sandbox_for(s, p.id, !r.delegated.is_empty()), agent_id: spec_id, agent_spec: resolved_spec, workspace_mode: workspace_mode_of(s, p.id) }
+            let ticket = Ticket { grant_run: if r.node == "Local" && grant_receipt is .None && !bound_repo(r).is_empty() { r.id } else { 0 }, github_receipt: grant_receipt, access: access_rules(s, agent_index(r.agent)), review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: task_subject(r.tree), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), verified_until: pick.verified_until, revision: pick.revision.clone(), existing: !pick.revision.is_empty() || (!r.publish && (r.prompt.starts_with(HANDOFF_SCOPE) || (r.delegated=="work" && delegated_continue_marker(r.prompt,r.tree)))), publish: r.publish, github_login: planned_publisher(r), deeds: deeds_of(r), base: if flow_input is .Some(input) {workflow_marker(input)} else {base_of(p, r.task)}, workflow_input:flow_input, titles: title_prefixes(s, p.id), also, mapped:mapped.rows.clone(), model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf, owner_at: if born > 0 { born.to_u64() } else { 0 }, sandbox: sandbox_for(s, p.id, !r.delegated.is_empty()), agent_id: spec_id, agent_spec: resolved_spec, workspace_mode: workspace_mode_of(s, p.id) }
             let drafts = if wants_draft(r) { prior_drafts(p.runs, r) } else { [] }
             // Same-checkout linked publications retain the per-repository publisher.
             if (ticket.also.is_empty() && ticket.mapped.is_empty()) || drafts.any(|x| x.node != r.node || x.tree != r.tree) || ticket.deeds.any(|d| d.replace > 0) {
@@ -629,11 +644,14 @@ fn lead_failure(reply: Reply) -> str {
     ""
 }
 
-fn finish(mut db: bsqlite.Database, r: Run, reply: Reply, pending_action: bool = false, verified_pr: bool = false) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn finish(mut db: bsqlite.Database, r: Run, incoming: Reply, pending_action: bool = false, verified_pr: bool = false) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let reply=incoming.clone()
+    workflow_result(mut db,r,mut reply)?
     let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
     let (kind, quiet, output) = if r.publish && r.routine > 0 { ("intermediate", true, reply.output.clone()) } else { classify_routine(mut db, r, reply)? }
     let finished = run_sql(mut db, "UPDATE runs SET waiting = '', failure = ?, status = ?, output = ?, session = ?, changes = ?, routine_result = ?, routine_quiet = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
         [txt(lead_failure(reply)), txt(reply.status), txt(output), txt(session), txt(reply.changes), txt(kind), num(if quiet { 1 } else { 0 }), num(r.id)])?
+    if finished==1 {save_workflow_receipt(mut db,r,reply)?}
     if finished==1 && !r.publish && reply.status==DONE && reply.attribution is .Some(stamp) {
         // Keep exact-run execution evidence for later owner-mediated publication.
         let author=stamped_author(r,.Some(stamp.clone()))

@@ -635,6 +635,7 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
         for task in mut p.tasks {
             task.review_link = .None
             task.review_parent = .None
+            task.workflow_receipt=.None
         }
     }
     for setting in s.options {
@@ -649,6 +650,18 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
                     if child_id>0 && spot(s.projects[i],child_id) is .Some(child) && child != k { s.projects[i].tasks[child].review_parent = .Some(id) }
                 }
                 break
+            }
+            continue
+        }
+        if setting.name.starts_with("workflow-receipt:") {
+            let receipt=std.json.decode<WorkflowReceipt>(setting.value) ?? continue
+            if setting.name!=workflow_receipt_key(receipt.input.run) || !workflow_receipt_shape(receipt) {continue}
+            for i in 0..s.projects.len() {
+                if s.projects[i].id!=receipt.input.project {continue}
+                let k=spot(s.projects[i],receipt.input.task) ?? continue
+                let n=last_work(s.projects[i],k) ?? continue
+                let r=s.projects[i].runs[n]
+                if r.id==receipt.input.run && !receipt.digest.is_empty() && receipt.digest==review_author_digest(r) {s.projects[i].tasks[k].workflow_receipt=.Some(receipt.clone())}
             }
             continue
         }
