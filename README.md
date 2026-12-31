@@ -42,7 +42,7 @@ evidence preservation. `scripts/bundle-blood.sh` builds the Mac app. [How to pub
 
 ## The Rust version
 
-Threadlane was first written in Rust. That code is in [`old/`](old/README.md) and is no longer developed. Its last release is [v0.1.84](https://github.com/wheregmis/threadlane/releases/tag/v0.1.84).
+Threadlane was first written in Rust. That retired implementation has been removed from the current tree and is preserved in [Git history](https://github.com/wheregmis/threadlane/tree/5b51d24e657ef3ab134c2a2e0b3e9015af63148d/old). Its last release is [v0.1.84](https://github.com/wheregmis/threadlane/releases/tag/v0.1.84).
 
 ## License
 

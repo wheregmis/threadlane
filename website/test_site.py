@@ -34,7 +34,8 @@ site.feed(html)
 base = "https://github.com/wheregmis/threadlane"
 assert site.links.count(f"{base}/releases/latest") == 2
 assert f"{base}/releases/tag/v0.1.84" in site.links
-assert f"{base}/tree/main/old" in site.links
+assert f"{base}/tree/5b51d24e657ef3ab134c2a2e0b3e9015af63148d/old" in site.links
+assert f"{base}/tree/main/old" not in site.links
 assert "Windows is not supported by the current Blood release" in html
 assert "macOS 15" in html and "glibc 2.38" in html
 site.assets += re.findall(r"url\((fonts/[^)]+)\)", (root / "style.css").read_text())
