@@ -5,7 +5,8 @@ namespace threadlane
 // Raise this whenever a worker of an earlier build would do something else with the same ticket.
 // v38 combines prior draft identity, verified fallback and quota/refusal holds.
 const MIN_RELAY_VERSION: u64 = 38
-const RELAY_VERSION: u64 = 46
+// v47 adds checked fresh delegated continuations to v46 mapped repository tickets.
+const RELAY_VERSION: u64 = 47
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
 
@@ -152,6 +153,13 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>, home: 
             u.result = std.sys.Fs.read_text("$dir/result") ?? ""
             return .Some(move u)
         }
+        // Validate the complete persisted ticket before spawning a process.
+        // A refused ticket is terminal only while no worker actually claims it.
+        if decode_ticket(raw).is_none() {
+            let _=finish_unclaimed(dir,Reply {status:NO_START,output:INVALID_TICKET.clone()})
+            u.result=std.sys.Fs.read_text("$dir/result") ?? ""
+            return .Some(move u)
+        }
         // Store the original ticket but do not claim it until this host stays awake.
         if !ticket_awake(wake, ticket) { return .Some(move u) }
         let at = place_dir(cfg, ticket.place)
@@ -272,7 +280,7 @@ fn rpc(mut child: std.sys.IoChild, msg: Exchange) -> Option<Update> needs { std.
 // A response refers to the current request token. Never transfer a decision
 // from a previous question, even when the hub restarts between tool calls.
 fn request_for(dir: str, node: str, id: str) -> Option<Exchange> needs { std.sys.Fs } {
-    let .Some(t) = read_ticket(dir) else { return .None }
+    let .Some(t) = read_ticket(dir) else { let _=reject_invalid_ticket(dir,node,true); return .None }
     if t.node != node || !t.review { return .None }
     let msg = Exchange { node: node.clone(), id: id.clone(), ticket: std.json.encode(t), stop: std.sys.Fs.exists("$dir/stop") ?? false }
     let entries = std.sys.Fs.list(dir) ?? return .None
@@ -364,6 +372,10 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64, cloud
                 if !save_projects("$dir/result", std.json.encode(err)) { return }
                 continue
             }
+            // Persist uncertainty before sending; reconnect may lose the reply
+            // even when the remote accepted the ticket. Never locally reject
+            // a subsequently changed ticket as unclaimed after this point.
+            if !(std.sys.Fs.exists("$dir/relay-attempted") ?? return) && !save_projects("$dir/relay-attempted", "") { return }
             let .Some(u) = rpc(mut child, msg) else { return }
             active = true
             if !sent.contains(entry.name) { sent.push(entry.name.clone()) }
@@ -769,8 +781,8 @@ test "a change to what workers receive comes with a new version" {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "46\nTicket node agent prompt session title asked review delegated tree existing publish drafts grant_run github_receipt github_login deeds model bases base also mapped place titles hours build_slots unattended heavy budget_off shelf owner_at access verified_until revision sandbox agent_id agent_spec workspace_mode\nDeed act repo number replace title text method labels remove tag at base people comments args file to keep wip\nReply status output session changes error limit wait used quota_at quota_profile quota_bucket revision default_at windows todo refusal images_sent\nExchange version node id ticket request answer ack stop cleanup\nUpdate version node id installed resources capabilities measurement request question result progress todo cleanup"
-        assert compatible_relay(38) && compatible_relay(39) && compatible_relay(40) && compatible_relay(41) && compatible_relay(42) && compatible_relay(43) && compatible_relay(44) && compatible_relay(45) && compatible_relay(46) && !compatible_relay(37)
+        assert std.text.join(rows, "\n") == "47\nTicket node agent prompt session title asked review delegated tree existing publish drafts grant_run github_receipt github_login deeds model bases base also mapped place titles hours build_slots unattended heavy budget_off shelf owner_at access verified_until revision sandbox agent_id agent_spec workspace_mode\nDeed act repo number replace title text method labels remove tag at base people comments args file to keep wip\nReply status output session changes error limit wait used quota_at quota_profile quota_bucket revision default_at windows todo refusal images_sent\nExchange version node id ticket request answer ack stop cleanup\nUpdate version node id installed resources capabilities measurement request question result progress todo cleanup"
+        assert compatible_relay(38) && compatible_relay(39) && compatible_relay(40) && compatible_relay(41) && compatible_relay(42) && compatible_relay(43) && compatible_relay(44) && compatible_relay(45) && compatible_relay(46) && compatible_relay(47) && !compatible_relay(37)
     }
 }
 
@@ -843,6 +855,46 @@ test "worker wake admission retains an unclaimed ticket and permits only a fresh
         assert (std.json.decode<Reply>(background.result) ?? Reply { status: "", output: "" }).status == NO_START
         let again = worker_sync(first, cfg, "/spool", agents, "", 0, w) ?? fail bsqlite.Error.Io
         assert again.result == background.result
+    }
+}
+
+test "invalid unclaimed delegated continuation resolves without launch or overwriting remote uncertainty" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
+        let cfg=Station {node:"office",workspace:"/code"}
+        let bad=Ticket {node:"office",agent:CODEX,review:true,tree:"T-2-copy",delegated:"work",session:"prior-session",prompt:"Continue only the remaining objectives"}
+        let raw=std.json.encode(bad)
+        for name in ["legacy","claimed","attempted","locked","other"] {
+            let dir="/spool/.job-$name"
+            std.sys.Fs.make_dir_all(dir)?
+            assert save_projects("$dir/ticket",raw)
+        }
+        assert request_for("/spool/.job-other","other",".job-other").is_none()
+        assert !(std.sys.Fs.exists("/spool/.job-other/result")??true)
+        assert claim("/spool/.job-claimed")
+        assert save_projects("/spool/.job-attempted/relay-attempted", "")
+        let .Some(held)=std.sys.Fs.try_lock_path("/spool/.job-locked/lock")? else {assert false;return}
+        for name in ["claimed","attempted","locked"] {
+            assert request_for("/spool/.job-$name","office",".job-$name").is_none()
+            assert !(std.sys.Fs.exists("/spool/.job-$name/result")??true)
+        }
+        held.release()
+        assert request_for("/spool/.job-legacy","office",".job-legacy").is_none()
+        let result=std.sys.Fs.read_text("/spool/.job-legacy/result")?
+        let terminal=std.json.decode<Reply>(result)?
+        assert terminal.status==NO_START && terminal.output==INVALID_TICKET
+        assert !(std.sys.Fs.exists("/spool/.job-legacy/claimed")??true)
+        assert request_for("/spool/.job-legacy","office",".job-legacy").is_none() && std.sys.Fs.read_text("/spool/.job-legacy/result")?==result
+        // A peer which delivered an invalid ticket still gets a typed terminal
+        // result from the remote *owner of the claim lock*, never a spawn.
+        let update=worker_sync(Exchange {node:"office",id:".job-remote",ticket:raw.clone()},cfg,"/spool",["Codex"]) ?? fail bsqlite.Error.Io
+        let rejected=std.json.decode<Reply>(update.result)?
+        assert rejected.status==NO_START && rejected.output==INVALID_TICKET
+        assert !(std.sys.Fs.exists("/spool/.job-remote/claimed")??true)
+        let again=worker_sync(Exchange {node:"office",id:".job-remote",ticket:raw.clone()},cfg,"/spool",["Codex"]) ?? fail bsqlite.Error.Io
+        assert again.result==update.result
+        // Unknown malformed ticket is not proof that a remote never launched.
+        assert save_projects("/spool/.job-other/ticket","bad-json")
+        assert request_for("/spool/.job-other","office",".job-other").is_none() && !(std.sys.Fs.exists("/spool/.job-other/result")??true)
     }
 }
 
