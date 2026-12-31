@@ -3,7 +3,7 @@ namespace threadlane
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
 // Older boards would try to use a stable worker ID as its hostname.
-const SCHEMA_VERSION: u64 = 39
+const SCHEMA_VERSION: u64 = 40
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -240,6 +240,12 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
                 let b = std.json.decode<LinkConfig>(binding) ?? LinkConfig {}
                 let _ = run_sql(mut tx,"INSERT INTO findings VALUES(?,?,?,?,?,?,?)",[num(num_at(rows,i,0)),txt(b.repo.lower()),num(num_at(rows,i,1)),num(num_at(rows,i,2)),txt(binding),num(num_at(rows,i,4)),num(num_at(rows,i,5))])?
             }
+        }
+        if found < 40 {
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS limitation_events(run INTEGER PRIMARY KEY, project INTEGER NOT NULL, kind TEXT NOT NULL)")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS limitations(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, kind TEXT NOT NULL, version TEXT NOT NULL, detail TEXT NOT NULL, verified INTEGER DEFAULT 0, result TEXT DEFAULT 'Private draft', url TEXT DEFAULT '', due INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0, sending INTEGER DEFAULT 0, UNIQUE(project,kind))")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS limitation_sources ON limitation_events(project,kind)")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS limitation_grants(project INTEGER, scope TEXT, PRIMARY KEY(project,scope))")?
         }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
@@ -573,6 +579,7 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
         // A decision updates its run revision. Refresh visible run history when another window or a linked board answers it.
         if s.view.page == .History && s.project < s.projects.len() { s.view.decided = run_decisions(mut db, s.projects[s.project].id)? }
     }
+    if load_limitations(mut db, mut s)? { changed = true }
     if load_options(mut db, mut s)? { changed = true }
     for setting in s.options {
         if !setting.name.starts_with("workflow:") { continue }

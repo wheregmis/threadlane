@@ -622,6 +622,32 @@ rule counts only after you choose **Keep**.
 Instructions that belong in the repository still work: each CLI reads its own file, such
 as `AGENTS.md` or `CLAUDE.md`. In the terminal, use `threadlane notes`.
 
+### Report a Threadlane limitation
+
+Agents, leads and nightly review can add a single optional field to a final
+Threadlane block, even alongside a question or a note.
+
+```json
+{"report_threadlane_limitation":"lost-note"}
+```
+
+The hub records the observation privately before processing the rest of the reply.
+Notes shows the latest run and repeat count. Only the codes `lost-reply`,
+`duplicate-launch`, `lost-note` and `stale-inbox` have fixed public wording.
+Other descriptions stay private for owner triage. Keep identifying details out
+of observations. The next session sees only known codes in `previous_reports`.
+
+On the local desktop, verify the defect and review the generated text in Notes.
+Each project has two independent switches, both off initially. Lookup checks
+open and closed issues and pull requests in `wheregmis/threadlane`. Automatic
+filing also needs lookup and can only create issues there. Neither switch grants
+an agent GitHub access. Pausing the project stops new attempts.
+
+The outbox retries failed lookups after 15 minutes. When delivery is uncertain,
+it checks for a receipt without repeating the write. Notes shows pending results
+and links to filed issues or duplicates. Imported and restored boards require
+fresh grants.
+
 ## Give agents skills
 
 A skill says how you want one kind of work done: a `SKILL.md` and the files beside it.

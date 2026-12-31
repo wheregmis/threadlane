@@ -536,6 +536,12 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
         .HoldAll(paused) => { for p in s.projects { set_paused(mut db, p.id, paused)? } }
         .Mode(m) => set_mode(mut db, s.projects[i].id, m)?
         .Switch(name) => { let _ = switch_agent(mut db, s, s.projects[i], name, s.projects[i].off.contains(name))? }
+        .Limitation(id, scope, draft, allow) => {
+            if source == "Desktop" && far_of(s.home).is_none() && s.projects[i].id == id {
+                change_limitation(mut db, id, scope, draft, allow)?
+                let _ = load_limitations(mut db, mut s)?
+            }
+        }
         .GithubGrant(id, repo, action, allow) => {
             if source == "Desktop" && far_of(s.home).is_none() && s.projects[i].id == id {
                 let _ = change_github(mut db, s, s.projects[i], repo, action, allow)?
