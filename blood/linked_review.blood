@@ -69,7 +69,7 @@ fn reconcile_linked_review(mut db: bsqlite.Database, s: State, task: u64, repo: 
                 let old = p.runs[j]
                 let prior_task = p.tasks[at]
                 let prior_title = "Review ${tag(p,k)}: ${short_label(subject(p.tasks[k].text),90)}"
-                if prior_task.text == prior_title && prior_task.after == [task] && (prior_task.base.is_empty() || prior_task.base=="$LOCAL_REVIEW${saved.head}:${author.tree}") && old.live && old.prompt == original_prompt &&
+                if prior_task.text == prior_title && prior_task.after == [task] && (prior_task.base.is_empty() || prior_task.base==local_review_pin_text(saved.head,author.tree,saved.proof)) && old.live && old.prompt == original_prompt &&
                     old.node == by.node && old.role == by.role && old.agent == by.agent && old.model == by.model {
                     let changed = run_sql(mut tx,"UPDATE runs SET prompt=? WHERE id=? AND task=? AND live=1 AND stop=0 AND job='' AND status=? AND tree='*' AND session='' AND delegated='review' AND prompt=? AND rev=? AND task IN (SELECT id FROM tasks WHERE gone=0 AND base=? AND project=? AND title=? AND after=?)",[txt(by.prompt),num(old.id),num(outcome.queued),txt(QUEUED),txt(old.prompt),num(old.rev),txt(prior_task.base),num(p.id),txt(prior_title),txt(std.json.encode(prior_task.after))])?
                     if changed == 1 {
@@ -84,10 +84,12 @@ fn reconcile_linked_review(mut db: bsqlite.Database, s: State, task: u64, repo: 
             let id = add_task(mut tx,p.id,title,TASK,[])?
             let _ = run_sql(mut tx,"UPDATE tasks SET base=? WHERE id=?",[txt(pin),num(id)])?
             if enqueue(mut tx,id,by)? == 0 { fail bsqlite.Error.Io }
-            if exact_author && saved.run==author.id && saved.head==pr.headRefOid && saved.reviewer_run==0 {
-                saved.queued=id
-                saved.required=true
-                saved.reason="Queued an independent review of the exact published PR. Normal worker capacity limits apply."
+            if exact_author && saved.run==author.id && saved.head==pr.headRefOid {
+                if saved.reviewer_run==0 {
+                    saved.queued=id
+                    saved.required=true
+                    saved.reason="Queued an independent review of the exact published PR. Normal worker capacity limits apply."
+                } else { saved.publication_review=id }
                 set_option(mut tx,key,std.json.encode(saved))?
             }
         }?
@@ -130,6 +132,7 @@ fn propose_verdict(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, dir
     let login=if dir.is_empty() {""} else {verified_publisher(p.directory,"gh")}
     let name=public_author_name(author)
     let title = "Reviewed by $name · T-${task.id}${if previous.is_empty() { "" } else { "\nPrevious review: $previous" }}"
+    if github_repo(p.directory).lower()!=repo.lower() || !current_review_pin(p.directory,task.base) { return false }
     db.transaction_immediate { mut tx =>
         let current = read_sql(mut tx,"SELECT r.id FROM runs r JOIN tasks t ON r.task=t.id WHERE r.id=? AND t.id=? AND t.project=? AND t.base=? AND t.gone=0 AND r.live=1 AND r.stop=0 AND r.rev=? AND r.prompt=? AND r.agent=? AND r.role=?",[num(r.id),num(task.id),num(p.id),txt(task.base),num(r.rev),txt(r.prompt),txt(r.agent),txt(r.role)])?
         if current.is_empty() { return false }
@@ -137,7 +140,7 @@ fn propose_verdict(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, dir
         let footer=agent_footer(author,login)
         let d = Deed { act:"verdict", to:repo, number, at:head, base, title, method, text:signed_body(reply.output.trim(),footer,false), tag:permission_digest(footer), args:[trusted] }
         if !claim_current(mut tx, r)? { return false }
-        finish(mut tx,r,reply,true)?
+        finish(mut tx,r,reply,true,true)?
         let id = enqueue(mut tx,task.id,Run {task:0,agent:r.agent.clone(),node:"Local",status:QUEUED,prompt:deed_words(d),publish:true,approved:false})?
         if id == 0 { fail bsqlite.Error.Io }
         let _ = run_sql(mut tx,"UPDATE runs SET plan=? WHERE id=?",[txt(std.json.encode(Plan {github:[d],github_login:login.clone()})),num(id)])?

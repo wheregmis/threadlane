@@ -260,7 +260,7 @@ fn decode_ticket(raw: str) -> Option<Ticket> {
     if t.base.starts_with(REPAIR_BASE) {
         if !t.existing || t.session.is_empty() || review_pin(t.base[REPAIR_BASE.len()..t.base.len()].clone()).is_none() { return .None }
     } else if t.base.starts_with(LOCAL_REVIEW) {
-        let (_,author)=local_review_pin(t.base) ?? return .None
+        let (_,author,_)=local_review_pin(t.base) ?? return .None
         if t.delegated!="review" || t.existing || t.bases!=[author.clone()] || t.tree==author || !t.also.is_empty() || !t.mapped.is_empty() { return .None }
     } else if !t.base.is_empty() && !valid_ref(t.base) && review_pin(t.base).is_none() { return .None }
     for base in t.bases { if !valid_label(base) { return .None } }
@@ -514,8 +514,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             }
         }
     }
-    let original_review_base=if local_review_pin(t.base).is_some() { git(cwd,["config","--get","branch.${branch(t.tree)}.$REVIEW_BASE"]).output } else { "" }
-    if local_review_pin(t.base).is_some() && !valid_merge_oid(original_review_base) { return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"The immutable review baseline is missing."})) {0u8} else {2u8} }
+    let author_proof=if !advisory(t.delegated) && ws_mode is .Worktree && t.also.is_empty() && !root.is_empty() { review_checkout_proof(home,cwd,t.tree) } else { ReviewProof {} }
     let parts = if root.is_empty() || (ws_mode is .InPlace) || (ws_mode is .Copy) { only(cwd, place) } else { parts_of(home, t, cwd, root) }
     // A run without a worktree copy reads/uses the linked folders directly.
     if root.is_empty() || (ws_mode is .InPlace) || (ws_mode is .Copy) { for b in t.also { parts.push(Part { name: b.name.clone(), cwd: b.dir.clone(), path: b.dir.clone() }) } }
@@ -650,17 +649,16 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             if diff.status == DONE && !diff.output.is_empty() { reply.changes = short_label(diff.output, CHANGES_LIMIT) }
         }
     }
-    if reply.status == DONE && review_pin(t.base) is .Some(pin) && ws_mode is .Worktree && !root.is_empty() {
-        reply.revision = clean_revision(home,cwd,t.tree)
-        if reply.revision != pin.2 { reply.status = "Review checkout changed" }
+    if reply.status==DONE && t.delegated=="review" && (review_pin(t.base).is_some() || local_review_pin(t.base).is_some()) {
+        if ws_mode is .Worktree && !root.is_empty() && verified_review_checkout(home,cwd,t) { reply.revision=clean_revision(home,cwd,t.tree) }
+        else { reply.status="Review checkout changed"; reply.revision="" }
     }
-    if reply.status==DONE && local_review_pin(t.base) is .Some((head,author)) {
+    // Only the worker's own exact checkout supplies author evidence, never
+    // provider text. Freeze the initial review base and station identity.
+    reply.review_proof=ReviewProof {}
+    if reply.status==DONE && !advisory(t.delegated) && !reply.changes.trim().is_empty() && !t.tree.is_empty() && t.also.is_empty() && ws_mode is .Worktree {
         reply.revision=clean_revision(home,cwd,t.tree)
-        if reply.revision!=head || clean_revision(home,cwd,author)!=head || git(cwd,["config","--get","branch.${branch(author)}.$REVIEW_BASE"]).output!=original_review_base || git(cwd,["config","--get","branch.${branch(t.tree)}.$REVIEW_BASE"]).output!=original_review_base { reply.status="Review checkout changed" }
-    }
-    // Review evidence names only a verified, clean single-worktree commit.
-    if reply.status == DONE && (t.delegated == "review" || (!reply.changes.trim().is_empty() && !advisory(t.delegated))) && !t.tree.is_empty() && t.also.is_empty() && ws_mode is .Worktree {
-        reply.revision = clean_revision(home,cwd,t.tree)
+        if local_source_matches(home,cwd,t.tree,reply.revision,author_proof) { reply.review_proof=author_proof.clone() }
     }
     if workspace_empty(reply) && t.agent == CODEX && !root.is_empty() && t.also.is_empty() && selected.name.is_empty() && t.delegated.is_empty() && reply.status.starts_with("Failed") {
         reply.revision = clean_revision(home, cwd, t.tree)

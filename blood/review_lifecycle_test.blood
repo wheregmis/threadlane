@@ -20,6 +20,8 @@ test "assisted Linux author enters review and Mac reviewer fetches exact publish
         let base=git(source,["rev-parse","HEAD"]).output
         let tree="T-1-author"
         assert git(source,["switch","-c",branch(tree)]).status==DONE
+        assert git(source,["commit","--allow-empty","-m","Intermediate base"]).status==DONE
+        let middle=git(source,["rev-parse","HEAD"]).output
         assert save_projects("$source/change.txt","one")
         assert git(source,["add","change.txt"]).status==DONE && git(source,["commit","-m","Review me"]).status==DONE
         let head=git(source,["rev-parse","HEAD"]).output
@@ -28,7 +30,7 @@ test "assisted Linux author enters review and Mac reviewer fetches exact publish
         assert git(home,["clone","--quiet",source.clone(),checkout.clone()]).status==DONE
         assert git(checkout,["remote","set-url","origin","https://github.com/acme/repo.git"]).status==DONE
         assert save_projects("$home/git","#!/bin/sh\ncase \" $$* \" in\n *' fetch '*) exec /usr/bin/git -c 'url.$source.insteadOf=https://github.com/acme/repo.git' \"$$@\" ;;\n *) exec /usr/bin/git \"$$@\" ;;\nesac\n")
-        assert save_projects("$home/gh","#!/bin/sh\nprintf 'main\\n'\n")
+        assert save_projects("$home/gh","#!/bin/sh\nif test \"$$1\" = api; then cat '$home/pin'; else printf 'main\\n'; fi\n")
         assert save_projects("$home/codex","#!/bin/sh\nexit 99\n")
         assert execute(std.sys.argv_command(["/bin/chmod","700","$home/git","$home/gh","$home/codex"])).status==DONE
         set_env("PATH","$home:/usr/bin:/bin")
@@ -61,6 +63,7 @@ test "assisted Linux author enters review and Mac reviewer fetches exact publish
         assert retry_unqueued_reviews(mut db,s)?==0 && s.projects[0].tasks.len()==2
         let repo="acme/repo"
         let url="https://github.com/$repo/pull/7"
+        assert save_projects("$home/pin",fake_live_pin(repo,7,"OPEN",head,head,head,base,branch(tree),false))
         let pr=GithubPull {number:7,state:"OPEN",ownership_hold:"",isCrossRepository:false,url:url.clone(),headRepository:repo.clone(),headRefName:branch(tree),headRefOid:head.clone(),baseRefOid:base.clone(),meta_at:unix_now(),detail_at:unix_now()}
         pr.detail_mark=detail_mark(pr)
         // Fresh PR cache alone is not ownership: no saved draft receipt yet.
@@ -100,6 +103,11 @@ test "assisted Linux author enters review and Mac reviewer fetches exact publish
         assert worker_workspace(ticket,detect_vcs(checkout)) is .Worktree && std.json.encode(turn(ticket,"",checkout).args).contains("read-only")
         let made=worker_checkout(home,checkout,ticket,Reply {status:DONE,output:""})
         assert made.status==DONE && git(made.output,["rev-parse","HEAD"]).output==head && git(checkout,["rev-parse","HEAD"]).output==base
+        assert verified_review_checkout(home,checkout,ticket)
+        assert save_projects("$home/pin",fake_live_pin(repo,7,"OPEN",head,head,head,head,branch(tree),false))
+        assert !verified_review_checkout(home,checkout,ticket) && !propose_verdict(mut db,s,reviewer,Reply {status:DONE,output:"Ready\nChecks: fixture passed\nLooks good.",revision:head.clone()})?
+        assert !finished(s.projects[0],0)
+        assert save_projects("$home/pin",fake_live_pin(repo,7,"OPEN",head,head,head,base,branch(tree),false))
         let wrong=Ticket {base:"pull/7/$base/$head/acme/repo",..ticket.clone()}
         assert worker_checkout(home,checkout,wrong,Reply {status:DONE,output:""}).status==NO_START
         assert !propose_verdict(mut db,s,reviewer,Reply {status:DONE,output:"Ready\nChecks: fixture passed\nLooks good.",revision:base.clone()})?
@@ -127,6 +135,15 @@ test "assisted Linux author enters review and Mac reviewer fetches exact publish
         let (posted,actual)=task_review_delivery(s.projects[0],0)
         assert posted.contains("GitHub review posted") && actual==receipt
         assert review_of(s.projects[0],0).is_some()
+        // A later PR target keeps the original local completion gate but has
+        // its own public review child and status, never masquerading as posted.
+        let next_pr=GithubPull {baseRefOid:middle.clone(),meta_at:unix_now(),detail_at:unix_now(),..pr.clone()}
+        next_pr.detail_mark=detail_mark(next_pr)
+        reconcile_linked_review(mut db,s,task,repo,next_pr)?
+        let _=sync(mut db,mut s)?
+        let saved=s.projects[0].tasks[0].review_link ?? fail bsqlite.Error.Corrupt
+        assert saved.reviewer_run==reviewer.id && saved.publication_review>0 && saved.publication_review!=saved.queued && finished(s.projects[0],0)
+        assert task_review_delivery(s.projects[0],0).0.contains("GitHub review queued") && task_review_delivery(s.projects[0],0).1.is_empty()
         let again=enqueue(mut db,task,Run {task:0,agent:"OpenCode",node:"office",tree:tree.clone(),session:"author-session",status:""})?
         let _=sync(mut db,mut s)?
         assert again>aid && !finished(s.projects[0],0) && task_review_delivery(s.projects[0],0).0.is_empty()
@@ -146,25 +163,43 @@ test "same station review materializes only the exact immutable clean author com
         let source="T-1-author"
         let author=prepare(home,repo,source,[],"current")
         assert author.status==DONE
+        let proof=review_checkout_proof(home,repo,source)
+        assert proof.base==baseline && proof.identity.len()==64
+        assert save_projects("${author.output}/intermediate.txt","first")
+        assert git(author.output,["add","intermediate.txt"]).status==DONE && git(author.output,["commit","-m","Intermediate"]).status==DONE
+        let middle=git(author.output,["rev-parse","HEAD"]).output
         assert save_projects("${author.output}/change.txt","implementation")
         assert git(author.output,["add","change.txt"]).status==DONE && git(author.output,["commit","-m","Implementation"]).status==DONE
         let head=clean_revision(home,repo,source)
         assert valid_merge_oid(head) && head!=baseline
         assert git(repo,["config","--get","branch.${branch(source)}.$REVIEW_BASE"]).output==baseline
-        let pin="$LOCAL_REVIEW$head:$source"
+        assert local_source_matches(home,repo,source,head,proof)
+        let pin=local_review_pin_text(head,source,proof)
         let ticket=Ticket {agent:0,node:"Local",tree:"T-2-review",base:pin.clone(),bases:[source.clone()],delegated:"review",review:true,prompt:"Review"}
-        assert !valid_ref(pin) && local_review_pin(pin)==.Some((head.clone(),source.clone())) // previous decoder rejected non-ref colon pins
+        assert !valid_ref(pin) && local_review_pin(pin) is .Some((h,src,pf)) && h==head && src==source && pf.base==proof.base && pf.identity==proof.identity // previous decoder rejected non-ref colon pins
         assert decode_ticket(std.json.encode(ticket)).is_some() && worker_workspace(ticket,detect_vcs(repo)) is .Worktree
         assert decode_ticket(std.json.encode(Ticket {bases:["wrong"],..ticket.clone()})).is_none()
         assert decode_ticket(std.json.encode(Ticket {delegated:"work",..ticket.clone()})).is_none()
-        assert decode_ticket(std.json.encode(Ticket {base:"$LOCAL_REVIEW$baseline:../bad",..ticket.clone()})).is_none()
+        assert decode_ticket(std.json.encode(Ticket {base:"$LOCAL_REVIEW$baseline:${proof.base}:../bad:${proof.identity}",..ticket.clone()})).is_none()
         assert std.json.encode(turn(ticket,"",repo).args).contains("read-only")
         let prefix=Reply {status:DONE,output:""}
+        assert git(repo,["config","branch.${branch(source)}.$REVIEW_BASE",middle.clone()]).status==DONE
+        assert worker_checkout(home,repo,ticket,prefix).status!=DONE
+        assert git(repo,["config","branch.${branch(source)}.$REVIEW_BASE",baseline.clone()]).status==DONE
         let made=worker_checkout(home,repo,ticket,prefix)
         assert made.status==DONE && made.output!=author.output && clean_revision(home,repo,ticket.tree)==head
         assert git(made.output,["config","--get","branch.${branch(ticket.tree)}.$REVIEW_BASE"]).output==baseline
-        assert git(made.output,["diff","--name-only","$baseline...HEAD"]).output=="change.txt"
+        assert git(made.output,["diff","--name-only","$baseline...HEAD"]).output=="change.txt\nintermediate.txt"
         assert clean_revision(home,repo,source)==head && git(repo,["rev-parse","HEAD"]).output==baseline
+        let other="$home/replacement"
+        let other_home="$home/other-station"
+        std.sys.Fs.make_dir_all("$other_home/.threadlane-worktrees")?
+        assert git(home,["clone","--quiet",repo.clone(),other.clone()]).status==DONE
+        assert git(other,["remote","remove","origin"]).status==DONE
+        assert git(other,["worktree","add","-b",branch(source),tree_path(other_home,source),head.clone()]).status==DONE
+        assert git(other,["config","branch.${branch(source)}.$REVIEW_BASE",baseline.clone()]).status==DONE
+        assert clean_revision(other_home,other,source)==head && !local_source_matches(other_home,other,source,head,proof)
+        assert worker_checkout(other_home,other,ticket,prefix).status!=DONE
         assert save_projects("${author.output}/untracked.txt","dirty")
         assert worker_checkout(home,repo,ticket,prefix).status!=DONE
         std.sys.Fs.remove("${author.output}/untracked.txt")?

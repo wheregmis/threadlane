@@ -219,28 +219,28 @@ fn change_reviewer(s: State, r: Run, changes: str, pr_pin: str = "") -> Option<R
 
 // Queue the review in the caller's transaction, after the original run has
 // been finished. The original task remains its dependency and worktree base.
-fn queue_change_review(mut db: bsqlite.Database,s: State,r: Run,by: Run,revision: str = "") -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+fn queue_change_review(mut db: bsqlite.Database,s: State,r: Run,by: Run,revision: str = "",proof: ReviewProof = ReviewProof {}) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let i = project_of(s,r.id) ?? return 0
     let p = s.projects[i]
     let k = r.task
-    if !valid_merge_oid(revision) || !valid_label(r.tree) || by.node!=r.node || !p.others.is_empty() || read_sql(mut db,"SELECT id FROM tasks WHERE id=? AND gone=0",[num(p.tasks[k].id)])?.is_empty() { return 0 }
+    if !valid_review_proof(revision,proof) || !valid_label(r.tree) || by.node!=r.node || !p.others.is_empty() || read_sql(mut db,"SELECT id FROM tasks WHERE id=? AND gone=0",[num(p.tasks[k].id)])?.is_empty() { return 0 }
     let id = add_task(mut db,p.id,"Review ${tag(p,k)}: ${short_label(subject(p.tasks[k].text),90)}",TASK,[p.tasks[k].id])?
-    let _=run_sql(mut db,"UPDATE tasks SET base=? WHERE id=?",[txt("$LOCAL_REVIEW$revision:${r.tree}"),num(id)])?
+    let _=run_sql(mut db,"UPDATE tasks SET base=? WHERE id=?",[txt(local_review_pin_text(revision,r.tree,proof)),num(id)])?
     let _ = enqueue(mut db,id,by)?
     id
 }
 
 // Latest changed work's evidence is separately stored, not parsed from the
 // agent's prose. The historical reason remains in its own run transcript.
-@derive(std.Json) struct AutoReviewOutcome { run: u64 = 0, rev: u64 = 0, head: str = "", reason: str = "", queued: u64 = 0, reviewer_run: u64 = 0, reviewed_head: str = "", verdict: str = "", author_digest: str = "", required: bool = false }
+@derive(std.Json) struct AutoReviewOutcome { run: u64 = 0, rev: u64 = 0, head: str = "", reason: str = "", queued: u64 = 0, reviewer_run: u64 = 0, reviewed_head: str = "", verdict: str = "", author_digest: str = "", required: bool = false, proof: ReviewProof = ReviewProof {}, publication_review: u64 = 0 }
 
-fn save_review_outcome(mut db: bsqlite.Database,p: Project,r: Run,revision: str,reason: str,queued: u64,changed: bool,required: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn save_review_outcome(mut db: bsqlite.Database,p: Project,r: Run,revision: str,reason: str,queued: u64,changed: bool,required: bool,proof: ReviewProof = ReviewProof {}) needs { std.sys.Fs } fails { bsqlite.Error } {
     let sha = if valid_merge_oid(revision) { revision.clone() } else { "" }
     if changed && r.task < p.tasks.len() {
         let task=p.tasks[r.task].id
         let key="auto-review-outcome:$task"
         let old=std.json.decode<AutoReviewOutcome>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)) ?? AutoReviewOutcome {}
-        if old.run <= r.id { set_option(mut db,key,std.json.encode(AutoReviewOutcome {run:r.id,rev:r.rev,head:sha.clone(),reason:reason.clone(),queued,author_digest:stored_review_author_digest(mut db,r.id)?,required}))? }
+        if old.run <= r.id { set_option(mut db,key,std.json.encode(AutoReviewOutcome {run:r.id,rev:r.rev,head:sha.clone(),reason:reason.clone(),queued,author_digest:stored_review_author_digest(mut db,r.id)?,required,proof:if valid_review_proof(sha,proof) {proof.clone()} else {ReviewProof {}}}))? }
     }
     let bound=if sha.is_empty() { "" } else { " · Author commit $sha" }
     let _ = run_sql(mut db,"UPDATE runs SET output=output || ? WHERE id=?",[txt("\n\nAuto review: $reason$bound"),num(r.id)])?
@@ -257,37 +257,41 @@ fn review_outcome_words(s: State,task: u64,head: str) -> str {
     "$origin · Run ${o.run} / revision ${o.rev}: ${o.reason}$current"
 }
 
-fn record_change_review(mut db: bsqlite.Database, s: State, r: Run, changes: str,revision: str = "") needs { std.sys.Fs } fails { bsqlite.Error } {
+fn record_change_review(mut db: bsqlite.Database, s: State, r: Run, changes: str,revision: str = "",proof: ReviewProof = ReviewProof {}) needs { std.sys.Fs } fails { bsqlite.Error } {
     if advisory(r.delegated) || r.publish { return }
     let i = project_of(s, r.id) ?? return
     let p = s.projects[i]
     if r.task >= p.tasks.len() || p.tasks[r.task].kind != TASK { return }
     let blocker = change_review_blocker(s, r, changes)
-    if blocker.is_empty() && (!valid_merge_oid(revision) || !valid_label(r.tree) || !p.others.is_empty()) { blocker="The author has no verified single-worktree commit. Waiting for an exact published pull request." }
+    if blocker.is_empty() && (!valid_review_proof(revision,proof) || !valid_label(r.tree) || !p.others.is_empty()) { blocker="The author has no verified single-worktree commit. Waiting for an exact published pull request." }
     let id=0u64
     let reason = if !blocker.is_empty() { "Skipped: $blocker After publication, use Review on the current pull request to request a fresh pinned review. A skipped review is not approval." }
         else if change_reviewer(s, r, changes) is .Some(by) {
-            id=queue_change_review(mut db,s,r,by,revision)?
+            id=queue_change_review(mut db,s,r,by,revision,proof)?
             if id > 0 { "Queued task $id. Normal worker capacity limits apply." } else { "Skipped because the task was removed." }
         } else { "Skipped: reviewer eligibility changed." }
-    save_review_outcome(mut db,p,r,revision,reason,id,!changes.trim().is_empty(),auto_enabled(s,p.id,"reviews"))?
+    save_review_outcome(mut db,p,r,revision,reason,id,!changes.trim().is_empty(),auto_enabled(s,p.id,"reviews"),proof)?
 }
 
 // Finish and create the review together. A replay of the worker result cannot
 // enqueue twice. The reviewer gets a separate copy based on the completed work.
 fn review_changes(mut db: bsqlite.Database, s: State, r: Run, reply: Reply) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    if !valid_merge_oid(reply.revision) || !valid_label(r.tree) || project_of(s,r.id) is .Some(i) && !s.projects[i].others.is_empty() { return false }
+    if !valid_review_proof(reply.revision,reply.review_proof) || !valid_label(r.tree) || project_of(s,r.id) is .Some(i) && !s.projects[i].others.is_empty() { return false }
     let by = change_reviewer(s,r,reply.changes) ?? return false
     db.transaction_immediate { mut tx =>
         if read_sql(mut tx, "SELECT id FROM runs WHERE id = ? AND live = 1 AND stop = 0", [num(r.id)])?.is_empty() { return false }
         if !claim_current(mut tx, r)? { return false }
         finish(mut tx, r, reply)?
-        let id = queue_change_review(mut tx,s,r,by,reply.revision)?
+        let id = queue_change_review(mut tx,s,r,by,reply.revision,reply.review_proof)?
         let i = project_of(s,r.id) ?? return true
-        save_review_outcome(mut tx,s.projects[i],r,reply.revision,if id>0 { "Queued task $id. Normal worker capacity limits apply." } else { "Skipped because the task was removed." },id,true,true)?
+        save_review_outcome(mut tx,s.projects[i],r,reply.revision,if id>0 { "Queued task $id. Normal worker capacity limits apply." } else { "Skipped because the task was removed." },id,true,true,reply.review_proof)?
         true
     }?
 }
+
+// Synthetic board-only tests supply explicit worker evidence. Actual Git
+// proof production/verification is covered independently by native Git tests.
+fn fixture_review_proof() -> ReviewProof { ReviewProof {base:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",identity:"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"} }
 
 test "every automatic feature says what it does" {
     assert AUTO_FEATURES.len() == AUTO_LABELS.len()
@@ -327,7 +331,7 @@ test "a goal delegates once, reviews changes once and treats the review as text"
         let _ = sync(mut db, mut s)?
         let r = s.projects[0].runs[0].clone()
         let a = Answer { message: "Plan", plan: Plan { tasks: [Step { title: "Build" }, Step { title: "Test", after: [1] }] } }
-        let done = Reply { status: "Done", output: "Ready", changes: "a.txt", revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+        let done = Reply { status: "Done", output: "Ready", changes: "a.txt", revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",review_proof:fixture_review_proof() }
         assert !delegate_goal(mut db, s, r, done, Answer { message: "", plan: Plan { tasks: [Step { title: "Other", project: "Other" }] } })?
         set_option(mut db, "auto-plans:1", "0")?
         let _ = sync(mut db, mut s)?
@@ -384,7 +388,7 @@ test "a goal delegates once, reviews changes once and treats the review as text"
             let author = s.projects[0].runs[s.projects[0].runs.len()-1].clone()
             let request = Answer { message: "Edited", plan: Plan { github: [Deed { act: "pull_request", title: "Edit", text: "Draft" }] } }
             for _attempt in 0..2 {
-                hand_over(mut db, s, author, "/job", Reply { status: DONE, output: "Edited", changes: "diff",revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, Answer { message: request.message.clone(), plan: request.plan.clone() })?
+                hand_over(mut db, s, author, "/job", Reply { status: DONE, output: "Edited", changes: "diff",revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",review_proof:fixture_review_proof() }, Answer { message: request.message.clone(), plan: request.plan.clone() })?
             }
             let _ = sync(mut db, mut s)?
             assert s.projects[0].tasks.len() == (if remote == 0 { 6 } else { 7 })
@@ -509,7 +513,7 @@ test "automatic review honors a reviewer role pinned to an owned mapped worker" 
         let author = s.projects[0].runs[0].clone()
         let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         assert change_review_blocker(s, author, "file") == ""
-        record_change_review(mut db, s, author, "file", head)?
+        record_change_review(mut db, s, author, "file", head,fixture_review_proof())?
         let _ = sync(mut db, mut s)?
         let p = s.projects[0]
         assert p.tasks.len() == 2 && p.runs.len() == 2

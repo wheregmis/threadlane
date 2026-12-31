@@ -44,6 +44,7 @@ fn review_of(p: Project, k: u64) -> Option<u64> {
         }
         return .None
     }
+    if p.tasks[k].review_link is .Some(link) && link.publication_review>0 && !task_review_delivery(p,k).1.is_empty() && spot(p,link.publication_review) is .Some(child) && last_work(p,child) is .Some(j) { return .Some(j) }
     let found: Option<u64> = .None
     for n in 0..p.runs.len() {
         let r = p.runs[n]
@@ -362,7 +363,7 @@ test "the lead answers a question, has findings fixed and checked again, and sto
         // Findings go back twice. A review that says it is ready wakes nobody.
         for n in 0..3u64 {
             let work = s.projects[0].runs[last_work(s.projects[0], 1) ?? 0].clone()
-            settle_turn(mut db, s, work, "/none", Reply { status: DONE, output: "Built", session: "b", changes: "diff", revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" })?
+            settle_turn(mut db, s, work, "/none", Reply { status: DONE, output: "Built", session: "b", changes: "diff", revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",review_proof:fixture_review_proof() })?
             let _ = sync(mut db, mut s)?
             let check = s.projects[0].runs[review_of(s.projects[0], 1) ?? 0].clone()
             assert check.prompt.contains("\"Not ready\"")
@@ -416,7 +417,7 @@ test "the report waits for reviews, a failure can be tried again, and other task
         assert again.delegated == "work" && again.tree == "*" && again.live && lead_turn(s).output.contains("Started T-$build again")
         let _ = run_sql(mut db, "UPDATE runs SET tree = 'T-2-x' WHERE id = ?", [num(again.id)])?
         let _ = sync(mut db, mut s)?
-        settle_turn(mut db, s, s.projects[0].runs[4].clone(), "/none", Reply { status: DONE, output: "Built", changes: "diff",revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" })?
+        settle_turn(mut db, s, s.projects[0].runs[4].clone(), "/none", Reply { status: DONE, output: "Built", changes: "diff",revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",review_proof:fixture_review_proof() })?
         let _ = sync(mut db, mut s)?
         report_goals(mut db, s)?
         let _ = sync(mut db, mut s)?

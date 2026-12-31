@@ -893,7 +893,7 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
             // The publication turn has no diff. Use the author while its
             // completion and the publication are still in one transaction.
             if reply.status == DONE {
-                record_change_review(mut tx, s, r, reply.changes,reply.revision)?
+                record_change_review(mut tx, s, r, reply.changes,reply.revision,reply.review_proof)?
             }
         }
     }?

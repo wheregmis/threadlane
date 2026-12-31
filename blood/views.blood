@@ -498,6 +498,9 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             if p.tasks[k].review_link is .Some(link) && spot(p,link.queued) is .Some(at) && at!=k && away(p,at)!=DELETED {
                 button_sized(mut v,"inspect-review","","Inspect reviewer ${tag(p,at)} · ${state(p,at)}",.Secondary,.Fill,.Task(at))
             }
+            if p.tasks[k].review_link is .Some(link) && link.publication_review!=link.queued && spot(p,link.publication_review) is .Some(at) && at!=k && away(p,at)!=DELETED {
+                button_sized(mut v,"inspect-pr-review","","Inspect PR reviewer ${tag(p,at)} · ${state(p,at)}",.Secondary,.Fill,.Task(at))
+            }
             if p.tasks[k].review_parent is .Some(parent) && spot(p,parent) is .Some(at) && at!=k && away(p,at)!=DELETED {
                 button_sized(mut v,"inspect-author","","Inspect author ${tag(p,at)}",.Quiet,.Fill,.Task(at))
             }

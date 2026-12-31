@@ -203,24 +203,64 @@ fn review_pin(base: str) -> Option<(str, str, str, str)> {
 // This internal base is not a Git ref. Old workers reject its colon, rather
 // than interpreting the author branch as a mutable review target.
 const LOCAL_REVIEW: str = "review-local:"
-fn local_review_pin(pin: str) -> Option<(str,str)> {
+@derive(std.Json) struct ReviewProof { base: str = "", identity: str = "" }
+fn valid_review_proof(head: str,proof: ReviewProof) -> bool {
+    valid_merge_oid(head) && valid_merge_oid(proof.base) && proof.base!=head && proof.identity.len()==64 && valid_merge_oid(proof.identity)
+}
+fn local_review_pin(pin: str) -> Option<(str,str,ReviewProof)> {
     let parts=pin.split(":")
-    if parts.len()!=3 || parts[0]!="review-local" || !valid_merge_oid(parts[1]) || !valid_label(parts[2]) { return .None }
-    .Some((parts[1].clone(),parts[2].clone()))
+    if parts.len()!=5 || parts[0]!="review-local" || !valid_label(parts[3]) { return .None }
+    let proof=ReviewProof {base:parts[2].clone(),identity:parts[4].clone()}
+    if !valid_review_proof(parts[1],proof) { return .None }
+    .Some((parts[1].clone(),parts[3].clone(),proof))
+}
+fn local_review_pin_text(head: str,tree: str,proof: ReviewProof) -> str { "$LOCAL_REVIEW$head:${proof.base}:$tree:${proof.identity}" }
+
+// Station-local checkout fingerprint. The hub gets only a digest; another
+// clone or recreated worktree cannot substitute even at an equivalent head.
+fn review_checkout_proof(home: str,cwd: str,tree: str) -> ReviewProof needs {std.sys.Fs,std.sys.Process} {
+    let copy=existing_copy(home,cwd,tree)
+    if copy.status!=DONE { return ReviewProof {} }
+    let top=git(cwd,["rev-parse","--show-toplevel"])
+    let common=git(cwd,["rev-parse","--path-format=absolute","--git-common-dir"])
+    let base=git(cwd,["config","--get","branch.${branch(tree)}.$REVIEW_BASE"])
+    if top.status!=DONE || common.status!=DONE || base.status!=DONE || !valid_merge_oid(base.output) { return ReviewProof {} }
+    let root=std.sys.Fs.resolve(top.output) ?? return ReviewProof {}
+    let gitdir=std.sys.Fs.resolve(common.output) ?? return ReviewProof {}
+    let work=std.sys.Fs.resolve(copy.output) ?? return ReviewProof {}
+    let folder=mapping_stat(root)
+    let metadata=mapping_stat(gitdir)
+    let checkout=mapping_stat(work)
+    let dotgit=mapping_stat("$work/.git")
+    let origin=mapped_identity(root)
+    if folder.is_empty() || metadata.is_empty() || checkout.is_empty() || dotgit.is_empty() || origin.is_empty() { return ReviewProof {} }
+    let proof=std.json.encode(["review-station-v1",root,gitdir,work,folder,metadata,checkout,dotgit,origin,tree.clone()].to_vec())
+    ReviewProof {base:base.output.clone(),identity:std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(proof).view_of()))}
+}
+fn local_source_matches(home: str,cwd: str,tree: str,head: str,proof: ReviewProof) -> bool needs {std.sys.Fs,std.sys.Process} {
+    let actual=review_checkout_proof(home,cwd,tree)
+    valid_review_proof(head,proof) && actual.base==proof.base && actual.identity==proof.identity && clean_revision(home,cwd,tree)==head && git(cwd,["merge-base","--is-ancestor",proof.base.clone(),head.clone()]).status==DONE
 }
 
 fn local_review_checkout(home: str,cwd: str,t: Ticket,stop: str) -> Reply needs {std.sys.Process,std.sys.Fs,std.sys.Clock} {
-    let (head,author)=local_review_pin(t.base) ?? return workspace_problem("Invalid immutable local review pin.")
-    if t.delegated!="review" || t.existing || t.tree.is_empty() || t.tree==author || t.bases!=[author.clone()] || !t.also.is_empty() || !t.mapped.is_empty() || clean_revision(home,cwd,author)!=head { return workspace_problem("The original author worktree is missing, changed or dirty. Publish the exact commit or restore that worktree before review.") }
-    let baseline=git(cwd,["config","--get","branch.${branch(author)}.$REVIEW_BASE"])
-    if baseline.status!=DONE || !valid_merge_oid(baseline.output) || baseline.output==head || git(cwd,["merge-base","--is-ancestor",baseline.output.clone(),head.clone()]).status!=DONE { return workspace_problem("The author review baseline is missing or invalid. Publish the exact pull request to review it.") }
-    // Do not merge or refresh a branch when making a review copy. Both tips
-    // are exact local objects from the original repository's common Git dir.
-    let made=prepare(home,cwd,t.tree,[],head.clone(),"",stop,baseline.output.clone())
+    let (head,author,proof)=local_review_pin(t.base) ?? return workspace_problem("Invalid immutable local review pin.")
+    if t.delegated!="review" || t.existing || t.tree.is_empty() || t.tree==author || t.bases!=[author.clone()] || !t.also.is_empty() || !t.mapped.is_empty() || !local_source_matches(home,cwd,author,head,proof) { return workspace_problem("The original author checkout or baseline is missing, changed or dirty. Publish the exact commit or restore that worktree before review.") }
+    let made=prepare(home,cwd,t.tree,[],head.clone(),"",stop,proof.base.clone())
     if made.status!=DONE { return made }
-    let actual=git(cwd,["config","--get","branch.${branch(t.tree)}.$REVIEW_BASE"])
-    if clean_revision(home,cwd,t.tree)!=head || clean_revision(home,cwd,author)!=head || actual.status!=DONE || actual.output!=baseline.output || git(cwd,["config","--get","branch.${branch(author)}.$REVIEW_BASE"]).output!=baseline.output { return workspace_problem("The original source or review checkout changed. No reviewer started.") }
+    if !verified_review_checkout(home,cwd,t) { return workspace_problem("The original source or review checkout changed. No reviewer started.") }
     made
+}
+
+// Used after the provider as well as at checkout: a moved PR base or head is
+// not evidence of a review on the current PR, even if local HEAD stayed put.
+fn verified_review_checkout(home: str,cwd: str,t: Ticket) -> bool needs {std.sys.Fs,std.sys.Process} {
+    let got=git(cwd,["config","--get","branch.${branch(t.tree)}.$REVIEW_BASE"])
+    if got.status!=DONE { return false }
+    if local_review_pin(t.base) is .Some((head,author,proof)) {
+        return got.output==proof.base && clean_revision(home,cwd,t.tree)==head && local_source_matches(home,cwd,author,head,proof)
+    }
+    if review_pin(t.base) is .Some((repo,_,head,base)) { return github_repo(cwd).lower()==repo.lower() && got.output==base && clean_revision(home,cwd,t.tree)==head && current_review_pin(cwd,t.base) }
+    false
 }
 
 fn worker_checkout(home: str, cwd: str, t: Ticket, prefix: Reply, stop: str = "") -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
