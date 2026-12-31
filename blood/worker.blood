@@ -332,8 +332,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if t.publish && t.deeds.is_empty() && (t.drafts.is_empty() || wanted.update.fresh) && !title_fits(t.titles, draft) {
         return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "Request a draft with an explicit title that fits this project." })) { 0u8 } else { 2u8 }
     }
-    let wording_note=if !wanted.update.url.is_empty() && wanted.update.replacement_base.is_empty() && t.deeds.any(|d| d.act=="pull_request") { "\nThe existing pull request title and summary remain unchanged. Supplied wording is only used for a new draft." } else { "" }
-    let question = if !wanted.update.url.is_empty() { "${wanted.update.note}${if t.deeds.is_empty() { "" } else { "\n${wanted.question}" }}$wording_note${push_note(copies)}" }
+    let question = if !wanted.update.url.is_empty() { update_question(wanted.update,t,wanted.question,copies) }
         else if !t.deeds.is_empty() { "${wanted.question}${wanted.draft.note}" } else if t.publish { "Publish the draft pull request from $node?\nDraft title: $draft${wanted.draft.note}" }
         else { "$mode ${agent_words(AGENTS[t.agent], t.model)} on $node in $place?\n${if t.asked.is_empty() { t.prompt } else { t.asked }}" }
     let said = if t.review || t.publish || !t.deeds.is_empty() { ask(dir, question, 86400, "", .Some(t.owner_at)) } else { "allow" }
@@ -369,6 +368,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let selected = if t.verified_until != 0 { AccountPick {} } else { verified_account(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64(), t.access) }
     if !selected.reason.is_empty() {
         return if save_projects("$dir/result", std.json.encode(account_stop(selected))) { 0u8 } else { 2u8 }
+    }
+    if !consume_permission(dir,t,question) {
+        return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"Permission review changed before launch."})) { 0u8 } else { 2u8 }
     }
     // Explicit per-child environment: never mutate the shared worker's process environment.
     let note = ""
@@ -1217,4 +1219,9 @@ test "quota alias releases on reuse and failure and respects contention" {
         assert quota_alias("/fixture", "private-b", identity) == 0
         assert quota_alias("/fixture", folder, identity) == 71
     }
+}
+
+fn update_question(update: DraftUpdate,t: Ticket,question: str,copies: Vec<Part>) -> str needs { std.sys.Process } {
+    let wording_note=if !update.url.is_empty() && update.replacement_base.is_empty() && t.deeds.any(|d| d.act=="pull_request") { "\nThe existing pull request title and summary remain unchanged. Supplied wording is only used for a new draft." } else { "" }
+    "${update.note}${if t.deeds.is_empty() { "" } else { "\n${question}" }}$wording_note${push_note(copies)}"
 }

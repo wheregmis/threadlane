@@ -626,13 +626,19 @@ test "old boards keep narrow legacy grants and never activate new scopes" {
         assert git(dir, ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
         let db = open_store(home)?
         defer bsqlite.Database.close(move db)
-        // No schema version is consumed here; pending schema 41/42 stay untouched.
-        assert SCHEMA_VERSION == 40 && num_at(db.query("PRAGMA user_version")?, 0, 0) == 40
+        // Reopen the pre-reviewer board with a real legacy grant in place.
+        let _ = db.exec("DROP TABLE permission_reviews")?
+        let _ = db.exec("PRAGMA user_version=40")?
         add_project(mut db, dir)?
         set_mode(mut db, 1, 2)?
         let s = State { projects: [], home: home.clone() }
         let _ = sync(mut db, mut s)?
         assert change_github(mut db, s, s.projects[0], "acme/repo", "comment", true)?
+        setup(mut db)?
+        assert num_at(db.query("PRAGMA user_version")?, 0, 0) == SCHEMA_VERSION
+        assert db.query("SELECT run FROM permission_reviews")?.is_empty()
+        assert db.query("SELECT id FROM rules WHERE project=1 AND text='github:acme/repo:comment'")?.len() == 1
+        assert db.query("SELECT name FROM options WHERE name LIKE 'permission-review:%'")?.is_empty()
         assert change_github(mut db, s, s.projects[0], "acme/repo", "issue", true)?
         let _ = load_rules(mut db, mut s)?
         let task = add_task(mut db, 1, "Old", TASK, [])?

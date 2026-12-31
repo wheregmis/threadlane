@@ -1,6 +1,6 @@
 # Threadlane in Blood
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.27. From this folder on Apple Silicon with Xcode Command Line Tools installed, run
+Install [Blood](https://github.com/anomalyco/blood) 0.0.28. From this folder on Apple Silicon with Xcode Command Line Tools installed, run
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -546,6 +546,37 @@ rules. Release tags require a semantic version and checked commit and never auto
 `gh release` commands. Existing manual requests keep their original approval path. Agent
 questions also wait, except those the lead can answer in Auto. The automatic review on
 GitHub requests is a rules-based warning about the proposed actions. It cannot approve them.
+
+### Permission reviewer
+
+On the hub desktop, open Settings → Agents or the current project’s Approvals
+tab. Select one verified named Local account and a model from its CLI catalog.
+The reviewer must use a different provider from the requester. Advisory leaves
+the decision on the original Inbox card. Allow once can answer one exact worker
+request. Both selections expire after an hour. Pause keeps the selection and
+revoke removes it. A fresh selection starts paused. Each review uses the
+selected account’s capacity and may incur provider charges.
+
+- Local checks cover only Claude requests for `/bin/pwd`, `/usr/bin/uname -s`
+  or `/usr/bin/uname -m`. Existing tool rules still run first.
+- Fresh standalone worktree launches must match one of the four task names
+  shown in the selector. Follow-ups, plans and delegated work stay on their
+  existing paths.
+- A single title or label change needs the existing grant for the main
+  repository. Selecting that scope adds review to the grant. Pausing or expiry
+  leaves it waiting for you. Revoking the reviewer restores the independent
+  GitHub grant. Remove the grant in GitHub settings to stop automatic writes.
+- In Auto, you can opt into a fast-forward update of an existing draft from
+  the same task and checkout. This also requires the repository’s branch update
+  grant. New drafts, replacements, releases, merges and
+  changes to access always stay outside this reviewer.
+
+The reviewer receives the worker question as untrusted data in a fresh,
+time-limited session. There is no substitute provider or account. The board
+records the reviewer, reason, action, evidence fingerprint and commit. A
+verdict expires after two minutes. Policy or evidence changes invalidate it.
+See recent reviews in Approvals and delivered answers under Past decisions.
+The practice judge, Lead answers and code review remain separate.
 
 Agents cannot approve or start work in your name. The system lets Claude and
 OpenCode, and everything they start, write only to their copy of the project, temporary
@@ -1369,7 +1400,7 @@ PRs, pushes and merge groups do not trigger Blood. Ordinary PRs require no hoste
 check. Main retains deletion and force-push protection.
 
 Validate the exact PR head in a clean checkout. Record the head SHA and current main SHA.
-In `blood/`, use the compiler pinned in `package.blood` (0.0.27), export
+In `blood/`, use the compiler pinned in `package.blood` (0.0.28), export
 `BLOOD_NO_VERDICT_CACHE=1` and run `blood check`, `blood lint` and `blood test`.
 Run impacted native worker tests on matching platforms and attach results to the PR.
 Obtain independent review of the exact head against current main. Refresh evidence
@@ -1401,7 +1432,7 @@ unknown files, worktrees, patches, logs, credentials and unrelated directories s
 Cleanup fails closed on missing or unreadable roots, inaccessible/EIO path probes, symlinked
 cache parents, and any path that resolves outside an allowed root, then revalidates under the
 workspace lock immediately before touching the store, including directory device and inode
-identities. Only entries matching Blood 0.0.27's exact generated store layout are removed.
+identities. Only entries matching observed Blood 0.0.27/0.0.28 generated store layouts are removed.
 Unexpected files, directories, links or a concurrently replaced store are preserved by restoring
 the store or leaving it in the private `.threadlane-quarantine` directory instead of recursively
 deleting it. Locks coordinate with Blood; they are not a guarantee against arbitrary
@@ -1416,8 +1447,9 @@ only by Threadlane's own cleanup, not by this cache helper.
 For isolated compiler validation, run from the Blood package:
 `python3 -B ../scripts/blood_cache.py run --scratch-db -- blood test ...`.
 This creates one private compiler database under the managed cache, removes it after
-the command exits (including failure or forwarded interruption), and recognizes stale
-owned stores on a later run without touching active or unknown entries. Do not use a
+the command exits (including failure or forwarded interruption) and its compiler lease
+has closed. A live orphan or lingering compiler descendant retains that lease; stale
+owned stores are reclaimed on later runs without touching active or unknown entries. Do not use a
 new raw temporary `--db` directory for each check. Direct agent sessions also receive
 a default cache budget when no explicit budget is configured; they keep their chosen
 cache paths and explicit environment policy.
@@ -1611,7 +1643,7 @@ boards do not inherit grants or unconsumed automatic execution receipts.
 
 ### Bounded verification pilot
 
-The test-only `verify` dependency is pinned to the same Blood v0.0.27 release
+The test-only `verify` dependency is pinned to the same Blood v0.0.28 release
 as the compiler, and has no runtime capability grant. Run the pure pilot with:
 
 ```sh

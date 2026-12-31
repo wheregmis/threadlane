@@ -1215,7 +1215,7 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
     let failed = false
     for i in 0..t.deeds.len() {
         let d = t.deeds[i]
-        if granted_ticket(t) && !(still_granted(job, t, q, i) catch { e => {
+        if granted_ticket(t) && !(still_granted(job, t, q, i, copies) catch { e => {
             rows.push("Cannot verify GitHub owner permission: ${bsqlite.error_text(e)}")
             return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n") }
         } }) {
@@ -1229,7 +1229,10 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
         if !t.github_login.is_empty() && conversational_write(d) && verified_publisher(q.seen[i].dir, program) != t.github_login {
             return Reply { status: DEED_FAILED, output: "Cannot confirm the approved GitHub account. Remaining actions stopped." }
         }
-        let r = do_deed(home, t, q, i, copies, opened, program)
+        if !job.is_empty() && q.update.url.is_empty() && !consume_permission(job,t,q.question) {
+            return Reply {status:DEED_FAILED,output:"Permission review or GitHub target changed. Nothing was done."}
+        }
+        let r = do_deed(home, t, q, i, copies, opened, program, job)
         if r.status == "Deferred" {
             rows.push("Deferred CodeRabbit #${d.number}: ${r.output}")
             continue
@@ -1360,13 +1363,13 @@ priv fn post_rabbit(home: str, target: Seen, d: Deed, program: str) -> Reply nee
     move result
 }
 
-priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, opened: u64, program: str) -> Reply needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, opened: u64, program: str, job: str) -> Reply needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let d = t.deeds[i]
     let dir = q.seen[i].dir.clone()
     let at = "repos/${q.seen[i].repo}"
     let granted = granted_ticket(t)
     match d.act {
-        "pull_request" => if !t.drafts.is_empty() { send_update(home, t, d.title, d.text, copies, q.update, d.wip) } else { publish(home, t, d.title, d.text, copies, d.base, q.draft, d.wip) }
+        "pull_request" => if !t.drafts.is_empty() { send_update(home, t, d.title, d.text, copies, q.update, d.wip, job, q.question) } else { publish(home, t, d.title, d.text, copies, d.base, q.draft, d.wip) }
         "comment" => if rabbit_request(d) { post_rabbit(home, q.seen[i], d, program) } else { post_comment(dir, at, d, program, granted) }
         "image" => post_image(copies[0].path, q.seen[i].repo, d, q.seen[i].sha, if d.number == 0 { opened } else { d.number })
         "issue" | "report" => grant_api(dir, ["api", "$at/issues", "-f", "title=${d.title}", "-f", "body=${d.text}", "--jq", ".html_url"], granted, program)

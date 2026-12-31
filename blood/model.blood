@@ -221,6 +221,10 @@ namespace threadlane
 /// The board of the space on screen, what belongs to this computer, and the view.
 struct State {
     limitations: Vec<Limitation> = []
+    reviewers: Vec<PermissionPolicy> = []
+    review_repo: str = ""
+    review_busy: bool = false
+    review_history: Vec<str> = []
     intake: Vec<Choose> = []
     link_review: Option<LinkReview> = .None
     followups: Vec<Followup> = []

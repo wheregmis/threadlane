@@ -803,6 +803,10 @@ fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock
     let rows = db.query("SELECT id, request, answer, run, question, source FROM decisions WHERE delivered = 0 ORDER BY id")?
     for i in 0..rows.len() {
         let path = text_at(rows, i, 1)
+        if text_at(rows,i,5) == PERMISSION_SOURCE {
+            deliver_permission(mut db,s.home,num_at(rows,i,0),num_at(rows,i,3),path)?
+            continue
+        }
         if text_at(rows,i,5)==FORMAT_START_SOURCE {
             db.transaction_immediate { mut tx =>
                 let id=num_at(rows,i,0)
@@ -1046,7 +1050,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
             led = unix_now()
             make_lead(mut db, s, installed_agents(), stored_clis(home)) catch { e => std.sys.Stdio.eprintln("Hub: ${bsqlite.error_text(e)}") }
         }
-        if unix_now() - guessed >= 5 && !to_guess(s).is_empty() {
+        if unix_now() - guessed >= 5 && (!to_guess(s).is_empty() || permission_pending(s)) {
             guessed = unix_now()
             let _ = detached(std.sys.argv_command([exe.clone(), "--guesses"]))
         }

@@ -37,6 +37,10 @@ fn start(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys.Fs }
     let tree = if s.projects[i].tasks[k].kind == GOAL { "" } else { "*" }
     if !model_ready(mut s) { return }
     let run = Run { task: k, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), status: QUEUED, node: node.clone(), prompt: s.projects[i].tasks[k].text.clone(), tree, approved: mode_for(s.team, s.projects[i], s.view.role) > 0 }
+    // An explicit reviewer selection narrows Start for these four task names.
+    if run.approved && run.tree == "*" && routine_prompt(run.prompt) && permission_policy(s,s.projects[i].id).scopes.contains("starts") {
+        run.approved = false
+    }
     run.images = packed(s)
     if queue(mut db, mut s, i, k, run, "run choice")? { drop_pictures(mut s) }
 }
@@ -179,7 +183,8 @@ fn own_process(verb: str, arg: str) -> bool needs { std.sys.Process } {
 }
 
 /// What the Settings page shows that is not on the board.
-priv fn load_settings(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn load_settings(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    load_reviewers(mut s)
     s.view.login = at_login()
     s.view.quiet_text = hours_text(s.settings)
     s.setups = stored_setups(s.home)
@@ -271,6 +276,8 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
                 // Load the destination after sync, rather than letting the old page overwrite its history.
                 let _ = sync(mut db, mut s)?
                 if page == .Approvals {
+                    review_history(mut db,mut s)?
+                    load_reviewers(mut s)
                     s.view.github_project = s.projects[i].id
                     s.view.github_targets = []
                     for repo in visible_targets(s, s.projects[i]) { s.view.github_targets.push(repo.clone()) }
@@ -284,9 +291,9 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
                 s.view.digest = weekly_digest(mut db, digest_bounds(s.view.use_now))?
                 let _ = own_process("--limits", "")
             }
-            if page == .Settings { load_settings(mut s) }
+            if page == .Settings { review_history(mut db,mut s)?; load_settings(mut s) }
         }
-        .SettingsTab(_, fresh) => { if fresh { load_settings(mut s) } }
+        .SettingsTab(_, fresh) => { if fresh { review_history(mut db,mut s)?; load_settings(mut s) } }
         .ReadAll => read_all(mut s)
         .Merge => start_merge(mut db, mut s)?
         .PrepareReviewedBatch => {
@@ -318,6 +325,8 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
         }
         .Period(n) => { s.view.period = n; show_usage(mut s); s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)?; s.view.digest = weekly_digest(mut db, digest_bounds(s.view.use_now))? }
         .Option(name, value) => {
+            if name.starts_with("permission-review:") { save_reviewer(mut db,mut s,name,value,source)?; return }
+            if name.starts_with("permission-note:") { return }
             if name == "record-recovery" {
                 let intent = std.json.decode<RecoveryIntent>(value) ?? { s.view.notice = "Invalid recovery link."; return }
                 s.view.notice = record_recovery(mut db,mut s,intent)?

@@ -821,6 +821,8 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
             v.text("words", if chat_reply { "Text reply to ${worker(run, s.options)} · Same permissions" } else if many == 0 { "${worker(run, s.options)} is waiting for you" } else { "${project_name(s.projects[i])} · ${called(s.projects[i], run.task)} · ${worker(run, s.options)}" }, quiet)
         }
         let plan = std.json.decode<Plan>(run.plan) ?? Plan {}
+        let review = option_of(s,review_note_key(run))
+        if !review.is_empty() { para(mut v,"permission",review,muted(mut v)) }
         let lines = std.text.lines(if job.request == ASK_REQUEST && !plan.ask.is_empty() { plan.ask.clone() } else { job.question.clone() })
         let title = face(mut v, 16.0, ui.FACE_SEMIBOLD, INK)
         if !lines.is_empty() { para(mut v, "title", ask_title(worker_text(s.options, run.node, lines[0])), title) }
