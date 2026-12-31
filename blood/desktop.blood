@@ -1398,7 +1398,8 @@ test "desktop review waits for delayed GitHub pins without blocking input or dup
         assert git(repo, ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
         let head = "1111111111111111111111111111111111111111"
         let base = "2222222222222222222222222222222222222222"
-        assert save_projects("$home/gh", "#!/bin/sh\ni=0\nwhile [ ! -f release ]; do i=$$((i+1)); [ $$i -lt 300 ] || exit 1; sleep 0.01; done\necho '{\"headRefOid\":\"$head\",\"baseRefOid\":\"$base\"}'\n")
+        let refs = "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"$head\",\"headRef\":{\"target\":{\"oid\":\"$head\"}},\"baseRef\":{\"target\":{\"oid\":\"$base\"}}}}}}"
+        assert save_projects("$home/gh", "#!/bin/sh\ni=0\nwhile [ ! -f release ]; do i=$$((i+1)); [ $$i -lt 300 ] || exit 1; sleep 0.01; done\necho '$refs'\n")
         assert execute(std.sys.argv_command(["/bin/chmod", "700", "$home/gh"])).status == DONE
         let old = std.os.env("PATH") ?? ""
         defer set_env("PATH", old)
@@ -1431,7 +1432,7 @@ test "desktop review waits for delayed GitHub pins without blocking input or dup
         assert s.projects[0].task_draft == "New draft" && s.projects[0].tasks.len() == 1
         assert s.projects[0].tasks[0].base == "pull/7/$head/$base/acme/repo"
         let existing = s.projects[0].tasks[0].id
-        let got = Reply { status: DONE, output: "{\"headRefOid\":\"$head\",\"baseRefOid\":\"$base\"}" }
+        let got = Reply { status: DONE, output: refs.clone() }
         assert queue_pinned_review(mut db, mut s, 0, url, "", got)? == existing
         assert s.view.notice.contains("already pending")
         let _ = sync(mut db, mut s)?
