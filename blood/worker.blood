@@ -19,6 +19,7 @@ namespace threadlane
     // Local owner grant. Zero follows the ordinary approval path.
     grant_run: u64 = 0
     // What an agent asked for on GitHub. A publish ticket without any opens a draft pull request.
+    @std.Json(omit_empty) github_login: str = ""
     @std.Json(omit_empty) deeds: Vec<Deed> = []
     @std.Json(omit_empty) model: str = ""
     // Worktrees of the tasks this one builds on.

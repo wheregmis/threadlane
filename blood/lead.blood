@@ -43,6 +43,7 @@ const PLAN_LIMIT: u64 = 12
     // Longer notes, and rules that only a nightly tidying offers the person.
     @std.Json(omit_empty) pages: Vec<NotePage> = []
     @std.Json(omit_empty) suggest: Vec<str> = []
+    @std.Json(omit_empty) github_login: str = ""
     @std.Json(omit_empty) github_bound: str = ""
     @std.Json(omit_empty) github: Vec<Deed> = []
     // The agent has more to do once its GitHub requests are done.
