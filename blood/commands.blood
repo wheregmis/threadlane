@@ -392,8 +392,8 @@ priv fn models_command(move args: Vec<str>) -> u8
 priv fn import_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let n = args.len()
-    let usage = usage_of("import")
-    if n > 3 { return problem(usage) }
+    let usage = "Use threadlane import SPACE PROJECT [--preview | --apply] [task-ID=skip|restore|create] [role-ID=keep|rename:NEW|map:EXISTING|skip|restore] [routine-ID=skip|restore|create]"
+    let choices = import_choices(args) ?? return problem(usage)
     let names: Vec<str> = []
     if n > 1 { names.push(args[1].clone()) }
     else { for entry in std.sys.Fs.list(old_spaces()) ?? [] { if !entry.name.starts_with(".") { names.push(entry.name.clone()) } } }
@@ -418,9 +418,17 @@ priv fn import_command(mut db: bsqlite.Database, mut s: State, move args: Vec<st
         let pick = 0u64
         for p in found { if p.1.lower() == args[2].trim().lower() { pick = p.0 } }
         if pick == 0 { return problem("There is no project ${args[2]} in $name. List them with: threadlane import $name") }
+        let space = import_digest(real_path(from))
+        if !choices.apply {
+            let destination = if enter(mut s, cwd) { s.projects[s.project].id } else { 0u64 }
+            say("Preview for $cwd. Apply also imports notes and shared instructions readable by project agents.")
+            for line in preview_import(mut db, mut old, pick, destination, space, choices)? { say(line) }
+            say("Preview only. Repeat with --apply and your choices to import.")
+            continue
+        }
         if !enter_or_add(mut db, mut s, cwd)? { return problem("Cannot add $cwd.") }
         let p = s.projects[s.project]
-        for line in bring(mut db, mut old, pick, p.id, memory_dir(), std.path.file_name(from) ?? "space")? { say(line) }
+        for line in bring(mut db, mut old, pick, p.id, memory_dir(), space, choices)? { say(line) }
         say("Imported into ${p.directory}. The Rust app's data was only read.")
     }
     if n < 3 { say("\nIn the project's folder, run: threadlane import SPACE PROJECT") }

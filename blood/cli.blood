@@ -95,7 +95,7 @@ const HELP: str = "Threadlane
                                              The mode can only ask more than the project's approvals do
   threadlane team remove NAME
   threadlane models AGENT                    List the models an agent offers on this computer
-  threadlane import [SPACE [PROJECT]]        Bring a project over from the Rust app, or list what it has
+  threadlane import [SPACE [PROJECT [--preview | --apply] [choices...]]]  Preview or apply a Rust import
   threadlane usage digest [project]           Compare the last two completed local calendar weeks
   threadlane usage digest notify on|off       Optional weekly summary for this space
   threadlane usage [7 | 30 | all]            Show plan limits, tokens, cost and how runs went for that many days
