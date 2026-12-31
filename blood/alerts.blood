@@ -37,7 +37,7 @@ const REMIND: i64 = 600
 fn waiting(s: State) -> u64 {
     let count = 0u64
     for job in s.live { if !job.request.is_empty() { count += 1 } }
-    for p in s.pulls { if needs_look(p) { count += 1 } }
+    for p in s.pulls { if needs_look(p) || repair_intent_for_pull(s, p) is .Some(_) { count += 1 } }
     count
 }
 

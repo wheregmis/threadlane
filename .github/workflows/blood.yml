@@ -34,6 +34,8 @@ env:
   WGPU_VERSION: 29.0.1.1
   # Always execute tests, even if Blood has a cached successful verdict.
   BLOOD_NO_VERDICT_CACHE: "1"
+  # Keep the runner's compiler cache small; main still saves only after prune.
+  BLOOD_CACHE_MAX_GB: "1"
 
 jobs:
   check:
@@ -112,6 +114,7 @@ jobs:
       - run: blood pkg fetch && git diff --exit-code -- package.lock
         working-directory: blood
       - run: scripts/check-build-stamp.sh
+      - run: python3 -B scripts/test-blood-cache.py
       - run: python3 -B scripts/test_publish_blood.py
       - run: scripts/test-ios-scroll-velocity.sh
       - run: blood check
