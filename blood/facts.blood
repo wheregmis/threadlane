@@ -2,7 +2,7 @@ namespace threadlane
 
 // A closed vocabulary, not a shell or a GitHub passthrough. No caller-supplied
 // directory, machine, project, repository, command, field selection or grant.
-const FACT_FORM: str = "For a read-only lookup use one owner:false ask with exactly one of these forms: Project fact: task 123, run 123, issue 123, pr 123, workflow 123, checkout 123, worker, capacity, github. Replace 123 with the numeric ID. Worker and capacity refer to your worker. GitHub means the hub's Local login and current project repository permission only. Never ask the person to diagnose missing internal data. Facts do not authorize writes, transfers or permission changes."
+const FACT_FORM: str = "For a read-only lookup use one owner:false ask with exactly one of these forms: Project fact: task 123, run 123, issue 123, pr 123, workflow 123, review 123 (PR number, existing pinned runs only), checkout 123, worker, capacity, github. Replace 123 with the numeric ID. Worker and capacity refer to your worker. GitHub means the hub's Local login and current project repository permission only. Never ask the person to diagnose missing internal data. Facts do not authorize writes, transfers or permission changes."
 const CHECK_FACT: str = "Checking project facts"
 const NEED_FACT: str = "Waiting for Lead evidence"
 const FACT_REPLY: str = "Read-only project evidence for run "
@@ -32,7 +32,7 @@ fn fact_query(p: Project, plan: Plan) -> str {
     let key = q[start.len()..q.len()].trim()
     if one_of(["github","capacity","worker"],key) { return key }
     let parts = key.split(" ")
-    if parts.len() != 2 || !one_of(["task","run","issue","pr","checkout","workflow"],parts[0]) { return "" }
+    if parts.len() != 2 || !one_of(["task","run","issue","pr","checkout","workflow","review"],parts[0]) { return "" }
     let id = std.text.parse_u64(parts[1]) ?? return ""
     if id > 0 && parts[1] == "$id" { key } else { "" }
 }
@@ -54,6 +54,18 @@ priv fn board_record(p: Project, k: u64, j: u64) -> str {
 }
 
 fn board_fact(s: State, p: Project, r: Run, key: str, repo: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if key.starts_with("review ") && !repo.is_empty() {
+        let number = key[7..key.len()]
+        for offset in 0..p.runs.len() {
+            let job = p.runs[p.runs.len()-1-offset]
+            if job.task >= p.tasks.len() || job.publish { continue }
+            let task = p.tasks[job.task]
+            if task.base.starts_with("pull/$number/") && task.base.ends_with("/$repo") && review_pin(task.base).is_some() {
+                return "Recorded T-${task.id} run ${job.id} ${job.role} on ${job.node} ${job.status} at ${job.at}: ${task.base}. Confirm current refs separately."
+            }
+        }
+        return ""
+    }
     if key == "worker" { return "Run ${r.id} is assigned to ${r.node} (${worker_name(s,r.node)}). Assignment does not prove availability." }
     if key == "capacity" {
         let c = effective_slots(s,r.node)
@@ -166,7 +178,7 @@ fn resolve_facts(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys
         let answer = ""
         if allowed && r.waiting == CHECK_FACT && !(r.prompt.contains(FACT_REPLY) && r.prompt.contains("· $key · observed ")) {
             if read_sql(mut db,"SELECT 1 FROM runs WHERE id=? AND rev=? AND live=1 AND stop=0",[num(r.id),num(r.rev)])?.is_empty() { continue }
-            let repo = if key.starts_with("github") || key.starts_with("issue ") || key.starts_with("pr ") { github_repo(p.directory).lower() } else { "" }
+            let repo = if key.starts_with("review ") || key.starts_with("github") || key.starts_with("issue ") || key.starts_with("pr ") { github_repo(p.directory).lower() } else { "" }
             answer = if key == "github" || key == "github $repo" { local_metadata(p.directory,repo) } else { board_fact(s,p,r,key,repo) }
         }
         db.transaction_immediate { mut tx =>
