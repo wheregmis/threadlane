@@ -742,6 +742,10 @@ the goal again, message the lead or use **Run now** on its routine to resume.
 
 ## Reusable software workflows
 
+For planned durable execution, conditional transitions and a live dependency
+graph, see the [workflow execution roadmap](workflow-roadmap.md). These
+features are not available merely by creating a workflow today.
+
 A workflow is a versioned template for a goal, a series of named agent stages
 and a separate reviewer. In the project's **Workflows** tab choose
 **New workflow**. Edit the goal, name, stage titles and instructions, choose

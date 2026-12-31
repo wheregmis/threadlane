@@ -1,6 +1,7 @@
 # Workflow execution roadmap
 
-**Approved direction; implementation is staged.** Baseline: `dc63a26a`.
+**Approved direction; implementation is staged.** Baseline: `d344611f`.
+Track the implementation in [issue #1364](https://github.com/wheregmis/threadlane/issues/1364).
 This plan changes no live board, worker, permission, routine or approval.
 The goal is a software factory that reliably carries a goal from intake to
 verified work and an independent review, while asking its owner only for
@@ -172,10 +173,13 @@ claimed here. Instrument existing events (not agent polling):
 - Validate with the repository-pinned Blood toolchain, bounded cache and
   disposable HOME/board/spaces. Test restart/replay and affected worker
   paths on matching Mac/Linux; no live board changes in development tests.
-  The old protocol-49 relay/phone pair remains a **separate compatibility
-  workstream**: do not bundle a relay/protocol change or enable new live
-  behavior in this roadmap. Require separate compatibility evidence for
-  any future wire changes.
+  Installing the already staged protocol-49 relay/phone pair is a
+  **separate rollout workstream**. A future phase-1 source change may
+  deliberately require protocol 50 for exact stage evidence; if so, test
+  coordinated hub, worker and phone compatibility, including rejection of
+  incompatible peers and a documented upgrade path. Merging source and
+  validating compatibility do not authorize installation or activation;
+  obtain explicit install approval separately.
 - Roll out behind the explicit per-instance opt-in only after the receipt
   and review correctness prerequisites pass independent review. Keep
   manual start, normal owner permissions, stop controls and capacity
