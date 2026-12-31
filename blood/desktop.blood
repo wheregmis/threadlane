@@ -77,14 +77,34 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64, source: str = "Des
 fn publish_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let r = s.projects[i].runs[j].clone()
     if r.tree.is_empty() || r.changes.is_empty() { return }
-    let rule = title_prefixes(s, s.projects[i].id)
-    let title = task_subject(r.tree)
-    if !title_fits(rule, title) {
-        s.view.notice = "Titles here start with ${std.text.join(rule, ", ")}. Ask the agent to open the pull request, so it can choose a title that fits."
-        return
+    let run = Run { task: r.task, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), tree: r.tree.clone(), publish: true }
+    let words=manual_draft(s.view.follow,s.projects[i].tasks[r.task].id)
+    let lines=std.text.lines(s.view.follow.trim())
+    let explicit=if lines.is_empty() { "" } else { lines[0].clone() }
+    if wording_needed(s,s.projects[i],run) || explicit=="PR T-${s.projects[i].tasks[r.task].id}" {
+        if !draft_wording(words.title,words.text) {
+            s.view.notice="In the follow-up box enter PR T-${s.projects[i].tasks[r.task].id} on its own line, then your title, then a public summary on the next line. Mark unfinished work clearly. Click the draft publication button again."
+            return
+        }
+        run.plan=std.json.encode(Plan {github:[words]})
     }
-    let run = Run { task: r.task, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), prompt: title, tree: r.tree.clone(), publish: true }
-    let _ = queue(mut db, mut s, i, r.task, run)?
+    if queue(mut db, mut s, i, r.task, run)? && !run.plan.is_empty() { s.view.follow = "" }
+}
+
+// Cached state only decides whether to prompt now; the worker rechecks GitHub and the exact commit.
+fn wording_needed(s: State,p: Project,r: Run) -> bool {
+    let prior=prior_drafts(p.runs,Run {id:0,..r.clone()})
+    if prior.is_empty() { return true }
+    prior.len()==1 && !prior[0].url.is_empty() && s.pulls.any(|x| x.task==p.tasks[r.task].id && x.url==prior[0].url && x.state=="MERGED")
+}
+
+fn manual_draft(input: str, task: u64) -> Deed {
+    let lines = std.text.lines(input.trim())
+    if lines.len() < 3 || lines[0] != "PR T-$task" { return Deed {} }
+    let summary: Vec<str> = []
+    for n in 2..lines.len() { summary.push(lines[n].clone()) }
+    Deed { act: "pull_request", title: lines[1].trim(), text: std.text.join(summary, "\n").trim() }
+
 }
 
 /// `pressed` is false for the command, which an agent could run too, so only the project's rules decide there.
@@ -506,10 +526,10 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
         .Pause(id) => { if find_routine(s, id) is .Some(r) { pause_routine(mut db, r, !r.paused)? } }
         .Drop(id) => { drop_routine(mut db, id)?; s.view.routine_open = false; s.view.routine_edit = 0 }
         .After(id) => toggle_after(mut db, mut s, spot(s.projects[i], id) ?? return)?
-        .Answer(id, rev, path, ok) => { s.view.notice = if answer(mut db, id, rev, path, ok, "", source)? { "" } else { STALE_DECISION.clone() } }
+        .Answer(id, rev, path, ok) => { s.view.notice = if answer(mut db, id, rev, path, ok, "", source, "", s.home)? { "" } else { STALE_DECISION.clone() } }
         .Refuse(id, rev, path) => {
             if !s.view.why.trim().is_empty() {
-                if !answer(mut db, id, rev, path, false, s.view.why, source)? { s.view.notice = STALE_DECISION.clone(); return }
+                if !answer(mut db, id, rev, path, false, s.view.why, source, "", s.home)? { s.view.notice = STALE_DECISION.clone(); return }
                 s.view.notice = ""
                 s.view.why = ""
                 s.view.why_for = ""
@@ -536,6 +556,12 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
         .HoldAll(paused) => { for p in s.projects { set_paused(mut db, p.id, paused)? } }
         .Mode(m) => set_mode(mut db, s.projects[i].id, m)?
         .Switch(name) => { let _ = switch_agent(mut db, s, s.projects[i], name, s.projects[i].off.contains(name))? }
+        .Limitation(id, scope, draft, allow) => {
+            if source == "Desktop" && far_of(s.home).is_none() && s.projects[i].id == id {
+                change_limitation(mut db, id, scope, draft, allow)?
+                let _ = load_limitations(mut db, mut s)?
+            }
+        }
         .GithubGrant(id, repo, action, allow) => {
             if source == "Desktop" && far_of(s.home).is_none() && s.projects[i].id == id {
                 let _ = change_github(mut db, s, s.projects[i], repo, action, allow)?
@@ -549,7 +575,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             if s.projects[n].runs[j].rev != rev { s.view.notice = STALE_DECISION.clone(); return }
             // The rule covers the question that was on screen, and only if it is still the open one.
             let question = s.projects[n].runs[j].question
-            if answer(mut db, id, rev, path, true, "", source, question)? { s.view.notice = ""; add_rule(mut db, s.projects[n].id, question)? }
+            if answer(mut db, id, rev, path, true, "", source, question, s.home)? { s.view.notice = ""; add_rule(mut db, s.projects[n].id, question)? }
             else { s.view.notice = STALE_DECISION.clone() }
         }
         .Reply(id, rev, text) => {
@@ -583,6 +609,10 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             navigate(mut s, .Tasks)
         }
         .ReviewWork(id) => { if review_task(mut db, mut s, i, spot(s.projects[i], id) ?? return, "")? != 0 { navigate(mut s, .Tasks) } }
+        .ContinueTask(id) => {
+            let wrong = continue_task(mut db, s, i, spot(s.projects[i], id) ?? return, source)?
+            s.view.notice = if wrong.is_empty() { "Continues T-$id." } else { wrong }
+        }
         .SendReview(id) => {
             let k = spot(s.projects[i], id) ?? return
             if send_review(mut db, mut s, i, k)? { s.task = .Some(spot(s.projects[i], s.projects[i].tasks[k].after[0]) ?? k) }
@@ -1118,7 +1148,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 else if state.view.notice.is_empty() { state.view.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
             }
             if msg is .Tick { show_badge(mut state); alert(mut db, mut state, state.space, unix_now(), true) }
-            let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) | .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_, _) | .QueueFollowup(_) | .WithdrawFollowup(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(false) | .HoldAll(false) | .ChatReply(_, _) | .Submit => true, _ => false }
+            let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) | .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .ContinueTask(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_, _) | .QueueFollowup(_) | .WithdrawFollowup(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(false) | .HoldAll(false) | .ChatReply(_, _) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             // A window can stay open for weeks, and a CLI's new models should not wait for the next start: every six hours.
@@ -1311,6 +1341,9 @@ test "the window queues work, keeps one chat session and orders tasks" {
         settle(mut db, Run { id: 1, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "ok", session: "s-1", changes: "diff --git a/x b/x\n@@ -0,0 +1 @@\n+x" })?
         let _ = sync(mut db, mut s)?
         act(mut db, mut s, .Publish(1))?
+        assert s.projects[0].runs.len() == 1 && s.view.notice.contains("PR T-")
+        s.view.follow = "PR T-${s.projects[0].tasks[s.projects[0].runs[0].task].id}\nKeep chat sessions together\nPartial session support."
+        act(mut db, mut s, .Publish(1))?
         assert s.projects[0].runs[1].publish && s.projects[0].runs[1].live
         // Chat: the second message waits for the first answer, then resumes that session.
         on(mut s, .Go(.Chat), mut cmds)
@@ -1378,7 +1411,8 @@ test "desktop review waits for delayed GitHub pins without blocking input or dup
         assert git(repo, ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
         let head = "1111111111111111111111111111111111111111"
         let base = "2222222222222222222222222222222222222222"
-        assert save_projects("$home/gh", "#!/bin/sh\ni=0\nwhile [ ! -f release ]; do i=$$((i+1)); [ $$i -lt 300 ] || exit 1; sleep 0.01; done\necho '{\"headRefOid\":\"$head\",\"baseRefOid\":\"$base\"}'\n")
+        let refs = "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"$head\",\"headRef\":{\"target\":{\"oid\":\"$head\"}},\"baseRef\":{\"target\":{\"oid\":\"$base\"}}}}}}"
+        assert save_projects("$home/gh", "#!/bin/sh\ni=0\nwhile [ ! -f release ]; do i=$$((i+1)); [ $$i -lt 300 ] || exit 1; sleep 0.01; done\necho '$refs'\n")
         assert execute(std.sys.argv_command(["/bin/chmod", "700", "$home/gh"])).status == DONE
         let old = std.os.env("PATH") ?? ""
         defer set_env("PATH", old)
@@ -1411,7 +1445,7 @@ test "desktop review waits for delayed GitHub pins without blocking input or dup
         assert s.projects[0].task_draft == "New draft" && s.projects[0].tasks.len() == 1
         assert s.projects[0].tasks[0].base == "pull/7/$head/$base/acme/repo"
         let existing = s.projects[0].tasks[0].id
-        let got = Reply { status: DONE, output: "{\"headRefOid\":\"$head\",\"baseRefOid\":\"$base\"}" }
+        let got = Reply { status: DONE, output: refs.clone() }
         assert queue_pinned_review(mut db, mut s, 0, url, "", got)? == existing
         assert s.view.notice.contains("already pending")
         let _ = sync(mut db, mut s)?

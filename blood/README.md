@@ -495,8 +495,8 @@ to change one of them.
 - `threadlane approvals plans off` sends goal plans to Inbox for approval.
 - `threadlane approvals reviews off` stops automatic change reviews.
 - `threadlane approvals workers on` allows Claude, OpenCode, Antigravity and
-  an SSH worker pinned to this project in Machines. Turning this off limits
-  delegation to local Codex. Guest machines and
+  an SSH worker pinned to this project or one of its roles in Machines. Turning
+  this off limits delegation to local Codex. Guest machines and
   shared-folder workers are excluded. Codex needs `--ignore-user-config` and
   `--ignore-rules`. Delegated Claude and OpenCode use the OS guard and a
   proxy limited to listed model endpoints over HTTPS. This can block package
@@ -621,6 +621,35 @@ rule counts only after you choose **Keep**.
 
 Instructions that belong in the repository still work: each CLI reads its own file, such
 as `AGENTS.md` or `CLAUDE.md`. In the terminal, use `threadlane notes`.
+
+### Report a Threadlane limitation
+
+Agents, leads and nightly review can add a single optional field to a final
+Threadlane block, even alongside a question or a note. Eligible sessions receive
+the instructions once. A resumed session can still report a defect. Independent
+reviewers, guests, news agents, recovery jobs and publication jobs receive no
+reporting instructions or report history, and their reports are ignored.
+
+```json
+{"report_threadlane_limitation":"lost-note"}
+```
+
+The hub records the observation privately before processing the rest of the reply.
+Notes shows the latest run and repeat count. Only the codes `lost-reply`,
+`duplicate-launch`, `lost-note` and `stale-inbox` have fixed public wording.
+Other descriptions stay private for owner triage. Keep identifying details out
+of observations. The next session sees only known codes in `previous_reports`.
+
+On the local desktop, verify the defect and review the generated text in Notes.
+Each project has two independent switches, both off initially. Lookup checks
+open and closed issues and pull requests in `wheregmis/threadlane`. Automatic
+filing also needs lookup and can only create issues there. Neither switch grants
+an agent GitHub access. Pausing the project stops new attempts.
+
+The outbox retries failed lookups after 15 minutes. When delivery is uncertain,
+it checks for a receipt without repeating the write. Notes shows pending results
+and links to filed issues or duplicates. Imported and restored boards require
+fresh grants.
 
 ## Give agents skills
 
@@ -875,8 +904,14 @@ commands. They are not a sandbox.
 
 Chat and a folder that is not a Git checkout run in place and read
 only. Antigravity has no read-only switch there and follows its own settings.
-Claude's tool calls in Chat each wait for you, in Chat and in the Inbox. Worktrees are not removed
-for you. Use `git worktree remove` in the checkout.
+Claude's tool calls in Chat each wait for you, in Chat and in the Inbox. Under disk pressure the hub inspects up to four local copies per hour without deleting them. It requires
+completed work, no active claims or unfinished dependents, a clean managed checkout
+(including ignored files), no open PR and a tip reachable from the current remote
+default branch. Offline or uncertain checks keep the copy. Git retains the branch.
+Run `threadlane copies preview` for a read-only inspection of checkout eligibility.
+The latest inspection records per-copy reasons in `reclaim.json` in the board folder.
+**Remove unused** (`threadlane copies clean`) uses the broader manual policy and can
+discard ignored files; archival and background cleanup only inspect copies. Stop external writers before explicitly removing copies.
 
 ### News from GitHub
 
@@ -981,9 +1016,10 @@ considered. Live/waiting tasks, resumable sessions and task dependencies are kep
 Reports include retained reasons and estimated space; use `--offset N` for the next
 bounded batch if shown. Worktree removal uses Git without force, and leaves the
 branch in place. The project checkout is never removed. The hub also checks owned
-online workers once an hour, and automatically removes only verified eligible
-copies when the worker's own free-disk sample is below the existing 2 GB admission
-threshold; it stops when the pressure is relieved. Guests are never cleaned.
+online workers once an hour and reports eligible copies without deleting them.
+Automatic requests use preview even for older workers. Stop external writers before
+explicitly applying removal; Git can discard ignored files created after inspection.
+Guests are never cleaned.
 A busy, disconnected or outdated worker defers/refuses the request. Update both
 ends together before using the new cleanup protocol.
 
@@ -1032,7 +1068,8 @@ In **Team → Edit → Machine** assign particular roles to workers for that pro
 sets it, and `any` restores the project's default. A new task defaults to the role/project route; selecting a machine
 in its run options explicitly overrides it. New conversations use the route, existing sessions stay on their original
 worker. Cross-worker dependency worktrees must be merged first; automatic delegation retains its existing approval
-and pinned-project-worker gates and will not override a different role pin. The visual workflow remains local-only.
+gates and accepts an owned SSH worker pinned to the project or that role with the project mapped, while never
+overriding a different role pin. The visual workflow remains local-only.
 
 **Prefer Linux with Local Mac fallback** is an opt-in setting for a project's Codex role under **Team placement**.
 Choose project routing for a new single-repository task without dependencies. A strict project, role or run selection

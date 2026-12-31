@@ -25,7 +25,17 @@ priv fn task_outcome(p: Project, r: Run) -> str {
     if r.publish && !r.live && r.status == DONE && last_work(p,r.task) is .Some(j) && unfinished(p.runs[j]) {
         return inventory_status(p.runs[j])
     }
-    if r.status == DONE {
+    // Stopping a continuation does not erase the explicit unfinished objective it was continuing.
+    if !r.live && (r.status == CANCELLED || r.status == STOPPED) {
+        for n in 0..p.runs.len() {
+            let old = p.runs[p.runs.len() - 1 - n]
+            if old.task != r.task || old.publish { continue }
+            if old.live || old.status != DONE { continue }
+            if unfinished(old) && r.prompt.starts_with(continue_source_line(p.tasks[r.task].id,old.id)) { return inventory_status(old) }
+            break
+        }
+    }
+    if r.status == DONE && !unfinished(r) {
         let phase = review_phase(p,r.task)
         if !phase.is_empty() { return phase }
     }
@@ -274,7 +284,6 @@ priv fn board_tasks(p: Project) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
     for k in 0..p.tasks.len() {
         // An ordinary or unsaid chat never appears in the board; skip its run-history scan.
         if p.tasks[k].kind == RECOVERY_TASK || (p.tasks[k].kind == CHAT && p.tasks[k].gone == 0) { continue }
-        if p.tasks[k].review_parent.is_some() { continue }
         let gone = away(p, k)
         if gone == 0 { open.push(k) }
         else if gone == LATER { later.push(k) }
@@ -441,12 +450,21 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 }
                 for w in project_workflows(s, p.id) { if w.tasks.contains(p.tasks[k].id) { button(mut v, "workflow", "", "Inspect workflow W-${w.tasks[0]}", .Secondary, .Go(.Workflows)); break } }
             }
+            if p.tasks[k].review_link is .Some(link) && review_phase(p,k)=="In review · blocked" && !link.reason.is_empty() {
+                para(mut v,"review-blocker",if link.head.is_empty() { "The author commit is unverified. Inspect the exact checkout or request a pinned pull request review; an unrelated verdict will not release work." } else { link.reason.clone() },meta(mut v))
+            }
+            if p.tasks[k].review_link is .Some(link) && spot(p,link.queued) is .Some(at) && at!=k && away(p,at)!=DELETED {
+                button_sized(mut v,"inspect-review","","Inspect reviewer ${tag(p,at)} · ${state(p,at)}",.Secondary,.Fill,.Task(at))
+            }
+            if p.tasks[k].review_parent is .Some(parent) && spot(p,parent) is .Some(at) && at!=k && away(p,at)!=DELETED {
+                button_sized(mut v,"inspect-author","","Inspect author ${tag(p,at)}",.Quiet,.Fill,.Task(at))
+            }
             recovery_controls(s,p,k,mut v)
             if !s.view.notice.is_empty() { banner(mut v, "notice", "info.circle", AMBER, s.view.notice, "", .Refresh) }
             // One reply box continues the newest session. Older ones resume from their own row.
             let last: Option<u64> = .None
             for j in 0..p.runs.len() { if p.runs[j].task == k && (p.runs[j].request == ASK_REQUEST || !p.runs[j].session.is_empty()) && !taken_back(p.runs[j]) { last = .Some(j) } }
-            let asked = last is .Some(j) && p.runs[j].request == ASK_REQUEST
+            let asked = last is .Some(j) && p.runs[j].request == ASK_REQUEST && !p.runs[j].lead_wait
             let waits = last is .Some(j) && waits_only(p.runs[j])
             let pending = pending_followup(s, p.tasks[k].id)
             if pending is .Some(q) {
@@ -631,7 +649,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             if !active_place(run) && run.node != "Local" && !run.node.is_empty() { v.text("where", "on ${worker_name(s, run.node)}", quiet) }
             if !run.model.is_empty() && !phone(mut v) { v.text("model", model_words(run.model), quiet) }
             push(mut v)
-            if resumable && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(run.id, run.rev)) }
+            if resumable && !run.lead_wait && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(run.id, run.rev)) }
             let when = if run.live { "" } else { ago(s.now, run.at) }
             if !when.is_empty() { v.text("when", when, quiet) }
             copy_button(s, run, mut v)
@@ -1336,4 +1354,25 @@ test "combined task metadata retains workflow ordering, recovery and dependency 
     assert rows[0].status == "Worker failed" && rows[0].workflow.starts_with("W-1 · 1/2")
     assert rows[0].recovery.contains("T-1 → T-3") && rows[0].recovery.contains("Recovery awaiting start")
     assert rows[1].status == "Not started" && rows[1].dependency == "Waiting for T-1" && rows[1].workflow.starts_with("W-1 · 2/2")
+}
+
+
+test "linked review and author controls remain discoverable in the task board" {
+    let s=State {}
+    s.projects[0].directory="/dev/threadlane"
+    s.projects[0].tasks=[Task {id:1,text:"Author",review_link:.Some(AutoReviewOutcome {queued:2})},Task {id:2,text:"Reviewer",review_parent:.Some(1)}]
+    let (open,_,_)=board_tasks(s.projects[0])
+    assert open.contains(0) && open.contains(1)
+    let w=ui.Scene.open<Msg>(2048,860.0,640.0)
+    let sh=ui.Window.headless(.Dark)
+    let cmds=ui.Cmds.new<Msg>()
+    let base=ui.key("window").child("middle").child("project").child("task").child("main")
+    on(mut s,.Task(0),mut cmds)
+    w.invalidate()
+    let _=w.step_with(s,mut sh,ui.OutlineText {},draw)
+    assert w.control(base.child("inspect-review").child("action")).is_some()
+    on(mut s,.Task(1),mut cmds)
+    w.invalidate()
+    let _=w.step_with(s,mut sh,ui.OutlineText {},draw)
+    assert w.control(base.child("inspect-author").child("action")).is_some()
 }

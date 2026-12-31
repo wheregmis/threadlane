@@ -249,6 +249,7 @@ fn notes_page(s: State, mut v: ui.View<Msg>) {
             button(mut v, "Add note", "plus", "Add", .Primary, .AddNote)
         }
     }
+    limitation_digest(s, p.id, mut v)
     let night = dream_of(s, p.id)
     v.row("night", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 4.0, right: 4.0 } }) { mut v =>
         let quiet = muted(mut v)

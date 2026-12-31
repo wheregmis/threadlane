@@ -81,7 +81,7 @@ fn weekly_digest(mut db: bsqlite.Database, bounds: DigestBounds, project: u64 = 
         let review = delegated == "review" || prompt.ends_with(REVIEW_FORM)
         // A resolved question is not a delivery. Deleted rows keep usage/timing, but their erased
         // prompt and decisions make historical task/review classification no longer verifiable.
-        let delivery = status == DONE && !decision && !publish && kind == TASK && gone != DELETED && routine == 0 && delegated != "news"
+        let delivery = status == DONE && !decision && !publish && kind == TASK && gone != DELETED && routine == 0 && delegated != "news" && outcome != "partial" && outcome != "blocker"
         let first = delivery && !seen.contains(task)
         if delivery { let _ = seen.insert(task) }
         if ended_week == 0 { continue }

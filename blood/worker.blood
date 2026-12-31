@@ -19,6 +19,7 @@ namespace threadlane
     // Local owner grant. Zero follows the ordinary approval path.
     grant_run: u64 = 0
     // What an agent asked for on GitHub. A publish ticket without any opens a draft pull request.
+    @std.Json(omit_empty) github_login: str = ""
     @std.Json(omit_empty) deeds: Vec<Deed> = []
     @std.Json(omit_empty) model: str = ""
     // Worktrees of the tasks this one builds on.
@@ -59,6 +60,9 @@ priv fn remote_non_git(t: Ticket, vcs: VcsKind) -> bool {
 
 priv fn worker_workspace(t: Ticket, vcs: VcsKind) -> WorkspaceMode {
     if remote_non_git(t, vcs) || (t.tree.is_empty() && t.workspace_mode.is_empty()) { return .ReadOnly }
+    // Materialize the exact PR checkout even for advisory work. The agent
+    // sandbox and checkpoint rules still use the read-only delegation.
+    if t.delegated == "review" && review_pin(t.base).is_some() { return .Worktree }
     resolve_workspace_mode(t.workspace_mode, TASK, t.delegated, t.base, vcs)
 }
 
@@ -235,7 +239,9 @@ fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     if t.existing && (t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.delegated.is_empty() || !t.review) { return .None }
     if !t.revision.is_empty() && (!t.existing || !valid_merge_oid(t.revision) || t.verified_until <= 0 || !t.session.is_empty() || !t.also.is_empty() || t.node != "Local") { return .None }
     if t.verified_until != 0 && (t.agent != CODEX || !t.session.is_empty() || t.publish || !t.delegated.is_empty() || !t.review) { return .None }
-    if !t.base.is_empty() && !valid_ref(t.base) && !(t.base.starts_with("pull/") && review_pin(t.base).is_some()) { return .None }
+    if t.base.starts_with(REPAIR_BASE) {
+        if !t.existing || t.session.is_empty() || review_pin(t.base[REPAIR_BASE.len()..t.base.len()].clone()).is_none() { return .None }
+    } else if !t.base.is_empty() && !valid_ref(t.base) && review_pin(t.base).is_none() { return .None }
     for base in t.bases { if !valid_label(base) { return .None } }
     // Another machine takes no folders from a hub, only its own workspace.
     if t.node != "Local" { t.also = [] }
@@ -288,7 +294,12 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if t.drafts.is_empty() && t.deeds.any(|d| d.replace > 0) {
         return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "No original draft is known for this replacement." })) { 0u8 } else { 2u8 }
     }
+    // Older manual tickets have no public wording. Updates keep the existing PR metadata.
     let making_draft = t.deeds.is_empty() && t.publish
+    let fresh = t.drafts.is_empty() || t.deeds.any(|d| d.replace > 0)
+    if fresh && (making_draft || t.deeds.any(|d| d.act == "pull_request" && !draft_wording(d.title, d.text))) {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: if making_draft { PUBLISH_FAILED } else { DEED_FAILED }, output: "Supply a descriptive title and public summary before publishing a new draft." })) { 0u8 } else { 2u8 }
+    }
     let requested_base = ""
     for d in t.deeds {
         if d.act != "pull_request" { continue }
@@ -298,6 +309,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if making_draft {
         if t.drafts.is_empty() { wanted.draft = prepare_draft(home, t, copies, requested_base) }
         else { wanted.update = check_update(home, t, copies) }
+        if !wanted.update.replacement_base.is_empty() && !t.deeds.any(|d| d.act == "pull_request" && draft_wording(d.title, d.text)) {
+            return if save_projects("$dir/result", std.json.encode(Reply { status: PUBLISH_FAILED, output: "The previous draft is no longer open. Supply a descriptive title and public summary for the new draft." })) { 0u8 } else { 2u8 }
+        }
         let problem = if t.drafts.is_empty() { wanted.draft.problem.clone() } else { wanted.update.problem.clone() }
         if !problem.is_empty() {
             let status = if t.deeds.is_empty() { PUBLISH_FAILED } else { DEED_FAILED }
@@ -310,7 +324,8 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if t.publish && t.deeds.is_empty() && (t.drafts.is_empty() || wanted.update.fresh) && !title_fits(t.titles, draft) {
         return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "Request a draft with an explicit title that fits this project." })) { 0u8 } else { 2u8 }
     }
-    let question = if !wanted.update.url.is_empty() { "${wanted.update.note}${if t.deeds.is_empty() { "" } else { "\n${wanted.question}" }}${push_note(copies)}" }
+    let wording_note=if !wanted.update.url.is_empty() && wanted.update.replacement_base.is_empty() && t.deeds.any(|d| d.act=="pull_request") { "\nThe existing pull request title and summary remain unchanged. Supplied wording is only used for a new draft." } else { "" }
+    let question = if !wanted.update.url.is_empty() { "${wanted.update.note}${if t.deeds.is_empty() { "" } else { "\n${wanted.question}" }}$wording_note${push_note(copies)}" }
         else if !t.deeds.is_empty() { "${wanted.question}${wanted.draft.note}" } else if t.publish { "Publish the draft pull request from $node?\nDraft title: $draft${wanted.draft.note}" }
         else { "$mode ${agent_words(AGENTS[t.agent], t.model)} on $node in $place?\n${if t.asked.is_empty() { t.prompt } else { t.asked }}" }
     let said = if t.review || t.publish || !t.deeds.is_empty() { ask(dir, question, 86400, "", .Some(t.owner_at)) } else { "allow" }
@@ -353,6 +368,12 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let place = cwd.clone()
     let vcs = detect_vcs(cwd)
     let ws_mode = worker_workspace(t, vcs)
+    if review_pin(t.base).is_some() && !current_review_pin(cwd,t.base) {
+        return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"Refresh the pull request. Its current commits could not be verified."})) { 0u8 } else { 2u8 }
+    }
+    if t.base.starts_with(REPAIR_BASE) && (!(ws_mode is .Worktree) || !repair_checkout(home,cwd,t)) {
+        return if save_projects("$dir/result", std.json.encode(Reply {status:NO_START,output:"Author checkout or reviewed pull request changed. Refresh the feedback before repair."})) { 0u8 } else { 2u8 }
+    }
     if ws_mode is .ReadOnly {
         if remote_non_git(t, vcs) {
             if !t.delegated.is_empty() || t.existing || t.base.starts_with("pull/") {
@@ -529,6 +550,10 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             let diff = git(place, ["diff", "HEAD"])
             if diff.status == DONE && !diff.output.is_empty() { reply.changes = short_label(diff.output, CHANGES_LIMIT) }
         }
+    }
+    if reply.status == DONE && review_pin(t.base) is .Some(pin) && ws_mode is .Worktree && !root.is_empty() {
+        reply.revision = clean_revision(home,cwd,t.tree)
+        if reply.revision != pin.2 { reply.status = "Review checkout changed" }
     }
     // Review evidence names only a verified, clean single-worktree commit.
     if reply.status == DONE && (t.delegated == "review" || (!reply.changes.trim().is_empty() && !advisory(t.delegated))) && !t.tree.is_empty() && t.also.is_empty() && ws_mode is .Worktree {

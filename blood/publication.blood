@@ -17,6 +17,7 @@ struct DraftTarget {
     head: str = ""
     base: str = ""
     base_head: str = ""
+    comparison: str = ""
     pull: str = ""
     problem: str = ""
 }
@@ -95,9 +96,9 @@ priv fn draft_target(p: Part, name: str, configured: str, requested: str) -> Dra
             return DraftTarget { problem: "Cannot verify the remote base commit for $target. Retry with a fresh reading of origin." }
         }
     }
-    let common = git(path, ["merge-base", base_head.clone(), head.output.clone()])
-    if common.status != DONE || (pull.is_empty() && common.output == head.output) {
-        return DraftTarget { problem: "Cannot publish $target. The branches need shared history and the draft needs commits of its own." }
+    let common = git(path, ["merge-base", "--all", base_head.clone(), head.output.clone()])
+    if common.status != DONE || !hex_commit(common.output) || (pull.is_empty() && common.output == head.output) {
+        return DraftTarget { problem: "Cannot publish $target. The branches need one unambiguous shared comparison and the draft needs commits of its own." }
     }
     if local_publish_base(original) || !requested.is_empty() {
         // The comparison must exclude inherited local commits that are still on this head.
@@ -113,7 +114,7 @@ priv fn draft_target(p: Part, name: str, configured: str, requested: str) -> Dra
             }
         }
     }
-    DraftTarget { path, repo, push_url: push_url.output.clone(), name: name.clone(), head: head.output.clone(), base, base_head, pull }
+    DraftTarget { path, repo, push_url: push_url.output.clone(), name: name.clone(), head: head.output.clone(), base, base_head, comparison: common.output.clone(), pull }
 }
 
 /// Read every target before a question is sent or any repository is pushed.
@@ -137,7 +138,7 @@ fn prepare_draft(home: str, t: Ticket, parts: Vec<Part>, requested: str) -> Draf
         let target = if p.name.is_empty() { draft_target(p, name, configured, requested) } else { draft_target(p, name, configured, "") }
         if !target.problem.is_empty() { return DraftPlan { problem: target.problem.clone() } }
         let action = if target.pull.is_empty() { "Open a draft" } else { "Update ${target.pull}" }
-        plan.note = "${plan.note}\n\n$action in ${target.repo} from ${target.name} at ${target.head} into ${target.base} at ${target.base_head}."
+        plan.note = "${plan.note}\n\n$action in ${target.repo} from ${target.name} at ${target.head} into ${target.base} at ${target.base_head}. Reviewed comparison starts at ${target.comparison}. A fast-forward of the base is allowed only if this comparison stays unchanged."
         plan.targets.push(move target)
     }
     if !requested.is_empty() { plan.note = "${plan.note} Review the comparison against the requested base before approving." }
@@ -145,16 +146,38 @@ fn prepare_draft(home: str, t: Ticket, parts: Vec<Part>, requested: str) -> Draf
     move plan
 }
 
-priv fn same_draft(a: DraftTarget, b: DraftTarget, strict_base: bool = false) -> bool {
-    a.path == b.path && a.repo == b.repo && a.push_url == b.push_url && a.name == b.name && a.head == b.head && a.base == b.base && (!strict_base || a.base_head == b.base_head) && a.pull == b.pull
+priv fn same_draft(a: DraftTarget, b: DraftTarget) -> bool needs { std.sys.Process } {
+    if a.path != b.path || a.repo != b.repo || a.push_url != b.push_url || a.name != b.name || a.head != b.head || a.base != b.base || a.pull != b.pull || a.comparison != b.comparison || !hex_commit(a.comparison) { return false }
+    // GitHub's three-dot comparison remains identical when the head and unique merge base do.
+    // Rewritten base history requires a new review even when its merge base happens to match.
+    a.base_head == b.base_head || git(a.path, ["merge-base", "--is-ancestor", b.base_head.clone(), a.base_head.clone()]).status == DONE
+}
+
+fn draft_wording(title: str, body: str) -> bool {
+    let name = title.trim().lower()
+    !name.is_empty() && !name.contains("\n") && !name.contains("\r") && name != "threadlane task" && !name.starts_with("threadlane task t-") && !name.starts_with("t-") && !body.trim().is_empty()
+}
+
+test "manual public wording is explicit" {
+    assert manual_draft("Private prompt", 224).title.is_empty()
+    let d = manual_draft("PR T-224\nPreview import rules\nPartial mapping.", 224)
+    assert manual_draft("PR T-224\nPreview import rules\nPartial mapping.", 225).title.is_empty()
+    assert deed_words(d) == "Publish the task branch: Preview import rules\n   Partial mapping."
+    assert d.title == "Preview import rules" && d.text == "Partial mapping."
+    assert !draft_wording("Threadlane task T-219", d.text)
+    assert !draft_wording("Threadlane task", d.text)
+    assert !draft_wording("t-219", d.text)
+    assert !draft_wording("threadlane task t-219", d.text)
+    assert !draft_wording(d.title, " ")
 }
 
 fn publish(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, requested: str, approved: DraftPlan) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    if !draft_wording(title, body) { return Reply { status: PUBLISH_FAILED, output: "Supply a descriptive title and summary in a pull_request request." } }
     let plan = prepare_draft(home, t, parts, requested)
     if !plan.problem.is_empty() { return Reply { status: PUBLISH_FAILED, output: plan.problem.clone() } }
     let changed = Reply { status: PUBLISH_FAILED, output: "The draft targets changed while waiting for approval. Request publication again to review the current base and head." }
     if plan.targets.len() != approved.targets.len() { return changed }
-    for n in 0..plan.targets.len() { if !same_draft(plan.targets[n], approved.targets[n], false) { return changed } }
+    for n in 0..plan.targets.len() { if !same_draft(plan.targets[n], approved.targets[n]) { return changed } }
     let urls: Vec<str> = []
     for target in plan.targets {
         let made = publish_one(target, title, "$body${if urls.is_empty() { "" } else { "\n\nGoes with ${std.text.join(urls, " and ")}" }}")

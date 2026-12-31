@@ -280,7 +280,7 @@ priv fn apply_management(mut db: bsqlite.Database,team: Vec<Member>,project: u64
             return "Saved changes to routine R-${r.id}."
         }
         let r = management_routine(mut db,project,m.id)? ?? return "Routine not found."
-        if m.act == "routine-delete" { drop_routine(mut db,r.id)?; return "Removed routine R-${r.id}. Its task and past runs remain." }
+        if m.act == "routine-delete" { remove_routine_rows(mut db,r.id)?; return "Removed routine R-${r.id}. Its task and past runs remain." }
         pause_routine(mut db,r,m.act=="routine-pause")?
         return if m.act=="routine-pause" { "Paused routine R-${r.id}." } else { "Resumed routine R-${r.id}." }
     }
@@ -598,6 +598,7 @@ test "a fast approved worker result keeps its management card and original code 
             set_option(mut db,"auto-workers:1","1")?
             if outcome=="decline without review" { set_option(mut db,"auto-reviews:1","0")? }
             assert save_member(mut db,[],Member {name:"Engineer",agent:"Codex",model:"gpt-6#medium",mode:3})?.is_empty()
+            assert save_member(mut db,[],Member {name:"Reviewer",agent:"Codex",mode:3})?.is_empty()
             let goal = add_task(mut db,1,"Improve the product",GOAL,[])?
             let task = add_task(mut db,1,"Implement export",TASK,[],goal)?
             let run = enqueue(mut db,task,Run {task:0,agent:"Codex",role:"Engineer",model:"gpt-6#medium",node:"mac",status:"",prompt:"Implement export",delegated:"work",tree:"*"})?
