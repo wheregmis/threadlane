@@ -280,7 +280,7 @@ priv fn apply_management(mut db: bsqlite.Database,team: Vec<Member>,project: u64
             return "Saved changes to routine R-${r.id}."
         }
         let r = management_routine(mut db,project,m.id)? ?? return "Routine not found."
-        if m.act == "routine-delete" { drop_routine(mut db,r.id)?; return "Removed routine R-${r.id}. Its task and past runs remain." }
+        if m.act == "routine-delete" { remove_routine_rows(mut db,r.id)?; return "Removed routine R-${r.id}. Its task and past runs remain." }
         pause_routine(mut db,r,m.act=="routine-pause")?
         return if m.act=="routine-pause" { "Paused routine R-${r.id}." } else { "Resumed routine R-${r.id}." }
     }
