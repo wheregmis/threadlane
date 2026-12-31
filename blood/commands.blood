@@ -592,7 +592,7 @@ priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
         say(describe(p, r.task, s))
         if owner_asks(r) && !spoken(r).is_empty() { say("    ${spoken(r).replace("\n", "\n    ")}") }
         if !job.question.is_empty() { say("    ${job.question.replace("\n", "\n    ")}") }
-        if !r.request.is_empty() && !r.stop { say("    ${decision_help(s, p.tasks[r.task], r).replace("\n", "\n    ")}") }
+        if !job.request.is_empty() && !r.stop { say("    ${decision_help(s, p.tasks[r.task], r).replace("\n", "\n    ")}") }
     }
     for x in s.pulls {
         if x.behind > 0 { count += 1; say("T-${x.task}  ${if x.url.is_empty() { UNSENT } else { "${x.url}  ${x.words}\n    $BEHIND" }}\n    Answer with: threadlane publish T-${x.task} | dismiss T-${x.task}") }
@@ -1041,6 +1041,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
             if r.task != k { continue }
             say("\n${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}  ${r.status}${run_place(s, p.id, r)}${if use_words(r.used).is_empty() { "" } else { "  ${use_words(r.used)}" }}")
             if !r.prompt.is_empty() && r.prompt != p.tasks[k].text { say("> ${if r.auto { headline(r.prompt, 160) } else { r.prompt }}") }
+            if r.lead_wait { say(inventory_status(r)); continue }
             if !r.question.is_empty() { say(r.question) }
             if r.live && !r.stop && !r.request.is_empty() { say(decision_help(s, p.tasks[k], r)) }
             if !r.output.is_empty() { say(r.output) }
@@ -1139,7 +1140,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
                     say("${now.status}\n${now.output}")
                     return if now.status == DONE { 0u8 } else { 1u8 }
                 }
-                if !now.stop && !now.request.is_empty() && decision_id(now) != asked {
+                if !now.stop && !now.lead_wait && !now.request.is_empty() && decision_id(now) != asked {
                     asked = decision_id(now)
                     std.sys.Stdio.eprintln("${now.question}\n${if now.request == ASK_REQUEST { reply_guidance(s, p.tasks[k], now) } else { "Answer with: ${decision_command(p.tasks[k].id, now)}" }}")
                 }
@@ -1148,7 +1149,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
             }
         }
         if verb == "approve" || verb == "decline" {
-            if r.stop || !r.live || r.request.is_empty() || decision != decision_id(r) { return problem(STALE_DECISION) }
+            if r.lead_wait || r.stop || !r.live || r.request.is_empty() || decision != decision_id(r) { return problem(STALE_DECISION) }
             if r.request == ASK_REQUEST { return problem("Use reply for this decision.\n${reply_guidance(s, p.tasks[k], r)}") }
             if always && rule_for(r.question).is_empty() { return problem("This question cannot be allowed for good. Use threadlane approve T-${p.tasks[k].id} --decision $decision.") }
             let part: Vec<u64> = []
@@ -1157,7 +1158,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
                 let wrong = if r.request == PLAN_REQUEST { only_problem(std.json.decode<Plan>(r.plan) ?? Plan {}, part) } else { "T-${p.tasks[k].id} does not suggest any tasks." }
                 if !wrong.is_empty() { return problem(wrong) }
             }
-            if !answer(mut db, r.id, r.rev, r.request, verb == "approve", if !part.is_empty() { "$ONLY${std.json.encode(part)}" } else if later { if r.request != PLAN_REQUEST { return problem("T-${p.tasks[k].id} does not suggest any tasks.") }; "later" } else if n == 3 { args[2].clone() } else { "" }, "CLI", if always { r.question.clone() } else { "" })? { return problem("T-${p.tasks[k].id} has no open question.") }
+            if !answer(mut db, r.id, r.rev, r.request, verb == "approve", if !part.is_empty() { "$ONLY${std.json.encode(part)}" } else if later { if r.request != PLAN_REQUEST { return problem("T-${p.tasks[k].id} does not suggest any tasks.") }; "later" } else if n == 3 { args[2].clone() } else { "" }, "CLI", if always { r.question.clone() } else { "" }, s.home)? { return problem("T-${p.tasks[k].id} has no open question.") }
             let _ = ensure_hub(s.home)
             if always { add_rule(mut db, p.id, r.question)? }
             say(if verb == "approve" { "Approved." } else { "Declined." })
@@ -1176,6 +1177,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         let .Some(x) = from else { return problem(if verb == "reply" { "T-${p.tasks[k].id} has no session to continue." } else { "T-${p.tasks[k].id} has no changes to publish." }) }
         if verb == "reply" {
             let source = p.runs[x]
+            if source.lead_wait { return problem(inventory_status(source)) }
             if source.request != ASK_REQUEST && one_of([INTERACTIVE_YES, INTERACTIVE_NO, RECOVERY_KEEP, RECOVERY_STOP], args[2].trim()) {
                 return problem(STALE_DECISION)
             }

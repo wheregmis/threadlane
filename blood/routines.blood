@@ -374,6 +374,13 @@ fn pause_routine(mut db: bsqlite.Database, r: Routine, paused: bool) needs { std
 
 /// Remove the schedule. Its task and past runs stay.
 fn drop_routine(mut db: bsqlite.Database, id: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        remove_routine_rows(mut tx, id)?
+    }?
+}
+
+fn remove_routine_rows(mut db: bsqlite.Database, id: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = run_sql(mut db, "DELETE FROM options WHERE name IN (SELECT 'rust-schedule:' || project || ':' || task FROM routines WHERE id = ?)", [num(id)])?
     let _ = run_sql(mut db, "DELETE FROM routines WHERE id = ?", [num(id)])?
 }
 
