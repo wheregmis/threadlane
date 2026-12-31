@@ -177,16 +177,54 @@ fn workflow_next(p: Project, w: WorkflowInstance) -> u64 {
     w.tasks.len()
 }
 
-/// Verify completed stages have finished results. Stages may run on any machine or workspace mode.
-priv fn workflow_work_problem(p: Project, w: WorkflowInstance, completed: u64) -> str {
+/// Run order can disprove a handoff, but cannot prove that a stage consumed
+/// the earlier worktree's exact commit. Keep definitely stale evidence visible
+/// and refuse workflow advancement; never infer an inherited author here.
+fn workflow_work_problem(p: Project, w: WorkflowInstance, completed: u64) -> str {
+    let previous=0u64
     for i in 0..w.tasks.len() {
         let k = spot(p, w.tasks[i]) ?? return "Stage missing."
         if i >= completed { break }
         let last = last_work(p, k) ?? return "Stage has no result."
         let r = p.runs[last]
-        if r.status != DONE { return "Earlier stages must have finished." }
+        if r.status != DONE || r.live || r.stop || unfinished(r) { return "Earlier stages must have finished." }
+        if i>0 && (r.id==0 || previous==0 || r.id<=previous) {
+            return "Stage T-${w.tasks[i]} has stale evidence: an earlier stage has a newer run or its run order is unknown. Inspect the current work and repeat the workflow from the verified base."
+        }
+        previous=r.id
     }
     ""
+}
+
+// An unchanged final stage may have inherited a mutable branch, a merge
+// commit, or no branch at all. Its success is not an author checkpoint.
+fn workflow_review_source_problem(p: Project,w: WorkflowInstance) -> str {
+    if w.tasks.is_empty() { return "Stage missing." }
+    let k=spot(p,w.tasks[w.tasks.len()-1]) ?? return "Stage missing."
+    let at=last_work(p,k) ?? return "The final stage has no finished work to review."
+    let r=p.runs[at]
+    if r.changes.trim().is_empty() {
+        return "The final stage has no immutable author checkpoint. Threadlane cannot prove which earlier commit it checked. Publish the exact implementation as a pull request and choose Review there."
+    }
+    ""
+}
+
+fn workflow_review_stale(p: Project,w: WorkflowInstance) -> bool {
+    if !workflow_matches(p,w) || !workflow_work_problem(p,w,w.tasks.len()).is_empty() || !workflow_review_source_problem(p,w).is_empty() { return true }
+    let k=spot(p,w.tasks[w.tasks.len()-1]) ?? return true
+    let at=last_work(p,k) ?? return true
+    let source=p.runs[at]
+    let child=spot(p,w.review) ?? return true
+    if away(p,child)!=0 { return true }
+    let checked=last_work(p,child) ?? return true
+    let by=p.runs[checked]
+    let link=p.tasks[k].review_link ?? return true
+    if by.id<=source.id || link.run!=source.id || link.author_digest.is_empty() || link.author_digest!=review_author_digest(source) || (link.queued!=w.review && link.publication_review!=w.review) || by.delegated!="review" || by.role!="Reviewer" || by.role==source.role { return true }
+    if review_pin(p.tasks[child].base) is .Some((_,_,head,_)) { return head!=link.head }
+    if local_review_pin(p.tasks[child].base) is .Some((head,tree,proof)) {
+        return head!=link.head || tree!=source.tree || by.node!=source.node || proof.base!=link.proof.base || proof.identity!=link.proof.identity
+    }
+    true
 }
 
 priv fn workflow_stop(p: Project, w: WorkflowInstance) -> str {
@@ -211,10 +249,7 @@ priv fn workflow_status(p: Project, w: WorkflowInstance) -> str {
     }
     if w.review > 0 {
         if spot(p, w.review) is .Some(k) {
-            let recent = spot(p, w.tasks[w.tasks.len() - 1]) ?? 0
-            let work = last_work(p, recent)
-            let checked = last_work(p, k)
-            let stale = if work is .Some(a) && checked is .Some(b) { p.runs[a].id > p.runs[b].id } else { true }
+            let stale=workflow_review_stale(p,w)
             rows.push("Review T-${w.review}: ${state(p, k)}. ${if stale { "Earlier review is stale; request a new one." } else { "Inspect findings before deciding whether to publish." }}")
         }
         else { rows.push("The earlier review is missing. Request a new one.") }
@@ -222,7 +257,10 @@ priv fn workflow_status(p: Project, w: WorkflowInstance) -> str {
     let wrong = workflow_work_problem(p, w, workflow_next(p, w))
     if !wrong.is_empty() { rows.push(wrong); return std.text.join(rows, "\n") }
     if workflow_next(p, w) < w.tasks.len() { rows.push("Inspect the last result before starting the next stage: threadlane workflow start W-${w.tasks[0]}.") }
-    else { rows.push("Stage runs ended. Check the actual test evidence, then request or repeat the independent review: threadlane workflow review W-${w.tasks[0]}. Publishing and merging still require your approval.") }
+    else {
+        let problem=workflow_review_source_problem(p,w)
+        rows.push(if !problem.is_empty() {problem} else {"Stage runs ended. Check the actual test evidence, then request or repeat the independent review: threadlane workflow review W-${w.tasks[0]}. Publishing and merging still require your approval."})
+    }
     std.text.join(rows, "\n")
 }
 
@@ -251,6 +289,8 @@ fn workflow_launch_problem(s: State, p: Project, w: WorkflowInstance, review: bo
         if !off.is_empty() { return "$off is switched off in this project." }
     } else {
         if next < w.tasks.len() { return "Finish the stage runs and inspect their checks before requesting a review." }
+        let source_problem=workflow_review_source_problem(p,w)
+        if !source_problem.is_empty() { return source_problem }
         if w.review > 0 && spot(p, w.review) is .Some(old) && p.runs.any(|r| r.task == old && r.live) { return "The earlier review is still in progress." }
         let .Some(by) = cast(s.team, w.template.reviewer, "") else { return WHO.clone() }
         let off = switched_off(p, by.agent, by.role)
@@ -416,7 +456,9 @@ test "workflow stage progression refuses stale worktrees and failed checks" {
     p.runs[1].status = DONE
     assert workflow_next(p, w) == 2 && workflow_work_problem(p, w, 2).is_empty()
     p.runs.push(Run { task: 0, id: 12, agent: "Codex", status: DONE, node: "Local", tree: "build" })
-    assert workflow_work_problem(p, w, 2).is_empty()
+    assert workflow_work_problem(p, w, 2).contains("stale evidence")
+    assert workflow_status(p,w).contains("stale evidence")
+    assert workflow_launch_problem(State {},p,w,true).contains("stale evidence")
     let _ = p.runs.pop()?
     p.runs[0].node = "remote"
     assert workflow_work_problem(p, w, 2).is_empty()
@@ -586,9 +628,11 @@ test "workflow launch follows named role pins and keeps the reviewer separate on
         assert report.role == "Reporter" && report.agent == "OpenCode" && report.node == "Office-Linux"
         let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE', output = 'Verified', tree = 'T-1-b' WHERE task = ?", [num(w.tasks[1])])?
         let _ = sync(mut db, mut s)?
-        // Reviewer Local cannot inspect the Office-Linux worktree: reject before creating a stuck review.
+        // A no-change final Reporter cannot establish what it actually checked.
+        // Do not route the review of its mutable worktree, nor guess the author.
         let (wrong, review) = launch_workflow(mut db, s, w.tasks[0], 1, true)?
-        assert review == 0 && wrong.contains("assigned to Local") && wrong.contains("Office-Linux")
+        assert review == 0 && wrong.contains("immutable author checkpoint") && wrong.contains("exact implementation")
+        assert workflow_status(s.projects[0],w).contains("cannot prove which earlier commit")
         let _ = sync(mut db, mut s)?
         assert s.projects[0].tasks.len() == 2 && s.projects[0].runs.len() == 2
         // A role pin alone is not immutable author evidence. The legacy
@@ -596,7 +640,7 @@ test "workflow launch follows named role pins and keeps the reviewer separate on
         set_option(mut db, role_key(1, "Reviewer"), "Office-Linux")?
         let _ = sync(mut db, mut s)?
         let (wrong, absent) = launch_workflow(mut db,s,w.tasks[0],1,true)?
-        assert absent==0 && wrong.contains("immutable author checkpoint") && wrong.contains("exact pull request")
+        assert absent==0 && wrong.contains("immutable author checkpoint") && wrong.contains("pull request")
         let _=sync(mut db,mut s)?
         assert s.projects[0].runs.len()==2
         // Model a worker-completed, owned same-station author checkpoint. An
@@ -608,6 +652,13 @@ test "workflow launch follows named role pins and keeps the reviewer separate on
         let head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         let proof=fixture_review_proof()
         set_option(mut db,"auto-review-outcome:${w.tasks[1]}",std.json.encode(AutoReviewOutcome {run:report.id,head:head.clone(),proof:proof.clone(),author_digest:stored_review_author_digest(mut db,report.id)?}))?
+        // Even with a trusted source, the original worker is required for
+        // local review. The owner may instead request an exact published PR.
+        set_option(mut db,role_key(1,"Reviewer"),"Local")?
+        let _=sync(mut db,mut s)?
+        let (wrong,missing)=launch_workflow(mut db,s,w.tasks[0],1,true)?
+        assert missing==0 && wrong.contains("assigned to Local") && wrong.contains("Office-Linux")
+        set_option(mut db,role_key(1,"Reviewer"),"Office-Linux")?
         let _ = sync(mut db, mut s)?
         let (wrong, review) = launch_workflow(mut db, s, w.tasks[0], 1, true)?
         assert wrong.is_empty() && review > 0
@@ -617,6 +668,10 @@ test "workflow launch follows named role pins and keeps the reviewer separate on
         assert p.tasks[2].after == [w.tasks[1]] && checked.role == "Reviewer" && checked.agent == "Codex" && checked.model == "gpt-6-luna"
         assert checked.node == "Office-Linux" && checked.delegated=="review" && p.tasks[2].base==local_review_pin_text(head,"T-1-b",proof)
         assert p.tasks[1].review_link is .Some(gate) && gate.queued==review && gate.required && gate.reviewer_run==0 && gate.verdict.is_empty()
+        assert !workflow_review_stale(p,get_workflow(mut db,w.tasks[0])? ?? fail bsqlite.Error.Corrupt)
+        let altered=p.clone()
+        altered.runs.push(Run {task:0,id:checked.id+1,agent:"OpenCode",status:DONE})
+        assert workflow_review_stale(altered,get_workflow(mut db,w.tasks[0])? ?? fail bsqlite.Error.Corrupt)
         let (again, none) = launch_workflow(mut db, s, w.tasks[0], 1, true)?
         assert none == 0 && !again.is_empty()
         let _ = sync(mut db, mut s)?

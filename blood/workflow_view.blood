@@ -183,16 +183,14 @@ priv fn workflow_card(s: State, p: Project, w: WorkflowInstance, local: bool, mu
             workflow_arrow(mut v, "next$i")
         }
         let review: Option<u64> = if w.review > 0 { spot(p, w.review) } else { .None }
-        let status = if review is .Some(k) { state(p, k) } else { "Not requested" }
+        let stale=review.is_some() && workflow_review_stale(p,w)
+        let status = if stale {"Stale evidence"} else if review is .Some(k) { state(p, k) } else { "Not requested" }
         let last_stage = w.template.stages[w.template.stages.len() - 1]
         let review_node = workflow_stage_node(s.team, last_stage.agent, s, p.id)
         workflow_node(mut v, "review", WorkflowNode { number: "R", title: "Independent review", detail: workflow_actor_words(s.team, w.template.reviewer, s, p.id, true, review_node), status, open: if review is .Some(k) { .Some(Msg.Open(s.project, k)) } else { .None } })
         workflow_arrow(mut v, "decision-arrow")
         workflow_node(mut v, "approval", WorkflowNode { number: "✓", title: "Your decision", detail: "Inspect evidence, open PR, approve any merge", status: "Manual" })
-        if valid && review.is_some() {
-            let last = spot(p, w.tasks[w.tasks.len() - 1]) ?? 0
-            if last_work(p, last) is .Some(a) && last_work(p, review ?? 0) is .Some(b) && p.runs[a].id > p.runs[b].id { para(mut v, "stale-review", "Earlier review is stale. Request a fresh review.", face(mut v, 12.0, ui.FACE_REGULAR, AMBER)) }
-        }
+        if valid && stale { para(mut v,"stale-review","Earlier review is stale or its source is unverified. Inspect current stage evidence before requesting another review.",face(mut v,12.0,ui.FACE_REGULAR,AMBER)) }
 
     }
 }
