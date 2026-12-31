@@ -471,7 +471,8 @@ test "portable PR reviews wait for their role worker and dispatch once" {
         // A repeat click cannot create a second live review of the exact same commits.
         assert s.projects[0].runs.len() == 2 && s.view.notice.contains("already pending")
         // The owner may request a fresh review after the previous one settles.
-        db.transaction_immediate { mut tx => finish(mut tx, r, Reply { status:DONE, output:"Review finished" })? }?
+        let current = s.projects[0].runs[1].clone()
+        db.transaction_immediate { mut tx => finish(mut tx, current, Reply { status:DONE, output:"Review finished" })? }?
         let _ = sync(mut db, mut s)?
         workspace_work(mut db, mut s, 1, url, head, base, false)?
         let _ = sync(mut db, mut s)?
