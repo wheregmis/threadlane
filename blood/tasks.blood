@@ -236,7 +236,7 @@ fn sweep(mut db: bsqlite.Database, home: str, user: str, mode: str) -> Copies ne
     let s = State { projects: [], home: home.clone() }
     let _ = sync(mut db, mut s)?
     let c = Copies { checked: true }
-    let automatic = mode == "pressure" || mode == "preview"
+    let automatic = mode == "pressure" || mode == "preview" || mode == "archived"
     let report = CleanReport { mode: mode.clone() }
     let inspected = 0u64
     let cursor = "$home/reclaim-offset"
@@ -250,6 +250,10 @@ fn sweep(mut db: bsqlite.Database, home: str, user: str, mode: str) -> Copies ne
             let paths = annexed(user, tree)
             if std.sys.Fs.exists("${tree_path(user, tree)}/.git") ?? false { paths.push(tree_path(user, tree)) }
             for path in paths {
+                if mode == "archived" && away(s.projects[i], k) == 0 && s.projects[i].gone_as == 0 {
+                    left.push(path.clone())
+                    continue
+                }
                 if automatic {
                     let why = reclaim_reason(s, tree, s.projects[i].directory)
                     if path != tree_path(user, tree) || paths.len() != 1 || !cleanup_tree(tree) { why = "Unknown or additional checkout." }
@@ -442,6 +446,15 @@ test "a task starts from the chosen branch, and its removed copy comes back" {
         assert c.count == 1 && c.kept == 1
         assert cancel(mut db, id)? && save_projects("${made.output}/more", "y\n")
         assert sweep(mut db, "$home/board", home, "idle")?.kept == 1 && sweep(mut db, "$home/board", home, "archived")?.kept == 0
+        for state in [ARCHIVED, DELETED] {
+            let _ = run_sql(mut db, "UPDATE tasks SET gone = ? WHERE id = ?", [num(state), num(task)])?
+            let inspected = sweep(mut db, "$home/board", home, "archived")?
+            assert inspected.kept == 1 && inspected.removed == 0
+            let report = std.json.decode<CleanReport>(std.sys.Fs.read_text("$home/board/reclaim.json")?)?
+            assert report.mode == "archived" && report.rows.len() == 1 && report.rows[0].tree == "a" && !report.rows[0].removed
+            assert std.sys.Fs.read_text("${made.output}/more")? == "y\n"
+        }
+        let _ = run_sql(mut db, "UPDATE tasks SET gone = 0 WHERE id = ?", [num(task)])?
         std.sys.Fs.remove("${made.output}/more")?
         let gone = sweep(mut db, "$home/board", home, "idle")?
         assert gone.removed == 1 && gone.count == 0 && !std.sys.Fs.exists(made.output)?
