@@ -142,7 +142,7 @@ fn read_plan(text: str, team: Vec<Member>) -> Answer {
         for n in t.after { if n == 0 || n > i { problem = "Task ${i + 1} in the plan waits for a task that does not come before it." } }
     }
     if !plan.github.is_empty() {
-        problem = if plan.tasks.is_empty() && plan.ask.trim().is_empty() { deeds_problem(plan.github) } else { "It mixes GitHub requests with a question or tasks." }
+        problem = if plan.tasks.is_empty() && plan.ask.trim().is_empty() { fresh_deeds_problem(plan.github) } else { "It mixes GitHub requests with a question or tasks." }
     }
     if problem.is_empty() { problem = preference_problem(plan) }
     if problem.is_empty() { problem = board_problem(plan, team) }
