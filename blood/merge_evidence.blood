@@ -489,8 +489,8 @@ fn merge_evidence_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio,std.sys.Fs,std
     if from_agent() { return 2u8 }
     // Reject unrecognized verbs before opening (and possibly migrating) a board.
     // There is no public CLI verb for manufacturing a reviewer verdict.
-    let mode = args.len() == 3 && (args[2] == EVIDENCE_HOSTED || args[2] == EVIDENCE_LOCAL) && std.text.parse_u64(args[1]).is_some()
-    let capture = args.len() >= 4 && args[1] == "capture" && std.text.parse_u64(args[2]).is_some()
+    let mode = args.len() == 3 && (args[2] == EVIDENCE_HOSTED || args[2] == EVIDENCE_LOCAL) && (std.text.parse_u64(args[1]) ?? 0) > 0
+    let capture = args.len() >= 4 && args[1] == "capture" && (std.text.parse_u64(args[2]) ?? 0) > 0
     if args.len() != 1 && !mode && !capture { return 2u8 }
     let home = base_dir()
     if home.is_empty() || far_of(home).is_some() { return 2u8 }
