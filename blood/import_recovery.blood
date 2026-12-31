@@ -173,7 +173,8 @@ fn task_recovery(source: u64, destination: u64, status: str, title: str, result:
     if item.repositories.is_empty() && item.checkpoints.is_empty() { evidence.push(" · repository list unavailable") }
     evidence.push(if item.checkpoints.is_empty() { " · checkpoint unavailable" } else { item.checkpoints.clone() })
     evidence.push(if item.runs.is_empty() { " · run history unavailable" } else { item.runs.clone() })
-    "Rust task $source (${import_ref(status)}) → T-$destination · ${import_display(title)}$evidence. Last result: ${recovery_result(result)}. Starting creates a fresh session. Inspect the original task history and each checkout read-only before starting. If a checkout is missing, check the original machine and checkpoints. Local edits and untracked files may still be there. Blood has not copied or checked them."
+    let target = if destination == 0 { "new task" } else { "T-$destination" }
+    "Rust task $source (${import_ref(status)}) → $target · ${import_display(title)}$evidence. Last result: ${recovery_result(result)}. Starting creates a fresh session. Inspect the original task history and each checkout read-only before starting. If a checkout is missing, check the original machine and checkpoints. Local edits and untracked files may still be there. Blood has not copied or checked them."
 }
 
 test "Rust recovery keeps safe structured facts and leaves checkout edits on the source" {
