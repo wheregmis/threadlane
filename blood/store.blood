@@ -130,6 +130,12 @@ fn read_sql(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -
     db.query_params(sql, params.view_of())?
 }
 
+// #1315 shipped reporting at 40. Earlier role-only 40 and reviewer-only 41
+// boards can lack some or all of its objects, including the lookup index.
+priv fn limitation_tables_present(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.query("SELECT name FROM sqlite_master WHERE (type='table' AND name IN ('limitations','limitation_events','limitation_grants')) OR (type='index' AND name='limitation_sources' AND tbl_name='limitation_events')")?.len() == 4
+}
+
 priv fn permission_table_present(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='permission_reviews'")?.is_empty()
 }
@@ -141,7 +147,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
     let version = num_at(db.query("PRAGMA user_version")?, 0, 0)
     // A newer build owns this file. Do not guess at its tables.
     if version > SCHEMA_VERSION { fail bsqlite.Error.Unsupported }
-    if version == SCHEMA_VERSION && permission_table_present(mut db)? { return }
+    if version == SCHEMA_VERSION && limitation_tables_present(mut db)? && permission_table_present(mut db)? { return }
     db.transaction_immediate { mut tx =>
         // Another process may have just made or upgraded the tables.
         let found = num_at(tx.query("PRAGMA user_version")?, 0, 0)
@@ -246,7 +252,12 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
                 let _ = run_sql(mut tx,"INSERT INTO findings VALUES(?,?,?,?,?,?,?)",[num(num_at(rows,i,0)),txt(b.repo.lower()),num(num_at(rows,i,1)),num(num_at(rows,i,2)),txt(binding),num(num_at(rows,i,4)),num(num_at(rows,i,5))])?
             }
         }
-        // Version 40 is reserved for the independent role memory migration (#1311).
+        if found < 40 || !limitation_tables_present(mut tx)? {
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS limitation_events(run INTEGER PRIMARY KEY, project INTEGER NOT NULL, kind TEXT NOT NULL)")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS limitations(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, kind TEXT NOT NULL, version TEXT NOT NULL, detail TEXT NOT NULL, verified INTEGER DEFAULT 0, result TEXT DEFAULT 'Private draft', url TEXT DEFAULT '', due INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0, sending INTEGER DEFAULT 0, UNIQUE(project,kind))")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS limitation_sources ON limitation_events(project,kind)")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS limitation_grants(project INTEGER, scope TEXT, PRIMARY KEY(project,scope))")?
+        }
         if found < 41 || !permission_table_present(mut tx)? {
             let _ = tx.exec("CREATE TABLE IF NOT EXISTS permission_reviews(run INTEGER, request TEXT, evidence TEXT NOT NULL, at INTEGER, outcome TEXT, consumed INTEGER DEFAULT 0, PRIMARY KEY(run,request))")?
         }

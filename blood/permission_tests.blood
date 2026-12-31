@@ -196,11 +196,11 @@ test "permission reviewer repairs intermediate boards without changing owner aut
                 assert db.query("SELECT id FROM limitations WHERE detail='private' AND result='Retry' AND attempts=2 AND sending=1")?.len()==1
                 if shape != "missingGrants" { assert db.query("SELECT project FROM limitation_grants WHERE project=2 AND scope='lookup'")?.len()==1 }
             }
-            if SCHEMA_VERSION >= 42 {
-                assert db.query("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('role_memory','role_delivery','limitations','limitation_events','limitation_grants','permission_reviews')")?.len()==6
-                assert db.query("SELECT name FROM sqlite_master WHERE type='index' AND name='limitation_sources'")?.len()==1
-                assert db.query("SELECT project FROM limitation_grants WHERE project=1 OR scope='create'")?.is_empty()
-            }
+            assert limitation_tables_present(mut db)?
+            assert db.query("SELECT project FROM limitation_grants")?.len() == (if reports && shape != "missingGrants" { 1 } else { 0 })
+            assert db.query("SELECT project FROM limitation_grants WHERE project=1 OR scope='create'")?.is_empty()
+            assert db.query("SELECT run FROM limitation_events")?.len() == (if reports { 1 } else { 0 })
+            assert db.query("SELECT id FROM limitations")?.len() == (if reports { 1 } else { 0 })
             assert text_at(db.query("PRAGMA integrity_check")?,0,0) == "ok"
         }
     }
