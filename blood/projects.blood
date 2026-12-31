@@ -93,6 +93,7 @@ fn put_project(mut db: bsqlite.Database, p: Project, gone: u64) -> str needs { s
             "UPDATE runs SET prompt = '', output = '', changes = '', session = '', plan = '' WHERE task IN (SELECT id FROM tasks WHERE project = ?)"
             "UPDATE tasks SET title = '', gone = $DELETED WHERE project = ?", "DELETE FROM routines WHERE project = ?", "DELETE FROM flags WHERE project = ?", "DELETE FROM open_pulls WHERE project = ?", "DELETE FROM note_log WHERE note IN (SELECT id FROM notes WHERE project = ?)", "DELETE FROM notes WHERE project = ?", "DELETE FROM rules WHERE project = ?", "DELETE FROM limitation_grants WHERE project = ?", "DELETE FROM limitation_events WHERE project = ?", "DELETE FROM limitations WHERE project = ?"
             "UPDATE projects SET name = '', draft = '', task_draft = '', messages = '[]', decision = '' WHERE id = ?"] { let _ = run_sql(mut tx, sql, [num(id)])? }
+        let _ = run_sql(mut tx, "DELETE FROM options WHERE name LIKE ?", [txt("rust-schedule:$id:%")])?
         let _ = run_sql(mut tx, "DELETE FROM options WHERE name = ?", [txt("machine:$id")])?
         true
     }?
