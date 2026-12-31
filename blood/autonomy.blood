@@ -17,7 +17,7 @@ fn auto_words(feature: str) -> str {
         "lead" => "When you ask for work in Chat, the project's lead starts up to 12 tasks without waiting for a yes."
         "plans" => "A new goal starts the tasks it planned, up to 12. Off sends the plan to Inbox."
         "reviews" => "Eligible changed work queues a separate read-only review under Auto. Worker and role restrictions apply."
-        "workers" => "Claude, OpenCode, Antigravity and an SSH machine pinned to this project may work alone too. Off leaves only Codex on this computer."
+        "workers" => "Claude, OpenCode, Antigravity and an SSH machine pinned to this project or a role may work alone too. Off leaves only Codex on this computer."
         "news" => "Comments and failed checks go to an agent as a read-only task. Off keeps them in Inbox."
         _ => ""
     }
@@ -50,9 +50,12 @@ fn delegation_blocker(s: State, p: Project, r: Run) -> str {
     let home = home_of(s, p.id)
     let role_node = role_home_of(s, p.id, r.role)
     if !role_node.is_empty() && role_node != r.node { return "The member is pinned to a different worker." }
+    // An explicit project role pin is a stronger placement choice than the project default,
+    // but it must still name an owned SSH worker with this project mapped and no guest access.
+    let pinned = !role_node.is_empty() && role_node == r.node && role_eligible(s, r.node, p.id)
     if (r.node != "Local" || r.agent != "Codex") && !auto_enabled(s, p.id, "workers") { return "Automatic delegation to other agents or workers is off." }
-    if !allow_remote && r.node != "Local" && (!s.ssh.contains(r.node) || home != r.node) { return "The remote worker is not a pinned SSH worker for this project." }
-    if !allow_remote && !home.is_empty() && home != r.node { return "The project is pinned to a different worker." }
+    if !allow_remote && r.node != "Local" && !pinned && (!s.ssh.contains(r.node) || home != r.node) { return "The remote worker is not a pinned SSH worker for this project." }
+    if !allow_remote && !pinned && !home.is_empty() && home != r.node { return "The project is pinned to a different worker." }
     if !allow_remote && guest_of(s, r.node) != 0 { return "Guest workers cannot use this automatic delegation policy." }
     if is_paused(s,r.node) { return "The worker is paused." }
     if r.delegated == "work" && !auto_enabled(s, p.id, if from_chat(p, r.task) { "lead" } else { "plans" }) { return "Automatic launch from this plan is off." }
@@ -403,6 +406,83 @@ test "the workers setting respects pinned non-guest SSH routing" {
     for agent in [CLAUDE, OPENCODE] {
         let cmd = turn(Ticket { agent, node: "linux", tree: "T-2", prompt: "News", delegated: "news" }, "", "/code")
         assert !cmd.args.contains("acceptEdits") && !std.text.join(cmd.args, " ").contains("\"*\":\"allow\"")
+    }
+}
+
+test "an explicit role pin on an owned mapped SSH worker allows automatic delegation" {
+    let p = Project { id: 1, mode: 3 }
+    let s = State { nodes: ["Local", "linux"], ssh: ["linux"], team: [Member { name: "Reviewer", agent: "Codex", mode: 3 }], options: [
+        Choose { name: "auto-workers:1", value: "1" },
+        Choose { name: "role-machine:1:reviewer", value: "linux" },
+        Choose { name: "place:linux:1", value: "code" },
+    ] }
+    let r = Run { task: 0, agent: "Codex", role: "Reviewer", node: "linux", status: "", delegated: "review" }
+    assert can_delegate(s, p, r)
+    // A project default on another machine does not override the explicit role pin.
+    s.options.push(Choose { name: "machine:1", value: "Local" })
+    assert can_delegate(s, p, r)
+    s.options.pop()?
+    // The pin still requires an owned SSH worker mapped to this project.
+    let unowned = State { nodes: ["Local", "linux"], ssh: [], options: [
+        Choose { name: "auto-workers:1", value: "1" },
+        Choose { name: "role-machine:1:Reviewer", value: "linux" },
+        Choose { name: "place:linux:1", value: "code" },
+    ] }
+    assert !can_delegate(unowned, p, r)
+    let unmapped = State { nodes: ["Local", "linux"], ssh: ["linux"], options: [
+        Choose { name: "auto-workers:1", value: "1" },
+        Choose { name: "role-machine:1:Reviewer", value: "linux" },
+        Choose { name: "place:linux:2", value: "code" },
+    ] }
+    assert !can_delegate(unmapped, p, r)
+    let guest = State { nodes: ["Local", "linux"], ssh: ["linux"], options: [
+        Choose { name: "auto-workers:1", value: "1" },
+        Choose { name: "role-machine:1:Reviewer", value: "linux" },
+        Choose { name: "place:linux:1", value: "code" },
+        Choose { name: "guest:linux", value: "1" },
+    ] }
+    assert !can_delegate(guest, p, r)
+    // Turning automatic worker delegation off still leaves only local Codex.
+    let off = State { nodes: ["Local", "linux"], ssh: ["linux"], options: [
+        Choose { name: "role-machine:1:Reviewer", value: "linux" },
+        Choose { name: "place:linux:1", value: "code" },
+    ] }
+    assert delegation_blocker(off, p, r) == "Automatic delegation to other agents or workers is off."
+}
+
+test "automatic review honors a reviewer role pinned to an owned mapped worker" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('linux', '')", [])?
+        set_option(mut db, "managed:linux", "1")?
+        set_option(mut db, "place:linux:1", "code")?
+        set_option(mut db, "auto-workers:1", "1")?
+        set_option(mut db, "machine:1", "Local")?
+        set_option(mut db, "role-machine:1:reviewer", "linux")?
+        assert save_member(mut db, [], Member { name: "Reviewer", about: "Check it.", agent: "Codex", mode: 3 })?.is_empty()
+        let task = add_task(mut db, 1, "Change report", TASK, [])?
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", role: "", status: "", node: "Local", tree: "report", prompt: "Fix report" })?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let author = s.projects[0].runs[0].clone()
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assert change_review_blocker(s, author, "file") == ""
+        record_change_review(mut db, s, author, "file", head)?
+        let _ = sync(mut db, mut s)?
+        let p = s.projects[0]
+        assert p.tasks.len() == 2 && p.runs.len() == 2
+        let review = p.runs[1]
+        assert review.delegated == "review" && review.node == "linux" && review.role == "Reviewer"
+        assert p.tasks[1].after[0] == task
+        assert review_outcome_words(s, task, head).contains("Queued task")
+        assert review_outcome_words(s, task, head).contains("Review task now")
+        // A stricter reviewer member limit remains a genuine blocker.
+        assert save_member(mut db, s.team, Member { name: "Reviewer", about: "Check it.", agent: "Codex", mode: 2 })?.is_empty()
+        let _ = sync(mut db, mut s)?
+        assert change_review_blocker(s, s.projects[0].runs[0], "file") == "Reviewer: The effective approval mode is not Auto."
     }
 }
 

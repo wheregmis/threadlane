@@ -495,8 +495,8 @@ to change one of them.
 - `threadlane approvals plans off` sends goal plans to Inbox for approval.
 - `threadlane approvals reviews off` stops automatic change reviews.
 - `threadlane approvals workers on` allows Claude, OpenCode, Antigravity and
-  an SSH worker pinned to this project in Machines. Turning this off limits
-  delegation to local Codex. Guest machines and
+  an SSH worker pinned to this project or one of its roles in Machines. Turning
+  this off limits delegation to local Codex. Guest machines and
   shared-folder workers are excluded. Codex needs `--ignore-user-config` and
   `--ignore-rules`. Delegated Claude and OpenCode use the OS guard and a
   proxy limited to listed model endpoints over HTTPS. This can block package
@@ -1065,7 +1065,8 @@ In **Team → Edit → Machine** assign particular roles to workers for that pro
 sets it, and `any` restores the project's default. A new task defaults to the role/project route; selecting a machine
 in its run options explicitly overrides it. New conversations use the route, existing sessions stay on their original
 worker. Cross-worker dependency worktrees must be merged first; automatic delegation retains its existing approval
-and pinned-project-worker gates and will not override a different role pin. The visual workflow remains local-only.
+gates and accepts an owned SSH worker pinned to the project or that role with the project mapped, while never
+overriding a different role pin. The visual workflow remains local-only.
 
 **Prefer Linux with Local Mac fallback** is an opt-in setting for a project's Codex role under **Team placement**.
 Choose project routing for a new single-repository task without dependencies. A strict project, role or run selection
