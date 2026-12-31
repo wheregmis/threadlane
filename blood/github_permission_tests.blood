@@ -338,6 +338,51 @@ test "mixed deeds require every exact scope and receipts bind project repo worke
     }
 }
 
+// The hub must construct an ungranted publication ticket even when the
+// project allows every routine scope. A forged grant remains fail-closed.
+test "explicit WIP handover stays an owner decision in a fully granted project" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-wip-receipt-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let dir = "$home/code"
+        let job = "$home/jobs/wip"
+        std.sys.Fs.make_dir_all(job)?
+        assert execute(std.sys.argv_command(["git", "init", "-q", dir.clone()])).status == DONE
+        assert git(dir, ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, dir)?
+        set_mode(mut db, 1, 2)?
+        let s = State { projects: [], home: home.clone() }
+        let _ = sync(mut db, mut s)?
+        for scope in GITHUB_SCOPES { assert change_github(mut db, s, s.projects[0], "acme/repo", scope, true)? }
+        let _ = load_rules(mut db, mut s)?
+        let task = add_task(mut db, 1, "WIP", TASK, [])?
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "T-1-copy", prompt: "go" })?
+        let _ = sync(mut db, mut s)?
+        let author = s.projects[0].runs[0].clone()
+        let ordinary: Vec<Deed> = [Deed { act: "pull_request", title: "feat: ordinary", text: "Summary" }]
+        let .Some(old) = build_receipt(mut db, s, s.projects[0], author, ordinary, 99)? else { assert false; return }
+        let wip: Vec<Deed> = [Deed { act: "pull_request", title: "feat: wip", text: "WIP summary", wip: true }]
+        assert (build_receipt(mut db, s, s.projects[0], author, wip, 99)?) is .None
+        // Ignore any receipt or bound repo carried by the incoming plan.
+        hand_over(mut db, s, author, "$home/old", Reply { status: DONE, output: "" }, Answer { message: "", plan: Plan { github: wip.clone(), github_bound: old.repo.clone(), github_receipt: .Some(old) } })?
+        let _ = run_sql(mut db, "UPDATE runs SET job = ? WHERE publish = 1 AND live = 1", [txt(job)])?
+        let _ = sync(mut db, mut s)?
+        let pending = s.projects[0].runs[1].clone()
+        assert pending.publish && !pending.approved && bound_repo(pending).is_empty()
+        assert bound_receipt(pending) is .None && (load_receipt(mut db, pending.id)?) is .None
+        assert deeds_of(pending)[0].wip
+        let question = "Do this on GitHub in acme/repo from Local?\nPublish intentionally conflicting WIP draft?"
+        assert !publish_question_allowed(mut db, s, pending, question)?
+        std.sys.Fs.make_dir_all("$job/.ask-1")?
+        assert save_projects("$job/ticket", "test") && save_projects("$job/.ask-1/question", question)
+        watch(mut db, s, pending, false)?
+        assert !(std.sys.Fs.exists("$job/.ask-1/answer") ?? true)
+    }
+}
+
 test "merge gate requires exact-head checks independent review protection and no stale write" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("threadlane-mergegate-")?
