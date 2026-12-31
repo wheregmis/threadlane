@@ -83,12 +83,12 @@ test "permission reviewer rechecks head and revocation, honors owner override an
         std.sys.Fs.make_dir_all(account_root(home))?
         assert save_projects(profiles_file(home),std.json.encode([AccountProfile {agent:CODEX,name:"review",identity:"id",folder:"/fixture",signed:true}].to_vec()))
         let s = State {home:home.clone(),projects:[]}
-        for scenario in ["allow","owner","pause","head","advice","expire","changed"] {
+        for scenario in ["allow","owner","owner-allow","pause","head","advice","expire","changed","missing-receipt","missing-receipt-live","missing-receipt-decision","corrupt-receipt","noncanonical"] {
             let c = PermissionPolicy {mode:if scenario == "advice" { "advice" } else { "once" },expires:unix_now()+3600,..sample_reviewer()}
             set_option(mut db,permission_key(1),std.json.encode(c))?
             let task = add_task(mut db,1,"Run local checks",TASK,[])?
             let id = enqueue(mut db,task,Run {task:0,agent:"Claude",node:"Local",status:"",tree:"task",prompt:"Run local checks"})?
-            let job = "$home/jobs/$id"
+            let job = if scenario == "noncanonical" { "$home/other-jobs/$id" } else { "$home/jobs/$id" }
             let request = "$job/.ask-1"
             let question = "Start Claude on Local in a worktree of $dir?\nRun local checks"
             std.sys.Fs.make_dir_all(request)?
@@ -98,10 +98,13 @@ test "permission reviewer rechecks head and revocation, honors owner override an
             let _ = sync(mut db,mut s)?
             let p = s.projects[0]
             let r = p.runs[run_in(p,id) ?? fail bsqlite.Error.Io]
-            let .Some(e) = permission_evidence(mut db,s,p,r,home)? else { assert false; return }
+            let e = permission_evidence(mut db,s,p,r,home)?
+            if scenario == "noncanonical" { assert e.is_none(); continue }
+            let .Some(e) = e else { assert false; return }
             let now = unix_now()
             let _ = run_sql(mut db,"INSERT INTO permission_reviews(run,request,evidence,at,outcome) VALUES(?,?,?,?,?)",[num(id),txt(request),txt(std.json.encode(e)),num(now.to_u64()),txt("")])?
             if scenario == "owner" { assert answer(mut db,id,r.rev,request,false)? }
+            if scenario == "owner-allow" { assert answer(mut db,id,r.rev,request,true)? }
             if scenario == "head" { assert git(dir,["commit","--allow-empty","-m","changed"]).status == DONE }
             if scenario == "changed" { assert save_projects("$request/question","A different request") }
             let at = if scenario == "expire" { now-121 } else { now }
@@ -109,11 +112,25 @@ test "permission reviewer rechecks head and revocation, honors owner override an
             record_permission(mut db,s,r,e,at,true,"routine")?
             let rows = read_sql(mut db,"SELECT id,auto,answer FROM decisions WHERE run=?",[num(id)])?
             if scenario == "owner" { assert rows.len() == 1 && num_at(rows,0,1) == 0 && text_at(rows,0,2) == "deny"; continue }
-            if scenario != "allow" && scenario != "pause" { assert rows.is_empty(); continue }
+            if scenario == "owner-allow" {
+                assert rows.len() == 1 && num_at(rows,0,1) == 0 && text_at(rows,0,2) == "allow"
+                let _ = sync(mut db,mut s)?
+                deliver(mut db,s)?
+                assert (std.sys.Fs.read_text("$request/answer") ?? "") == "allow"
+                assert consume_permission(job,t,question)
+                continue
+            }
+            if scenario != "allow" && scenario != "pause" && !scenario.starts_with("missing-receipt") && scenario != "corrupt-receipt" { assert rows.is_empty(); continue }
             assert rows.len() == 1 && num_at(rows,0,1) == 1
             deliver_permission(mut db,home,num_at(rows,0,0),id,request)?
             assert (std.sys.Fs.read_text("$request/answer") ?? "") == "allow"
-            if scenario == "pause" { set_option(mut db,permission_key(1),"")? }
+            if scenario == "pause" || scenario == "missing-receipt" { set_option(mut db,permission_key(1),"")? }
+            if scenario.starts_with("missing-receipt") {
+                std.sys.Fs.remove("$job/permission")?
+                if scenario == "missing-receipt-decision" { let _ = run_sql(mut db,"DELETE FROM decisions WHERE run=?",[num(id)])? }
+                assert !consume_permission(job,t,"A substituted question")
+            }
+            if scenario == "corrupt-receipt" { assert save_projects("$job/permission","not json") }
             assert consume_permission(job,t,question) == (scenario == "allow")
             assert !consume_permission(job,t,question)
         }

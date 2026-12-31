@@ -111,7 +111,7 @@ fn permission_evidence(mut db: bsqlite.Database,s: State,p: Project,r: Run,user:
     needs { std.sys.Fs,std.sys.Clock,std.sys.Process } fails { bsqlite.Error } {
     let c = permission_policy(s,p.id)
     let now = unix_now()
-    if !reviewer_ready(c,now) || !r.request.starts_with("${r.job}/.ask-") || (std.path.parent(r.request) ?? "") != r.job ||
+    if (std.path.parent(r.job) ?? "") != "${s.home}/jobs" || !reviewer_ready(c,now) || !r.request.starts_with("${r.job}/.ask-") || (std.path.parent(r.request) ?? "") != r.job ||
         (r.status == WAITING && (std.sys.Fs.read_text("${r.request}/question") ?? "") != r.question) || r.question.is_empty() || r.question.len() > 4096 { return .None }
     let .Some(t) = read_ticket(r.job) else { return .None }
     let kind = permission_kind(r,t,p)
@@ -329,8 +329,29 @@ fn consume_permission(job: str,t: Ticket,question: str) -> bool needs { std.sys.
     spend_permission(job,t,question) ?? false
 }
 
+// A missing worker receipt is not proof of an owner approval. The hub records
+// the reviewer decision before it writes the answer, independently of the file.
+// Local canonical jobs must consult that durable source even if the receipt was
+// lost, deleted, or the question changed. Remote and non-board fixtures cannot
+// receive permission-review authority under permission_kind.
+priv fn ordinary_permission(job: str,t: Ticket) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if t.node != "Local" { return true }
+    let pool = std.path.parent(job) ?? return false
+    let home = std.path.parent(pool) ?? return false
+    if pool != "$home/jobs" { return true }
+    if !(std.sys.Fs.exists("$home/threadlane.db") ?? false) { return false }
+    let db = connect_store("$home/threadlane.db") ?? return false
+    defer bsqlite.Database.close(move db)
+    let prefix = "$job/"
+    let rows = read_sql(mut db,"SELECT request FROM decisions WHERE source=? AND substr(request,1,length(?))=? UNION SELECT request FROM permission_reviews WHERE outcome LIKE 'Allow once ·%' AND substr(request,1,length(?))=?",[txt(PERMISSION_SOURCE.clone()),txt(prefix),txt(prefix),txt(prefix),txt(prefix)])?
+    for i in 0..rows.len() {
+        if (std.path.parent(text_at(rows,i,0)) ?? "") == job { return false }
+    }
+    true
+}
+
 fn spend_permission(job: str,t: Ticket,question: str) -> bool needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { bsqlite.Error } {
-    if !(std.sys.Fs.exists("$job/permission") ?? true) { return true }
+    if !(std.sys.Fs.exists("$job/permission") ?? true) { return ordinary_permission(job,t)? }
     let raw = std.sys.Fs.read_text("$job/permission") ?? return false
     let e = std.json.decode<PermissionEvidence>(raw) ?? return false
     let pool = std.path.parent(job) ?? return false
