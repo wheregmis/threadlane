@@ -143,6 +143,10 @@ const RABBIT_UNVERIFIED: str = "Cannot verify CodeRabbit review status. Defer th
 fn rabbit_check(dir: str, repo: str, number: u64, expected: str, program: str) -> Seen needs { std.sys.Process, std.sys.Clock } {
     let fail = Seen { problem: RABBIT_UNVERIFIED.clone() }
     let at = "repos/$repo"
+    // Validate the target even when a verified quota notice prevents posting.
+    let current = rabbit_head(dir, repo, number, expected, program)
+    if !current.problem.is_empty() { return current }
+    let sha = current.sha.clone()
     let filter = ".[] | select(.user.login == \"coderabbitai[bot]\" and (.body | test(\"review limit reached|rate limited|quota exhausted\"; \"i\"))) | {id:.html_url, updatedAt:.updated_at, body:.body} | @json"
     // Newest edit first, including when an old comment moves between pages.
     let got = execute(gh_command(dir, ["api", "--paginate", "$at/issues/comments?per_page=100&sort=updated&direction=desc", "--jq", filter], .None, program))
@@ -157,14 +161,19 @@ fn rabbit_check(dir: str, repo: str, number: u64, expected: str, program: str) -
         if !quota_notice(c.body) { continue }
         c.kind = "quota"
         c.delay = delay_seconds(c.body)
-        if rabbit_hold(c, unix_now()) { return Seen { deferred: rabbit_note(c) } }
+        if rabbit_hold(c, unix_now()) {
+            let held = rabbit_head(dir, repo, number, sha, program)
+            if !held.problem.is_empty() { return held }
+            return Seen { sha: sha.clone(), deferred: rabbit_note(c) }
+        }
     }
-    let current = rabbit_head(dir, repo, number, expected, program)
-    if !current.problem.is_empty() { return current }
-    let sha = current.sha.clone()
     let reviewed = execute(gh_command(dir, ["api", "--paginate", "$at/pulls/$number/reviews?per_page=100", "--jq", ".[] | select(.user.login == \"coderabbitai[bot]\" and .commit_id == \"$sha\" and (.state == \"APPROVED\" or .state == \"COMMENTED\" or .state == \"CHANGES_REQUESTED\")) | .html_url"], .None, program))
     if reviewed.status != DONE { return fail }
-    if !reviewed.output.trim().is_empty() { return Seen { sha: sha.clone(), problem: "CodeRabbit already reviewed #$number at $sha. $INDEPENDENT_REVIEW" } }
+    if !reviewed.output.trim().is_empty() {
+        let complete = rabbit_head(dir, repo, number, sha, program)
+        if !complete.problem.is_empty() { return complete }
+        return Seen { sha: sha.clone(), deferred: "CodeRabbit already reviewed #$number at $sha. $INDEPENDENT_REVIEW" }
+    }
     if expected.is_empty() { return current }
     rabbit_head(dir, repo, number, sha, program)
 }
