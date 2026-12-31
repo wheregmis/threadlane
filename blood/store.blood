@@ -588,20 +588,28 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
     if load_rules(mut db, mut s)? { changed = true }
     for j in 0..s.live.len() {
         let job = s.live[j].clone()
-        if job.request != ASK_REQUEST { continue }
+        if s.projects[job.project].runs[job.index].request != ASK_REQUEST { continue }
+        let pending = s.projects[job.project].runs[job.index].clone()
+        // The Lead can finish without touching the child. Restore the card even on an incremental sync.
+        s.live[j].request = pending.request.clone()
+        s.live[j].question = pending.question.clone()
+        s.projects[job.project].runs[job.index].lead_wait = false
         let p = s.projects[job.project]
-        let pending = p.runs[job.index]
-        if pending.task >= p.tasks.len() || p.tasks[pending.task].workflow_stage.is_none() { continue }
-        let fact = std.json.decode<Plan>(pending.plan) ?? continue
-        if fact.owner || fact.interactive || !just_asks(fact) { continue }
+        if !project_fact(pending) || pending.task >= p.tasks.len() || p.tasks[pending.task].kind != TASK || away(p,pending.task) > 0 { continue }
+        let task = p.tasks[pending.task]
         for g in 0..p.tasks.len() {
             if p.tasks[g].kind != CHAT || away(p,g) > 0 { continue }
+            if task.goal != p.tasks[g].id && task.workflow_stage.is_none() { continue }
             let .Some(n) = last_work(p,g) else { continue }
             if !may_follow(s,p,p.runs[n]) { continue }
             let goal = p.tasks[g].id
-            if !pending.told || p.runs[n].live && p.runs[n].auto && root_of(p,p.runs[n]).prompt.contains("\n## ${tag(p,pending.task)} ") {
+            let hide = if pending.told { lead_reads(p,pending,goal) } else {
+                may_go_on(mut db,goal)? && !read_sql(mut db,"SELECT 1 FROM tasks WHERE id = ? AND failure_count < 3",[num(goal)])?.is_empty()
+            }
+            if hide {
                 s.live[j].request = ""
                 s.live[j].question = ""
+                s.projects[job.project].runs[job.index].lead_wait = true
             }
             s.projects[job.project].tasks[pending.task].goal = goal
             break

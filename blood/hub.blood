@@ -50,6 +50,8 @@ const TIMED_OUT: str = "Timed out"
     @std.Json(omit_empty) delegated: str = ""
     // The project's lead has heard of its question or its end.
     told: bool = false
+    // Derived on every board sync. The held request stays intact for the hub.
+    lead_wait: bool = false
     // It has heard that the run does not get on, and not yet how it ended.
     slow: bool = false
     // Empty for the CLI's own default.

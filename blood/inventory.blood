@@ -102,6 +102,7 @@ fn inventory_prompt(goal: str, scan: InventoryScan, prev: Option<InventoryRecord
 }
 
 fn inventory_status(r: Run) -> str {
+    if r.lead_wait { return "Waiting for Lead" }
     if r.status != DONE || r.routine == 0 { return r.status.clone() }
     match r.routine_result {
         "partial" => "Partial"

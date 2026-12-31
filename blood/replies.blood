@@ -211,6 +211,12 @@ fn hold(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply, a: A
     if !asks && a.plan.tasks.is_empty() && a.plan.board.is_empty() { return false }
     if r.stop || r.publish { return false }
     let plan = a.plan.clone()
+    if asks && !plan.owner && r.auto && r.prompt.starts_with(LEAD_SAYS) {
+        let last = read_sql(mut db, "SELECT d.question, d.answer FROM decisions d JOIN runs old ON old.id = d.run JOIN runs current ON current.task = old.task WHERE current.id = ? AND d.request = '$ASK_REQUEST' AND d.auto = 1 AND d.delivered = 1 ORDER BY d.id DESC LIMIT 1", [num(r.id)])?
+        if !last.is_empty() && text_at(last,0,0) == ask_text(plan) {
+            plan = Plan { owner: true, ask: "Lead answered “${headline(text_at(last,0,1),300)}”, but the task still asks: ${plan.ask} What new information can you provide?" }
+        }
+    }
     if asks && plan.owner {
         // Compare the previous decision on this copy, including after a hub restart.
         let prior = read_sql(mut db, "SELECT d.question, d.answer FROM decisions d JOIN runs old ON old.id = d.run JOIN runs current ON current.task = old.task WHERE current.id = ? AND old.node = current.node AND old.tree = current.tree AND d.request = '$ASK_REQUEST' AND d.delivered = 1 ORDER BY d.id DESC LIMIT 1", [num(r.id)])?
@@ -247,7 +253,7 @@ fn fresh_decision_prompt(r: Run, goal: str, scope: str, next: str) -> str {
 
 /// Send the person's answer to the agent that asked. Use a new session in the same copy if the original is absent or delegated.
 fn reply_to(mut db: bsqlite.Database, task: u64, r: Run, text: str, images: Vec<Paper> = [], direct: bool = true, source: str = "") -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    if text.trim().is_empty() { return false }
+    if text.trim().is_empty() || r.lead_wait { return false }
     if num_at(read_sql(mut db, "SELECT chat FROM tasks WHERE id = ?", [num(task)])?, 0, 0) == RECOVERY_TASK { return reply_recovery(mut db, task, r, text, direct, source)? }
     let lesson = lesson_of(r, text)
     db.transaction_immediate { mut tx =>
