@@ -12,7 +12,7 @@ const CLEAN_EXPIRES: i64 = 30
 @derive(std.Json) struct CleanRow { tree: str, reason: str, kb: u64 = 0, removed: bool = false }
 @derive(std.Json) struct CleanReport { id: str = "", mode: str = "", free: u64 = 0, rows: Vec<CleanRow> = [], offset: u64 = 0, more: u64 = 0, omitted: u64 = 0, problem: str = "" }
 
-priv fn cleanup_tree(tree: str) -> bool { valid_label(tree) && tree.starts_with("T-") && tree != "T-" }
+fn cleanup_tree(tree: str) -> bool { valid_label(tree) && tree.starts_with("T-") && tree != "T-" }
 
 priv fn cleanup_dir(path: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.lstat(path) ?? return false).kind is .Dir }
 
@@ -77,7 +77,7 @@ fn cleanup_plan(mut db: bsqlite.Database, s: State, node: str, now: i64, mut rep
     candidates[start..end].to_vec()
 }
 
-priv fn clean_git(dir: str, args: Vec<str>, timeout: u64 = 3000000000) -> Reply needs { std.sys.Process } {
+fn clean_git(dir: str, args: Vec<str>, timeout: u64 = 3000000000) -> Reply needs { std.sys.Process } {
     let cmd = std.sys.argv_command(["/usr/bin/env", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "git", "-C", dir.clone(), "-c", "core.fsmonitor=false"])
     for a in args { std.sys.arg(mut cmd, a) }
     std.sys.timeout(mut cmd, timeout)
@@ -88,7 +88,7 @@ priv fn clean_git(dir: str, args: Vec<str>, timeout: u64 = 3000000000) -> Reply 
     move r
 }
 
-priv fn hex_commit(value: str) -> bool {
+fn hex_commit(value: str) -> bool {
     if value.len() != 40 && value.len() != 64 { return false }
     for c in value.chars() { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
     true
@@ -107,7 +107,7 @@ priv fn no_pending_job(root: str, tree: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-priv fn github_id(origin: str) -> str {
+fn github_id(origin: str) -> str {
     match parse_forge_url(origin) {
         .GitHub { repo, .. } => repo
         _ => ""
@@ -124,7 +124,7 @@ priv fn cleanup_gh(path: str, args: Vec<str>) -> Reply needs { std.sys.Process }
     execute(cmd)
 }
 
-priv fn check_open_pr(path: str, origin: str, tree: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+fn check_open_pr(path: str, origin: str, tree: str) -> bool needs { std.sys.Process, std.sys.Fs } {
     // A local bare repository has no hosted pull requests; other remotes must
     // be verified through the service, not inferred from a cached Git ref.
     if origin.starts_with("/") && cleanup_dir(origin) {
@@ -152,7 +152,7 @@ priv fn check_open_pr(path: str, origin: str, tree: str) -> bool needs { std.sys
     result.status == DONE && result.output.trim() == "[]"
 }
 
-priv fn remote_head(path: str) -> str needs { std.sys.Process } {
+fn remote_head(path: str) -> str needs { std.sys.Process } {
     let result = clean_git(path, ["ls-remote", "--symref", "origin", "HEAD"], 5000000000)
     if result.status != DONE { return "" }
     let ref = false
@@ -165,7 +165,7 @@ priv fn remote_head(path: str) -> str needs { std.sys.Process } {
     if ref { head.clone() } else { "" }
 }
 
-priv fn is_registered_copy(cwd: str, path: str, tree: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+fn is_registered_copy(cwd: str, path: str, tree: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     if path.contains("\n") || path.contains("\r") { return false }
     let listed = clean_git(cwd, ["worktree", "list", "--porcelain"])
     if listed.status != DONE { return false }
@@ -465,4 +465,77 @@ test "cleanup hub excludes active, resumable, dependency-linked and open PR task
     s.pulls = []
     s.options.push(Choose { name: "guest:worker", value: "1" })
     assert !clean_allowed(s, "worker")
+}
+
+test "local pressure protects private data and recovers clean completed copies" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-remote-clean-")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let repo = "$home/project"
+        let origin = "$home/origin.git"
+        let root = "$home/.threadlane-jobs"
+        for path in [repo.clone(), origin.clone(), root.clone()] { std.sys.Fs.make_dir_all(path)? }
+        assert git(origin, ["init", "--bare", "--quiet", "--initial-branch=main"]).status == DONE
+        assert git(repo, ["init", "--quiet", "--initial-branch=main"]).status == DONE
+        assert save_projects("$repo/tracked", "original\n") && save_projects("$repo/.gitignore", "ignored\n")
+        assert git(repo, ["add", "."]).status == DONE && git(repo, ["commit", "--quiet", "-m", "base"]).status == DONE
+        assert git(repo, ["remote", "add", "origin", origin.clone()]).status == DONE && git(repo, ["push", "--quiet", "-u", "origin", "main"]).status == DONE
+        let board = "$home/board"
+        std.sys.Fs.make_dir_all(board)?
+        let db = open_store(board)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, repo)?
+        let task = add_task(mut db, 1, "work", TASK, [])?
+        let tree = "T-$task-test"
+        let made = prepare(home, repo, tree, [], "current")
+        assert made.status == DONE
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "go", tree: tree.clone() })?
+        assert sweep(mut db, board, home, "pressure")?.kept == 1
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = ? WHERE id = ?", [txt(DONE), num(id)])?
+        for file in ["ignored", ".env", "tracked"] {
+            assert save_projects("${made.output}/$file", "private")
+            assert sweep(mut db, board, home, "pressure")?.removed == 0 && std.sys.Fs.exists("${made.output}/$file")?
+            std.sys.Fs.remove("${made.output}/$file")?
+        }
+        assert git(made.output, ["restore", "tracked"]).status == DONE
+        {
+            let .Some(held) = tree_guard(home, tree, 0) else { assert false; return }
+            defer held.release()
+            assert sweep(mut db, board, home, "pressure")?.removed == 0
+        }
+        assert sweep(mut db, board, home, "preview")?.removed == 0
+        assert std.sys.Fs.read_text("$board/reclaim.json")?.contains("Eligible")
+        assert git(repo, ["remote", "set-url", "origin", "$home/offline"]).status == DONE
+        assert sweep(mut db, board, home, "pressure")?.removed == 0
+        assert git(repo, ["remote", "set-url", "origin", origin.clone()]).status == DONE
+        assert git(made.output, ["commit", "--allow-empty", "--quiet", "-m", "private"]).status == DONE
+        assert sweep(mut db, board, home, "pressure")?.removed == 0
+        assert git(made.output, ["push", "--quiet", "origin", "HEAD:main"]).status == DONE
+        assert sweep(mut db, board, home, "preview")?.removed == 0
+        assert git(origin, ["update-ref", "refs/heads/main", "main~1"]).status == DONE
+        assert sweep(mut db, board, home, "pressure")?.removed == 0
+        assert git(made.output, ["push", "--quiet", "origin", "HEAD:main"]).status == DONE
+        assert sweep(mut db, board, home, "pressure")?.removed == 1
+        assert git(repo, ["rev-parse", "--verify", branch(tree)]).status == DONE
+        assert prepare(home, repo, tree, [], "current").status == DONE
+    }
+}
+
+test "pressure rejects queued waiting review and closed unmerged work" {
+    let p = Project { directory: "/project", tasks: [Task { id: 1 }], runs: [Run { task: 0, node: "Local", tree: "T-1-test", agent: "Codex", status: DONE }] }
+    let s = State { projects: [p.clone()] }
+    assert reclaim_reason(s, "T-1-test", "/project").is_empty()
+    for state in ["OPEN", "CLOSED", "UNKNOWN"] {
+        s.pulls = [Pull { task: 1, state: state.clone() }]
+        assert !reclaim_reason(s, "T-1-test", "/project").is_empty()
+    }
+    s.pulls = []
+    for status in ["Queued", "Waiting", "In review", "Running"] {
+        s.projects[0].runs[0].status = status.clone()
+        assert !reclaim_reason(s, "T-1-test", "/project").is_empty()
+    }
+    s.projects = [p.clone()]
+    s.projects[0].tasks.push(Task { id: 2, after: [1] })
+    assert reclaim_reason(s, "T-1-test", "/project").contains("dependent")
 }

@@ -836,6 +836,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
     let resourced = 0i64
     let awake = 0i64
     let tidied = 0i64
+    let reclaimed = 0i64
     let cleaned = 0i64
     let backed = 0i64
     let asked = 0i64
@@ -880,6 +881,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
             if snapshot_due(home, backed) { let _ = detached(std.sys.argv_command([exe.clone(), "--backup"])) }
         }
         if unix_now() - tidied >= 600 { tidied = unix_now(); if (tidy(mut db, s) ?? 0) > 0 { sweep_later("archived") } }
+        if idle_reclaim_due(s.free, s.disk_total, reclaimed, unix_now()) { reclaimed = unix_now(); sweep_later("pressure") }
         if unix_now() - awake >= AWAKE_STEP { awake = unix_now(); hold_awake(s) }
         if first {
             first = false

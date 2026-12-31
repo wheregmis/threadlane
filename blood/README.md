@@ -875,8 +875,14 @@ commands. They are not a sandbox.
 
 Chat and a folder that is not a Git checkout run in place and read
 only. Antigravity has no read-only switch there and follows its own settings.
-Claude's tool calls in Chat each wait for you, in Chat and in the Inbox. Worktrees are not removed
-for you. Use `git worktree remove` in the checkout.
+Claude's tool calls in Chat each wait for you, in Chat and in the Inbox. Under disk pressure the hub checks up to four local copies per hour. It requires
+completed work, no active claims or unfinished dependents, a clean managed checkout
+(including ignored files), no open PR and a tip reachable from the current remote
+default branch. Offline or uncertain checks keep the copy. Git retains the branch.
+Run `threadlane copies preview` for a read-only inspection of checkout eligibility.
+The latest inspection records per-copy reasons in `reclaim.json` in the board folder.
+**Remove unused** (`threadlane copies clean`) uses the broader manual policy and can
+discard ignored files, as can archival cleanup.
 
 ### News from GitHub
 

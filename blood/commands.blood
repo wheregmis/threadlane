@@ -529,9 +529,11 @@ priv fn copies_command(mut s: State, move args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let n = args.len()
     let usage = usage_of("copies")
-    if n > 2 || (n == 2 && args[1] != "clean") { return problem(usage) }
-    if sweep_now(if n == 2 { "idle" } else { "look" }) != 0u8 { return problem("Cannot look at the copies.") }
+    if n > 2 || (n == 2 && args[1] != "clean" && args[1] != "preview") { return problem(usage) }
+    let preview = n == 2 && args[1] == "preview"
+    if sweep_now(if preview { "preview" } else if n == 2 { "idle" } else { "look" }) != 0u8 { return problem("Cannot look at the copies.") }
     say(copies_words(stored_copies(s.home)))
+    if preview { say(std.sys.Fs.read_text("${s.home}/reclaim.json") ?? return problem("Missing inspection report.")) }
     0u8
 }
 

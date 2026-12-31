@@ -6,6 +6,8 @@ const DELETED: u64 = 2
 // Below the first, new runs wait. Below the second, the window warns.
 const DISK_STOP: u64 = 2000000
 const DISK_WARN: u64 = 10000000
+// Under disk pressure, idle task copies are reclaimed at most this often.
+const RECLAIM_WAIT: i64 = 3600
 
 fn away(p: Project, k: u64) -> u64 {
     if k >= p.tasks.len() { return 0 }
@@ -108,26 +110,52 @@ fn set_base(mut db: bsqlite.Database, project: u64, base: str) -> str needs { st
 /// Agents' copies of projects on this computer, as the last look left them.
 @derive(Copy, std.Json) struct Copies { count: u64 = 0, kb: u64 = 0, removed: u64 = 0, kept: u64 = 0, checked: bool = false }
 
-fn free_kb(path: str) -> u64 needs { std.sys.Process } {
+fn disk_space(path: str) -> (u64, u64) needs { std.sys.Process } {
     let cmd = std.sys.argv_command(["/bin/df", "-Pk", path.clone()])
     cmd.stdout = .Capture
     let r = execute(cmd)
-    if r.status == DONE { df_free(r.output) } else { 0 }
+    if r.status == DONE { df_space(r.output) } else { (0, 0) }
 }
 
-/// The free space in the last line of `df -Pk`. The columns are counted from the end, because a name can hold spaces.
-priv fn df_free(text: str) -> u64 {
+fn free_kb(path: str) -> u64 needs { std.sys.Process } { disk_space(path).0 }
+
+/// The free and total space in the last line of `df -Pk`. The columns are counted from the end, because a name can hold spaces.
+priv fn df_space(text: str) -> (u64, u64) {
     let words: Vec<str> = []
     let line = ""
     for next in std.text.lines(text.trim()) { line = next.clone() }
     for w in line.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
-    for n in 1..words.len() { if words[n].ends_with("%") { return std.json.decode<u64>(words[n - 1]) ?? 0 } }
-    0
+    for n in 1..words.len() {
+        if words[n].ends_with("%") {
+            let free = std.json.decode<u64>(words[n - 1]) ?? 0
+            let total = if n >= 3 { std.json.decode<u64>(words[n - 3]) ?? 0 } else { 0 }
+            return (free, total)
+        }
+    }
+    (0, 0)
+}
+
+priv fn df_free(text: str) -> u64 { df_space(text).0 }
+
+/// Whether free space is below the warning mark, or the disk is at least 95% full.
+/// Unknown readings never ask for removal.
+fn disk_reclaim_needed(free: u64, total: u64) -> bool {
+    if free == 0 { return false }
+    if free < DISK_WARN { return true }
+    total > 0 && free * 100 <= total * 5
+}
+
+/// Idle copies may be reclaimed under disk pressure, at most once an hour.
+fn idle_reclaim_due(free: u64, total: u64, last: i64, now: i64) -> bool {
+    if !disk_reclaim_needed(free, total) { return false }
+    last <= 0 || now < last || now - last >= RECLAIM_WAIT
 }
 
 /// Note the free space for the window and for this hub's next runs.
 fn watch_disk(mut s: State) needs { std.sys.Process, std.sys.Fs } {
-    s.free = free_kb(s.home)
+    let (free, total) = disk_space(s.home)
+    s.free = free
+    s.disk_total = total
     let _ = save_projects("${s.home}/disk", "${s.free}")
 }
 
@@ -140,7 +168,66 @@ fn copies_words(c: Copies) -> str {
     let done = if c.removed > 0 { "Removed ${c.removed}. " } else { "" }
     if !c.checked { return "Looking…" }
     if c.count == 0 { return "${done}No task has a copy of its project here." }
-    "$done${c.count} ${if c.count == 1 { "copy" } else { "copies" }}, ${size_words(c.kb)}.${if c.kept > 0 { " ${c.kept} could not be removed, because they are in use or have changes that are not committed." } else { "" }}"
+    "$done${c.count} ${if c.count == 1 { "copy" } else { "copies" }}, ${size_words(c.kb)}.${if c.kept > 0 { " ${c.kept} could not be removed, because they are in use, have local data or lack verification." } else { "" }}"
+}
+
+fn reclaim_reason(s: State, tree: str, repo: str) -> str {
+    let found = false
+    for p in s.projects { for k in 0..p.tasks.len() {
+        let t = p.tasks[k]
+        for r in p.runs {
+            if r.task != k { continue }
+            if r.tree == tree && r.live { return "Active claim." }
+        }
+        if task_tree(p, k, "Local") != tree { continue }
+        if found || p.directory != repo || !p.others.is_empty() || !tree.starts_with("T-${t.id}-") || t.kind != TASK || !finished(p, k) { return "Unverified ownership or unfinished task." }
+        found = true
+        for r in p.runs { if r.task == k && (r.live || r.status != DONE || !r.session.is_empty() || !r.request.is_empty() || !r.waiting.is_empty()) { return "Unfinished run." } }
+        for other in s.projects { for j in 0..other.tasks.len() {
+            let dep = other.tasks[j]
+            if (dep.after.contains(t.id) || dep.goal == t.id) && (!finished(other, j) || other.runs.any(|r| r.task == j && r.live)) { return "Unfinished dependent task." }
+        } }
+        for pull in pulls_of(s, t.id) { if pull.state != "MERGED" { return "Pull request lacks merge proof." } }
+    } }
+    if found { "" } else { "Task mapping changed." }
+}
+
+priv fn reclaim_local(mut db: bsqlite.Database, home: str, user: str, repo: str, tree: str, preview: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(held) = tree_guard(user, tree, 0) else { return "Worktree claimed." }
+    defer held.release()
+    let path = tree_path(user, tree)
+    let full = std.sys.Fs.resolve(path) ?? return "Missing copy."
+    let root = std.sys.Fs.resolve(user) ?? return "Unknown home."
+    let meta = std.sys.Fs.lstat("$path/.git") ?? return "Missing metadata."
+    if full != "$root/.threadlane-worktrees/$tree" || !(meta.kind is .File) || !is_registered_copy(repo, full, tree) { return "Unverified checkout." }
+    let shared = clean_git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    let linked = clean_git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    let top = clean_git(path, ["rev-parse", "--show-toplevel"])
+    if shared.status != DONE || linked.status != DONE || top.status != DONE || (std.sys.Fs.resolve(top.output) ?? "") != full ||
+        (std.sys.Fs.resolve(shared.output) ?? "") != (std.sys.Fs.resolve(linked.output) ?? "/") { return "Different Git checkout." }
+    let marker = clean_git(repo, ["config", "--get", "branch.${branch(tree)}.threadlane-owned"])
+    let tip = clean_git(path, ["rev-parse", "HEAD"])
+    let origin = clean_git(repo, ["remote", "get-url", "origin"])
+    if marker.status != DONE || !hex_commit(marker.output) || !hex_commit(tip.output) || tip.status != DONE { return "Ownership or exact tip unverified." }
+    if origin.status != DONE || (!origin.output.starts_with("/") && github_id(origin.output).is_empty()) || !check_open_pr(repo, origin.output, tree) { return "Unknown or open pull request." }
+    let head = remote_head(repo)
+    if head.is_empty() || clean_git(repo, ["merge-base", "--is-ancestor", tip.output.clone(), head.clone()]).status != DONE || remote_head(repo) != head { return "Offline, moved or unmerged default branch." }
+    if clean_git(repo, ["remote", "get-url", "origin"]).output != origin.output || !check_open_pr(repo, origin.output, tree) { return "Origin or pull request changed." }
+    let reason = db.transaction_immediate { mut tx =>
+        let fresh = State { projects: [], home: home.clone() }
+        let _ = sync(mut tx, mut fresh, true)?
+        let why = reclaim_reason(fresh, tree, repo)
+        if why.is_empty() {
+            let status = clean_git(path, ["status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"])
+            let current = clean_git(path, ["rev-parse", "HEAD"])
+            if status.status != DONE || !status.output.is_empty() || current.status != DONE || current.output != tip.output || !is_registered_copy(repo, full, tree) { why = "Changed, untracked, ignored or unverifiable copy." }
+            else if preview { why = "Eligible: clean and merged." }
+            else if clean_git(repo, ["worktree", "remove", "--", full.clone()]).status != DONE { why = "Git refused removal." }
+        }
+        why.clone()
+    }?
+    reason.clone()
 }
 
 /// Look at the copies, and remove those of archived tasks (`archived`) or of every task that is not running (`idle`).
@@ -149,6 +236,12 @@ fn sweep(mut db: bsqlite.Database, home: str, user: str, mode: str) -> Copies ne
     let s = State { projects: [], home: home.clone() }
     let _ = sync(mut db, mut s)?
     let c = Copies { checked: true }
+    let automatic = mode == "pressure" || mode == "preview"
+    let report = CleanReport { mode: mode.clone() }
+    let inspected = 0u64
+    let cursor = "$home/reclaim-offset"
+    let skip = if mode == "pressure" { std.json.decode<u64>(std.sys.Fs.read_text(cursor) ?? "0") ?? 0 } else { 0u64 }
+    let candidates = 0u64
     let left: Vec<str> = []
     for i in 0..s.projects.len() {
         for k in 0..s.projects[i].tasks.len() {
@@ -157,7 +250,23 @@ fn sweep(mut db: bsqlite.Database, home: str, user: str, mode: str) -> Copies ne
             let paths = annexed(user, tree)
             if std.sys.Fs.exists("${tree_path(user, tree)}/.git") ?? false { paths.push(tree_path(user, tree)) }
             for path in paths {
-                if mode == "idle" || (mode == "archived" && (away(s.projects[i], k) > 0 || s.projects[i].gone_as > 0)) {
+                if automatic {
+                    let why = reclaim_reason(s, tree, s.projects[i].directory)
+                    if path != tree_path(user, tree) || paths.len() != 1 || !cleanup_tree(tree) { why = "Unknown or additional checkout." }
+                    if why.is_empty() {
+                        candidates += 1
+                        if candidates <= skip || inspected >= CLEAN_BATCH { why = "Deferred to another batch." }
+                        else {
+                            inspected += 1
+                            why = reclaim_local(mut db, home, user, s.projects[i].directory, tree, mode == "preview")?
+                        }
+                    }
+                    let removed = why.is_empty()
+                    if removed { why = "Removed checkout and retained branch." }
+                    report.rows.push(CleanRow { tree: tree.clone(), reason: move why, removed })
+                    if removed { c.removed += 1; continue }
+                    c.kept += 1
+                } else if mode == "idle" || (mode == "archived" && (away(s.projects[i], k) > 0 || s.projects[i].gone_as > 0)) {
                     // It may have started since the last look.
                     let _ = sync(mut db, mut s)?
                     let busy = last_run(s.projects[i], k) is .Some(j) && s.projects[i].runs[j].live
@@ -176,6 +285,10 @@ fn sweep(mut db: bsqlite.Database, home: str, user: str, mode: str) -> Copies ne
                 left.push(path.clone())
             }
         }
+    }
+    if automatic {
+        if mode == "pressure" { let _ = save_projects(cursor, if candidates > skip + inspected { "${skip + inspected - c.removed}" } else { "0" }) }
+        let _ = save_projects("$home/reclaim.json", std.json.encode(report))
     }
     c.count = left.len()
     if !left.is_empty() {
@@ -285,9 +398,21 @@ test "a task can be changed, given away, archived and deleted, but not while it 
     }
 }
 
-test "free space is read from the end of the line" {
+test "free space is read from the end of the line and triggers idle reclamation under pressure" {
+    let (free, total) = df_space("Filesystem 1024-blocks Used Available Capacity Mounted on\nmap auto home 971350180 1000 4155212 95% /System/Volumes/My Data\n")
+    assert free == 4155212 && total == 971350180
     assert df_free("Filesystem 1024-blocks Used Available Capacity Mounted on\nmap auto home 971350180 1000 4155212 95% /System/Volumes/My Data\n") == 4155212
     assert size_words(4155212) == "4.1 GB" && size_words(4155) == "4 MB"
+    assert !disk_reclaim_needed(0, 0) && !disk_reclaim_needed(0, 100000000)
+    assert disk_reclaim_needed(DISK_WARN - 1, 100000000)
+    assert !disk_reclaim_needed(11000000, 100000000)
+    assert !disk_reclaim_needed(11000000, 0)
+    assert disk_reclaim_needed(20000000, 400000000)
+    assert !disk_reclaim_needed(20000001, 400000000)
+    assert idle_reclaim_due(5000000, 100000000, 0, 1000)
+    assert !idle_reclaim_due(5000000, 100000000, 1000, 2000)
+    assert idle_reclaim_due(5000000, 100000000, 1000, 1000 + RECLAIM_WAIT)
+    assert !idle_reclaim_due(80000000, 400000000, 0, 1000)
 }
 
 test "a task starts from the chosen branch, and its removed copy comes back" {
