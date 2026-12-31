@@ -13,7 +13,7 @@
 
 Threadlane is a native desktop app and CLI for running Codex, Claude Code, OpenCode and Antigravity as a team on the Macs and Linux machines you already own. It is built in [Blood](https://github.com/anomalyco/blood). The hub keeps the board locally; agents use their existing CLIs, model settings and credentials on the machine that runs each task.
 
-![Threadlane task board with queued, running, and finished work](.github/screenshots/readme-tasks.png)
+![Threadlane task board with queued, running, in review, and finished work](.github/screenshots/readme-tasks.png)
 
 ## From goal to pull request
 
@@ -29,7 +29,7 @@ Threadlane is a native desktop app and CLI for running Codex, Claude Code, OpenC
 
 ### Software workflows
 
-![Threadlane workflow editor with visual task steps](.github/screenshots/readme-workflow.png)
+![Threadlane workflow showing build, verification, and review stages](.github/screenshots/readme-workflow.png)
 
 ### Code review
 
