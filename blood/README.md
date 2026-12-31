@@ -495,8 +495,8 @@ to change one of them.
 - `threadlane approvals plans off` sends goal plans to Inbox for approval.
 - `threadlane approvals reviews off` stops automatic change reviews.
 - `threadlane approvals workers on` allows Claude, OpenCode, Antigravity and
-  an SSH worker pinned to this project in Machines. Turning this off limits
-  delegation to local Codex. Guest machines and
+  an SSH worker pinned to this project or one of its roles in Machines. Turning
+  this off limits delegation to local Codex. Guest machines and
   shared-folder workers are excluded. Codex needs `--ignore-user-config` and
   `--ignore-rules`. Delegated Claude and OpenCode use the OS guard and a
   proxy limited to listed model endpoints over HTTPS. This can block package
@@ -523,7 +523,12 @@ To keep an agent out of one project, switch it off under **Approvals**, or with
 `threadlane project off codex`. It gets no new work there, a lead does not plan with it,
 and it does not step in for another agent. What it is doing goes on.
 
-GitHub changes always wait for you. Agent questions also wait, except those the
+GitHub changes ask by default. In Approvals → GitHub, the owner can allow comments,
+title-only edits and label changes for each attached GitHub repository. Run
+`threadlane approvals github` to list settings or `threadlane approvals github owner/repo comment allow`
+to change one. Use `title` or `labels` for the other scopes and `ask` to revoke.
+Only Local runs above Ask can use a grant. Revocation stops subsequent automatic
+writes. Existing manual requests keep their original approval path. Agent questions also wait, except those the
 lead can answer in Auto. The automatic review on GitHub requests is a rules-based warning about the proposed actions.
 It cannot approve them.
 
@@ -616,6 +621,35 @@ rule counts only after you choose **Keep**.
 
 Instructions that belong in the repository still work: each CLI reads its own file, such
 as `AGENTS.md` or `CLAUDE.md`. In the terminal, use `threadlane notes`.
+
+### Report a Threadlane limitation
+
+Agents, leads and nightly review can add a single optional field to a final
+Threadlane block, even alongside a question or a note. Eligible sessions receive
+the instructions once. A resumed session can still report a defect. Independent
+reviewers, guests, news agents, recovery jobs and publication jobs receive no
+reporting instructions or report history, and their reports are ignored.
+
+```json
+{"report_threadlane_limitation":"lost-note"}
+```
+
+The hub records the observation privately before processing the rest of the reply.
+Notes shows the latest run and repeat count. Only the codes `lost-reply`,
+`duplicate-launch`, `lost-note` and `stale-inbox` have fixed public wording.
+Other descriptions stay private for owner triage. Keep identifying details out
+of observations. The next session sees only known codes in `previous_reports`.
+
+On the local desktop, verify the defect and review the generated text in Notes.
+Each project has two independent switches, both off initially. Lookup checks
+open and closed issues and pull requests in `wheregmis/threadlane`. Automatic
+filing also needs lookup and can only create issues there. Neither switch grants
+an agent GitHub access. Pausing the project stops new attempts.
+
+The outbox retries failed lookups after 15 minutes. When delivery is uncertain,
+it checks for a receipt without repeating the write. Notes shows pending results
+and links to filed issues or duplicates. Imported and restored boards require
+fresh grants.
 
 ## Give agents skills
 
@@ -870,8 +904,12 @@ commands. They are not a sandbox.
 
 Chat and a folder that is not a Git checkout run in place and read
 only. Antigravity has no read-only switch there and follows its own settings.
-Claude's tool calls in Chat each wait for you, in Chat and in the Inbox. Worktrees are not removed
-for you. Use `git worktree remove` in the checkout.
+Claude's tool calls in Chat each wait for you, in Chat and in the Inbox. Copies of
+finished tasks stay until you remove them on Machines under **Tasks' copies of projects**
+with **Remove unused** (`threadlane copies clean`), when the task is archived, or when disk
+space is low. The hub then reclaims idle copies automatically at most once an hour, keeping
+copies with uncommitted changes and leaving branches intact. You can also use
+`git worktree remove` in the checkout.
 
 ### News from GitHub
 
@@ -1027,7 +1065,8 @@ In **Team → Edit → Machine** assign particular roles to workers for that pro
 sets it, and `any` restores the project's default. A new task defaults to the role/project route; selecting a machine
 in its run options explicitly overrides it. New conversations use the route, existing sessions stay on their original
 worker. Cross-worker dependency worktrees must be merged first; automatic delegation retains its existing approval
-and pinned-project-worker gates and will not override a different role pin. The visual workflow remains local-only.
+gates and accepts an owned SSH worker pinned to the project or that role with the project mapped, while never
+overriding a different role pin. The visual workflow remains local-only.
 
 **Prefer Linux with Local Mac fallback** is an opt-in setting for a project's Codex role under **Team placement**.
 Choose project routing for a new single-repository task without dependencies. A strict project, role or run selection
@@ -1250,7 +1289,15 @@ It brings over:
   one before `threadlane routine resume R-1`: its text can name tools that only
   the Rust app has. Each keeps its time zone.
 - Project and space instructions, as your notes. Notes that agents kept become
-  files in `~/.threadlane-blood/memory`, which every agent on this computer may read.
+  files under the destination space’s `memory` directory. Sandboxed runs get
+  read access to the project folder for imported notes. Shared source notes
+  are copied into that project too. Reimport to populate the scoped location.
+  Review previous copies separately before removing them.
+- Open the reported `memory-history` archive locally. Each JSON array contains
+  the source path, content and deletion flag in that order. Sort by numeric ID
+  before the first dash. To recover a revision with flag "0", save its decoded
+  content to a fresh local file, review the diff and back up the current file
+  before replacing it. Treat paths in the archive as labels only.
 
 A team member you already have stays as it is. The import names the ones whose
 instructions differ in the Rust app.
@@ -1280,12 +1327,20 @@ Run `make test`, `make check` and `make build` from the repository root.
 
 ## CI and releases
 
-Regular PRs and main pushes run the full lint, test, package/install and SSH checks on Ubuntu x86-64.
+Every PR receives the same Ubuntu x86-64 check, with validation matched to the changed files.
+Documentation-only and static-website checks avoid starting the Blood toolchain; selected
+rendering changes run full-project check/lint and all-reaching tests, while relay test-only
+changes exercise the native relay fixture. Unknown or shared changes, consolidated merge
+candidates, merge-queue events and main pushes run the full test, package/install and SSH
+checks. See [change-aware pull request checks](RELEASE.md#change-aware-pull-request-checks)
+for the exact scope, fallback behavior and opt-in full validation.
+
 Manual runs also cover Linux ARM64 and macOS ARM64. To validate all three without publishing, use `gh workflow run blood.yml --ref main -f publish=false` (or select a branch in the
-Actions UI). Every actual release still checks all platforms before signing. PR checks restore
-only compatible Blood dependency and native-object caches; successful main builds warm them.
-The compiler is always downloaded and checksum-verified, dependencies are verified, tests are
-always executed, and no release binaries, test verdicts or signing material are cached.
+Actions UI). Every actual release still checks all platforms before signing. Blood checks restore
+only compatible dependency and native-object caches; successful main builds warm them.
+Whenever the compiler is needed it is downloaded and checksum-verified, dependencies are
+verified, selected tests execute without verdict caching, and no release binaries or signing
+material are cached.
 
 ## Releases
 

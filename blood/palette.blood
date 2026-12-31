@@ -175,6 +175,8 @@ fn ask_id(s: State, job: Live) -> str { decision_id(s.projects[job.project].runs
 
 /// The question that is open in Inbox: the chosen one, or the first while that is gone.
 fn open_ask(s: State) -> Option<u64> {
+    if s.decisions.showing { return .None }
+    if s.decisions.focus is .Some(row) { return focused_ask(s, row) }
     let first: Option<u64> = .None
     for n in 0..s.live.len() {
         if s.live[n].request.is_empty() { continue }
@@ -225,8 +227,10 @@ fn ask_keys(s: State, mut v: ui.View<Msg>) {
     let .Some(n) = open_ask(s) else { return }
     // Someone writing why they decline must not approve by a slip.
     if s.view.why_for == ask_id(s, s.live[n]) { return }
-    v.key(.Down, ui.Mods {}, .AskStep(1))
-    v.key(.Up, ui.Mods {}, .AskStep(-1))
+    if s.decisions.focus is .None {
+        v.key(.Down, ui.Mods {}, .AskStep(1))
+        v.key(.Up, ui.Mods {}, .AskStep(-1))
+    }
     let job = s.live[n]
     if !s.view.ask_ready || ask_id(s, job) != s.view.ask { return }
     let r = s.projects[job.project].runs[job.index]

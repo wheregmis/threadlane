@@ -1,0 +1,124 @@
+namespace threadlane
+
+// Only tool names are useful for a migration. Configuration may include credentials.
+priv fn rust_tool_names(raw: str) -> str {
+    if raw.is_empty() { return "unavailable" }
+    let names: Vec<str> = []
+    if raw.trim().starts_with("{") {
+        let bytes = std.bytes.of_str(raw)
+        let row = std.json.Cursor.new(bytes.view_of())
+        while (row.next_field() ?? return "unreadable") is .Some(field) {
+            names.push(std.bytes.to_str(field.key_raw) ?? "unknown")
+        }
+    } else { names = std.json.decode<Vec<str>>(raw) ?? return "unreadable" }
+    let labels: Vec<str> = []
+    for name in names {
+        labels.push(if valid_label(name) { import_display(name) } else { "[withheld]" })
+    }
+    if labels.is_empty() { "none listed" } else { std.text.join(labels, ", ") }
+}
+
+priv fn rust_watch(raw: str) -> str {
+    if raw.is_empty() { return "none" }
+    let bytes = std.bytes.of_str(raw)
+    let row = std.json.Cursor.new(bytes.view_of())
+    let repo = value(row, "repository")
+    let number = row.u64_or("number", 0) ?? 0
+    if !outside_repo(repo) || number == 0 { return "unsupported (unreadable)" }
+    "${import_display(repo)}#$number unsupported. Blood may run even when the PR is unchanged"
+}
+
+// One projection for current Rust spaces and older copies without watch/grace columns.
+fn rust_schedules(mut old: bsqlite.Database, project: u64) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let columns = import_columns(mut old, "timers")?
+    let watch = if columns.contains("watch_pr") { "t.watch_pr" } else { "NULL" }
+    let grace = if columns.contains("missed_grace_minutes") { "t.missed_grace_minutes" } else { "NULL" }
+    let creator = if columns.contains("created_by") { "t.created_by" } else { "'user'" }
+    let tools = if import_columns(mut old, "agents")?.contains("tools") { "a.tools" } else { "NULL" }
+    let triage = if columns.contains("triage_model") { "t.triage_model IS NOT NULL" } else { "0" }
+    read_sql(mut old, "SELECT t.instruction,t.recurrence,a.name,t.status,t.id,$watch,$grace,$tools,$creator,t.agent_id,$triage FROM timers t LEFT JOIN agents a ON a.id=t.agent_id WHERE t.project_id=? AND t.category='schedule' AND t.status IN ('active','paused') ORDER BY t.id", [num(project)])?
+}
+
+fn rust_schedule_notice(timers: bsqlite.RowSet, i: u64, rule: str, who: Run) -> str {
+    let zone = read(text_at(timers, i, 1), "zone")
+    let watch = rust_watch(text_at(timers, i, 5))
+    let grace = num_at(timers, i, 6)
+    let late = if grace == 0 || text_at(timers, i, 8) != "user" { "no grace limit" } else { "skip after $grace min (unsupported)" }
+    let tools = rust_tool_names(text_at(timers, i, 7))
+    let triage = if num_at(timers, i, 10) == 1 { " Custom Rust triage is unsupported." } else { "" }
+    let source = if num_at(timers, i, 9) == 0 { "default Lead" } else { "agent #${num_at(timers, i, 9)}" }
+    let role = if who.role.is_empty() { "no mapped role" } else { import_display(who.role) }
+    let schedule = if rule.is_empty() { "unsupported schedule" } else { import_display(rule) }
+    let state = text_at(timers, i, 3)
+    "Rust $state schedule #${num_at(timers, i, 4)} · time zone ${if zone.is_empty() { "unspecified" } else { import_ref(zone) }} → $schedule · $source → $role (${import_display(who.agent)}). PR watch: $watch. Missed runs: $late. Resume skips past occurrences. Rust tools: $tools. Tool settings and grants do not transfer.$triage"
+}
+
+// The target id, paused state and preview must commit together, even with a hub polling.
+fn import_paused(mut db: bsqlite.Database, r: Routine, text: str, due: i64, notice: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let id = insert_routine(mut db, r, text, due)?
+    let _ = run_sql(mut db, "UPDATE routines SET paused=1 WHERE id=?", [num(id)])?
+    let task = num_at(read_sql(mut db, "SELECT task FROM routines WHERE id=?", [num(id)])?, 0, 0)
+    set_option(mut db, "rust-schedule:${r.project}:$task", notice)?
+    id
+}
+
+fn routine_preview(home: str, id: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if home.is_empty() { fail bsqlite.Error.Usage }
+    let db = bsqlite.Database.open("$home/threadlane.db")?
+    defer bsqlite.Database.close(move db)
+    let rows = read_sql(mut db, "SELECT r.paused,r.rule,r.role,r.agent,r.node,o.value FROM routines r LEFT JOIN options o ON o.name='rust-schedule:' || r.project || ':' || r.task WHERE r.id=?", [num(id)])?
+    if rows.is_empty() { return "" }
+    let source = text_at(rows, 0, 5)
+    let status = if num_at(rows, 0, 0) == 1 { "paused" } else { "active" }
+    let current = "R-$id $status · ${text_at(rows, 0, 1)} · ${text_at(rows, 0, 2)} (${text_at(rows, 0, 3)}) on ${text_at(rows, 0, 4)}"
+    if source.is_empty() { "Rust source conditions unavailable.\nCurrent: $current" } else { "At import: $source\nCurrent: $current" }
+}
+
+test "Rust schedule preview reports unsupported conditions without firing or granting tools" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let old = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move old)
+        for sql in [
+            "CREATE TABLE agents(id INTEGER PRIMARY KEY,name TEXT,tools TEXT)",
+            "CREATE TABLE timers(id INTEGER PRIMARY KEY,project_id INTEGER,agent_id INTEGER,category TEXT,recurrence TEXT,instruction TEXT,status TEXT,watch_pr TEXT,missed_grace_minutes INTEGER)",
+            "INSERT INTO agents VALUES(1,'Reviewer','{\"external_sync\":{\"api_key\":\"hidden-value\"}}'),(2,'Lead','[]')",
+            "INSERT INTO timers VALUES(7,1,1,'schedule','{\"rule\":\"daily\",\"hour\":8,\"minute\":5,\"zone\":\"America/Toronto\"}','Read changes','paused','{\"repository\":\"team/web\",\"number\":42,\"token\":\"hidden-value\"}',30)",
+            "INSERT INTO timers VALUES(8,1,2,'schedule','{\"rule\":\"interval\",\"minutes\":60,\"zone\":\"UTC\"}','Inspect','active',NULL,NULL)"
+        ] { let _ = old.exec(sql)? }
+        let timers = rust_schedules(mut old, 1)?
+        let who = Run { task: 0, role: "Reviewer", agent: "Codex", status: "" }
+        let rule = old_rule(text_at(timers, 0, 1))
+        let notice = rust_schedule_notice(timers, 0, rule, who)
+        assert rule == "daily 8:05 America/Toronto" && notice.contains("Rust paused schedule #7")
+        assert notice.contains("team/web#42 unsupported") && notice.contains("skip after 30 min (unsupported)")
+        assert notice.contains("external_sync") && notice.contains("Reviewer (Codex)") && !notice.contains("hidden-value")
+        let plain = old_rule(text_at(timers, 1, 1))
+        let lead = Run { task: 0, role: "Lead", agent: "Claude", status: "" }
+        let other = rust_schedule_notice(timers, 1, plain, lead)
+        assert other.contains("Rust active") && other.contains("UTC") && other.contains("PR watch: none") && other.contains("no grace limit")
+        assert other.contains("none listed") && plain == "every 1h"
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/shop")?
+        let r = Routine { project: 1, rule: plain.clone(), agent: "Claude", role: "Lead", model: "", node: "Local" }
+        db.transaction_immediate { mut tx =>
+            let _ = import_paused(mut tx, r, "Inspect", 1, other)?
+        }?
+        let s = State { projects: [] }
+        let _ = sync(mut db, mut s)?
+        let saved = s.routines[0].clone()
+        let preview = routine_preview("/board", saved.id)?
+        assert routine_preview("/board", 99)?.is_empty()
+        assert preview.contains(other) && preview.contains("paused") && preview == routine_preview("/board", saved.id)?
+        assert !is_due(saved, 100) && saved.paused && !saved.now && s.live.is_empty()
+        assert num_at(db.query("SELECT paused FROM routines")?, 0, 0) == 1
+        pause_routine(mut db, saved, false)?
+        let _ = sync(mut db, mut s)?
+        assert !s.routines[0].paused && !s.routines[0].now && !is_due(s.routines[0], unix_now())
+        assert db.query("SELECT id FROM runs")?.is_empty()
+        drop_routine(mut db, saved.id)?
+        assert routine_preview("/board", saved.id)?.is_empty()
+        assert db.query("SELECT name FROM options WHERE name LIKE 'rust-schedule:%'")?.is_empty()
+    }
+}

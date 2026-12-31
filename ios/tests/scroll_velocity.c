@@ -30,6 +30,35 @@ int main(void) {
     TLScrollRecord(&reverse, 1.05, 20.0);
     assert(fabs(TLScrollReleaseVelocity(&reverse) - 2000.0) < 0.001);
 
+    // Identical physical reversal at 60Hz and 120Hz: each 120Hz increment
+    // is only 0.75pt, below the jitter margin, but the excursion is 3pt.
+    for (int hz=60; hz<=120; hz*=2) {
+        for (int sign=-1; sign<=1; sign+=2) {
+            TLScrollVelocity turn = {0};
+            int turnAt = hz/10;
+            for (int i=0; i<=turnAt+hz/30; ++i) {
+                double t = (double)i/hz;
+                double y = i<=turnAt ? -240*t : -24+90*(t-0.1);
+                TLScrollRecord(&turn, t, sign*y);
+            }
+            assert(fabs(TLScrollReleaseVelocity(&turn)-sign*90.0)<0.001);
+        }
+    }
+
+    // Subpoint noise must not reset meaningful history, even when multiple
+    // samples arrive before returning to the extremum.
+    TLScrollVelocity noisy = {0};
+    TLScrollRecord(&noisy, 1.00, 0.0);
+    TLScrollRecord(&noisy, 1.01, -20.0);
+    TLScrollRecord(&noisy, 1.02, -40.0);
+    TLScrollRecord(&noisy, 1.03, -39.8);
+    TLScrollRecord(&noisy, 1.04, -39.4);
+    assert(noisy.direction == -1 && noisy.count == 5);
+    TLScrollRecord(&noisy, 1.05, -40.2);
+    assert(noisy.direction == -1 && noisy.count == 6);
+    TLScrollRecord(&noisy, 1.20, -40.2);
+    assert(TLScrollReleaseVelocity(&noisy)==0.0);
+
     TLScrollVelocity slow = {0};
     for (int i=0; i<=6; ++i) TLScrollRecord(&slow, 2.0+i*0.01, i*0.5);
     assert(fabs(TLScrollReleaseVelocity(&slow)-50.0)<0.001);
