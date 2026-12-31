@@ -645,8 +645,8 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
                 let .Some(k) = spot(s.projects[i],id) else { continue }
                 if link.queued == 0 && !auto_enabled(s,s.projects[i].id,"reviews") { break }
                 s.projects[i].tasks[k].review_link = .Some(link.clone())
-                if link.queued > 0 && spot(s.projects[i],link.queued) is .Some(child) && child != k {
-                    s.projects[i].tasks[child].review_parent = .Some(id)
+                for child_id in [link.queued,link.publication_review] {
+                    if child_id>0 && spot(s.projects[i],child_id) is .Some(child) && child != k { s.projects[i].tasks[child].review_parent = .Some(id) }
                 }
                 break
             }

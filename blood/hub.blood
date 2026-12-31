@@ -113,6 +113,7 @@ const TIMED_OUT: str = "Timed out"
     @std.Json(omit_empty) refusal: Vec<ClaudeAccess> = []
     @std.Json(omit_empty) images_sent: Vec<ImageReceipt> = []
     @std.Json(omit_empty) attribution: Option<AgentAttribution> = .None
+    review_proof: ReviewProof = ReviewProof {}
 }
 
 fn tree_name(task: u64, job: str) -> str {
@@ -245,7 +246,7 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
         let pinned = role_home_of(s, p.id, r.role)
         if r.tree.is_empty() || r.node.is_empty() || guest_of(s, r.node) > 0 || (!home.is_empty() && home != r.node) || (!pinned.is_empty() && pinned != r.node) || !has_project(s, r.node, p.id) { return Choice { reason: "The approved handoff's owned worker or checkout changed. Review the task before continuing." } }
     }
-    if !r.delegated.is_empty() && !can_delegate(s, s.projects[i], r) { return Choice { reason: "Delegation paused. Check approval limits and worker settings or reassign the task." } }
+    if !r.delegated.is_empty() && !can_delegate(s, s.projects[i], r) { return Choice { reason: if r.delegated=="review" { delegation_blocker(s,s.projects[i],r) } else { "Delegation paused. Check approval limits and worker settings or reassign the task." } } }
     if away(s.projects[i], r.task) > 0 { return Choice { reason: "The task is archived" } }
     if s.projects[i].gone_as > 0 { return Choice { reason: "This project is archived" } }
     if s.projects[i].paused { return Choice { reason: "This project is paused" } }
@@ -260,6 +261,14 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
     if agent >= AGENTS.len() { return Choice { reason: "Unknown agent ${r.agent}" } }
     if !r.publish && find_member(s.team, r.role) is .Some(m) && m.most > 0 && taken(s, "", r.role) >= m.most { return Choice { reason: "${m.name} already has ${m.most} run${if m.most == 1 { "" } else { "s" }}" } }
     let p = s.projects[i]
+    if r.delegated=="review" && review_pin(p.tasks[r.task].base).is_none() {
+        let (head,tree,proof)=local_review_pin(p.tasks[r.task].base) ?? return Choice {reason:"Review has no immutable author commit. Publish or refresh the exact work first."}
+        if p.tasks[r.task].after.len()!=1 || !p.others.is_empty() { return Choice {reason:"Local review requires one original author worktree."} }
+        let source=spot(p,p.tasks[r.task].after[0]) ?? return Choice {reason:"The original author task is missing."}
+        let author=p.runs[last_work(p,source) ?? return Choice {reason:"The original author run is missing."}]
+        let link=p.tasks[source].review_link ?? return Choice {reason:"The original review evidence is missing."}
+        if author.node!=r.node || author.tree!=tree || link.head!=head || link.proof.base!=proof.base || link.proof.identity!=proof.identity || !review_dependency(p,r.task,source) { return Choice {reason:"The original author worktree or review evidence changed. Refresh the review."} }
+    }
     if !r.publish && review_pin(p.tasks[r.task].base).is_some() && agent == ANTIGRAVITY { return Choice { reason: "This agent cannot run a protected PR review. Choose a read-only reviewer." } }
     let hold = placement_hold(s, p, r)
     if !hold.is_empty() { return Choice { reason: hold } }
@@ -620,7 +629,7 @@ fn lead_failure(reply: Reply) -> str {
     ""
 }
 
-fn finish(mut db: bsqlite.Database, r: Run, reply: Reply, pending_action: bool = false) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn finish(mut db: bsqlite.Database, r: Run, reply: Reply, pending_action: bool = false, verified_pr: bool = false) needs { std.sys.Fs } fails { bsqlite.Error } {
     let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
     let (kind, quiet, output) = if r.publish && r.routine > 0 { ("intermediate", true, reply.output.clone()) } else { classify_routine(mut db, r, reply)? }
     let finished = run_sql(mut db, "UPDATE runs SET waiting = '', failure = ?, status = ?, output = ?, session = ?, changes = ?, routine_result = ?, routine_quiet = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
@@ -630,7 +639,7 @@ fn finish(mut db: bsqlite.Database, r: Run, reply: Reply, pending_action: bool =
         let author=stamped_author(r,.Some(stamp.clone()))
         set_option(mut db,attribution_key(r.id),std.json.encode(AgentAttribution {agent:author.agent.clone(),model:author.model.clone(),login:stamped_login(.Some(stamp.clone()))}))?
     }
-    if finished == 1 && r.delegated == "review" { record_task_verdict(mut db,r,reply)? }
+    if finished == 1 && r.delegated == "review" { record_task_verdict(mut db,r,reply,verified_pr)? }
     if finished == 1 && r.role == "Reviewer" { let _ = record_local_merge_verdict(mut db, r.id, reply.clone())? }
     if finished == 1 && !r.role.is_empty() { finish_delivery(mut db,r,reply)? }
     if finished == 1 { settle_news_fix(mut db, r, reply)? }
@@ -774,7 +783,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     let job = Live { project: 0, index: 0, dir: dir.clone() }
     pending(mut job)
     let covered = !job.request.is_empty() && project_of(s, r.id) is .Some(i) && (r.delegated.is_empty() || can_delegate(s, s.projects[i], r)) && granted(s, s.projects[i], r.role, job.question)
-    let delegated = r.request.is_empty() && !r.delegated.is_empty() && job.question.starts_with("Start ${agent_words(r.agent, r.model)} on ${r.node} in a worktree of ") && project_of(s, r.id) is .Some(i) && can_delegate(s, s.projects[i], r)
+    let delegated = r.request.is_empty() && !r.delegated.is_empty() && job.question.starts_with("Start ${agent_words(r.agent, r.model)} on ${r.node} in a worktree of ") && project_of(s, r.id) is .Some(i) && delegated_start_allowed(s,s.projects[i],r)
     let format_start = !job.request.is_empty() && format_launch_allowed(mut db,r,job.question)?
     let auto_start = r.approved && r.delegated.is_empty()
     let auto_publish = r.publish && auto_start

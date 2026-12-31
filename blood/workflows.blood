@@ -582,7 +582,7 @@ test "workflow launch follows named role pins and keeps the reviewer separate on
         let (wrong, second) = launch_workflow(mut db, s, w.tasks[0], 1, false)?
         assert wrong.is_empty() && second == w.tasks[1]
         let _ = sync(mut db, mut s)?
-        let report = s.projects[0].runs[1]
+        let report = s.projects[0].runs[1].clone()
         assert report.role == "Reporter" && report.agent == "OpenCode" && report.node == "Office-Linux"
         let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE', output = 'Verified', tree = 'T-1-b' WHERE task = ?", [num(w.tasks[1])])?
         let _ = sync(mut db, mut s)?
@@ -591,8 +591,23 @@ test "workflow launch follows named role pins and keeps the reviewer separate on
         assert review == 0 && wrong.contains("assigned to Local") && wrong.contains("Office-Linux")
         let _ = sync(mut db, mut s)?
         assert s.projects[0].tasks.len() == 2 && s.projects[0].runs.len() == 2
-        // Once compatible, the same workflow review launches once on the role's machine.
+        // A role pin alone is not immutable author evidence. The legacy
+        // no-checkpoint stage has an actionable fallback, not a dead queue.
         set_option(mut db, role_key(1, "Reviewer"), "Office-Linux")?
+        let _ = sync(mut db, mut s)?
+        let (wrong, absent) = launch_workflow(mut db,s,w.tasks[0],1,true)?
+        assert absent==0 && wrong.contains("immutable author checkpoint") && wrong.contains("exact pull request")
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].runs.len()==2
+        // Model a worker-completed, owned same-station author checkpoint. An
+        // explicit request now creates one exact reviewer, not an approval.
+        let _=run_sql(mut db,"INSERT INTO machines(node,pool) VALUES('Office-Linux','')",[])?
+        set_option(mut db,"managed:Office-Linux","1")?
+        set_option(mut db,"place:Office-Linux:1","code")?
+        let _=run_sql(mut db,"UPDATE runs SET changes='verified code diff' WHERE id=?",[num(report.id)])?
+        let head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let proof=fixture_review_proof()
+        set_option(mut db,"auto-review-outcome:${w.tasks[1]}",std.json.encode(AutoReviewOutcome {run:report.id,head:head.clone(),proof:proof.clone(),author_digest:stored_review_author_digest(mut db,report.id)?}))?
         let _ = sync(mut db, mut s)?
         let (wrong, review) = launch_workflow(mut db, s, w.tasks[0], 1, true)?
         assert wrong.is_empty() && review > 0
@@ -600,7 +615,8 @@ test "workflow launch follows named role pins and keeps the reviewer separate on
         let p = s.projects[0].clone()
         let checked = p.runs[2].clone()
         assert p.tasks[2].after == [w.tasks[1]] && checked.role == "Reviewer" && checked.agent == "Codex" && checked.model == "gpt-6-luna"
-        assert checked.node == "Office-Linux"
+        assert checked.node == "Office-Linux" && checked.delegated=="review" && p.tasks[2].base==local_review_pin_text(head,"T-1-b",proof)
+        assert p.tasks[1].review_link is .Some(gate) && gate.queued==review && gate.required && gate.reviewer_run==0 && gate.verdict.is_empty()
         let (again, none) = launch_workflow(mut db, s, w.tasks[0], 1, true)?
         assert none == 0 && !again.is_empty()
         let _ = sync(mut db, mut s)?

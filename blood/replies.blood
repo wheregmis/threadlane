@@ -92,6 +92,7 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
     let pin=text_at(read_sql(mut db,"SELECT t.base FROM tasks t JOIN runs r ON r.task=t.id WHERE r.id=?",[num(r.id)])?,0,0)
     if !r.publish && r.delegated.is_empty() && review_pin(pin).is_some() {
         if propose_verdict(mut db,s,r,reply,dir)? { discard(dir); return }
+        if reply.status==DONE && !review_result(reply.output).is_empty() { reply.status="Review evidence could not be verified"; reply.revision="" }
         if !r.stop && (reply.status==DONE || reply.status.starts_with("Failed")) {
             let a=read_plan(reply.output,s.team)
             if a.problem.is_empty() && just_asks(a.plan) && !a.plan.interactive {
@@ -112,6 +113,7 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
         if a.problem.is_empty() && a.plan.owner && !a.plan.interactive && just_asks(a.plan) && hold(mut db, s, r, dir, reply, a, WAITING)? { return }
     }
     if propose_verdict(mut db,s,r,reply,dir)? { discard(dir); return }
+    if review_pin(pin).is_some() && reply.status==DONE && !review_result(reply.output).is_empty() { reply.status="Review evidence could not be verified"; reply.revision="" }
     if advisory(r.delegated) {
         if reply.status == DONE {
             let a = read_plan(reply.output, s.team)
@@ -171,7 +173,7 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
                 if !claim_current(mut tx, r)? { return false }
                 if !read_sql(mut tx,"SELECT id FROM runs WHERE id=? AND live=1 AND stop=0",[num(r.id)])?.is_empty() {
                     finish(mut tx,r,reply)?
-                    record_change_review(mut tx,s,r,reply.changes,reply.revision)?
+                    record_change_review(mut tx,s,r,reply.changes,reply.revision,reply.review_proof)?
                     return true
                 }
                 finish(mut tx,r,reply)?
@@ -663,7 +665,9 @@ test "dogfood manual pinned review cannot change persistent project notes" {
         settle_turn(mut db,s,continued,"/none",Reply {status:DONE,revision:"1111111111111111111111111111111111111111",output:"Ready\nChecks: fixture passed\nNo findings."})?
         let _=sync(mut db,mut s)?
         let pub=s.projects[0].runs[s.projects[0].runs.len()-1]
-        assert pub.publish && !pub.approved && deeds_of(pub).len()==1 && deeds_of(pub)[0].args==[""]
+        // This fixture has no live GitHub identity or refs. A plain model
+        // verdict must not stand in for the final worker/hub pin check.
+        assert !pub.publish && pub.status=="Review evidence could not be verified"
         assert s.notes.is_empty()
     }
 }

@@ -326,14 +326,11 @@ test "blocker keeps ordinary dependents waiting while repair and reviewer paths 
         let _ = sync(mut db,mut s)?
         assert review_task(mut db,mut s,0,ak,"Codex")? == 0
         assert s.view.notice.contains("enabled Reviewer")
-        let review = review_task(mut db,mut s,0,ak,"")?
-        assert review > 0
-        let _ = sync(mut db,mut s)?
-        let rk = spot(s.projects[0],review) ?? fail bsqlite.Error.Usage
-        assert unmet(s.projects[0],rk).is_empty() && review_dependency(s.projects[0],rk,ak)
-        let review_id = s.projects[0].runs[last_work(s.projects[0],rk) ?? fail bsqlite.Error.Io].id
-        let choice = choose(s,0,run_in(s.projects[0],review_id) ?? 0)
-        assert !choice.reason.starts_with("Waits for")
+        // A blocked author without a proven immutable checkpoint cannot
+        // produce a runnable local review. Offer exact published PR review.
+        assert review_task(mut db,mut s,0,ak,"")? == 0 && s.view.notice.contains("exact pull request")
+        let _=sync(mut db,mut s)?
+        assert unmet(s.projects[0],dk)=="T-$author"
         // Workflow stages remain ordinary dependencies and do not advance on a blocked author.
         let stage = add_task(mut db, 1, "Verify export", TASK, [author])?
         let _ = sync(mut db, mut s)?

@@ -108,8 +108,48 @@ fn review_task(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, name: str
         s.view.notice = "Choose an enabled Reviewer distinct from the author."
         return 0
     }
-    let diff_hint = if r.tree.is_empty() { "Inspect the workspace files and task output directly." } else { "See its changes with `$REVIEW_DIFF`, which also shows work that it built on." }
-    review(mut db, mut s, i, "Reviewer", "Review ${tag(p, k)}: ${short_label(subject(p.tasks[k].text), 90)}", Run { task: 0, agent: "", status: "", node: r.node, prompt: "${review_source_line(id,r.id)}The work of ${tag(p, k)} is in this folder. $diff_hint This was the task:\n\n${p.tasks[k].text.trim()}" }, "", [id])?
+    // A current exact PR child is portable and can be inspected even when
+    // the original author worker is different or legacy proof was absent.
+    if p.tasks[k].review_link is .Some(existing) && existing.run==r.id && !existing.author_digest.is_empty() && existing.author_digest==review_author_digest(r) {
+        for child_id in [existing.publication_review,existing.queued] {
+            if child_id>0 && spot(p,child_id) is .Some(at) && away(p,at)==0 && review_pin(p.tasks[at].base) is .Some((_,_,head,_)) && head==existing.head {
+                s.view.notice="Inspect the existing exact PR reviewer T-$child_id."
+                return child_id
+            }
+        }
+    }
+    let node=review_worker(s,p.id,"Reviewer",r.node)
+    if node!=r.node {
+        s.view.notice="Reviewer is assigned to ${worker_name(s,node)}, but the work is on ${worker_name(s,r.node)}. Publish an exact PR and use Review on that pull request."
+        return 0
+    }
+    let link=p.tasks[k].review_link ?? { s.view.notice="No immutable author checkpoint is available. Publish an exact pull request and choose Review there."; return 0 }
+    if link.run!=r.id || link.author_digest.is_empty() || link.author_digest!=review_author_digest(r) || !valid_review_proof(link.head,link.proof) || !valid_label(r.tree) {
+        s.view.notice="The original author checkpoint or review baseline is unverified. Publish an exact pull request and choose Review there."
+        return 0
+    }
+    if link.queued>0 {
+        if spot(p,link.queued) is .Some(at) && away(p,at)==0 && (p.tasks[at].base==local_review_pin_text(link.head,r.tree,link.proof) || review_pin(p.tasks[at].base) is .Some((_,_,head,_)) && head==link.head) {
+            s.view.notice="Inspect the existing exact reviewer T-${link.queued}."
+            return link.queued
+        }
+        s.view.notice="The previous review is no longer available or exact. Publish an exact PR and choose Review there."
+        return 0
+    }
+    let by=change_reviewer(s,r,r.changes) ?? { s.view.notice="Local review is currently blocked: ${change_review_blocker(s,r,r.changes)} Publish the exact PR and choose Review there."; return 0 }
+    db.transaction_immediate { mut tx =>
+        let key="auto-review-outcome:$id"
+        let saved=std.json.decode<AutoReviewOutcome>(text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)) ?? return 0u64
+        let current=num_at(read_sql(mut tx,"SELECT COALESCE(MAX(id),0) FROM runs WHERE task=? AND publish=0",[num(id)])?,0,0)
+        if current!=r.id || saved.run!=r.id || saved.queued!=0 || saved.head!=link.head || saved.proof.base!=link.proof.base || saved.proof.identity!=link.proof.identity || saved.author_digest!=link.author_digest || saved.author_digest!=stored_review_author_digest(mut tx,r.id)? { return 0u64 }
+        let child=queue_change_review(mut tx,s,r,by,saved.head,saved.proof)?
+        if child==0 { return 0u64 }
+        saved.queued=child
+        saved.required=true
+        saved.reason="Requested review of the exact original author checkpoint."
+        set_option(mut tx,key,std.json.encode(saved))?
+        child
+    }?
 }
 
 /// Queue a review of a pull request of this project's repository.
@@ -399,13 +439,18 @@ test "a followed thread tells only what is new, and a review goes back to its au
         assert save_member(mut db, [], Member { name: "Reviewer", agent: "Codex", mode: 3 })?.is_empty()
         let _ = sync(mut db, mut s)?
         assert review_task(mut db, mut s, 0, 0, "Reviewer")? == 0
-        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', session = 's-1', node = 'build', tree = 'T-1-a', output = 'Fixed'", [])?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', session = 's-1', node = 'build', tree = 'T-1-a', output = 'Fixed', changes='diff'", [])?
+        let _=run_sql(mut db,"INSERT INTO machines(node,pool) VALUES('build','')",[])?
+        set_option(mut db,"machine:1","build")?
+        set_option(mut db,"place:build:1","code")?
+        let aid=num_at(read_sql(mut db,"SELECT id FROM runs WHERE task=?",[num(task)])?,0,0)
+        set_option(mut db,"auto-review-outcome:$task",std.json.encode(AutoReviewOutcome {run:aid,head:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",author_digest:stored_review_author_digest(mut db,aid)?,proof:fixture_review_proof(),required:true}))?
         let _ = sync(mut db, mut s)?
         assert review_task(mut db, mut s, 0, 0, "codex")? == 0
         assert review_task(mut db, mut s, 0, 0, "Reviewer")? == 2
         let _ = sync(mut db, mut s)?
         let r = s.projects[0].runs[1]
-        assert r.role == "Reviewer" && r.node == "build" && r.agent == "Codex" && r.tree == "*" && s.projects[0].tasks[1].after == [1u64] && r.prompt.contains("The work of T-1 is in this folder") && reviewed(s.projects[0], 1) is .None
+        assert r.role == "Reviewer" && r.node == "build" && r.agent == "Codex" && r.tree == "*" && s.projects[0].tasks[1].after == [1u64] && r.prompt.starts_with(review_source_line(1,aid)) && local_review_pin(s.projects[0].tasks[1].base).is_some() && reviewed(s.projects[0], 1) is .None
         let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', output = 'Line 3 is wrong' WHERE id = 2", [])?
         let _ = sync(mut db, mut s)?
         assert send_review(mut db, mut s, 0, 1)?
@@ -610,13 +655,20 @@ test "named-role task review rejects a machine conflict before queueing" {
         assert s.projects[0].tasks.len() == 1 && s.projects[0].runs.len() == 1
         set_option(mut db, role_key(1, "Reviewer"), "Office-Linux")?
         let _ = sync(mut db, mut s)?
+        assert review_task(mut db,mut s,0,0,"Reviewer")?==0 && s.view.notice.contains("immutable author checkpoint")
+        set_option(mut db,"place:Office-Linux:1","code")?
+        let author=s.projects[0].runs[0]
+        let _=run_sql(mut db,"UPDATE runs SET changes='diff' WHERE id=?",[num(author.id)])?
+        set_option(mut db,"auto-review-outcome:$task",std.json.encode(AutoReviewOutcome {run:author.id,head:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",author_digest:stored_review_author_digest(mut db,author.id)?,proof:fixture_review_proof(),required:true}))?
+        let _=sync(mut db,mut s)?
         let id = review_task(mut db, mut s, 0, 0, "Reviewer")?
         assert id > 0
         let _ = sync(mut db, mut s)?
         let p = s.projects[0].clone()
         assert p.tasks[1].id == id && p.tasks[1].after == [task]
         let review = p.runs[1]
-        assert review.role == "Reviewer" && review.agent == "Codex" && review.node == "Office-Linux"
+        assert review.role == "Reviewer" && review.agent == "Codex" && review.node == "Office-Linux" && local_review_pin(p.tasks[1].base).is_some()
+        assert review_task(mut db,mut s,0,0,"Reviewer")?==id
     }
 }
 

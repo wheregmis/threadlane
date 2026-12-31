@@ -130,7 +130,10 @@ test "linked reviews hand one repair to the original author and publish a fresh 
             let _ = sync(mut db,mut s)?
             let author = s.projects[0].runs[last_work(s.projects[0],0) ?? fail bsqlite.Error.Io].clone()
             assert author.live && author.session == "original" && author.tree == tree
-            let done = Reply {status:DONE,output:"Fixed",changes:"bounds $round",revision:head.clone()}
+            assert git(dir,["config","branch.${branch(tree)}.$REVIEW_BASE",base.clone()]).status==DONE
+            let proof=review_checkout_proof(home,dir,tree)
+            assert valid_review_proof(head,proof)
+            let done = Reply {status:DONE,output:"Fixed",changes:"bounds $round",revision:head.clone(),review_proof:proof}
             assert review_changes(mut db,s,author,done)?
             let sent = enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",tree:tree.clone(),node:"Local",publish:true})?
             let _ = run_sql(mut db,"UPDATE runs SET live=0,status=?,output=? WHERE id=?",[txt(DONE),txt("$PULL_LINE$url"),num(sent)])?

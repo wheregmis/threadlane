@@ -1563,7 +1563,7 @@ test "desktop review waits for delayed GitHub pins without blocking input or dup
         assert git(repo, ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
         let head = "1111111111111111111111111111111111111111"
         let base = "2222222222222222222222222222222222222222"
-        let refs = "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"$head\",\"headRef\":{\"target\":{\"oid\":\"$head\"}},\"baseRef\":{\"target\":{\"oid\":\"$base\"}}}}}}"
+        let refs = fake_live_pin("acme/repo",7,"OPEN",head,head,head,base,"feature",false)
         assert save_projects("$home/gh", "#!/bin/sh\ni=0\nwhile [ ! -f release ]; do i=$$((i+1)); [ $$i -lt 300 ] || exit 1; sleep 0.01; done\necho '$refs'\n")
         assert execute(std.sys.argv_command(["/bin/chmod", "700", "$home/gh"])).status == DONE
         let old = std.os.env("PATH") ?? ""

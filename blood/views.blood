@@ -35,7 +35,9 @@ priv fn task_outcome(p: Project, r: Run) -> str {
             break
         }
     }
-    if r.status == DONE && !unfinished(r) {
+    // An author's PR publication is allowed to proceed while review is
+    // pending, but must not disguise that review as implementation work.
+    if (r.status == DONE && !unfinished(r)) || r.publish && r.live {
         let phase = review_phase(p,r.task)
         if !phase.is_empty() { return phase }
     }
@@ -157,6 +159,9 @@ priv fn machine_line(mut v: ui.View<Msg>, machine: str) {
 // dependency edges authoritative, including edited or removed predecessors.
 priv fn start_detail(p: Project, k: u64, status: str) -> str {
     if p.tasks[k].gone > 0 { return "Archived or set aside" }
+    let (review,_) = task_review_delivery(p,k)
+    if !review.is_empty() { return review }
+    if status=="In review · blocked" && p.tasks[k].review_link is .Some(link) && link.queued==0 && link.reason.contains("Waiting for an exact published pull request") { return "Waiting for an exact published PR on the Reviewer’s worker" }
     if status != "Not started" && status != QUEUED && status != APPROVED { return "" }
     let waiting = unmet(p, k)
     if !waiting.is_empty() { return "Waiting for $waiting" }
@@ -480,6 +485,8 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             if away(p, k) == 0 {
                 let detail = start_detail(p, k, state(p, k))
                 if !detail.is_empty() { para(mut v, "start-state", detail, meta(mut v)) }
+                let (_,receipt)=task_review_delivery(p,k)
+                if !receipt.is_empty() { button_sized(mut v,"github-review","","Open posted GitHub review",.Secondary,.Fill,.Link(receipt)) }
                 for id in p.tasks[k].after {
                     if spot(p, id) is .Some(at) && !finished(p, at) { button(mut v, "dependency$id", "", "Inspect T-$id", .Quiet, .Task(at)) }
                 }
@@ -490,6 +497,9 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             }
             if p.tasks[k].review_link is .Some(link) && spot(p,link.queued) is .Some(at) && at!=k && away(p,at)!=DELETED {
                 button_sized(mut v,"inspect-review","","Inspect reviewer ${tag(p,at)} · ${state(p,at)}",.Secondary,.Fill,.Task(at))
+            }
+            if p.tasks[k].review_link is .Some(link) && link.publication_review!=link.queued && spot(p,link.publication_review) is .Some(at) && at!=k && away(p,at)!=DELETED {
+                button_sized(mut v,"inspect-pr-review","","Inspect PR reviewer ${tag(p,at)} · ${state(p,at)}",.Secondary,.Fill,.Task(at))
             }
             if p.tasks[k].review_parent is .Some(parent) && spot(p,parent) is .Some(at) && at!=k && away(p,at)!=DELETED {
                 button_sized(mut v,"inspect-author","","Inspect author ${tag(p,at)}",.Quiet,.Fill,.Task(at))
@@ -1537,4 +1547,27 @@ test "linked review and author controls remain discoverable in the task board" {
     w.invalidate()
     let _=w.step_with(s,mut sh,ui.OutlineText {},draw)
     assert w.control(base.child("inspect-author").child("action")).is_some()
+}
+
+test "posted review receipt is visible from the author on desktop and phone" {
+    let head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let base="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let url="https://github.com/acme/repo/pull/7#pullrequestreview-9"
+    let pin="pull/7/$head/$base/acme/repo"
+    let author=Run {id:1,task:0,agent:"OpenCode",node:"office",tree:"author",status:DONE,changes:"file"}
+    let verdict="Ready\nChecks: fixture passed\nLooks good."
+    let reviewer=Run {id:2,task:1,agent:"Codex",role:"Reviewer",node:"Local",delegated:"review",status:DONE,output:verdict.clone()}
+    let deed=Deed {act:"verdict",to:"acme/repo",number:7,at:head.clone(),base:base.clone(),method:"Approved",text:verdict.clone()}
+    let publish=Run {id:3,task:1,agent:"Codex",node:"Local",publish:true,status:DONE,output:"$REVIEW_POSTED$url",plan:std.json.encode(Plan {github:[deed]})}
+    let link=AutoReviewOutcome {run:1,queued:2,head:head.clone(),reviewed_head:head.clone(),reviewer_run:2,required:true,verdict:"Ready",author_digest:review_author_digest(author)}
+    let s=State {desktop:true,view:View {page:.Tasks},task:.Some(0),projects:[Project {id:1,directory:"/dev/threadlane",tasks:[Task {id:1,text:"Author",review_link:.Some(link)},Task {id:2,text:"Reviewer",base:pin,review_parent:.Some(1)}],runs:[author,reviewer,publish]}]}
+    assert start_detail(s.projects[0],0,state(s.projects[0],0)).contains("GitHub review posted")
+    for width in [860.0f32,390.0f32] {
+        let w=ui.Scene.open<Msg>(4096,width,760.0)
+        let sh=ui.Window.headless(.Dark)
+        w.invalidate()
+        let _=w.step_with(s,mut sh,ui.OutlineText {},draw)
+        let id=ui.key("window").child("middle").child("project").child("task").child("main").child("github-review").child("action")
+        assert w.control(id).is_some()
+    }
 }
