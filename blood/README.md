@@ -44,8 +44,9 @@ and stays off the board. When there is work to do, the agent proposes tasks. Onc
 you approve them, they show up below its answer with their state, and open from there.
 Each agent keeps its own conversation per machine, and does not see what another one
 said. After 40 answers, or sooner when they are long, the agent goes on in a new session
-that gets the latest messages. The chat you see stays the same. The **+** in the message box archives the conversation with the chosen agent and
-starts a new one. The page follows new messages until you scroll up. Older local
+that gets the latest messages. The chat you see stays the same. When the conversation is idle,
+**New chat** in the message box archives it and starts a new one with the chosen agent.
+The page follows new messages until you scroll up. Older local
 messages stay visible and are never sent automatically.
 You can send more while an answer is being written. Those messages wait, go in
 together after it, and can be taken back until then.
@@ -96,9 +97,14 @@ that starts without a question waits three seconds for that. In the terminal:
 ## Find your way around the app
 
 **Home** lists what needs you, what is running and what finished, in every
-project. **⌘K** searches tasks, projects and commands. **Settings** (⌘,) holds
-the light and dark theme, starting at login, updates and all shortcuts.
+project. **⌘K** or **⌘P** opens the quick switcher to search tasks, results,
+projects and commands. **Settings** (⌘,) holds the light and dark theme, starting
+at login, updates and all shortcuts.
 
+- Press **G** while reading older Chat messages to jump to the latest message.
+- Press **/** to focus the visible Chat or task follow-up composer. On an active
+  project's Tasks list, it opens Chat and focuses its message box. These plain
+  keys do not intercept typing in text fields or send messages.
 - In Inbox, one question is open at a time. ⌘↩ approves it, ⌘⌫ declines it, the
   number keys pick an answer, and ↑ and ↓ move to another question.
 - **Review** on a run shows every changed file. Click a line to quote it in your
@@ -939,17 +945,21 @@ other projects are unchanged. The owner chooses **Local evidence** in Pull
 requests, or with `threadlane --merge-evidence PROJECT local` (and can return
 to `hosted` or inspect all projects with `threadlane --merge-evidence`). In
 this mode a fresh PR with no hosted checks can be queued, but before anything
-is sent the queue requires a durable record captured from the clean local
-checkout pinned to the exact approved head and base: actual `check`, `lint`
-and relevant `tests` commands must all pass, and an independent named
-`Reviewer` run must supply the durable verdict for that exact evidence. The
-record binds project, repository, PR, author, head, base and tree; stale,
-missing, malformed, failed or fabricated records and evidence from another
-target, author or reviewer fail closed. The owner can capture it with
+is sent the queue requires a durable record captured from the clean, attached
+local checkout whose GitHub origin matches the PR repository. Its HEAD must be
+at the exact approved head and must already include the approved base commit.
+If the approved base is not included, update the head, refresh the PR and
+reapprove before capturing again. Actual `check`, `lint` and relevant `tests` commands must all
+pass, and an independent named `Reviewer` run must supply the durable verdict
+for that exact head and base on a worker owned by this space (Local or a
+registered non-guest worker). The record binds project, repository, checkout,
+PR, author, head, base and tree; stale, missing, malformed, failed or fabricated
+records and evidence from another target, author or reviewer fail closed.
+The owner can capture it with
 `threadlane --merge-evidence capture PROJECT PR_URL --check CMD --lint CMD --tests CMD`
-(optionally `--cwd` inside the checkout and `--dir` for a project's registered
-folder); the verdict must come from the configured authenticated Reviewer
-role/run, not a CLI argument. Local evidence never writes or forges GitHub
+(optionally `--cwd` inside the checkout and `--dir` for the project's exact
+registered checkout); the verdict must come from the configured authenticated
+Reviewer role/run, not a CLI argument. Local evidence never writes or forges GitHub
 checks: existing hosted checks, required reviews, every review thread,
 mergeability, title/head/base, branch and ruleset gates and the project's
 merge permissions remain authoritative. Hosted failures, running checks,
