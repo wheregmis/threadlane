@@ -642,17 +642,18 @@ test "project approval switches persist independently and the space maximum limi
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
         add_project(mut db, "/code")?
-        let h = Hand { s: State { projects: [], home: "/board" }, high: 1400.0 }
+        let h = Hand { s: State { projects: [], home: "/board" }, high: 1650.0 }
         let _ = sync(mut db, mut h.s)?
         h.s.view.page = .Approvals
         let sh = ui.Window.open(1000.0, h.high, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 1000.0, h.high)
         for i in 0..AUTO_FEATURES.len() {
-            assert auto_enabled(h.s, 1, AUTO_FEATURES[i])
+            let before = auto_enabled(h.s, 1, AUTO_FEATURES[i])
+            assert before == (AUTO_FEATURES[i] != "repairs")
             assert tap(mut h, mut db, mut scene, mut sh, AUTO_LABELS[i])
             let _ = sync(mut db, mut h.s)?
-            assert !auto_enabled(h.s, 1, AUTO_FEATURES[i])
+            assert auto_enabled(h.s, 1, AUTO_FEATURES[i]) != before
         }
         h.s.view.page = .Settings
         assert tap(mut h, mut db, mut scene, mut sh, "Agents") && tap(mut h, mut db, mut scene, mut sh, "Start")

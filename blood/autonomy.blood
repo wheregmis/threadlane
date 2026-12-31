@@ -8,8 +8,8 @@ fn approval_setting(setting: str) -> u64 {
     0
 }
 
-const AUTO_FEATURES: [str; 5] = ["lead", "plans", "reviews", "workers", "news"]
-const AUTO_LABELS: [str; 5] = ["Let the lead start work from Chat", "Start goal plans", "Review completed changes", "Other agents and pinned SSH workers", "Review GitHub updates"]
+const AUTO_FEATURES: [str; 6] = ["lead", "plans", "reviews", "workers", "news", "repairs"]
+const AUTO_LABELS: [str; 6] = ["Let the lead start work from Chat", "Start goal plans", "Review completed changes", "Other agents and pinned SSH workers", "Review GitHub updates", "Repair failed checks and conflicts"]
 
 /// What a feature does when it is on, and what happens instead.
 fn auto_words(feature: str) -> str {
@@ -18,6 +18,7 @@ fn auto_words(feature: str) -> str {
         "plans" => "A new goal starts the tasks it planned, up to 12. Off sends the plan to Inbox."
         "reviews" => "Eligible changed work queues a separate read-only review under Auto. Worker and role restrictions apply."
         "workers" => "Claude, OpenCode, Antigravity and an SSH machine pinned to this project may work alone too. Off leaves only Codex on this computer."
+        "repairs" => "Resume the owning session once per verified PR head for CI failures or conflicts. Publishing still needs approval."
         "news" => "Comments and failed checks go to an agent as a read-only task. Off keeps them in Inbox."
         _ => ""
     }
@@ -505,7 +506,7 @@ test "new projects inherit the space default once and retain their own automatic
         let s = State { projects: [], home: "/board" }
         let _ = sync(mut db, mut s)?
         assert s.projects[0].mode == 3 && new_member().mode == 3
-        for key in AUTO_FEATURES { assert auto_enabled(s, 1, key) }
+        for key in AUTO_FEATURES { assert auto_enabled(s, 1, key) == (key != "repairs") }
         let r = Run { task: 0, node: "Local", agent: "Claude", status: "", delegated: "news" }
         assert can_delegate(s, s.projects[0], r)
         set_option(mut db, "default-mode", "ask")?

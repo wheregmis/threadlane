@@ -568,8 +568,9 @@ fn reply_guidance(s: State, task: Task, r: Run) -> str {
 
 priv fn pull_actions(s: State, p: Pull) -> str {
     let task = p.task
+    if active_repair(s,p) is .Some(r) { return "${repair_status(r)}. Cancel with: threadlane cancel-fix T-$task" }
     if !repairable(p) { return "No repair needed. Independent review: threadlane review ${p.url} | dismiss T-$task" }
-    if !option_of(s,"waiting-fix:$task").is_empty() { return "Fix waiting. Choose Cancel fix in Inbox to keep the news pending." }
+    if !option_of(s,"waiting-fix:$task").is_empty() { return "Fix waiting. Cancel with: threadlane cancel-fix T-$task" }
     if pull_busy(s, task) { return "Run in progress. Dismiss with: threadlane dismiss T-$task" }
     "Answer with: threadlane fix T-$task | dismiss T-$task"
 }
@@ -597,7 +598,7 @@ priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
     }
     for x in s.pulls {
         if x.behind > 0 { count += 1; say("T-${x.task}  ${if x.url.is_empty() { UNSENT } else { "${x.url}  ${x.words}\n    $BEHIND" }}\n    Answer with: threadlane publish T-${x.task} | dismiss T-${x.task}") }
-        if x.news.is_empty() { continue }
+        if x.news.is_empty() && active_repair(s,x).is_none() { continue }
         count += 1
         say("T-${x.task}  ${x.url}  ${x.words}\n    ${news_text(x).replace("\n", "\n    ")}\n    ${pull_actions(s, x)}")
     }
@@ -1087,6 +1088,22 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         if id == 0 { return problem(s.view.notice) }
         if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
         say("Queued as T-$id.")
+        return 0u8
+    }
+    if verb == "cancel-fix" {
+        let task = p.tasks[k].id
+        let request = option_of(s,"waiting-fix:$task")
+        if request.is_empty() {
+            for x in pulls_of(s,task) {
+                if active_repair(s,x) is .Some(r) && stop_run(mut db,r.id)? {
+                    say("Stopping repair for T-$task. Existing edits stay in the checkout.")
+                    return 0u8
+                }
+            }
+            return problem("No pending repair for T-$task.")
+        }
+        if run_sql(mut db,"DELETE FROM options WHERE name = ? AND value = ?",[txt("waiting-fix:$task"),txt(request)])? == 0 { return problem("The waiting request changed. Check Inbox.") }
+        say("Waiting fix cancelled. News remains pending.")
         return 0u8
     }
     if verb == "fix" && (reviewed(p, k) is .Some(_) || (p.tasks[k].text.starts_with("Review T-") && pulls_of(s, p.tasks[k].id).is_empty())) {

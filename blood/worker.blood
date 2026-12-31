@@ -235,7 +235,9 @@ fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     if t.existing && (t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.delegated.is_empty() || !t.review) { return .None }
     if !t.revision.is_empty() && (!t.existing || !valid_merge_oid(t.revision) || t.verified_until <= 0 || !t.session.is_empty() || !t.also.is_empty() || t.node != "Local") { return .None }
     if t.verified_until != 0 && (t.agent != CODEX || !t.session.is_empty() || t.publish || !t.delegated.is_empty() || !t.review) { return .None }
-    if !t.base.is_empty() && !valid_ref(t.base) && !(t.base.starts_with("pull/") && review_pin(t.base).is_some()) { return .None }
+    if repair_pin(t.base).is_some() {
+        if !t.existing || t.session.is_empty() || !t.also.is_empty() || !t.revision.is_empty() { return .None }
+    } else if !t.base.is_empty() && !valid_ref(t.base) && !(t.base.starts_with("pull/") && review_pin(t.base).is_some()) { return .None }
     for base in t.bases { if !valid_label(base) { return .None } }
     // Another machine takes no folders from a hub, only its own workspace.
     if t.node != "Local" { t.also = [] }
@@ -353,6 +355,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let place = cwd.clone()
     let vcs = detect_vcs(cwd)
     let ws_mode = worker_workspace(t, vcs)
+    if repair_pin(t.base).is_some() && !(ws_mode is .Worktree) {
+        return if save_projects("$dir/result", std.json.encode(Reply {status: NO_START, output: "Automatic repair needs the owning Git worktree."})) { 0u8 } else { 2u8 }
+    }
     if ws_mode is .ReadOnly {
         if remote_non_git(t, vcs) {
             if !t.delegated.is_empty() || t.existing || t.base.starts_with("pull/") {
@@ -922,6 +927,11 @@ test "a shared ticket can only be claimed once" {
         t.tree = "T-1-copy"
         t.session = "ordinary-retry"
         assert save_projects("$dir/ticket", std.json.encode(t)) && read_ticket(dir).is_some()
+        t.base = "repair:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:acme/repo"
+        assert save_projects("$dir/ticket", std.json.encode(t)) && read_ticket(dir).is_some()
+        t.base = "repair:short:acme/repo"
+        assert save_projects("$dir/ticket", std.json.encode(t)) && read_ticket(dir).is_none()
+        t.base = ""
         t.publish = true
         assert save_projects("$dir/ticket", std.json.encode(t)) && read_ticket(dir).is_none()
         t.publish = false

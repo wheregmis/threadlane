@@ -132,8 +132,21 @@ fn review_pin(base: str) -> Option<(str, str, str, str)> {
     .Some((repo, p[1].clone(), p[2].clone(), p[3].clone()))
 }
 
+// The colon keeps older workers from interpreting a repair pin as a Git ref.
+fn repair_pin(base: str) -> Option<(str,str)> {
+    let parts = base.split(":")
+    if parts.len() != 3 || parts[0] != "repair" || !workspace_sha(parts[1]) || !outside_repo(parts[2]) { return .None }
+    .Some((parts[1].clone(),parts[2].clone()))
+}
+
 fn worker_checkout(home: str, cwd: str, t: Ticket, prefix: Reply, stop: str = "") -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     if prepare_stopped(stop) { return stopped_prepare() }
+    if repair_pin(t.base) is .Some((head,repo)) {
+        if !t.existing || t.session.is_empty() || prefix.status != DONE || github_repo(cwd) != repo || clean_revision(home,cwd,t.tree) != head {
+            return Reply { status: NO_START, output: "Repair stopped. The owning checkout is missing, dirty or no longer at $repo $head." }
+        }
+        return existing_copy(home,cwd,t.tree)
+    }
     if !t.base.starts_with("pull/") {
         if prefix.status != DONE { return Reply { status: DONE, output: "" } }
         return if t.existing { existing_copy(home, cwd, t.tree) } else { prepare(home, cwd, t.tree, t.bases, t.base, "", stop) }
@@ -675,6 +688,10 @@ test "workspace review checkout refuses a moved approved head or base" {
         assert worker_checkout(home, home, ticket, Reply { status: NO_START, output: "" }).status == NO_START
         assert git(checkout, ["remote", "set-url", "origin", "https://github.com/acme/repo.git"]).status == DONE
         assert worker_checkout(home, checkout, ticket, prefix).status == DONE
+        let repair = Ticket { base: "repair:$head:acme/repo", session: "owner", ..ticket.clone() }
+        assert worker_checkout(home,checkout,repair,prefix).status == DONE
+        repair.base = "repair:$base:acme/repo"
+        assert worker_checkout(home,checkout,repair,prefix).status == NO_START
         let wrong = Ticket { base: "pull/7/$base/$head/acme/repo", ..ticket.clone() }
         assert worker_checkout(home, checkout, wrong, prefix).status == NO_START
         assert git(checkout, ["remote", "set-url", "origin", source.clone()]).status == DONE

@@ -25,7 +25,7 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
                     event(mut v, "ask-${r.id}", p, r.task, if lines.is_empty() { "" } else { ask_title(worker_text(s.options, r.node, lines[0])) }, WAITING, "", .AskOpen(ask_id(s, job)))
                 }
                 for x in s.pulls {
-                    if !needs_look(x) { continue }
+                    if !needs_look(x) || (x.behind == 0 && repair_covers(s,x)) { continue }
                     for n in 0..s.projects.len() { if spot(s.projects[n], x.task) is .Some(k) { event(mut v, "news-${pull_key(x)}", s.projects[n], k, if x.url.is_empty() { UNSENT } else if x.news.is_empty() { BEHIND } else { "News from GitHub" }, WAITING, "", .Open(n, k)) } }
                 }
             }

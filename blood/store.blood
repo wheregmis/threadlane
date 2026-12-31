@@ -418,7 +418,11 @@ fn stop_run(mut db: bsqlite.Database, run: u64) -> bool needs { std.sys.Fs } fai
 }
 
 fn cancel(mut db: bsqlite.Database, run: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    run_sql(mut db, "UPDATE runs SET status = CASE WHEN status = '$DONE' OR (auto = 1 AND due > 0) THEN '$DONE' ELSE '$CANCELLED' END, waiting = '', request = '', question = '', plan = CASE publish WHEN 1 THEN plan ELSE '' END, live = 0 WHERE id = ? AND live = 1 AND job = ''", [num(run)])? == 1
+    let cancelled = run_sql(mut db, "UPDATE runs SET status = CASE WHEN status = '$DONE' OR (auto = 1 AND due > 0) THEN '$DONE' ELSE '$CANCELLED' END, waiting = '', request = '', question = '', plan = CASE publish WHEN 1 THEN plan ELSE '' END, live = 0 WHERE id = ? AND live = 1 AND job = ''", [num(run)])? == 1
+    if cancelled && !read_sql(mut db,"SELECT 1 FROM options WHERE name = ?",[txt("news-fix:$run")])?.is_empty() {
+        settle_news_fix(mut db,Run { id: run, task: 0, agent: "", status: CANCELLED },Reply { status: CANCELLED, output: "" })?
+    }
+    cancelled
 }
 
 /// Register the machines named by the environment, so a hub that is already running learns of them.

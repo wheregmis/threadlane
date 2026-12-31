@@ -890,9 +890,15 @@ the Inbox, once each:
 - reviews and comments from people with write access to the repository. Others, and most
   bots, are left out, because their words would reach your agent.
 
-CodeRabbit draft skips, quota notices and clean completions stay visible without an Inbox badge.
+Review requests, clean status messages, CodeRabbit draft skips and quota notices stay visible without an Inbox badge.
 **Review** checks the current commits in a separate session. A bot notice grants no approval.
 If a fix is waiting for a worker, **Cancel fix** keeps the feedback in Inbox.
+Use `threadlane cancel-fix T-1` to cancel a wait or stop that task’s repair.
+
+Under Auto, **Repair failed checks and conflicts** is off by default. Enable it in Approvals
+or with `threadlane approvals repairs on` to let the original session repair a verified
+CI failure or conflict once per PR head. This requires the original clean worktree.
+Human findings still need explicit handling. **Review GitHub updates** remains read-only.
 
 **Ask the agent to fix this** continues the agent's session with the news. Look at the
 result, then choose **Update pull request** to push it. Until then the task, Home and the Inbox say that
