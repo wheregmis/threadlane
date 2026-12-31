@@ -904,14 +904,14 @@ commands. They are not a sandbox.
 
 Chat and a folder that is not a Git checkout run in place and read
 only. Antigravity has no read-only switch there and follows its own settings.
-Claude's tool calls in Chat each wait for you, in Chat and in the Inbox. Under disk pressure the hub checks up to four local copies per hour. It requires
+Claude's tool calls in Chat each wait for you, in Chat and in the Inbox. Under disk pressure the hub inspects up to four local copies per hour without deleting them. It requires
 completed work, no active claims or unfinished dependents, a clean managed checkout
 (including ignored files), no open PR and a tip reachable from the current remote
 default branch. Offline or uncertain checks keep the copy. Git retains the branch.
 Run `threadlane copies preview` for a read-only inspection of checkout eligibility.
 The latest inspection records per-copy reasons in `reclaim.json` in the board folder.
 **Remove unused** (`threadlane copies clean`) uses the broader manual policy and can
-discard ignored files, as can archival cleanup.
+discard ignored files; archival and background cleanup only inspect copies. Stop external writers before explicitly removing copies.
 
 ### News from GitHub
 
@@ -1016,9 +1016,10 @@ considered. Live/waiting tasks, resumable sessions and task dependencies are kep
 Reports include retained reasons and estimated space; use `--offset N` for the next
 bounded batch if shown. Worktree removal uses Git without force, and leaves the
 branch in place. The project checkout is never removed. The hub also checks owned
-online workers once an hour, and automatically removes only verified eligible
-copies when the worker's own free-disk sample is below the existing 2 GB admission
-threshold; it stops when the pressure is relieved. Guests are never cleaned.
+online workers once an hour and reports eligible copies without deleting them.
+Automatic requests use preview even for older workers. Stop external writers before
+explicitly applying removal; Git can discard ignored files created after inspection.
+Guests are never cleaned.
 A busy, disconnected or outdated worker defers/refuses the request. Update both
 ends together before using the new cleanup protocol.
 

@@ -242,7 +242,7 @@ fn clean_worker_copy(home: str, root: str, cfg: Station, item: CleanItem, mode: 
     let sized = execute(cmd)
     if sized.status != DONE { row.reason = "Could not measure the copy."; return move row }
     row.kb = std.json.decode<u64>(sized.output[0..sized.output.find("\t") ?? 0].trim()) ?? 0
-    if mode == "preview" { row.reason = "Eligible: clean and merged."; return move row }
+    if mode != "apply" { row.reason = "Eligible: clean and merged; retained for explicit cleanup."; return move row }
     // Recheck state immediately before Git's own non-force remove. Never clean
     // ignored paths, prune entries, delete Git refs, or remove the project root.
     let fresh = clean_git(path, ["status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"])
@@ -321,9 +321,12 @@ fn link_cleanup(mut child: std.sys.IoChild, pool: str, node: str) -> bool needs 
     let _ = sync(mut db, mut s) ?? return true
     q.items = cleanup_plan(mut db, s, node, now, mut out) ?? return true
     if !out.problem.is_empty() || q.items.is_empty() { return save_projects("$pool/cleanup-report.json", std.json.encode(out)) }
+    // Older workers interpret pressure as destructive. Always send automatic inspection as preview.
+    if q.mode == "pressure" { q.mode = "preview" }
     let response = rpc(mut child, Exchange { node: node.clone(), cleanup: std.json.encode(q) }) ?? return false
     let report = std.json.decode<CleanReport>(response.cleanup) ?? return false
     if report.id != q.id || report.mode != q.mode || report.rows.len() > q.items.len() || report.rows.any(|r| !q.items.any(|i| i.tree == r.tree)) { return false }
+    if q.mode == "preview" && report.rows.any(|r| r.removed) { return false }
     out.free = report.free
     out.problem = report.problem.clone()
     for row in report.rows { out.rows.push(row.clone()) }
@@ -432,6 +435,9 @@ test "remote cleanup protects unmerged, dirty, ignored, active and non-owned wor
         assert execute(std.sys.argv_command(["/bin/ln", "-s", repo.clone(), alien.clone()])).status == DONE
         assert !clean_worker_copy(home, root, cfg, CleanItem { tree: "T-99-test", place: "mapped", at: before }, "apply", now).removed
         assert !clean_worker_copy(home, root, cfg, CleanItem { tree: "../project", place: "mapped", at: before }, "apply", now).removed
+        let pressure = clean_worker_copy(home, root, cfg, items[0], "pressure", unix_now())
+        assert !pressure.removed && pressure.reason.contains("retained for explicit cleanup")
+        assert std.sys.Fs.exists(tree_path(home, items[0].tree))?
         let applying = unix_now()
         let apply = CleanRequest { id: "cleanup-apply", mode: "apply", at: applying, items: [items[0].clone()] }
         let .Some(done) = worker_sync(Exchange { node: "worker", cleanup: std.json.encode(apply) }, cfg, root, [], home, applying, SleepWatch {}, "$home/admission") else { assert false; return }
