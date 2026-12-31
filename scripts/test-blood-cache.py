@@ -94,6 +94,60 @@ class CacheTests(unittest.TestCase):
         self.assertIn(str(root / "blood"), events[0])
 
 
+    def test_scratch_db_dies_on_success_and_failure(self):
+        root = self.root / "owned"
+        self.blood.write_text("""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+if sys.argv[1:3] == ["cache", "prune"]:
+    sys.exit(0)
+assert sys.argv[1] == "--db", sys.argv
+db = Path(sys.argv[2])
+db.mkdir()
+(db / "generated").write_text("compiler data")
+print(db)
+sys.exit(int(os.environ.get("SCRATCH_EXIT", "0")))
+""", encoding="utf-8")
+        for code in (0, 7):
+            with self.subTest(code=code):
+                env=dict(self.env, SCRATCH_EXIT=str(code))
+                result=cli("run", "--root", str(root), "--scratch-db", "--", "blood", "test", env=env)
+                self.assertEqual(result.returncode, code, result.stderr)
+                db=Path(result.stdout.strip())
+                self.assertEqual(db.parent.parent, root / "scratch")
+                self.assertFalse(db.parent.exists())
+        result=cli("run", "--root", str(root), "--scratch-db", "--", "blood", "--db", str(self.root / "unowned"), "test", env=self.env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "unowned").exists())
+
+    def test_scratch_reap_preserves_active_and_unrecognized_entries(self):
+        root=self.root / "owned"
+        blood_cache.ensure_owned_root(root)
+        scratch=root / "scratch"
+        scratch.mkdir(mode=0o700)
+        def make(name, unknown=False):
+            p=scratch / name
+            p.mkdir(mode=0o700)
+            (p / blood_cache.SCRATCH_MARKER).write_text(blood_cache.SCRATCH_TEXT)
+            (p / ".lease").touch()
+            (p / "db").mkdir()
+            (p / "db" / "generated").write_text("compiler data")
+            if unknown:
+                (p / "evidence.txt").write_text("keep")
+            old=time.time()-blood_cache.SCRATCH_MAX_AGE-60
+            os.utime(p, (old, old))
+            return p
+        dead=make("run-dead")
+        active=make("run-active")
+        unknown=make("run-unknown", True)
+        with (active / ".lease").open("r+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result=cli("run", "--root", str(root), "--", "true", env=self.env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(dead.exists())
+            self.assertTrue((active / "db" / "generated").is_file())
+            self.assertEqual((unknown / "evidence.txt").read_text(), "keep")
+
     def test_failure_evidence_and_exit_are_preserved(self):
         root = self.root / "owned"
         evidence = self.root / "evidence.txt"
