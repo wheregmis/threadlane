@@ -109,10 +109,10 @@ fn launch_remote(dir: str, node: str, at: str) -> bool needs { std.sys.Process }
     detached(cmd)
 }
 
-fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>, home: str = "", now: i64 = 0, wake: SleepWatch = SleepWatch {}, turns: str = "", verifier_build: str = WORKER_BUILD) -> Option<Update> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>, home: str = "", now: i64 = 0, wake: SleepWatch = SleepWatch {}, turns: str = "") -> Option<Update> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !valid_exchange(q, cfg.node) { return .None }
     if q.verifier.is_some() {
-        let v=verifier_sync(q,cfg,root,now,verifier_build) ?? return .None
+        let v=verifier_unauthorized(q) ?? return .None
         return .Some(Update {node:cfg.node.clone(),id:q.id.clone(),verifier:.Some(v)})
     }
     let u = Update { node: cfg.node.clone(), id: q.id.clone(), installed: installed.clone() }
