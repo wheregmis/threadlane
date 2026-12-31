@@ -1,0 +1,123 @@
+namespace threadlane
+
+// Account folders and credentials stay on the hub. The selector only offers
+// verified named profiles and explicit model IDs from the local CLI catalog.
+fn load_reviewers(mut s: State) needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Env } {
+    s.reviewers = []
+    s.review_repo = ""
+    if s.project >= s.projects.len() || !s.view.github_remote.is_empty() { return }
+    s.review_repo = github_repo(s.projects[s.project].directory)
+    s.catalog = stored_models(s.home)
+    let installed = installed_agents()
+    let now = unix_now()
+    let profiles = stored_accounts(s.home) ?? return
+    for x in profiles {
+        if x.agent > CLAUDE || !installed.contains(AGENTS[x.agent]) || x.identity.is_empty() || !valid_account(x.name) { continue }
+        let c = PermissionPolicy {provider:AGENTS[x.agent].clone(),account:x.name.clone(),identity:x.identity.clone()}
+        if reviewer_profile(s,c,now).is_some() { s.reviewers.push(move c) }
+    }
+    s.review_busy = local_slots_full(effective_slots(s,"Local").slots)
+}
+
+fn reviewer_available(s: State,p: Project,c: PermissionPolicy) -> bool {
+    let a = agent_index(c.provider)
+    a < s.catalog.len() && s.catalog[a].any(|m| m.id == c.model) && !c.model.is_empty() && valid_model(c.model) && !c.model.contains("#") &&
+        s.reviewers.any(|x| x.account == c.account && x.identity == c.identity && x.provider == c.provider) &&
+        !s.review_busy && !is_paused(s,"Local") && !p.paused && p.gone_as == 0 && mode_for(s.team,p,"") > 0 &&
+        switched_off(p,c.provider,"").is_empty() && (home_of(s,p.id).is_empty() || home_of(s,p.id) == "Local")
+}
+
+fn save_reviewer(mut db: bsqlite.Database,mut s: State,name: str,value: str,source: str) needs { std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process } fails { bsqlite.Error } {
+    if !s.desktop || from_agent() || far_of(s.home).is_some() || source != "Desktop" || s.project >= s.projects.len() || name != permission_key(s.projects[s.project].id) { return }
+    let c = std.json.decode<PermissionPolicy>(value) ?? return
+    if c.mode == "once" || c.mode == "advice" {
+        load_reviewers(mut s)
+        if !reviewer_available(s,s.projects[s.project],c) || c.scopes.is_empty() || c.repo != s.review_repo {
+            s.view.notice = "Reviewer or repository unavailable. Check the selection again."
+            return
+        }
+        c.expires = unix_now()+3600
+    } else { c.expires = 0 }
+    db.transaction_immediate { mut tx =>
+        let raw = saved_format(mut tx,name)?
+        let prior = std.json.decode<PermissionPolicy>(raw) ?? PermissionPolicy {}
+        if prior.revision != c.revision { return }
+        c.revision = std.sys.Clock.wall().ns
+        set_option(mut tx,name,if c.provider.is_empty() { "" } else { std.json.encode(c) })?
+    }?
+}
+
+fn reviewer_change(key: str,c: PermissionPolicy,mode: str = "") -> Msg {
+    .Option(key.clone(),std.json.encode(PermissionPolicy {mode:mode.clone(),..c.clone()}))
+}
+
+fn permission_card(s: State,mut v: ui.View<Msg>) {
+    if !s.desktop || s.project >= s.projects.len() || !s.view.github_remote.is_empty() { return }
+    let p = s.projects[s.project]
+    let c = permission_policy(s,p.id)
+    let key = permission_key(p.id)
+    group(mut v,"permission-review","Permission reviewer · ${project_name(p)}","One independent Local session per request. Uses the selected account. Changes to the selection pause review.") { mut v =>
+        if !s.review_history.is_empty() {
+            for i in 0..s.review_history.len() { para(mut v,"review$i",s.review_history[i],muted(mut v)) }
+        }
+        if !c.provider.is_empty() {
+            let state = if c.mode.is_empty() { "Paused" } else if s.now >= c.expires { "Expired" } else if c.mode == "once" { "Allow once" } else { "Advisory" }
+            para(mut v,"state","$state · ${reviewer_nameplate(c)}",strong(mut v))
+            v.row("off",ui.Box {gap:6.0}) { mut v =>
+                pill(mut v,"Pause",c.mode.is_empty(),reviewer_change(key,c))
+                pill(mut v,"Revoke",false,reviewer_change(key,PermissionPolicy {revision:c.revision}))
+            }
+        }
+        if s.reviewers.is_empty() { para(mut v,"offline","Unavailable. Verify a named Codex or Claude account on Local and refresh its model list.",muted(mut v)); return }
+        for x in s.reviewers {
+            let chosen = x.provider == c.provider && x.identity == c.identity && x.account == c.account
+            pill(mut v,"${x.provider} · ${x.account} · Local",chosen,reviewer_change(key,PermissionPolicy {revision:c.revision,repo:s.review_repo.clone(),..x.clone()}))
+        }
+        let a = agent_index(c.provider)
+        if a >= s.catalog.len() { return }
+        for m in s.catalog[a] {
+            if m.id.is_empty() || !valid_model(m.id) || m.id.contains("#") { continue }
+            pill(mut v,m.id,c.model == m.id,reviewer_change(key,PermissionPolicy {model:m.id.clone(),..c.clone()}))
+        }
+        let ready = reviewer_available(s,p,c)
+        para(mut v,"available",if s.review_busy { "Local is busy" } else if ready { "Available · Local · ${MODE_LABELS[mode_for(s.team,p,"")]}" } else { "Unavailable · check the model, worker and project limits" },muted(mut v))
+        for kind in PERMISSION_SCOPES {
+            let on = c.scopes.contains(kind)
+            let scopes: Vec<str> = []
+            for k in c.scopes { if k != kind { scopes.push(k.clone()) } }
+            if !on { scopes.push(kind.clone()) }
+            let label = match kind {
+                "checks" => "Claude checks · /bin/pwd, /usr/bin/uname -s or -m"
+                "starts" => "Worktree tasks · Run local checks, Run the test suite, Check formatting, Run lint"
+                "draft" => "Update this task’s existing draft · Auto only"
+                "title" => "GitHub title only"
+                _ => "GitHub labels"
+            }
+            let local = kind == "starts" || kind == "checks"
+            let eligible = if local { kind != "checks" || a == CODEX } else {
+                outside_repo(c.repo) && c.repo == s.review_repo && (if kind == "draft" { mode_for(s.team,p,"") == 3 } else { github_setting(s,p.id,c.repo,kind) == "Allow" })
+            }
+            let detail = if local { "Local" } else { c.repo.clone() }
+            if !eligible && !on { para(mut v,kind,"$label · $detail · unavailable",muted(mut v)); continue }
+            switch_row(mut v,kind,label,if eligible { detail } else { "Blocked by current policy" },on,reviewer_change(key,PermissionPolicy {scopes,..c.clone()}))
+        }
+        para(mut v,"limits","Selected launches and GitHub grants wait for review. Existing tool rules run first. Only other providers qualify. Agent and tool limits still apply. Uncertainty, new drafts, access changes, destructive work, releases and merges stay with you. Facts go to Lead.",muted(mut v))
+        if ready && !c.scopes.is_empty() {
+            v.row("enable",ui.Box {gap:8.0}) { mut v =>
+                pill(mut v,"Advisory · 1 hour",false,reviewer_change(key,c,"advice"))
+                pill(mut v,"Allow once · 1 hour",false,reviewer_change(key,c,"once"))
+            }
+        }
+    }
+}
+
+fn review_history(mut db: bsqlite.Database,mut s: State) needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.review_history = []
+    if s.project >= s.projects.len() || !s.desktop || far_of(s.home).is_some() { return }
+    let project = s.projects[s.project].id
+    let rows = read_sql(mut db,"SELECT r.task,pr.outcome FROM permission_reviews pr JOIN runs r ON r.id=pr.run JOIN tasks t ON t.id=r.task WHERE t.project=? ORDER BY pr.at DESC,pr.rowid DESC LIMIT 3",[num(project)])?
+    if rows.is_empty() { return }
+    let count = num_at(read_sql(mut db,"SELECT COUNT(*) FROM permission_reviews pr JOIN runs r ON r.id=pr.run JOIN tasks t ON t.id=r.task WHERE t.project=? AND pr.consumed=1",[num(project)])?,0,0)
+    s.review_history.push("$count approvals saved · recent reviews")
+    for i in 0..rows.len() { s.review_history.push("T-${num_at(rows,i,0)} · ${text_at(rows,i,1)}") }
+}

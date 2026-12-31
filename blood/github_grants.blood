@@ -67,8 +67,9 @@ fn still_granted(job: str, t: Ticket, q: Request, i: u64) -> bool needs { std.sy
     defer bsqlite.Database.close(move db)
     let s = State { home: root.clone(), projects: [] }
     let _ = sync(mut db, mut s)?
-    let answers = read_sql(mut db, "SELECT id FROM decisions WHERE run = ? AND answer = 'allow' AND source = ?", [num(t.grant_run), txt(GRANT_SOURCE)])?
-    if answers.is_empty() { return false }
+    let answers = read_sql(mut db, "SELECT source FROM decisions WHERE run = ? AND answer = 'allow' AND (source = ? OR ((source = '$PERMISSION_SOURCE' OR auto = 0) AND delivered = 1 AND question = ?))", [num(t.grant_run), txt(GRANT_SOURCE),txt(q.question)])?
+    if answers.len() != 1 { return false }
+    if text_at(answers,0,0) == PERMISSION_SOURCE && !(std.sys.Fs.exists("$job/permission") ?? false) { return false }
     let .Some(k) = project_of(s, t.grant_run) else { return false }
     let p = s.projects[k]
     for r in p.runs {

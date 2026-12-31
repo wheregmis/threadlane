@@ -284,6 +284,7 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             if now < p.mode { banner(mut v, "limit", "info.circle", AMBER, "This space allows at most ${MODE_LABELS[p.ceiling]}, so that is what counts here.", "Change maximum", .SettingsTab(1, true)) }
             para(mut v,"queue-guide",QUEUE_GUIDE,body(mut v))
         }
+        permission_card(s,mut v)
         group(mut v, "github", "GitHub", "Each repository requires its own owner grant.") { mut v =>
             let shown = false
             for target in s.view.github_targets {

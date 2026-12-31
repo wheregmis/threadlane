@@ -532,6 +532,36 @@ writes. Existing manual requests keep their original approval path. Agent questi
 lead can answer in Auto. The automatic review on GitHub requests is a rules-based warning about the proposed actions.
 It cannot approve them.
 
+### Permission reviewer
+
+On the hub desktop, open Settings → Agents or the current project’s Approvals
+tab. Select one verified named Local account and a model from its CLI catalog.
+The reviewer must use a different provider from the requester. Advisory leaves
+the decision on the original Inbox card. Allow once can answer one exact worker
+request. Both selections expire after an hour. Pause keeps the selection and
+revoke removes it. A fresh selection starts paused. Each review uses the
+selected account’s capacity and may incur provider charges.
+
+- Local checks cover only Claude requests for `/bin/pwd`, `/usr/bin/uname -s`
+  or `/usr/bin/uname -m`. Existing tool rules still run first.
+- Fresh standalone worktree launches must match one of the four task names
+  shown in the selector. Follow-ups, plans and delegated work stay on their
+  existing paths.
+- A single title or label change needs the existing grant for the main
+  repository. Selecting that scope adds review to the grant. Pausing or expiry
+  leaves it waiting for you. Revoking the reviewer restores the independent
+  GitHub grant. Remove the grant in GitHub settings to stop automatic writes.
+- In Auto, you can opt into a fast-forward update of an existing draft from
+  the same task and checkout. New drafts, replacements, releases, merges and
+  changes to access always stay outside this reviewer.
+
+The reviewer receives the worker question as untrusted data in a fresh,
+time-limited session. There is no substitute provider or account. The board
+records the reviewer, reason, action, evidence fingerprint and commit. A
+verdict expires after two minutes. Policy or evidence changes invalidate it.
+See recent reviews in Approvals and delivered answers under Past decisions.
+The practice judge, Lead answers and code review remain separate.
+
 Agents cannot approve or start work in your name. The system lets Claude and
 OpenCode, and everything they start, write only to their copy of the project, temporary
 files and their own session store. Your settings, login items, Git hooks and Threadlane's

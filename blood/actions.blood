@@ -393,7 +393,7 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
             if !look && r.node == "Local" && r.delegated.is_empty() && project_of(s, r.id) is .Some(i) {
                 a.plan.github_bound = batch_permission(mut tx, s, s.projects[i], r, a.plan.github)?
             }
-            let id = enqueue(mut tx, task, Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), status: "", node: r.node.clone(), prompt: words, tree: r.tree.clone(), publish: true, approved: free || !a.plan.github_bound.is_empty() })?
+            let id = enqueue(mut tx, task, Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), status: "", node: r.node.clone(), prompt: words, tree: r.tree.clone(), publish: true, approved: free || (!a.plan.github_bound.is_empty() && !review_metadata(s,r,a.plan.github)) })?
             let _ = run_sql(mut tx, "UPDATE runs SET plan = ? WHERE id = ?", [txt(std.json.encode(a.plan)), num(id)])?
             inventory_proposals(mut tx,r,id,a.plan.github)?
             // The publication turn has no diff. Use the author while its
@@ -713,7 +713,10 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
             rows.push("Deferred CodeRabbit #${d.number}: ${q.seen[i].deferred}")
             continue
         }
-        let r = do_deed(home, t, q, i, copies, opened, program)
+        if !job.is_empty() && q.update.url.is_empty() && !consume_permission(job,t,q.question) {
+            return Reply {status:DEED_FAILED,output:"Permission review or GitHub target changed. Nothing was done."}
+        }
+        let r = do_deed(home, t, q, i, copies, opened, program, job)
         if r.status == "Deferred" {
             rows.push("Deferred CodeRabbit #${d.number}: ${r.output}")
             continue
@@ -837,12 +840,12 @@ priv fn post_rabbit(home: str, target: Seen, d: Deed, program: str) -> Reply nee
     move result
 }
 
-priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, opened: u64, program: str) -> Reply needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, opened: u64, program: str, job: str) -> Reply needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let d = t.deeds[i]
     let dir = q.seen[i].dir.clone()
     let at = "repos/${q.seen[i].repo}"
     match d.act {
-        "pull_request" => if !t.drafts.is_empty() { send_update(home, t, copies, q.update) } else { publish(home, t, d.title, d.text, copies, d.base, q.draft) }
+        "pull_request" => if !t.drafts.is_empty() { send_update(home, t, copies, q.update, job, q.question) } else { publish(home, t, d.title, d.text, copies, d.base, q.draft) }
         "comment" => if rabbit_request(d) { post_rabbit(home, q.seen[i], d, program) } else { post_comment(dir, at, d, program, t.grant_run != 0) }
         "image" => post_image(copies[0].path, q.seen[i].repo, d, q.seen[i].sha, if d.number == 0 { opened } else { d.number })
         "issue" | "report" => gh(dir, ["api", "$at/issues", "-f", "title=${d.title}", "-f", "body=${d.text}", "--jq", ".html_url"])

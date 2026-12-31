@@ -347,6 +347,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if !selected.reason.is_empty() {
         return if save_projects("$dir/result", std.json.encode(account_stop(selected))) { 0u8 } else { 2u8 }
     }
+    if !consume_permission(dir,t,question) {
+        return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"Permission review changed before launch."})) { 0u8 } else { 2u8 }
+    }
     // Explicit per-child environment: never mutate the shared worker's process environment.
     let note = ""
     let root = ""
