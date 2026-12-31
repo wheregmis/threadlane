@@ -82,7 +82,7 @@ struct DraftUpdate {
     fresh: bool = false
 }
 
-fn check_update(home: str, t: Ticket, parts: Vec<Part>) -> DraftUpdate needs { std.sys.Process, std.sys.Fs } {
+fn check_update(home: str, t: Ticket, parts: Vec<Part>, wip: bool = false) -> DraftUpdate needs { std.sys.Process, std.sys.Fs } {
     let prior = t.drafts[0]
     let name = branch(prior.tree)
     let original = "${prior.url} ($name on ${prior.node})"
@@ -156,13 +156,24 @@ fn check_update(home: str, t: Ticket, parts: Vec<Part>) -> DraftUpdate needs { s
         if published.status != DONE || !hex_commit(base_head) || published.output != "$base_head\trefs/heads/$base" {
             return DraftUpdate { problem: "Cannot verify the remote base $base for $original. Check access to origin and retry." }
         }
+        if !fetch_exact_base(path, push.output, base, base_head) {
+            return DraftUpdate { problem: "Cannot verify whether $repo:$name at ${head.output} merges cleanly into $base at $base_head. Base $base at $base_head is not available locally. Nothing was pushed. Retry when Git has both exact commits." }
+        }
         if git(path, ["merge-base", base_head.clone(), head.output.clone()]).status != DONE {
             return DraftUpdate { problem: "Cannot publish a new draft for $original. $name and $base need shared history." }
         }
         if git(path, ["merge-base", "--is-ancestor", head.output.clone(), base_head.clone()]).status == DONE {
             return DraftUpdate { problem: "${prior.url} is already merged into $base. Make a new commit before publishing another draft." }
         }
-        return DraftUpdate { note: "Open a new draft in $repo from $name at ${head.output} into $base at $base_head. ${prior.url} was merged and stays unchanged.", remote: push.output.clone(), old: if gone { "" } else { old.clone() }, name: name.clone(), head: head.output.clone(), url: prior.url.clone(), replacement_base: base, repo, fresh: true }
+        let check = draft_merge_preflight(path, push.output, base, base_head, head.output)
+        if !check.problem.is_empty() {
+            return DraftUpdate { problem: draft_merge_handoff("$repo:$name at ${head.output} into $base", base, base_head, check) }
+        }
+        if check.conflicted && !wip {
+            return DraftUpdate { problem: draft_merge_handoff("$repo:$name at ${head.output} into $base", base, base_head, check) }
+        }
+        let conflict_note = if check.conflicted { " WIP draft: $name at ${head.output} intentionally conflicts with $base at $base_head in ${check.paths}. Approving publishes this conflicting draft without rebasing or merging it." } else { "" }
+        return DraftUpdate { note: "Open a new draft in $repo from $name at ${head.output} into $base at $base_head. ${prior.url} was merged and stays unchanged.$conflict_note", remote: push.output.clone(), old: if gone { "" } else { old.clone() }, name: name.clone(), head: head.output.clone(), url: prior.url.clone(), replacement_base: base, repo, fresh: true }
     }
     if rows.len() != 1 { return DraftUpdate { problem: "Cannot identify a single open pull request for $original. Existing pull requests remain unchanged." } }
     let row = rows[0]
@@ -175,6 +186,9 @@ fn check_update(home: str, t: Ticket, parts: Vec<Part>) -> DraftUpdate needs { s
     let published = git(path, ["ls-remote", "--exit-code", "--refs", push.output.clone(), "refs/heads/$base"])
     let base_head = published.output.split("\t")[0].clone()
     if published.status != DONE || !hex_commit(base_head) || published.output != "$base_head\trefs/heads/$base" { return refused }
+    if !fetch_exact_base(path, push.output, base, base_head) {
+        return DraftUpdate { problem: "Cannot verify whether $repo:$name at ${head.output} merges cleanly into $base at $base_head. Base $base at $base_head is not available locally. Nothing was pushed. Retry when Git has both exact commits." }
+    }
     let ancestry = git(path, ["merge-base", "--is-ancestor", old.clone(), head.output.clone()])
     let replacement = 0u64
     for d in t.deeds {
@@ -192,7 +206,15 @@ fn check_update(home: str, t: Ticket, parts: Vec<Part>) -> DraftUpdate needs { s
             git(path, ["merge-base", "--is-ancestor", head.output.clone(), base_head.clone()]).status != "Failed (exit 1)" { return refused }
         let existing = gh(path, ["pr", "list", "--repo", "github.com/$repo", "--head", local.clone(), "--state", "open", "--json", "url"])
         if existing.status != DONE || existing.output != "[]" { return refused }
-        return DraftUpdate { note: "Open a separate replacement draft in $repo from $local at ${head.output} into $base at $base_head. ${row.url} on $name at $old will remain open and unchanged.", remote: push.output.clone(), name: local, head: head.output.clone(), url: row.url.clone(), replacement_base: base, repo }
+        let check = draft_merge_preflight(path, push.output, base, base_head, head.output)
+        if !check.problem.is_empty() {
+            return DraftUpdate { problem: draft_merge_handoff("$repo:$local at ${head.output} into $base", base, base_head, check) }
+        }
+        if check.conflicted && !wip {
+            return DraftUpdate { problem: draft_merge_handoff("$repo:$local at ${head.output} into $base", base, base_head, check) }
+        }
+        let conflict_note = if check.conflicted { " WIP draft: $local at ${head.output} intentionally conflicts with $base at $base_head in ${check.paths}. Approving publishes this conflicting draft without rebasing or merging it." } else { "" }
+        return DraftUpdate { note: "Open a separate replacement draft in $repo from $local at ${head.output} into $base at $base_head. ${row.url} on $name at $old will remain open and unchanged.$conflict_note", remote: push.output.clone(), name: local, head: head.output.clone(), url: row.url.clone(), replacement_base: base, repo }
     }
     if ancestry.status != DONE {
         return DraftUpdate { problem: "Cannot update ${row.url} on $name at $old. Recover that exact commit and merge it into $local without dropping unpublished work. A replacement would open a separate draft and leave ${row.url} open. Request it separately." }
@@ -202,13 +224,21 @@ fn check_update(home: str, t: Ticket, parts: Vec<Part>) -> DraftUpdate needs { s
         git(path, ["merge-base", "--is-ancestor", owned.output.clone(), base_head.clone()]).status != DONE {
         return DraftUpdate { problem: "Check the starting history of $local. Its parent is not covered by ${row.url} or $base." }
     }
+    let check = draft_merge_preflight(path, push.output, base, base_head, head.output)
+    if !check.problem.is_empty() {
+        return DraftUpdate { problem: draft_merge_handoff("$repo:$name at ${head.output} into $base", base, base_head, check) }
+    }
+    if check.conflicted && !wip {
+        return DraftUpdate { problem: draft_merge_handoff("$repo:$name at ${head.output} into $base", base, base_head, check) }
+    }
+    let conflict_note = if check.conflicted { " WIP draft: $name at ${head.output} intentionally conflicts with $base at $base_head in ${check.paths}. Approving publishes this conflicting draft without rebasing or merging it." } else { "" }
     let spec = "${head.output}:refs/heads/$name"
     if git(path, ["push", "--dry-run", "--no-verify", "--no-follow-tags", "--recurse-submodules=no", push.output.clone(), spec]).status != DONE { return refused }
-    DraftUpdate { note: "Update ${row.url} on $repo:$name from $old to ${head.output} from $local on ${t.node}, targeting $base at $base_head. No replacement will be opened.", remote: push.output.clone(), old, name, head: head.output.clone(), url: row.url.clone() }
+    DraftUpdate { note: "Update ${row.url} on $repo:$name from $old to ${head.output} from $local on ${t.node}, targeting $base at $base_head.$conflict_note No replacement will be opened.", remote: push.output.clone(), old, name, head: head.output.clone(), url: row.url.clone() }
 }
 
-fn send_update(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, approved: DraftUpdate) -> Reply needs { std.sys.Process, std.sys.Fs } {
-    let now = check_update(home, t, parts)
+fn send_update(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, approved: DraftUpdate, wip: bool = false) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    let now = check_update(home, t, parts, wip)
     if !now.problem.is_empty() || now.note != approved.note || now.remote != approved.remote ||
         now.head != approved.head || now.name != approved.name || now.old != approved.old || now.fresh != approved.fresh {
         return Reply { status: "Publish failed", output: "The approved draft changed. Review it again. ${now.problem}" }
