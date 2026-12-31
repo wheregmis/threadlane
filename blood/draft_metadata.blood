@@ -502,7 +502,7 @@ test "draft publication keeps author target metadata" {
         let _ = sync(mut db, mut s)?
         let queued = s.projects[0].runs[s.projects[0].runs.len() - 1]
         let exact = deeds_of(queued)[0]
-        assert exact.title == "Owner edited title" && split_footer(exact.text).0 == "Owner public summary." && exact.text.contains("publisher not verified") && exact.base == "release" && exact.replace == 9 && exact.wip
+        assert exact.title == "Owner edited title" && exact.text == "Owner public summary." && planned_publisher(queued).is_empty() && exact.base == "release" && exact.replace == 9 && exact.wip
     }
 }
 

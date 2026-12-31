@@ -844,7 +844,12 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
         }
     }
     attribute_deeds(mut a.plan.github, executed_author(r, read_ticket(dir)), login)
-    let problem=deeds_problem(a.plan.github)
+    // Inventory proposals are validated one by one and queued in bounded
+    // batches below; do not impose the worker's per-ticket limit on the hub.
+    let problem=""
+    if proposal_batch(a.plan.github) {
+        for deed in a.plan.github { let bad=deeds_problem([deed.clone()]); if !bad.is_empty() { problem=bad; break } }
+    } else { problem=deeds_problem(a.plan.github) }
     if !problem.is_empty() {
         reply.status=DEED_FAILED
         reply.output="The attributed public request is not valid. $problem Nothing was queued."
