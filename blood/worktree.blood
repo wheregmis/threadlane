@@ -386,6 +386,7 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str
     let pending = "$path.threadlane-preparing"
     if fresh_only && ((std.sys.Fs.exists(path) ?? true) || (std.sys.Fs.exists(pending) ?? true) || git(cwd,["rev-parse","--verify","--quiet","refs/heads/${branch(tree)}"]).status==DONE) {return workspace_problem("Exact workflow attempt already has a checkout or branch. Start a fresh stage.")}
     if std.sys.Fs.exists(pending) ?? true {
+        if fresh_only {return workspace_problem("Exact workflow attempt has a preparation receipt. Start a fresh stage.")}
         let checked = exact_copy(home, cwd, tree)
         let clean = git(path, ["status", "--porcelain"])
         let receipt = std.json.decode<PrepareReceipt>(std.sys.Fs.read_text(pending) ?? "") ?? return workspace_problem("Incomplete worktree creation. Its branch and files were retained; inspect them before retrying.")
@@ -396,7 +397,10 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str
         std.sys.Fs.remove(pending) ?? return workspace_problem("Could not retire the preparation receipt. Retry.")
         return Reply { status: DONE, output: move path }
     }
-    if std.sys.Fs.exists("$path/.git") ?? false { return existing_copy(home, cwd, tree) }
+    if std.sys.Fs.exists("$path/.git") ?? false {
+        if fresh_only {return workspace_problem("Exact workflow checkout appeared during preparation. Start a fresh stage.")}
+        return existing_copy(home,cwd,tree)
+    }
     if !config_available(common_dir, stop) { return if prepare_stopped(stop) { stopped_prepare() } else { workspace_problem("Git configuration is locked. No worktree was created; retry when the other Git operation finishes.") } }
     std.sys.Fs.make_dir_all("$home/.threadlane-worktrees") ?? return workspace_problem("Cannot create worktree directory.")
     let name = branch(tree)

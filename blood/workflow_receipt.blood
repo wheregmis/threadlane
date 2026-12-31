@@ -391,6 +391,11 @@ test "native workflow handoff proves unchanged verifier and rejects moved dirty 
         assert bind_workflow_input(mut db,input)? && bind_workflow_input(mut db,input)?
         let author=workflow_worker_checkout(home,repo,t,"")
         assert author.status==DONE
+        assert prepare(home,repo,t.tree,[],"current","","","",true).status!=DONE
+        let pending_path="${tree_path(home,"flow-incomplete")}.threadlane-preparing"
+        assert save_projects(pending_path,"creating")
+        assert prepare(home,repo,"flow-incomplete",[],"current","","","",true).status!=DONE
+        assert std.sys.Fs.exists(pending_path)?
         let proof=review_checkout_proof(home,repo,t.tree)
         let initial=workflow_worker_start(home,repo,t,proof)
         assert valid_merge_oid(initial)
