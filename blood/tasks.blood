@@ -255,13 +255,13 @@ fn sweep(mut db: bsqlite.Database, home: str, user: str, mode: str) -> Copies ne
                     if path != tree_path(user, tree) || paths.len() != 1 || !cleanup_tree(tree) { why = "Unknown or additional checkout." }
                     if why.is_empty() {
                         candidates += 1
-                        if candidates <= skip || inspected >= CLEAN_BATCH { why = "Deferred to another batch." }
+                        if candidates <= skip || inspected >= CLEAN_BATCH { report.more += 1 }
                         else {
                             inspected += 1
                             why = reclaim_local(mut db, home, user, s.projects[i].directory, tree)?
                         }
                     }
-                    report.rows.push(CleanRow { tree: tree.clone(), reason: move why })
+                    if !why.is_empty() { record_inspection(mut report, tree, why) }
                     c.kept += 1
                 } else if mode == "idle" {
                     // It may have started since the last look.
@@ -520,4 +520,17 @@ test "local pressure inspects clean completed copies without removing them" {
         assert std.sys.Fs.read_text("${made.output}/ignored")? == "external data"
         assert git(repo, ["rev-parse", "--verify", branch(tree)]).status == DONE
     }
+}
+
+priv fn record_inspection(mut report: CleanReport, tree: str, reason: str) {
+    if report.rows.len() < CLEAN_BATCH {
+        report.rows.push(CleanRow { tree: tree.clone(), reason: reason.clone() })
+    } else { report.omitted += 1 }
+}
+
+test "pressure report bounds detail independently of uninspected candidates" {
+    let report = CleanReport { more: 996 }
+    for i in 0..1000u64 { record_inspection(mut report, "T-$i-copy", "Protected") }
+    assert report.rows.len() == CLEAN_BATCH && report.omitted == 996 && report.more == 996
+    assert report.rows.all(|row| !row.removed)
 }
