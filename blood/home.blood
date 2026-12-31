@@ -488,3 +488,37 @@ test "Home retains actionable PR groups after ReadAll beyond the twelve result l
         assert grouped_news(s, after, visible_results(s, after)).len() == 1
     }
 }
+test "Home counts repeated PR summaries once and retains an older unread event" {
+    let url = "https://github.com/wheregmis/threadlane/pull/1225"
+    let s = State {}
+    let p = Project {}
+    let rows: Vec<(u64,u64,bool)> = []
+    for j in 0..15u64 {
+        let id = 200u64 - j
+        let news = j < 3
+        p.tasks.push(Task { id })
+        p.runs.push(Run { id, task: j, agent: "Codex", status: DONE, delegated: if news { "news" } else { "" } })
+        if news { s.options.push(Choose { name: "news-event:$id", value: std.json.encode(HomeNewsEvent { url: url.clone() }) }) }
+        rows.push((0, j, false))
+    }
+    s.projects = [move p]
+    // Three summaries and eleven ordinary results fit in twelve places.
+    let visible = visible_results(s, rows)
+    assert visible.len() == 12 && visible[11].1 == 13
+    let recent = grouped_news(s, rows, visible)
+    assert recent.len() == 1 && recent[0].rows.len() == 3
+
+    // Move the PR behind twelve ordinary results, with only its oldest event unread.
+    let older: Vec<(u64,u64,bool)> = []
+    for j in 3..15u64 { older.push(rows[j]) }
+    for j in 0..3u64 { older.push((0, j, j == 2)) }
+    let unread = grouped_news(s, older, visible_results(s, older))
+    assert unread.len() == 1 && unread[0].rows == [(0u64,0u64,false),(0,1,false),(0,2,true)]
+    older[14] = (0, 2, false)
+    assert grouped_news(s, older, visible_results(s, older)).is_empty()
+    for words in ["Open, conflicts with main", "Open, 1 of 3 checks failed"] {
+        s.pulls = [Pull { url: url.clone(), state: "OPEN", words: words.clone() }]
+        let pending = grouped_news(s, older, visible_results(s, older))
+        assert pending.len() == 1 && pending[0].rows.len() == 3
+    }
+}

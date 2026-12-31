@@ -565,7 +565,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         if reply.revision != pin.2 { reply.status = "Review checkout changed" }
     }
     // Review evidence names only a verified, clean single-worktree commit.
-    if reply.status == DONE && !reply.changes.trim().is_empty() && !t.tree.is_empty() && t.also.is_empty() && !advisory(t.delegated) && ws_mode is .Worktree {
+    if reply.status == DONE && (t.delegated == "review" || (!reply.changes.trim().is_empty() && !advisory(t.delegated))) && !t.tree.is_empty() && t.also.is_empty() && ws_mode is .Worktree {
         reply.revision = clean_revision(home,cwd,t.tree)
     }
     if workspace_empty(reply) && t.agent == CODEX && !root.is_empty() && t.also.is_empty() && selected.name.is_empty() && t.delegated.is_empty() && reply.status.starts_with("Failed") {

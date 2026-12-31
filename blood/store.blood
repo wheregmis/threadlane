@@ -588,7 +588,27 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
     }
     if load_limitations(mut db, mut s)? { changed = true }
     if load_options(mut db, mut s)? { changed = true }
+    for p in mut s.projects {
+        for task in mut p.tasks {
+            task.review_link = .None
+            task.review_parent = .None
+        }
+    }
     for setting in s.options {
+        if setting.name.starts_with("auto-review-outcome:") {
+            let link = std.json.decode<AutoReviewOutcome>(setting.value) ?? continue
+            let id = std.json.decode<u64>(setting.name[20..setting.name.len()]) ?? continue
+            for i in 0..s.projects.len() {
+                let .Some(k) = spot(s.projects[i],id) else { continue }
+                if link.queued == 0 && !auto_enabled(s,s.projects[i].id,"reviews") { break }
+                s.projects[i].tasks[k].review_link = .Some(link.clone())
+                if link.queued > 0 && spot(s.projects[i],link.queued) is .Some(child) && child != k {
+                    s.projects[i].tasks[child].review_parent = .Some(id)
+                }
+                break
+            }
+            continue
+        }
         if !setting.name.starts_with("workflow:") { continue }
         let w = std.json.decode<WorkflowInstance>(setting.value) ?? continue
         if w.tasks.is_empty() || setting.name != "workflow:${w.tasks[0]}" { continue }

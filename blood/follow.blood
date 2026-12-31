@@ -102,8 +102,13 @@ fn review_task(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, name: str
     let .Some(j) = last_work(p, k) else { s.view.notice = "${tag(p, k)} has no work to review."; return 0 }
     let r = p.runs[j].clone()
     if r.status != DONE { s.view.notice = "${tag(p, k)} has no finished work to review."; return 0 }
+    let .Some(member) = find_member(s.team,"Reviewer") else { s.view.notice = "Add a Reviewer to the team before reviewing this task."; return 0 }
+    if (!name.is_empty() && name != "Reviewer") || r.role == "Reviewer" || !switched_off(p,member.agent,member.name).is_empty() {
+        s.view.notice = "Choose an enabled Reviewer distinct from the author."
+        return 0
+    }
     let diff_hint = if r.tree.is_empty() { "Inspect the workspace files and task output directly." } else { "See its changes with `$REVIEW_DIFF`, which also shows work that it built on." }
-    review(mut db, mut s, i, name, "Review ${tag(p, k)}: ${short_label(subject(p.tasks[k].text), 90)}", Run { task: 0, agent: "", status: "", node: r.node, prompt: "${review_source_line(id,r.id)}The work of ${tag(p, k)} is in this folder. $diff_hint This was the task:\n\n${p.tasks[k].text.trim()}" }, "", [id])?
+    review(mut db, mut s, i, "Reviewer", "Review ${tag(p, k)}: ${short_label(subject(p.tasks[k].text), 90)}", Run { task: 0, agent: "", status: "", node: r.node, prompt: "${review_source_line(id,r.id)}The work of ${tag(p, k)} is in this folder. $diff_hint This was the task:\n\n${p.tasks[k].text.trim()}" }, "", [id])?
 }
 
 /// Queue a review of a pull request of this project's repository.
@@ -312,13 +317,16 @@ test "a followed thread tells only what is new, and a review goes back to its au
         assert news_text(s.pulls[0]) == "ana commented:\n> Done\n\nIt was closed." && !follows(s) && unfollow(mut db, task, url)?
 
         // A review starts from the finished work, and its result goes to the agent who did it.
-        assert review_task(mut db, mut s, 0, 0, "codex")? == 0
+        assert save_member(mut db, [], Member { name: "Reviewer", agent: "Codex", mode: 3 })?.is_empty()
+        let _ = sync(mut db, mut s)?
+        assert review_task(mut db, mut s, 0, 0, "Reviewer")? == 0
         let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', session = 's-1', node = 'build', tree = 'T-1-a', output = 'Fixed'", [])?
         let _ = sync(mut db, mut s)?
-        assert review_task(mut db, mut s, 0, 0, "codex")? == 2
+        assert review_task(mut db, mut s, 0, 0, "codex")? == 0
+        assert review_task(mut db, mut s, 0, 0, "Reviewer")? == 2
         let _ = sync(mut db, mut s)?
         let r = s.projects[0].runs[1]
-        assert r.node == "build" && r.agent == "Codex" && r.tree == "*" && s.projects[0].tasks[1].after == [1u64] && r.prompt.contains("The work of T-1 is in this folder") && reviewed(s.projects[0], 1) is .None
+        assert r.role == "Reviewer" && r.node == "build" && r.agent == "Codex" && r.tree == "*" && s.projects[0].tasks[1].after == [1u64] && r.prompt.contains("The work of T-1 is in this folder") && reviewed(s.projects[0], 1) is .None
         let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', output = 'Line 3 is wrong' WHERE id = 2", [])?
         let _ = sync(mut db, mut s)?
         assert send_review(mut db, mut s, 0, 1)?
@@ -331,6 +339,8 @@ test "a followed thread tells only what is new, and a review goes back to its au
         assert !s.projects[0].runs[2].live && reviewed(s.projects[0], 1) is .None
         // Someone who is switched off here is not asked.
         s.view.agent = 0
+        assert reviewer(s) == "Reviewer"
+        s.team = []
         assert reviewer(s) == "Codex"
         s.projects[0].off = ["Codex"]
         assert reviewer(s) == "Claude"

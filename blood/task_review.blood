@@ -1,0 +1,229 @@
+namespace threadlane
+
+// Evidence excludes presentation-only output and the row revision, which can
+// advance without changing reviewed work.
+fn review_author_digest(r: Run) -> str {
+    if r.id==0 || r.live || r.stop || r.publish || r.status!=DONE || unfinished(r) { return "" }
+    let fields: Vec<str>=["review-author-v1","${r.id}",r.agent.clone(),r.role.clone(),r.node.clone(),r.tree.clone(),r.session.clone(),r.changes.clone(),r.routine_result.clone()]
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(std.json.encode(fields)).view_of()))
+}
+
+fn stored_review_author_digest(mut db: bsqlite.Database, id: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows=read_sql(mut db,"SELECT agent,role,node,tree,session,changes,routine_result,status,live,stop FROM runs WHERE id=? AND publish=0",[num(id)])?
+    if rows.len()!=1 { return "" }
+    review_author_digest(Run {id,task:0,agent:text_at(rows,0,0),role:text_at(rows,0,1),node:text_at(rows,0,2),tree:text_at(rows,0,3),session:text_at(rows,0,4),changes:text_at(rows,0,5),routine_result:text_at(rows,0,6),status:text_at(rows,0,7),live:num_at(rows,0,8)!=0,stop:num_at(rows,0,9)!=0})
+}
+
+// Persist evidence in the same transaction as completion. A late reply cannot
+// overwrite the outcome of a newer submission or a different review task.
+fn record_task_verdict(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if r.stop || reply.status != DONE || !reply.changes.is_empty() { return }
+    let rows = read_sql(mut db,"SELECT t.id,t.project,t.base FROM tasks t JOIN runs r ON r.task=t.id WHERE r.id=? AND t.gone=0 AND r.delegated='review' AND r.role='Reviewer' AND r.agent=? AND r.node=? AND r.prompt=? AND r.status=? AND r.live=0 AND r.stop=0 AND r.id=(SELECT MAX(id) FROM runs WHERE task=t.id AND publish=0)",[num(r.id),txt(r.agent),txt(r.node),txt(r.prompt),txt(DONE)])?
+    if rows.len()!=1 || r.role!="Reviewer" { return }
+    let child=num_at(rows,0,0)
+    let pin=text_at(rows,0,2)
+    if !pin.is_empty() {
+        let (_,_,head,_) = review_pin(pin) ?? return
+        if head!=reply.revision || !r.prompt.ends_with(VERDICT_FORM) || review_result(reply.output).is_empty() { return }
+    }
+    let owners=read_sql(mut db,"SELECT o.name,o.value,a.id,a.role,t.id FROM tasks t JOIN options o ON o.name='auto-review-outcome:' || t.id JOIN runs a ON a.task=t.id WHERE t.project=? AND t.gone=0 AND a.id=(SELECT MAX(id) FROM runs WHERE task=t.id AND publish=0)",[num(num_at(rows,0,1))])?
+    let key=""
+    let link=AutoReviewOutcome {}
+    for i in 0..owners.len() {
+        let found=std.json.decode<AutoReviewOutcome>(text_at(owners,i,1)) ?? continue
+        if found.queued!=child { continue }
+        if !key.is_empty() || found.run!=num_at(owners,i,2) || text_at(owners,i,3)==r.role || found.reviewer_run!=0 || found.author_digest.is_empty() || found.author_digest!=stored_review_author_digest(mut db,found.run)? { return }
+        if pin.is_empty() && !r.prompt.starts_with(review_source_line(num_at(owners,i,4),found.run)) { return }
+        key=text_at(owners,i,0)
+        link=move found
+    }
+    if key.is_empty() || link.head.is_empty() || link.head!=reply.revision { return }
+    let result=review_result(reply.output)
+    if result.is_empty() { return }
+    let first=if result=="Approved" { "Ready" } else { "Not ready" }
+    link.reviewed_head = reply.revision.clone()
+    link.verdict = first.clone()
+    link.reviewer_run = r.id
+    set_option(mut db,key,std.json.encode(link))?
+}
+
+// Only revisit a previously required, unqueued review when the same completed
+// author is still current. Normal worker admission and approval apply afterwards.
+fn retry_unqueued_reviews(mut db: bsqlite.Database, s: State) -> u64 needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let count=0u64
+    for p in s.projects { for k in 0..p.tasks.len() {
+        if count>=4 { return count }
+        let .Some(link)=p.tasks[k].review_link else { continue }
+        if !link.required || link.queued!=0 || link.reviewer_run!=0 || link.author_digest.is_empty() || !valid_merge_oid(link.head) || away(p,k)!=0 { continue }
+        let task=p.tasks[k].id
+        let id=db.transaction_immediate { mut tx =>
+            let current=State {home:s.home.clone(),links:s.links.clone(),projects:[]}
+            let _=sync(mut tx,mut current,true)?
+            for project in current.projects {
+                let k=spot(project,task) ?? continue
+                let author=project.runs[last_work(project,k) ?? return 0u64]
+                let saved=project.tasks[k].review_link ?? return 0u64
+                if !saved.required || saved.queued!=0 || saved.reviewer_run!=0 || saved.run!=author.id || saved.author_digest!=link.author_digest || saved.head!=link.head || saved.author_digest!=review_author_digest(author) || away(project,k)!=0 { return 0u64 }
+                let by=change_reviewer(current,author,author.changes) ?? return 0u64
+                let review=queue_change_review(mut tx,current,author,by)?
+                if review==0 { return 0u64 }
+                saved.queued=review
+                saved.reason="Queued after reviewer settings became eligible. Normal worker capacity limits apply."
+                set_option(mut tx,"auto-review-outcome:$task",std.json.encode(saved))?
+                return review
+            }
+            0u64
+        }?
+        if id>0 { count+=1 }
+    } }
+    count
+}
+
+test "a newly eligible independent reviewer recovers a blocked exact review only once" {
+    provide {std.sys.MemFs,std.sys.Clock.Test} {
+        std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/repo")?
+        set_mode(mut db,1,3)?
+        let task=add_task(mut db,1,"Author",TASK,[])?
+        let a=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Local",tree:"T-1-author",status:""})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,changes=? WHERE id=?",[txt(DONE),txt("Verified change"),num(a)])?
+        let key="auto-review-outcome:$task"
+        set_option(mut db,key,std.json.encode(AutoReviewOutcome {run:a,head:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",author_digest:stored_review_author_digest(mut db,a)?,required:true,reason:"Missing reviewer"}))?
+        let s=State {home:"/board",projects:[]}
+        let _=sync(mut db,mut s)?
+        assert retry_unqueued_reviews(mut db,s)?==0
+        assert !finished(s.projects[0],0)
+        assert save_member(mut db,[],Member {name:"Reviewer",agent:"Codex",mode:3})?.is_empty()
+        set_option(mut db,"auto-reviews:1","0")?
+        assert retry_unqueued_reviews(mut db,s)?==0
+        set_option(mut db,"auto-reviews:1","1")?
+        assert retry_unqueued_reviews(mut db,s)?==1
+        assert retry_unqueued_reviews(mut db,s)?==0
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].tasks.len()==2 && !finished(s.projects[0],0) && unmet(s.projects[0],1).is_empty()
+        let reviewer=s.projects[0].runs[last_work(s.projects[0],1) ?? fail bsqlite.Error.Corrupt]
+        assert reviewer.role=="Reviewer" && reviewer.delegated=="review" && reviewer.prompt.starts_with(review_source_line(task,a))
+    }
+}
+
+// A completed worker process alone never releases a downstream task.
+fn review_phase(p: Project, k: u64) -> str {
+    let .Some(link) = p.tasks[k].review_link else { return "" }
+    // Existing boards have historical summaries, not versioned completion gates.
+    // Do not retroactively block old work or treat these as verified approvals.
+    if !link.required || link.author_digest.is_empty() { return "" }
+    let .Some(j) = last_work(p,k) else { return "" }
+    let author = p.runs[j]
+    if author.live || author.status != DONE || unfinished(author) { return "" }
+    if author.id != link.run || link.author_digest!=review_author_digest(author) { return "In review · stale" }
+    if link.queued == 0 { return "In review · blocked" }
+    let .Some(child) = spot(p,link.queued) else { return "In review · blocked" }
+    let .Some(at) = last_work(p,child) else { return "In review · queued" }
+    let by = p.runs[at]
+    if child == k || by.delegated != "review" || by.role != "Reviewer" || by.role == author.role { return "In review · blocked" }
+    if by.live {
+        if !by.waiting.is_empty() { return "In review · waiting for worker" }
+        if by.status == RUNNING { return "In review · running" }
+        return "In review · queued"
+    }
+    if by.status != DONE || by.stop || !by.changes.is_empty() || link.reviewer_run != by.id || link.head.is_empty() { return "In review · blocked" }
+    if link.reviewed_head != link.head { return "In review · stale" }
+    if link.verdict == "Ready" { return "" }
+    if link.verdict == "Not ready" { return "In review · changes requested" }
+    "In review · blocked"
+}
+
+test "the review child can start while ordinary dependents wait for the exact verdict" {
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let link = AutoReviewOutcome { run:11, queued:2, head:head.clone(), required:true }
+    let p = Project { tasks:[
+        Task { id:1, review_link:.Some(link.clone()) },
+        Task { id:2, after:[1], review_parent:.Some(1) },
+        Task { id:3, after:[1] }
+    ], runs:[
+        Run { id:11, task:0, agent:"Codex", node:"Local", status:DONE },
+        Run { id:12, task:1, agent:"Claude", role:"Reviewer", delegated:"review", node:"Local", status:QUEUED, live:true, prompt:review_source_line(1,11) }
+    ] }
+    link.author_digest=review_author_digest(p.runs[0])
+    p.tasks[0].review_link=.Some(link.clone())
+    assert unmet(p,1).is_empty() && unmet(p,2) == "T-1"
+    assert state(p,0) == "In review · queued"
+    p.runs[1].waiting = "No capacity"
+    assert state(p,0) == "In review · waiting for worker"
+    p.runs[1].waiting = ""
+    p.runs[1].status = RUNNING
+    assert state(p,0) == "In review · running"
+    p.runs[1].live = false
+    p.runs[1].status = "Launch failed"
+    assert state(p,0) == "In review · blocked" && !finished(p,0)
+    p.runs[1].status = DONE
+    assert !finished(p,0)
+    link.reviewer_run = 12
+    link.reviewed_head = head.clone()
+    link.verdict = "Not ready"
+    p.tasks[0].review_link = .Some(link.clone())
+    assert state(p,0) == "In review · changes requested" && !finished(p,0)
+    link.verdict = "Ready"
+    p.tasks[0].review_link = .Some(link.clone())
+    assert state(p,0) == DONE && unmet(p,2).is_empty()
+    p.runs[0].role = "Reviewer"
+    assert !finished(p,0)
+    p.runs[0].role = ""
+    link.head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    p.tasks[0].review_link = .Some(link.clone())
+    assert state(p,0) == "In review · stale" && !finished(p,0)
+    link.required=false
+    p.tasks[0].review_link=.Some(link.clone())
+    assert finished(p,0) && review_phase(p,0).is_empty()
+    link.required=true
+    link.author_digest=""
+    p.tasks[0].review_link=.Some(link.clone())
+    assert finished(p,0) && review_phase(p,0).is_empty()
+    p.tasks[0].review_link = .None
+    p.tasks[1].review_parent = .None
+    assert finished(p,0)
+}
+
+test "dogfood a reviewer cannot release a changed author receipt at the same run id" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/repo")?
+        let task=add_task(mut db,1,"Author",TASK,[])?
+        let child=add_task(mut db,1,"Review",TASK,[task])?
+        let a=enqueue(mut db,task,Run {task:0,agent:"Codex",role:"Fullstack",node:"Local",tree:"T-1-author",status:""})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,changes=? WHERE id=?",[txt(DONE),txt("Original diff"),num(a)])?
+        let rev=num_at(read_sql(mut db,"SELECT rev FROM runs WHERE id=?",[num(a)])?,0,0)
+        let head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let key="auto-review-outcome:$task"
+        set_option(mut db,key,std.json.encode(AutoReviewOutcome {run:a,rev,head:head.clone(),queued:child,author_digest:stored_review_author_digest(mut db,a)?,required:true}))?
+        let by=Run {task:0,agent:"Codex",role:"Reviewer",delegated:"review",node:"Local",status:"",prompt:review_source_line(task,a)}
+        let id=enqueue(mut db,child,by)?
+        by.id=id
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=? WHERE id=?",[txt(DONE),num(id)])?
+        let _=run_sql(mut db,"UPDATE runs SET changes=? WHERE id=?",[txt("Changed diff"),num(a)])?
+        record_task_verdict(mut db,by,Reply {status:DONE,revision:head.clone(),output:"Ready\nChecks: tests passed\nOriginal diff looks correct."})?
+        let saved=std.json.decode<AutoReviewOutcome>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)) ?? fail bsqlite.Error.Corrupt
+        assert saved.reviewer_run==0 && saved.verdict.is_empty()
+        let _=run_sql(mut db,"UPDATE runs SET changes=?,output=? WHERE id=?",[txt("Original diff"),txt("Benign audit text"),num(a)])?
+        assert stored_review_author_digest(mut db,a)?==saved.author_digest
+        let _=run_sql(mut db,"UPDATE runs SET prompt=? WHERE id=?",[txt("Changed reviewer prompt"),num(id)])?
+        record_task_verdict(mut db,by,Reply {status:DONE,revision:head.clone(),output:"Ready\nChecks: tests passed\nOriginal diff looks correct."})?
+        let stale=std.json.decode<AutoReviewOutcome>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)) ?? fail bsqlite.Error.Corrupt
+        assert stale.reviewer_run==0 && stale.verdict.is_empty()
+        let _=run_sql(mut db,"UPDATE runs SET prompt=? WHERE id=?",[txt(by.prompt),num(id)])?
+        record_task_verdict(mut db,by,Reply {status:DONE,revision:head.clone(),output:"Not ready\nChecks: failed\nVague complaint"})?
+        let blocked=std.json.decode<AutoReviewOutcome>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)) ?? fail bsqlite.Error.Corrupt
+        assert blocked.reviewer_run==0
+        record_task_verdict(mut db,by,Reply {status:DONE,revision:head.clone(),output:"Ready\nChecks: tests passed\nOriginal diff looks correct."})?
+        let approved=std.json.decode<AutoReviewOutcome>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)) ?? fail bsqlite.Error.Corrupt
+        assert approved.reviewer_run==id && approved.verdict=="Ready"
+        let _=run_sql(mut db,"UPDATE runs SET changes=? WHERE id=?",[txt("New changes after verdict"),num(a)])?
+        let s=State {projects:[]}
+        let _=sync(mut db,mut s)?
+        assert !finished(s.projects[0],0) && review_phase(s.projects[0],0).contains("stale")
+    }
+}
