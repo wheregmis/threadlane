@@ -377,3 +377,62 @@ test "Team placement renders role pins and project defaults at both widths" {
         }
     }
 }
+
+test "healthy reconnect uses fresh health and short debounce while flapping never duplicates leases" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Clock.sleep(std.time.seconds(20))
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/pool/office") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('office', '')", [])?
+        set_option(mut db, "place:office:1", "app")?
+        set_option(mut db, role_key(1, "Fullstack Developer"), "office")?
+        let task = add_task(mut db, 1, "Work", TASK, [])?
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", model: "opencode-go/deepseek-v4.1-flash", role: "Fullstack Developer", status: "", prompt: "go", tree: "*" })?
+        save_capacity("/pool/office", "office", Resources { cpu: 5, cores: 8, memory: 8000000, disk: 80000000 }, unix_now())
+        assert save_projects(stamp_path("/pool/office", "office"), std.json.encode(["OpenCode"].to_vec()))
+        let s = State { home: "/board", projects: [], links: "/pool" }
+        let _ = sync(mut db, mut s)?
+        let now = std.sys.Clock.now()
+        let wall = unix_now()
+        s.sleep = SleepWatch { seen: true, last: now, wall: wall * 1000000000, since: now,
+            workers: [LinkWake { node: "office", online: true, since: now - 5000000000, woke: wall }] }
+        assert choose(s, 0, 0).reason == WAKE_WAIT
+        dispatch(mut db, s, 0, 0)?
+        let dirs = std.sys.Fs.list("/pool/office") ?? fail bsqlite.Error.Io
+        assert !dirs.any(|e| e.name.starts_with(".job-"))
+        // Repeated flaps reset only the short bounded debounce; no lease is created.
+        for age in [2u64, 4, 1] {
+            s.sleep.workers[0].since = now - age * 1000000000
+            s.sleep.workers[0].woke = wall
+            s.sleep.last = now
+            assert choose(s, 0, 0).reason == WAKE_WAIT
+            dispatch(mut db, s, 0, 0)?
+            let flap_dirs = std.sys.Fs.list("/pool/office") ?? fail bsqlite.Error.Io
+            assert !flap_dirs.any(|e| e.name.starts_with(".job-"))
+        }
+        // Stable for the bounded debounce but a pre-wake capacity sample is not fresh evidence.
+        s.sleep.workers[0].since = now - 11000000000
+        s.sleep.workers[0].woke = wall + 1
+        s.sleep.last = now
+        assert choose(s, 0, 0).reason == WAKE_WAIT
+        // Fresh post-wake authenticated health plus the short debounce admits once.
+        s.sleep.workers[0].woke = wall
+        assert choose(s, 0, 0).node == "office"
+        // Existing pause gate still wins.
+        s.options.push(Choose { name: "paused:office", value: "1" })
+        assert choose(s, 0, 0).reason.contains("paused")
+        s.options = s.options.slice(0, s.options.len() - 1)
+        dispatch(mut db, s, 0, 0)?
+        dispatch(mut db, s, 0, 0)?
+        let after = std.sys.Fs.list("/pool/office") ?? fail bsqlite.Error.Io
+        let jobs: Vec<str> = []
+        for entry in after { if entry.name.starts_with(".job-") { jobs.push(entry.name.clone()) } }
+        assert jobs.len() == 1
+        let dir = "/pool/office/${jobs[0]}"
+        assert read_ticket(dir) is .Some(_)
+        assert claim(dir) && !claim(dir)
+    }
+}
