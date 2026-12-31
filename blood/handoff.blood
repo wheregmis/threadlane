@@ -761,16 +761,31 @@ test "handoff checks project ownership and current approval before immediate del
         assert read_sql(mut db,"SELECT queued FROM findings WHERE issue=52 AND queued>0",[])?.len() == 1
         assert read_sql(mut db,"SELECT id FROM runs WHERE task=?",[num(target)])?.is_empty()
 
-        // Route the committed job to a disposable spool with a simulated worker.
+        // A routine receipt is not permission for an exact stage to execute
+        // on a legacy mounted worker without an owned checkout mapping.
         std.sys.Fs.make_dir_all("/pool") ?? fail bsqlite.Error.Io
         assert save_projects(stamp_path("/pool","mac"),std.json.encode(["Codex"].to_vec()))
         let _ = run_sql(mut db,"INSERT INTO machines(node,pool) VALUES('mac','/pool')",[])?
         assert run_sql(mut db,"UPDATE runs SET node='mac' WHERE routine=0 AND live=1 AND approved=0",[])? == 1
         hub_step(mut db,mut s)?
+        assert s.live.len()==1 && s.live[0].dir.is_empty()
+        let waiting=s.projects[s.live[0].project].runs[s.live[0].index]
+        assert waiting.waiting.contains("owned station") && !workflow_bound(mut db,waiting.id)?
+        // Route to a managed station with the canonical project's explicit
+        // checkout and station choice. A simulated roster still requires a
+        // fresh owner launch decision; the routine does not grant it.
+        s.links="/immediate/links"
+        std.sys.Fs.make_dir_all("/immediate/links/mac") ?? fail bsqlite.Error.Io
+        assert save_projects(stamp_path("/immediate/links/mac","mac"),std.json.encode(["Codex"].to_vec()))
+        let _=run_sql(mut db,"UPDATE machines SET pool='' WHERE node='mac'",[])?
+        set_option(mut db,"managed:mac","1")?
+        set_option(mut db,"place:mac:1","code")?
+        set_option(mut db,"machine:1","mac")?
+        hub_step(mut db,mut s)?
         assert s.live.len() == 1
         let dir = s.live[0].dir.clone()
         let ticket = read_ticket(dir) ?? fail bsqlite.Error.Io
-        assert ticket.review && ticket.prompt.contains("verified 52")
+        assert ticket.review && ticket.prompt.contains("verified 52") && ticket.workflow_input is .Some(input) && input.actor=="Codex" && input.node=="mac" && input.place=="code"
         let q = "$dir/.ask-1"
         std.sys.Fs.make_dir_all(q) ?? fail bsqlite.Error.Io
         assert save_projects("$q/question","Start?")
