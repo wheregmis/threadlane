@@ -313,9 +313,10 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         making_draft = true
         requested_base = d.base.clone()
     }
+    let wip = t.deeds.any(|d| d.act == "pull_request" && d.wip)
     if making_draft {
-        if t.drafts.is_empty() { wanted.draft = prepare_draft(home, t, copies, requested_base) }
-        else { wanted.update = check_update(home, t, copies) }
+        if t.drafts.is_empty() { wanted.draft = prepare_draft(home, t, copies, requested_base, wip) }
+        else { wanted.update = check_update(home, t, copies, wip) }
         if !wanted.update.replacement_base.is_empty() && !t.deeds.any(|d| d.act == "pull_request" && draft_wording(d.title, d.text)) {
             return if save_projects("$dir/result", std.json.encode(Reply { status: PUBLISH_FAILED, output: "The previous draft is no longer open. Supply a descriptive title and public summary for the new draft." })) { 0u8 } else { 2u8 }
         }
@@ -344,8 +345,8 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     }
     if t.publish || !t.deeds.is_empty() {
         let done = if !t.deeds.is_empty() { perform_with_gh(home, t, wanted, copies, "gh", dir) }
-            else if !t.drafts.is_empty() { send_update(home, t, draft, "", copies, wanted.update) }
-            else { publish(home, t, draft, "", copies, "", wanted.draft) }
+            else if !t.drafts.is_empty() { send_update(home, t, draft, "", copies, wanted.update, false) }
+            else { publish(home, t, draft, "", copies, "", wanted.draft, false) }
         return if save_projects("$dir/result", std.json.encode(done)) { 0u8 } else { 2u8 }
     }
     if t.verified_until != 0 && !default_available(base_dir(), t.verified_until) {
