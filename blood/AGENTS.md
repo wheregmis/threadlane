@@ -13,4 +13,4 @@ interruption, and do not leave `--db` stores behind. Never sweep `/tmp`, `/priva
 worktrees, credentials, patches or logs; task worktrees are reclaimed only by Threadlane's own
 cleanup. Preserve reviewer evidence outside caches, and use the official
 `blood cache prune --max-gb 4` (or `make prune-cache`) for a shared cache.
-To release this app, run the Blood workflow on `main`: see "Releases" in README.md. The Rust app in `../old` is no longer built or released.
+To release this app, run the Blood workflow on `main`: see "Releases" in README.md. The retired Rust implementation is preserved in Git history, linked from the root README; it is no longer built or released.

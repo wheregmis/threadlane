@@ -14,7 +14,8 @@ python3 -m http.server 8000 --directory "$site"
 ```
 
 Current-app links track GitHub Latest. The retired Rust version is explicitly
-pinned to v0.1.84; do not send its users to the Blood release.
+pinned to v0.1.84; its source link points to the immutable archived Git tree.
+Do not send its users to the Blood release.
 
 The look follows [blood-lang.org](https://blood-lang.org): near-black, one red, a
 narrow column of claims beside something to try. The drawings are our own, made in
