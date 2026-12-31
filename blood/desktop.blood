@@ -1578,14 +1578,39 @@ test "desktop review waits for delayed GitHub pins without blocking input or dup
         add_project(mut db,side)?
         let _=sync(mut db,mut s)?
         assert inbox_target(s,0,url).is_none()
+        assert !inbox_actions(s,notice).contains("--inbox")
         let _=run_sql(mut db,"UPDATE projects SET others=? WHERE id=1",[txt(std.json.encode([side.clone()].to_vec()))])?
         let _=sync(mut db,mut s)?
         assert inbox_target(s,0,url)==.Some(1u64)
+        assert inbox_actions(s,notice).contains("--inbox")
         assert save_projects("$side/release","go")
+        assert save_projects("$home/hub.lock","")
+        let lock=std.sys.Fs.lock_path("$home/hub.lock") ?? fail bsqlite.Error.Io
+        defer lock.release()
+        set_mode(mut db,1,0)?
+        set_mode(mut db,2,2)?
+        let _=db.exec("UPDATE team SET mode=2 WHERE name='reviewer'")?
+        let _=sync(mut db,mut s)?
+        assert mode_for(s.team,s.projects[1],"reviewer")>0
+        assert follow_command(mut db,mut s,"review",["review",url.clone(),"--inbox"],repo)?==0u8
+        let _=sync(mut db,mut s)?
+        assert s.projects[1].tasks.len()==1 && s.projects[1].tasks[0].base=="pull/7/$head/$base/acme/repo"
+        assert follow_command(mut db,mut s,"review",["review",url.clone(),"--inbox"],side)?==0u8
+        let _=sync(mut db,mut s)?
+        assert s.projects[1].tasks.len()==1 && !s.projects[1].runs[0].approved
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=? WHERE id=?",[txt(DONE),num(s.projects[1].runs[0].id)])?
+        s.space=MAIN
+        navigate(mut s,.Inbox)
+        show_decisions(mut s,home)
+        let rows=s.decisions.rows.filter(|row| row.run==0 && row.task==author && row.number==7)
+        assert rows.len()==1
+        jump_decision(mut db,mut s,home,rows[0].key)?
+        assert s.project==0 && decision_allowed(s,.ReviewNews(author,url.clone()),home)
         act(mut db,mut s,.ReviewNews(author,url.clone()))?
         assert s.pending_review.is_some()
         while s.pending_review.is_some() && std.sys.Clock.now()-start<10000000000 { let _=poll_review(mut db,mut s,mut child,mut out)? }
         let _=sync(mut db,mut s)?
-        assert s.projects[1].tasks.len()==1 && s.projects[1].runs[0].role=="reviewer" && s.projects[1].tasks[0].base=="pull/7/$head/$base/acme/repo"
+        assert s.projects[1].tasks.len()==2 && s.projects[1].runs[1].role=="reviewer" && s.projects[1].tasks[1].base=="pull/7/$head/$base/acme/repo"
+        assert !s.projects[1].runs[1].approved && s.projects[0].tasks.len()==3
     }
 }

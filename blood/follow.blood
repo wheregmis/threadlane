@@ -230,6 +230,18 @@ priv fn review(mut db: bsqlite.Database, mut s: State, i: u64, name: str, title:
     db.transaction_immediate { mut tx =>
         if source is .Some(pull) {
             let current=read_sql(mut tx,"SELECT p.state,p.news,p.follow,t.project,o.others FROM pulls p JOIN tasks t ON t.id=p.task JOIN projects o ON o.id=t.project JOIN projects d ON d.id=? AND d.directory=? WHERE p.task=? AND p.url=? AND t.gone=0 AND o.gone=0 AND d.gone=0",[num(s.projects[i].id),txt(s.projects[i].directory),num(pull.task),txt(pull.url)])?
+            // Both the notice owner and the checkout must permit this reviewer.
+            // Re-read policy under the same lock as the source-news comparison.
+            let (origin,_) = task_spot(s,pull.task) ?? return 0
+            let policy = State { projects:[Project {id:s.projects[origin].id},Project {id:s.projects[i].id}], team:load_team(mut tx)? }
+            let _ = load_options(mut tx,mut policy)?
+            let _ = load_rules(mut tx,mut policy)?
+            if s.projects[origin].id!=num_at(current,0,3) || inbox_reviewer(s,s.projects[origin],pull)!=r.role ||
+                policy.projects.any(|p| !switched_off(p,r.agent,r.role).is_empty()) {
+                s.view.notice="Inbox ownership or reviewer eligibility changed. Refresh Inbox."
+                return 0
+            }
+            r.approved = r.approved && policy.projects.all(|p| mode_for(policy.team,p,r.role)>0)
             let linked=std.json.decode<Vec<str>>(text_at(current,0,4)) ?? []
             if num_at(current,0,3)!=s.projects[i].id && !linked.contains(s.projects[i].directory) {
                 s.view.notice="The linked repository changed. Refresh Inbox."

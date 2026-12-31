@@ -108,13 +108,20 @@ priv fn follow_command(mut db: bsqlite.Database, mut s: State, verb: str, move a
     if verb == "review" {
         let name=if n==3 { args[2].clone() } else { "" }
         let url=thread_url(args[1])
-        let notices=s.pulls.filter(|x| x.url==url && x.state=="OPEN" && !x.news.is_empty() && spot(s.projects[i],x.task).is_some())
+        // The task belongs to the source project even when invoked in its linked checkout.
+        let notices=s.pulls.filter(|x| x.url==url && x.state=="OPEN" && !x.news.is_empty() &&
+            s.projects.any(|p| p.gone_as==0 && spot(p,x.task).is_some() &&
+                (p.id==s.projects[i].id || p.others.contains(s.projects[i].directory))))
         let id=if name=="--inbox" || (name.lower()=="reviewer" && !notices.is_empty()) {
-            if notices.len()!=1 || repairable(notices[0]) || inbox_reviewer(s,s.projects[i],notices[0]).is_empty() {
+            if notices.len()!=1 || repairable(notices[0]) {
                 return problem("Refresh Inbox and check the distinct Reviewer and current feedback.")
             }
-            let target=inbox_target(s,i,url) ?? return problem("Open the linked repository as a project with a distinct Reviewer.")
-            review_pull(mut db,mut s,target,url,"Reviewer",.Some(notices[0].clone()))?
+            let (owner,_) = task_spot(s,notices[0].task) ?? return problem("Refresh Inbox.")
+            let member = inbox_reviewer(s,s.projects[owner],notices[0])
+            if member.is_empty() { return problem("Configure a distinct Reviewer in Team.") }
+            let target=inbox_target(s,owner,url) ?? return problem("Open the linked repository as a project with a distinct Reviewer.")
+            if i!=owner && i!=target { return problem("Open the owning project or the matching linked checkout.") }
+            review_pull(mut db,mut s,target,url,member,.Some(notices[0].clone()))?
         } else { review_pull(mut db,mut s,i,url,name)? }
         if id == 0 { return problem(s.view.notice) }
         if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
@@ -607,8 +614,18 @@ priv fn pull_actions(s: State, p: Pull) -> str {
     "Answer with: threadlane fix T-$task | dismiss T-$task"
 }
 
+// Only advertise an Inbox command when the PR can be pinned to a local origin.
+priv fn inbox_actions(s: State, p: Pull) -> str needs { std.sys.Process } {
+    if is_pull(p.url) && !repairable(p) {
+        if task_spot(s,p.task) is .Some((owner,_)) && inbox_target(s,owner,p.url).is_none() {
+            return "Open the matching linked repository as a project with a distinct Reviewer or dismiss T-${p.task}."
+        }
+    }
+    pull_actions(s,p)
+}
+
 priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     let n = args.len()
     let usage = usage_of(verb)
     if n != 1 { return problem(usage) }
@@ -646,7 +663,7 @@ priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
             let kept = repair_evidence_text(it.clone())
             if kept.is_empty() || kept == news_text(x) { "" } else { "\n    Requested evidence:\n    ${kept.replace("\n", "\n    ")}" }
         } else { "" }
-        say("T-${x.task}  ${x.url}  ${x.words}\n    ${news_text(x).replace("\n", "\n    ")}$old_line$state_line\n    ${pull_actions(s, x)}")
+        say("T-${x.task}  ${x.url}  ${x.words}\n    ${news_text(x).replace("\n", "\n    ")}$old_line$state_line\n    ${inbox_actions(s, x)}")
     }
     if count == 0 { say(if verb == "inbox" { "No questions." } else { "Nothing in progress." }) }
     0u8
