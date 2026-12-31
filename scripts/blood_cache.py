@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import stat
 import subprocess
 import sys
@@ -799,6 +800,100 @@ def cmd_path(args) -> int:
     return 0
 
 
+SCRATCH_MARKER = ".threadlane-scratch"
+SCRATCH_TEXT = "threadlane disposable compiler database v1\n"
+SCRATCH_MAX_AGE = 3600
+
+
+def _remove_scratch(path: Path, expected) -> bool:
+    """Remove only our private disposable store; never sibling evidence."""
+    st = _owned_dir(path, "scratch run", private_bits=0o077)
+    if _identity(st) != expected or _read_small_regular(path / SCRATCH_MARKER) != SCRATCH_TEXT:
+        return False
+    if {entry.name for entry in path.iterdir()} - {SCRATCH_MARKER, ".lease", "db"}:
+        return False
+    db = path / "db"
+    if _owned_dir(db, "scratch compiler database", missing_ok=True, mode_check=False):
+        if not shutil.rmtree.avoids_symlink_attacks:
+            raise CacheError("platform cannot safely remove a scratch tree")
+        shutil.rmtree(db)
+    (path / SCRATCH_MARKER).unlink()
+    (path / ".lease").unlink()
+    path.rmdir()
+    return True
+
+
+def _reap_scratch(root: Path) -> None:
+    scratch = root / "scratch"
+    _make_dir(scratch, "scratch compiler container")
+    for path in scratch.iterdir():
+        if not re.fullmatch(r"run-[A-Za-z0-9_-]+", path.name):
+            continue
+        fd = None
+        try:
+            st = _owned_dir(path, "scratch run", private_bits=0o077)
+            if time.time() - st.st_mtime < SCRATCH_MAX_AGE:
+                continue
+            fd = os.open(path / ".lease", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if _identity(os.fstat(fd)) != _identity(_lstat(path / ".lease")):
+                continue
+            _remove_scratch(path, _identity(st))
+        except (OSError, CacheError, UnicodeError):
+            # A live, unknown, or replaced directory is not ours to remove.
+            continue
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+
+def _discard_scratch_setup(path: Path, expected) -> None:
+    """On setup failure, remove only the verified empty run and setup files."""
+    if _identity(_owned_dir(path, "scratch run", private_bits=0o077)) != expected:
+        return
+    entries = list(path.iterdir())
+    for entry in entries:
+        st = _lstat(entry)
+        if entry.name not in {SCRATCH_MARKER, ".lease"} or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return
+    for entry in entries:
+        entry.unlink()
+    path.rmdir()
+
+
+@contextmanager
+def scratch_database(root: Path):
+    scratch = root / "scratch"
+    _make_dir(scratch, "scratch compiler container")
+    with exclusive_lock(root / ".lock"):
+        _reap_scratch(root)
+        path = Path(tempfile.mkdtemp(prefix="run-", dir=scratch))
+        expected = _identity(_lstat(path))
+        fd = None
+        try:
+            (path / SCRATCH_MARKER).write_text(SCRATCH_TEXT, encoding="utf-8")
+            fd = os.open(path / ".lease", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+            try:
+                _discard_scratch_setup(path, expected)
+            except (OSError, CacheError) as err:
+                print(f"blood_cache: partial scratch cleanup skipped: {err}", file=sys.stderr)
+            raise
+    try:
+        yield path / "db"
+    finally:
+        try:
+            with exclusive_lock(root / ".lock"):
+                _remove_scratch(path, expected)
+        except (OSError, CacheError) as err:
+            print(f"blood_cache: scratch cleanup skipped: {err}", file=sys.stderr)
+        finally:
+            os.close(fd)
+
+
 def cmd_run(args) -> int:
     command = list(args.command)
     if command and command[0] == "--":
@@ -816,7 +911,19 @@ def cmd_run(args) -> int:
         env.setdefault("BLOOD_PKG_CACHE", str(cache / "v1" / "pkgs"))
         env.setdefault("BLOOD_CACHE_MAX_GB", str(budget))
     try:
-        code = _run_command(command, env)
+        if args.scratch_db:
+            if Path(command[0]).name != "blood" or any(
+                    arg == "--db" or arg.startswith("--db=") for arg in command[1:]):
+                raise CacheError("--scratch-db requires a direct blood command without an explicit --db")
+            # Do not touch a caller-selected external cache; scratch storage is owned.
+            scratch_root = root if root is not None else ensure_owned_root(cache_container())[0]
+            with scratch_database(scratch_root) as db:
+                code = _run_command([command[0], "--db", str(db), *command[1:]], env)
+        else:
+            if owned and root is not None:
+                with exclusive_lock(root / ".lock"):
+                    _reap_scratch(root)
+            code = _run_command(command, env)
     finally:
         if owned and root is not None:
             maintain_owned(root, cache, budget,
@@ -874,6 +981,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--root", help="owned validation cache container")
     p.add_argument("--max-gb", type=int, help=f"cache budget in GiB (default {DEFAULT_MAX_GB})")
     p.add_argument("--no-clean", action="store_true", help="skip abandoned-store cleanup")
+    p.add_argument("--scratch-db", action="store_true", help="allocate and remove an isolated compiler database for a direct blood command")
     p.add_argument("--no-prune", action="store_true", help="skip the final official cache prune")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=cmd_run)

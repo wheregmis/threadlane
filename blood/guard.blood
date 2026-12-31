@@ -143,6 +143,9 @@ priv fn agent_env_with(agent: u64, port: u64, cache: str, delegated: bool, accou
         args.push("npm_config_userconfig=$cache/npmrc")
         // Without the second one Claude Code offers other tools than TodoWrite for its checklist, which send only parts of it.
         if agent == CLAUDE { args.push("XDG_CACHE_HOME=$cache/other") }
+    } else if !env_listed(policy.env.deny,"BLOOD_CACHE_MAX_GB") && (std.os.env("BLOOD_CACHE_MAX_GB") ?? "").is_empty() {
+        // Direct tools keep their chosen paths, but still need a bounded compiler cache.
+        args.push("BLOOD_CACHE_MAX_GB=$BLOOD_CACHE_MAX_GB")
     }
     if agent == CLAUDE { args.push("CLAUDE_CODE_ENABLE_TASKS=0") }
     move args
@@ -475,13 +478,19 @@ test "Claude's session folder is named after the directory" {
 }
 
 test "agents keep Blood's compiler cache inside the project cache with a budget" {
-    provide { std.sys.Host } {
+    provide { std.sys.Env.Test } {
         let env = agent_env_with(1, 0, "/project-cache", false, "", SandboxPolicy {})
         assert env.contains("BLOOD_CACHE_DIR=/project-cache/blood")
         assert env.contains("BLOOD_PKG_CACHE=/project-cache/blood/v1/pkgs")
         assert env.contains("BLOOD_CACHE_MAX_GB=$BLOOD_CACHE_MAX_GB")
         let direct = agent_env_with(1, 0, "/project-cache", false, "", SandboxPolicy { paths: PathPolicy { redirect_caches: false } })
-        assert !direct.contains("BLOOD_CACHE_DIR=/project-cache/blood") && !direct.contains("BLOOD_CACHE_MAX_GB=$BLOOD_CACHE_MAX_GB")
+        assert !direct.contains("BLOOD_CACHE_DIR=/project-cache/blood")
+        assert direct.contains("BLOOD_CACHE_MAX_GB=$BLOOD_CACHE_MAX_GB")
+        std.sys.Env.Test.set("BLOOD_CACHE_MAX_GB","7")
+        let chosen = agent_env_with(1,0,"/project-cache",false,"",SandboxPolicy {paths:PathPolicy {redirect_caches:false}})
+        assert !chosen.contains("BLOOD_CACHE_MAX_GB=$BLOOD_CACHE_MAX_GB")
+        let denied = agent_env_with(1,0,"/project-cache",false,"",SandboxPolicy {paths:PathPolicy {redirect_caches:false},env:EnvPolicy {deny:["BLOOD_CACHE_MAX_GB"]}})
+        assert !denied.contains("BLOOD_CACHE_MAX_GB=$BLOOD_CACHE_MAX_GB")
     }
 }
 
