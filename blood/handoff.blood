@@ -329,6 +329,22 @@ fn handoff_words(mut db: bsqlite.Database,b: LinkConfig) -> str needs { std.sys.
     "stale — ${handoff_reason(mut db,b)?}. Review the routine link to approve a rebind, or unbind to disable."
 }
 
+// The approval question itself commits to the versioned semantic snapshot.
+// Rebuild it at delivery and compare before saving the approved link.
+fn binding_review_context(mut db: bsqlite.Database,p: u64,m: Management,repo: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !outside_repo(repo) { return "" }
+    let (src,src_bad) = current_source(mut db,p,m.id)?
+    let (wf,wf_bad) = current_workflow(mut db,p,binding_target(m))?
+    if !src_bad.is_empty() || !wf_bad.is_empty() { return "" }
+    let routes = binding_routes(mut db,p,src,wf.template)?
+    let policy = binding_policy(mut db,p)?
+    let evidence = LinkEvidence { version:LINK_EVIDENCE_VERSION,source:src,workflow:wf,routes:routes.clone(),policy:policy.clone() }
+    let lines: Vec<str> = ["Repository: ${repo.lower()}","Approval scope: existing project policy, mode ${policy.mode}, ceiling ${policy.ceiling}"]
+    for r in routes { lines.push("${r.role}: ${if r.found {r.agent.clone()} else {r.role.clone()}} ${r.model} on ${if r.machine.is_empty() {"project default"} else {r.machine.clone()}}") }
+    lines.push("Binding evidence v${LINK_EVIDENCE_VERSION}: ${hash_of(std.json.encode(evidence))}")
+    std.text.join(lines,"\n")
+}
+
 // The management decision and receipt retirement share one transaction.
 // Cancel only unqueued receipts belonging to the old routine; queued work
 // remains the dedupe record for that issue, even after another approval.
@@ -843,6 +859,10 @@ test "handoff review pins both revisions and requires explicit local confirmatio
         review_link_action(mut db,mut s,review,id,"acme/repo")?
         assert s.link_review.is_some() && s.intake[0].value.contains("No routine connected")
         let _ = db.exec("UPDATE routines SET rule='every 2h'")?
+        review_link_action(mut db,mut s,enable,id,"acme/repo")?
+        assert handoff_link(mut db,id)?.workflow == 0
+        review_link_action(mut db,mut s,review,id,"acme/repo")?
+        set_option(mut db,"role-machine:1:codex","other-machine")?
         review_link_action(mut db,mut s,enable,id,"acme/repo")?
         assert handoff_link(mut db,id)?.workflow == 0
         review_link_action(mut db,mut s,review,id,"acme/repo")?
