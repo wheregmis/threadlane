@@ -1,13 +1,11 @@
 # Threadlane in Blood
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.28. From this folder on Apple Silicon with Xcode Command Line Tools installed, run
+Install [Blood](https://github.com/anomalyco/blood) 0.0.28, as pinned in the root `workspace.blood`. From the repository root on Apple Silicon with Xcode Command Line Tools installed, run
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC=/usr/bin/clang
-blood pkg fetch
-blood build -o threadlane
-./threadlane
+make run
 ```
 
 On Linux, `make build` needs clang 19 or later and the development packages for
@@ -1445,7 +1443,7 @@ PRs, pushes and merge groups do not trigger Blood. Ordinary PRs require no hoste
 check. Main retains deletion and force-push protection.
 
 Validate the exact PR head in a clean checkout. Record the head SHA and current main SHA.
-In `blood/`, use the compiler pinned in `package.blood` (0.0.28), export
+From the repository root, use the compiler pinned in `workspace.blood` (0.0.28), export
 `BLOOD_NO_VERDICT_CACHE=1` and run `blood check`, `blood lint` and `blood test`.
 Run impacted native worker tests on matching platforms and attach results to the PR.
 Obtain independent review of the exact head against current main. Refresh evidence
@@ -1489,8 +1487,8 @@ that the intended source volume is mounted and use `--dry-run` first. Use `--cac
 explicit cache such as `/private/tmp/blood-cache-501`. Task worktrees and branches are reclaimed
 only by Threadlane's own cleanup, not by this cache helper.
 
-For isolated compiler validation, run from the Blood package:
-`python3 -B ../scripts/blood_cache.py run --scratch-db -- blood test ...`.
+For isolated compiler validation, run from the workspace root:
+`python3 -B scripts/blood_cache.py run --scratch-db -- blood test ...`.
 This creates one private compiler database under the managed cache, removes it after
 the command exits (including failure or forwarded interruption) and its compiler lease
 has closed. A live orphan or lingering compiler descendant retains that lease; stale
@@ -1692,8 +1690,7 @@ The test-only `verify` dependency is pinned to the same Blood v0.0.28 release
 as the compiler, and has no runtime capability grant. Run the pure pilot with:
 
 ```sh
-cd blood
-BLOOD_NO_VERDICT_CACHE=1 blood test --tag verification --slowest 10
+BLOOD_NO_VERDICT_CACHE=1 python3 -B scripts/blood_cache.py run --scratch-db -- blood test --tag verification --slowest 10
 ```
 
 The budget property uses campaign seed 494 and 200 trials over valid configured

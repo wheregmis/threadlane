@@ -15,7 +15,10 @@ class Evidence(unittest.TestCase):
             for role in ('base', 'head'):
                 repo = root / role
                 (repo / 'blood').mkdir(parents=True)
-                (repo / 'blood' / 'marker').write_text(role)
+                # Historical baseline is a standalone package; new head is a workspace.
+                if role == 'head':
+                    (repo / 'workspace.blood').write_text('Workspace { members: ["blood"] }\n')
+                (repo / ('marker' if role == 'head' else 'blood/marker')).write_text(role)
                 subprocess.run(['git', 'init', '-q', str(repo)], check=True)
                 subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
                 subprocess.run(['git', '-C', str(repo), '-c', 'user.email=fixture@example.invalid', '-c', 'user.name=Fixture', 'commit', '-qm', role], check=True)

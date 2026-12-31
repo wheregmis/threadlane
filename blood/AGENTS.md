@@ -1,11 +1,11 @@
-This is a Blood package (`package.blood` + `.blood` files).
+This is the application member of the Blood workspace (`package.blood` + `.blood` files). The compiler pin and dependency lock live at the repository root.
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-Run `make check`, `make test`, and `make build` (or prefix standalone Blood commands with
+From the repository root, run `make check`, `make test`, and `make build` (or prefix standalone Blood commands with
 `python3 -B scripts/blood_cache.py run --`) so validation shares the bounded, owned compiler cache
 described in `README.md#validation-caches-and-temporary-files`.
-Run `blood check` and `blood test` after edits (both auto-sync disk).
+Validate both workspace members after edits (the compiler auto-syncs disk).
 
-For isolated compiler validation, use `python3 -B ../scripts/blood_cache.py run --scratch-db -- blood ...` from the Blood package. It owns and removes the disposable database instead of leaving a raw `--db` directory.
+For isolated compiler validation, use `python3 -B scripts/blood_cache.py run --scratch-db -- blood ...` from the workspace root. It owns and removes the disposable database instead of leaving a raw `--db` directory.
 
 Keep temporary validation paths owned and disposable: create them with `mktemp -d` inside an
 explicit repository/temp root, remove them with `trap ... EXIT` or `finally` on failure and

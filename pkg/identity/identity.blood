@@ -1,0 +1,59 @@
+namespace threadlane_identity
+
+// Blood 0.0.26 changed WyHash. These older, persisted names must not move just because the compiler changes:
+// linked worktree roots, SSH checkout labels, agent caches, notification IDs and a person's avatar.
+// Keep the v0.0.25 digest for identity only; transient content hashes use the compiler's current implementation.
+// Compatible with the algorithm in Blood v0.0.25 std/hash_fast.blood.
+//
+// MIT License
+//
+// Copyright (c) 2026 Anomaly
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+pub fn identity_hash(text: str, seed: u64 = 0) -> u64 {
+    let data = std.bytes.of_str(text)
+    let len = data.len()
+    let a = 0xa0761d6478bd642fu64
+    let b = 0xe7037ed1a0b428dbu64
+    let c = 0x8ebc6af09c88c6e3u64
+    let d = 0x589965cc75374cc3u64
+    let acc = seed ^ std.hash.wymix(seed ^ a, b)
+    let pos = 0u64
+    while len - pos >= 8 {
+        acc = std.hash.wymix(std.bytes.load_u64_le(data.view_of(), pos) ^ b, acc)
+        pos += 8
+    }
+    acc ^= len.wrapping_mul(d)
+    if pos < len {
+        let tail = 0u64
+        for i in 0..len - pos { tail |= data[pos + i].to_u64() << (8 * i) }
+        acc = std.hash.wymix(tail ^ c, acc)
+    }
+    std.hash.wymix(acc ^ a, b)
+}
+
+test "persisted names keep the Blood 0.0.25 identity hash" {
+    // Vectors captured with the released v0.0.25 compiler, spanning empty, tail, block and multi-block inputs.
+    assert identity_hash("") == 9453038937549525072u64
+    assert identity_hash("a") == 5950941984410434719u64
+    assert identity_hash("12345678") == 18405026439031119817u64
+    assert identity_hash("/Users/example/My repo") == 3606241882757840600u64
+    assert identity_hash("https://github.com/example/a .") == 6983921342014658145u64
+    assert identity_hash("Claude", 2791) == 314422719274534198u64
+}

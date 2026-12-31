@@ -14,14 +14,14 @@ build: fetch
 	$(BLOOD_RUN) scripts/build-blood.sh
 
 check: fetch
-	$(BLOOD_RUN) sh -ec 'cd blood && blood check && blood lint'
+	$(BLOOD_RUN) sh -ec 'blood check && blood lint'
 
 test: fetch
 	python3 -B scripts/test-blood-cache.py
-	$(BLOOD_RUN) sh -ec 'cd blood && blood test'
+	$(BLOOD_RUN) sh -ec 'blood test'
 
 fetch:
-	$(BLOOD_RUN) sh -ec 'cd blood && blood pkg fetch'
+	$(BLOOD_RUN) sh -ec 'blood pkg fetch'
 
 prune-cache:
 	python3 -B scripts/blood_cache.py prune --max-gb 4

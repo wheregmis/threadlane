@@ -15,7 +15,7 @@ if git rev-parse --verify HEAD >/dev/null 2>&1; then
   else
     # Include every tracked or unignored source file and its content (not the path of the checkout).
     # Unusual filenames which cannot be enumerated here fail closed, rather than masquerade as a clean commit.
-    if files=$(git ls-files --cached --others --exclude-standard -- blood Makefile scripts/build-blood.sh) && tree=$(printf '%s\n' "$files" | LC_ALL=C sort -u | while IFS= read -r path; do
+    if files=$(git ls-files --cached --others --exclude-standard -- blood pkg workspace.blood package.lock Makefile scripts/build-blood.sh) && tree=$(printf '%s\n' "$files" | LC_ALL=C sort -u | while IFS= read -r path; do
       if [ "$path" = blood/build_stamp.blood ]; then continue; fi
       if [ -f "$path" ]; then digest=$(openssl dgst -sha256 -r "$path") || exit 1; blob=${digest%% *}; [ "${#blob}" -eq 64 ] || exit 1; printf '%s %s\n' "$blob" "$path"; elif [ ! -e "$path" ] && ! printf '%s' "$path" | grep -q '^"'; then printf 'missing %s\n' "$path"; else exit 1; fi
     done); then
@@ -31,7 +31,7 @@ case "$id" in
 esac
 printf 'namespace threadlane\n\nconst WORKER_BUILD: str = "%s"\n' "$id" > "$lock/stamped"
 mv "$lock/stamped" "$stamp"
-(cd blood && blood build -o threadlane)
+(cd blood && blood build threadlane.main -o threadlane)
 # How the Mac app reaches iPhones, see blood/phonelink.blood.
 if [ "$(uname -s)" = Darwin ]; then
   xcrun swiftc -swift-version 5 -O -parse-as-library -target "$(uname -m)-apple-macos15.0" ios/Relay.swift relay-client/mac.swift -o blood/threadlane-phone-relay

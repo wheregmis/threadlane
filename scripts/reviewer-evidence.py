@@ -98,7 +98,8 @@ def main():
     try:
         for role, root in zip(('base', 'head'), roots):
             # Preserve exact names and full diagnostics, including refusals and skips.
-            status = capture(argv, root / 'blood', env, out / role)
+            working = root if (root / 'workspace.blood').is_file() else root / 'blood'
+            status = capture(argv, working, env, out / role)
             record['results'][role] = {'exit': status, 'capabilities_after': capabilities(out),
                                        'revision_after': git(root, 'rev-parse', 'HEAD'),
                                        'dirty_after': bool(git(root, 'status', '--porcelain'))}
