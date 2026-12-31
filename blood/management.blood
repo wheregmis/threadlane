@@ -80,7 +80,8 @@ fn management_context(mut db: bsqlite.Database, s: State, p: Project) -> str nee
         let revision = routine_revision(mut db, p.id, r.id)?
         if revision.is_empty() { continue }
         let link = handoff_link(mut db,r.id)?
-        if link.workflow > 0 { lines.push("R-${r.id} → W-${link.workflow}: ${handoff_status(mut db,link)?}") }
+        if link.workflow > 0 { lines.push("R-${r.id} → W-${link.workflow}: ${handoff_words(mut db,link)?}") }
+        else { lines.push("R-${r.id} → no workflow: disabled") }
         lines.push("R-${r.id} revision \"$revision\": ${r.rule}, ${r.role} (${r.agent}), ${r.node}, ${if r.paused { "paused" } else { "scheduled" }}, ${short_label(p.tasks[k].text, 1500)}")
     }
     for w in project_workflows(s, p.id) {
@@ -212,6 +213,8 @@ priv fn management_question(mut db: bsqlite.Database, project: u64, run: u64, te
     if m.template is .Some(t) { rows.push("New workflow:\n${workflow_preview(t,m.text)}") }
     if m.act == "routine-bind" {
         let w = get_workflow(mut db,binding_target(m))? ?? return ""
+        let old = handoff_link(mut db,m.id)?
+        if old.workflow > 0 && handoff_status(mut db,old)? != "enabled" { rows.push("Current handoff is ${handoff_words(mut db,old)?} Approving replaces it with the exact binding below.") }
         rows.push("Automatically launch a fresh W-${binding_target(m)} per verified issue under existing approvals.
 ${workflow_preview(w.template,w.goal)}")
     }
