@@ -369,8 +369,18 @@ fn fire_routines(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys
             let _ = sync(mut tx,mut fresh,true)?
             let current = find_routine(fresh,r.id) ?? return
             if std.json.encode(current) != std.json.encode(r) || routine_resolved(fresh,current) != routine_resolved(s,r) || routine_title(fresh,current) != routine_title(s,r) { return }
+            // A removed named role blocks admission without consuming the due time or
+            // one-shot request. The same due/now waits until an explicit role rebind.
+            if !current.role.is_empty() && find_member(fresh.team,current.role).is_none() { return }
+            // A Run-now request on a due-past routine performs one launch and moves
+            // the schedule forward, so clearing now cannot immediately run it again.
+            let next_at = due
+            if current.now && due <= now {
+                let .Some(rule) = read_rule(current.rule) else { return }
+                next_at = next_due(rule, due, now) ?? due
+            }
             if run_sql(mut tx, "UPDATE routines SET due = ?, next = ?, now = 0, idle = ? WHERE id = ? AND due = ? AND now = ? AND (paused = 0 OR now = 1)",
-                [num(due.to_u64()), txt(day_label(due)), txt(if idle { day_label(now) } else { "" }), num(r.id), num(r.due), num(if r.now { 1 } else { 0 })])? == 1 && !idle {
+                [num(next_at.to_u64()), txt(day_label(next_at)), txt(if idle { day_label(now) } else { "" }), num(r.id), num(r.due), num(if r.now { 1 } else { 0 })])? == 1 && !idle {
                 // A routine that is still running, or waits for an answer, skips this turn.
                 if wake(mut tx, fresh, current, look.scan)? { let _ = run_sql(mut tx, "UPDATE routines SET seen = ?, ran = ?, github = ? WHERE id = ?", [txt(look.mark), num(now.to_u64()), txt(look.github), num(r.id)])? }
             }
@@ -785,5 +795,99 @@ test "dogfood review stale routine snapshot cannot launch replaced binding" {
         fire_routines(mut db,s)?
         let _ = sync(mut db,mut s)?
         assert s.projects[0].runs.len() == 1
+    }
+}
+
+test "removed role routine preserves due and now until rebind then launches once" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/code") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: "Fullstack Developer", agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free", mode: 3 })?.is_empty()
+        let id = insert_routine(mut db, Routine { project: 1, rule: "every 1h", agent: "Codex", role: "Removed Backend Developer", model: "gpt-old", node: "Local" }, "Report", 1)?
+        let _ = run_sql(mut db, "UPDATE routines SET due = 1, next = 'Blocked next', now = 0, seen = 'seen-before', idle = '' WHERE id = ?", [num(id)])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        std.sys.Clock.sleep(std.time.seconds(10))
+        fire_routines(mut db, s)?
+        fire_routines(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        let blocked = find_routine(s, id) ?? fail bsqlite.Error.Io
+        assert s.projects[0].runs.is_empty()
+        assert blocked.due == 1 && blocked.next == "Blocked next" && !blocked.now && blocked.seen == "seen-before" && blocked.idle.is_empty()
+        assert s.live.is_empty()
+        // An explicit in-place rebind resolves the block without resetting the schedule.
+        assert obey(mut db, mut s, ["routine", "rebind", "R-$id", "Fullstack Developer"], "/code")? == 0u8
+        let _ = sync(mut db, mut s)?
+        let rebound = find_routine(s, id) ?? fail bsqlite.Error.Io
+        assert rebound.role == "Fullstack Developer" && rebound.agent == "OpenCode" && rebound.due == 1 && !rebound.now
+        fire_routines(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 1
+        let run = s.projects[0].runs[0]
+        assert run.live && run.agent == "OpenCode" && run.model == "opencode/deepseek-v4.1-flash-free" && run.role == "Fullstack Developer" && run.routine == id
+        let after = find_routine(s, id) ?? fail bsqlite.Error.Io
+        assert after.due > 1 && !after.now
+        fire_routines(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 1
+    }
+}
+
+test "removed role one-shot request waits for rebind and launches only once" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/code") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: "Fullstack Developer", agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free", mode: 3 })?.is_empty()
+        let id = insert_routine(mut db, Routine { project: 1, rule: "every 1h", agent: "Codex", role: "Removed Backend Developer", model: "gpt-old", node: "Local" }, "Report", 1)?
+        let _ = run_sql(mut db, "UPDATE routines SET due = 1, next = 'One shot next', now = 1, seen = 'seen-before' WHERE id = ?", [num(id)])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        std.sys.Clock.sleep(std.time.seconds(10))
+        fire_routines(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        let blocked = find_routine(s, id) ?? fail bsqlite.Error.Io
+        assert s.projects[0].runs.is_empty() && blocked.due == 1 && blocked.now
+        assert obey(mut db, mut s, ["routine", "rebind", "R-$id", "Fullstack Developer"], "/code")? == 0u8
+        let _ = sync(mut db, mut s)?
+        let rebound = find_routine(s, id) ?? fail bsqlite.Error.Io
+        assert rebound.due == 1 && rebound.now
+        fire_routines(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 1 && s.projects[0].runs[0].routine == 0
+        let after = find_routine(s, id) ?? fail bsqlite.Error.Io
+        assert !after.now && after.due > 1 && after.next != "One shot next"
+        fire_routines(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 1
+    }
+}
+
+test "removed role blocked routine still respects explicit pause after rebind" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/code") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: "Fullstack Developer", agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free", mode: 3 })?.is_empty()
+        let id = insert_routine(mut db, Routine { project: 1, rule: "every 1h", agent: "Codex", role: "Removed Backend Developer", model: "gpt-old", node: "Local" }, "Report", 1)?
+        let _ = run_sql(mut db, "UPDATE routines SET due = 1, next = 'Paused next', now = 0, paused = 1 WHERE id = ?", [num(id)])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        fire_routines(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.is_empty()
+        assert obey(mut db, mut s, ["routine", "rebind", "R-$id", "Fullstack Developer"], "/code")? == 0u8
+        let _ = sync(mut db, mut s)?
+        fire_routines(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        let paused = find_routine(s, id) ?? fail bsqlite.Error.Io
+        assert s.projects[0].runs.is_empty() && paused.paused && paused.due == 1 && !paused.now
     }
 }
