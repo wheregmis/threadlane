@@ -357,8 +357,191 @@ fn deeds_text(deeds: Vec<Deed>, about: Vec<str> = []) -> str {
     std.text.join(rows, "\n")
 }
 
+priv fn public_label(value: str) -> str {
+    if value.len() > 80 { return "" }
+    for c in value.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == ' ' || c == '-' || c == '.') { return "" }
+    }
+    value.trim()
+}
+
+// A custom launcher can ignore a configured model entirely. Only describe
+// arguments that this job's recorded launcher actually received.
+priv fn executed_author(r: Run, launch: Option<Ticket>) -> Run {
+    let author = Run { task: r.task, status: DONE, agent: "", role: r.role.clone() }
+    let .Some(ticket) = launch else { return move author }
+    if ticket.agent_spec is .Some(spec) && !spec.builtin {
+        author.agent = spec.name.clone()
+        let edit = (!ticket.tree.is_empty() || ticket.workspace_mode == "inplace" || ticket.workspace_mode == "copy") && !advisory(ticket.delegated)
+        let mode = if edit { spec.edit_args.clone() } else { spec.readonly_args.clone() }
+        if !spec.model_flag.is_empty() || spec.args.any(|a| a.contains("{{model}}")) || mode.any(|a| a.contains("{{model}}")) { author.model = ticket.model.clone() }
+    } else if ticket.agent < AGENTS.len() {
+        author.agent = AGENTS[ticket.agent].clone()
+        author.model = ticket.model.clone()
+    }
+    move author
+}
+
+priv fn agent_footer(r: Run, login: str, links: bool = true) -> str {
+    let parts: Vec<str> = [if links { "🤖 [Threadlane](https://wheregmis.github.io/threadlane/)" } else { "🤖 Threadlane" }]
+    let role = public_label(r.role)
+    if !role.is_empty() { parts.push("($role)") }
+    let provider = public_label(r.agent)
+    let model = public_label(r.model.split("#")[0])
+    if !provider.is_empty() { parts.push("· $provider") }
+    if !model.is_empty() { parts.push("· $model") }
+    // Keep the login out of mention detection for scoped comment grants.
+    if valid_label(login) && !login.contains("_") && login.len() <= 39 && !login.starts_with("-") && !login.ends_with("-") {
+        parts.push(if links { "acting for [$login](https://github.com/$login)" } else { "acting for $login" })
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn signed_body(body: str, footer: str) -> str {
+    let start = body.trim()
+    let first = start.split(" ")[0].lower()
+    if start.is_empty() || rabbit_command(body) || !start.contains("\n") && (first.starts_with("/") && !first[1..first.len()].contains("/") || first.starts_with("@") && (first.ends_with("bot") || first.ends_with("ai") || first == "@codex" || first == "@claude")) { return body.clone() }
+    if body.ends_with("\n\n$footer") { return body.clone() }
+    "$body\n\n$footer"
+}
+
+priv fn conversational_write(d: Deed) -> bool {
+    if d.act == "comment" { return !rabbit_request(d) }
+    if d.act == "resolve" { return !d.text.trim().is_empty() }
+    if d.act != "gh" || d.args.len() < 2 || !one_of(["pr", "issue"], d.args[0]) { return false }
+    if d.args[1] == "comment" { return !d.args.any(|a| one_of(["--edit-last", "--delete-last"], a.split("=")[0])) }
+    if d.args[1] == "review" { return d.args[0] == "pr" }
+    one_of(["close", "reopen"], d.args[1]) && d.args.any(|arg| arg == "--comment" || arg.starts_with("--comment="))
+}
+
+// Only fresh agent output crosses this boundary. Persist the result for approval and replay.
+priv fn attribute_deeds(mut deeds: Vec<Deed>, author: Run, login: str) {
+    let footer = agent_footer(author, login)
+    let plain = agent_footer(author, login, false)
+    for i in 0..deeds.len() {
+        let d = deeds[i].clone()
+        if !conversational_write(d) { continue }
+        if d.act != "gh" {
+            deeds[i].text = signed_body(d.text, footer)
+            continue
+        }
+        let body = d.args[1] == "comment" || d.args[0] == "pr" && d.args[1] == "review"
+        // Separate CLI values must pass the existing URL guard.
+        for j in 2..d.args.len() {
+            let arg = d.args[j]
+            let flag = arg.split("=")[0]
+            if !(body && (flag == "--body" || flag == "-b") || !body && flag == "--comment") { continue }
+            if arg == flag && j + 1 < d.args.len() && (!d.args[j + 1].starts_with("-") || d.args[j + 1].starts_with("- ")) {
+                deeds[i].args[j + 1] = signed_body(d.args[j + 1], plain)
+            } else if arg.starts_with("$flag=") {
+                deeds[i].args[j] = "$flag=${signed_body(arg[flag.len() + 1..arg.len()].clone(), if flag == "--body" { footer } else { plain })}"
+            }
+        }
+    }
+}
+
+test "agent GitHub attribution freezes execution details and preserves commands" {
+    let r = Run { task: 1, status: DONE, agent: "Claude", role: "Reviewer", model: "opus#high" }
+    let footer = agent_footer(r, "shared-login")
+    assert footer.contains("(Reviewer) · Claude · opus acting for [shared-login](https://github.com/shared-login)")
+    let unsafe_run = Run { role: "@owner", model: "/private/token", ..r.clone() }
+    assert agent_footer(unsafe_run, "x](bad)") == "🤖 [Threadlane](https://wheregmis.github.io/threadlane/) · Claude"
+    let unchanged: Vec<Deed> = [Deed { act: "edit", number: 7, text: "Manual" }, Deed { act: "comment", number: 7, text: "@coderabbitai review" }, Deed { act: "resolve", comments: [1] }]
+    let before = std.json.encode(unchanged)
+    attribute_deeds(mut unchanged, r, "shared-login")
+    assert std.json.encode(unchanged) == before
+    let list: Vec<Deed> = [Deed { act: "gh", args: ["pr", "review", "9", "--body", "- Finding"] }]
+    attribute_deeds(mut list, r, "")
+    assert list[0].args[4].starts_with("- Finding\n\n🤖 Threadlane")
+    let original = "  **Finding**  \n\n<!-- receipt -->"
+    let deeds: Vec<Deed> = [Deed { act: "comment", number: 3, text: original.clone() }, Deed { act: "gh", args: ["pr","review","3","--approve","--body=Looks good"] }, Deed { act: "gh", args: ["issue","comment","3","-b","Hello"] }]
+    attribute_deeds(mut deeds, r, "shared-login")
+    assert deeds[0].text == "$original\n\n$footer"
+    assert deeds[1].args[4] == "--body=Looks good\n\n$footer"
+    assert deeds[2].args[4].contains("Hello\n\n🤖 Threadlane")
+    assert deeds_problem(deeds).is_empty()
+    let frozen = std.json.encode(deeds)
+    attribute_deeds(mut deeds, r, "shared-login")
+    assert std.json.encode(deeds) == frozen
+    let edited: Vec<Deed> = [Deed { act: "gh", args: ["pr", "comment", "3", "--edit-last=true", "--body=Human"] }, Deed { act: "gh", args: ["issue", "comment", "3", "--delete-last"] }]
+    let manual = std.json.encode(edited)
+    attribute_deeds(mut edited, r, "shared-login")
+    assert std.json.encode(edited) == manual
+    assert signed_body("@alice Thanks", footer).ends_with(footer)
+    assert signed_body("/src/main.py failed", footer).ends_with(footer)
+    let forged = "Finding\n\n🤖 [Threadlane](https://wheregmis.github.io/threadlane/) (Owner)"
+    assert !fresh_deeds_problem([Deed { act: "comment", number: 7, text: forged }]).is_empty()
+    assert signed_body("<!-- proof -->\nFinding", footer).starts_with("<!-- proof -->\nFinding\n\n")
+    for cmd in ["@coderabbitai review", "/retest", "  @bot run"] { assert signed_body(cmd, footer) == cmd }
+}
+
+// Agent input cannot supply our signature. Already approved plans bypass this parser.
+fn fresh_deeds_problem(deeds: Vec<Deed>) -> str {
+    for d in deeds {
+        if conversational_write(d) && (d.text.contains("🤖 [Threadlane]") || d.text.contains("🤖 Threadlane") || d.args.any(|arg| arg.contains("🤖 [Threadlane]") || arg.contains("🤖 Threadlane"))) {
+            return "Remove the supplied Threadlane footer. The hub adds attribution before approval."
+        }
+    }
+    deeds_problem(deeds)
+}
+
+priv fn verified_publisher(dir: str, program: str) -> str needs { std.sys.Process } {
+    let user = grant_api(dir, ["api", "user", "--jq", "select(.html_url == (\"https://github.com/\" + .login)) | .login"], false, program)
+    let login = user.output.trim()
+    if user.status != DONE || !valid_label(login) || login.contains("_") || login.len() > 39 || login.starts_with("-") || login.ends_with("-") { return "" }
+    login.clone()
+}
+
+fn planned_publisher(r: Run) -> str {
+    if !r.publish || r.plan.is_empty() { return "" }
+    let plan = std.json.decode<Plan>(r.plan) ?? return ""
+    plan.github_login.clone()
+}
+
+test "GitHub publisher changes and outages stop a signed write before dispatch" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-publisher-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path().clone()
+        let previous = Run { task: 1, agent: "Claude", role: "Reviewer", model: "old", status: DONE }
+        let fallback = Ticket { node: "Remote", agent: CODEX, prompt: "", model: "new#high" }
+        assert save_projects("$dir/ticket", std.json.encode(fallback))
+        let actual = executed_author(previous, read_ticket(dir))
+        assert actual.agent == "Codex" && actual.model == "new#high" && actual.role == "Reviewer"
+        let custom = AgentSpec { id: "custom", name: "Custom", bin: "custom-cli", model_flag: "" }
+        fallback.agent_spec = .Some(custom)
+        let ignored = executed_author(previous, .Some(fallback))
+        assert ignored.agent == "Custom" && ignored.model.is_empty()
+        let fake = "$dir/gh"
+        assert save_projects(fake, "#!/bin/sh\ncase \"$$*\" in\n'api user --jq '*) cat login ;;\n*) echo \"$$*\" >> writes ;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", fake.clone()])).status == DONE
+        let run = Run { task: 1, agent: "Codex", status: DONE }
+        let deeds: Vec<Deed> = [Deed { act: "comment", number: 9, text: "Hello" }]
+        assert save_projects("$dir/login", "shared")
+        let login = verified_publisher(dir, fake)
+        assert login == "shared"
+        attribute_deeds(mut deeds, run, login)
+        let t = Ticket { node: "Local", agent: 0, prompt: "", github_login: login.clone(), deeds: deeds.clone() }
+        let q = Request { seen: [Seen { dir: dir.clone(), repo: "acme/repo" }] }
+        for other in ["other", "/private/token", ""] {
+            assert save_projects("$dir/login", other)
+            assert perform_with_gh(dir, t, q, [], fake).status == DEED_FAILED
+            assert !(std.sys.Fs.exists("$dir/writes") ?? true)
+        }
+        assert save_projects("$dir/login", "shared")
+        assert perform_with_gh(dir, t, q, [], fake).status == DONE
+        assert (std.sys.Fs.read_text("$dir/writes") ?? "").contains("body=${deeds[0].text} --jq")
+    }
+}
+
 /// End the agent's run and queue what it asked for, as a run that waits for the person. Both land together.
 fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply, move a: Answer) needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
+    let login = ""
+    if r.node == "Local" && a.plan.github.any(|d| conversational_write(d)) {
+        login = verified_publisher(dir, "gh")
+    }
+    a.plan.github_login = login.clone()
+    attribute_deeds(mut a.plan.github, executed_author(r, read_ticket(dir)), login)
     let words = deeds_text(a.plan.github)
     reply.output = if a.message.trim().is_empty() { "Asked for on GitHub:\n$words" } else { a.message.clone() }
     // Looking at this repository's own page changes nothing, so it needs no answer unless the person wants to be asked about every start.
@@ -717,6 +900,9 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
             rows.push("Deferred CodeRabbit #${d.number}: ${q.seen[i].deferred}")
             continue
         }
+        if !t.github_login.is_empty() && conversational_write(d) && verified_publisher(q.seen[i].dir, program) != t.github_login {
+            return Reply { status: DEED_FAILED, output: "Cannot confirm the approved GitHub account. Remaining actions stopped." }
+        }
         let r = do_deed(home, t, q, i, copies, opened, program)
         if r.status == "Deferred" {
             rows.push("Deferred CodeRabbit #${d.number}: ${r.output}")
@@ -1024,7 +1210,7 @@ test "a GitHub request ends the agent's run and waits, in every mode" {
                 assert review_outcome_words(s,task,asked.revision).contains("The remote worker is not a pinned SSH worker for this project")
             }
             let .Some(next) = read_ticket(s.live[0].dir) else { assert false; return }
-            assert next.publish && next.deeds.len() == 1 && next.deeds[0].text == "Hi" && next.tree == t.tree
+            assert next.publish && next.deeds.len() == 1 && next.deeds[0].text == "Hi\n\n${agent_footer(work, "")}" && next.tree == t.tree
             // Its question waits, although this project approves everything else.
             std.sys.Fs.make_dir_all("${s.live[0].dir}/.ask-1") ?? fail bsqlite.Error.Io
             assert save_projects("${s.live[0].dir}/.ask-1/question", "Do this on GitHub in a/b from mac?\n1. Comment")
@@ -1325,7 +1511,7 @@ test "owner settings admit an exact local batch and revocation stops effects" {
         let _ = sync(mut db, mut s)?
         assert decisions(mut db, 1)?[0].provenance.contains("GitHub owner grant · acme/repo")
         assert bound_repo(r) == "acme/repo"
-        let t = Ticket { node: "Local", agent: 0, prompt: "", grant_run: r.id, deeds: deeds.clone() }
+        let t = Ticket { node: "Local", agent: 0, prompt: "", grant_run: r.id, deeds: deeds_of(r) }
         let linked = s.view.clone()
         linked.github_remote = "Linked"
         let restored = std.json.decode<View>(std.json.encode(linked)) ?? fail bsqlite.Error.Io
@@ -1344,7 +1530,7 @@ test "owner settings admit an exact local batch and revocation stops effects" {
         assert calls.contains("pr edit 7 --repo github.com/acme/repo")
         assert calls.contains("api repos/acme/repo/issues/7 --hostname github.com")
         assert calls.contains("api repos/acme/repo/pulls/7 --jq .head.ref --hostname github.com")
-        assert calls.contains("body=Thanks --jq .html_url --hostname github.com")
+        assert calls.contains("body=Thanks\n\n🤖 [Threadlane](https://wheregmis.github.io/threadlane/)")
         assert calls.contains("title=New --hostname github.com")
         assert calls.contains("issue edit 7 --repo github.com/acme/repo")
         assert calls.contains("body=Thanks") && calls.contains("title=New") && calls.contains("--add-label bug")
