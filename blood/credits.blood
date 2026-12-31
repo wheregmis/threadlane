@@ -125,7 +125,7 @@ test "credit holds require later same-source default Codex success and preserve 
 fn recovery_until(s: State, p: Project, r: Run) -> i64 needs { std.sys.Clock } {
     let node = option_of(s, "codex-credits")
     if node.is_empty() || r.node != node || r.tree != "*" || !r.session.is_empty() || r.auto || r.routine > 0 || !r.delegated.is_empty() || r.tries > 0 || r.publish || r.agent != "Codex" { return 0 }
-    if !role_eligible(s, node, p.id) || limited(s, r.agent, node) || p.tasks[r.task].kind != TASK || p.runs.any(|x| x.task == r.task && x.id != r.id) { return 0 }
+    if !role_eligible(s, node, p.id) || limited(s, r.agent, node, r.model) || p.tasks[r.task].kind != TASK || p.runs.any(|x| x.task == r.task && x.id != r.id) { return 0 }
     let pin = route_for(s, p.id, r.role)
     if !pin.is_empty() && pin != node { return 0 }
     if (std.json.decode<i64>(option_of(s, "credit-source:$node")) ?? 0) <= 0 { return 0 }
