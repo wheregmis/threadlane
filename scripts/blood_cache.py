@@ -59,6 +59,10 @@ def absolute(value: os.PathLike[str] | str) -> Path:
     return path
 
 
+def _lstat(path: os.PathLike[str] | str) -> os.stat_result:
+    return os.lstat(path)
+
+
 def _read_small_regular(path: Path, limit: int = 4096) -> str:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
@@ -75,17 +79,35 @@ def _read_small_regular(path: Path, limit: int = 4096) -> str:
     return data.decode("utf-8", "strict")
 
 
+def _owned_dir(path: Path, label: str, *, missing_ok: bool = False,
+               mode_check: bool = True, private_bits: int = 0o022) -> os.stat_result | None:
+    try:
+        st = _lstat(path)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise CacheError(f"{label} is missing: {path}") from None
+    except OSError as err:
+        raise CacheError(f"{label} is unavailable: {path}: {err}") from err
+    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        raise CacheError(f"{label} is not a real directory: {path}")
+    if st.st_uid != os.getuid():
+        raise CacheError(f"{label} is not owned by this user: {path}")
+    if mode_check and st.st_mode & private_bits:
+        raise CacheError(f"{label} must not be writable by group or others: {path}")
+    return st
+
+
 def _make_dir(path: Path, label: str, private: bool = True) -> None:
     try:
         path.mkdir(mode=0o700)
         os.chmod(path, 0o700)
     except FileExistsError:
         pass
-    st = os.lstat(path)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-        raise CacheError(f"{label} is not an owned directory: {path}")
-    if st.st_mode & (0o077 if private else 0o022):
-        raise CacheError(f"{label} must not be writable by group or others: {path}")
+    except OSError as err:
+        raise CacheError(f"cannot create {label}: {path}: {err}") from err
+    _owned_dir(path, label, mode_check=True,
+               private_bits=0o077 if private else 0o022)
 
 
 def ensure_owned_root(root: os.PathLike[str] | str) -> tuple[Path, Path]:
@@ -134,23 +156,18 @@ def ensure_owned_root(root: os.PathLike[str] | str) -> tuple[Path, Path]:
 
 def external_cache(path: os.PathLike[str] | str) -> Path:
     cache = absolute(path)
-    if cache.is_symlink():
-        raise CacheError(f"cache must not be a symlink: {cache}")
-    cache = cache.resolve(strict=False)
-    try:
-        st = os.lstat(cache)
-    except OSError as err:
-        raise CacheError(f"cache is not readable: {cache}: {err}") from err
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-        raise CacheError(f"cache is not an owned directory: {cache}")
-    if st.st_mode & 0o022:
-        raise CacheError(f"cache must not be writable by group or others: {cache}")
-    return cache
+    _owned_dir(cache, "cache", mode_check=True)
+    resolved = Path(os.path.realpath(cache))
+    _owned_dir(resolved, "cache", mode_check=True)
+    return resolved
 
 
 @contextmanager
 def exclusive_lock(path: Path, mode: int = 0o600):
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    except OSError as err:
+        raise CacheError(f"cannot lock {path}: {err}") from err
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -162,10 +179,16 @@ def exclusive_lock(path: Path, mode: int = 0o600):
 
 
 def try_store_lock(cache: Path, name: str):
-    locks = cache / "v1" / "locks"
+    _owned_dir(cache, "compiler cache", mode_check=True)
+    v1 = cache / "v1"
+    _owned_dir(v1, "cache v1", mode_check=False)
+    locks = v1 / "locks"
     _make_dir(locks, "cache lock directory", private=False)
-    fd = os.open(locks / f"{name}.lock",
-                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    try:
+        fd = os.open(locks / f"{name}.lock",
+                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    except OSError as err:
+        raise CacheError(f"cannot lock workspace {name}: {err}") from err
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -183,80 +206,159 @@ def _close_store_lock(fd: int | None) -> None:
         os.close(fd)
 
 
-def _under(path: str, roots: tuple[str, ...]) -> bool:
-    for root in roots:
+def _under(path: str, root: str) -> bool:
+    try:
+        return path != root and os.path.commonpath([path, root]) == root
+    except ValueError:
+        return False
+
+
+def _validate_allowed_roots(allow_roots: list[Path]) -> tuple[str, ...]:
+    roots: list[str] = []
+    for item in allow_roots:
+        root = absolute(item)
         try:
-            if path != root and os.path.commonpath([path, root]) == root:
-                return True
-        except ValueError:
+            st = _lstat(root)
+        except OSError as err:
+            raise CacheError(f"allowed cleanup root is unavailable: {root}: {err}") from err
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+            raise CacheError(f"allowed cleanup root is not an owned real directory: {root}")
+        try:
+            canonical = os.path.realpath(root)
+        except (OSError, ValueError, RuntimeError) as err:
+            raise CacheError(f"allowed cleanup root cannot be resolved: {root}: {err}") from err
+        if canonical == "/":
+            raise CacheError("refusing / as an allowed cleanup root")
+        try:
+            cst = _lstat(canonical)
+        except OSError as err:
+            raise CacheError(f"allowed cleanup root is unavailable: {canonical}: {err}") from err
+        if not stat.S_ISDIR(cst.st_mode) or stat.S_ISLNK(cst.st_mode) or cst.st_uid != os.getuid():
+            raise CacheError(f"allowed cleanup root is not an owned real directory: {canonical}")
+        roots.append(canonical)
+    if not roots:
+        raise CacheError("cleanup needs at least one explicit --allow-root")
+    return tuple(sorted(set(roots), key=len, reverse=True))
+
+
+def _canonical_under(path: str, roots: tuple[str, ...]) -> tuple[str, str] | None:
+    try:
+        canonical = os.path.realpath(path)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    for root in roots:
+        if _under(canonical, root):
+            return canonical, root
+    return None
+
+
+def _probe_absent(canonical: str, root: str) -> bool:
+    # The allowed root must still be an accessible, owned directory. A
+    # disappeared/unreadable root is unknown, never evidence of absence.
+    try:
+        rst = _lstat(root)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(rst.st_mode) or stat.S_ISLNK(rst.st_mode) or rst.st_uid != os.getuid():
+        return False
+    try:
+        rel = os.path.relpath(canonical, root)
+    except ValueError:
+        return False
+    if rel in ("", ".", "..") or rel.startswith(".." + os.sep):
+        return False
+    current = root
+    for part in rel.split(os.sep):
+        if not part or part == ".":
             continue
+        if part == "..":
+            return False
+        current = os.path.join(current, part)
+        try:
+            st = _lstat(current)
+        except FileNotFoundError:
+            # Every ancestor from the verified root to here was accessible.
+            return True
+        except OSError:
+            # PermissionError/EIO/ESTALE/ENOTDIR/ELOOP are unknown, not absent.
+            return False
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return False
     return False
 
 
+def _store_eligible(store: Path, roots: tuple[str, ...]) -> bool:
+    origin = store / "origin"
+    try:
+        ost = _lstat(origin)
+        if not stat.S_ISREG(ost.st_mode) or stat.S_ISLNK(ost.st_mode) or ost.st_uid != os.getuid():
+            return False
+        if ost.st_size > ORIGIN_LIMIT:
+            return False
+        data = json.loads(_read_small_regular(origin, ORIGIN_LIMIT))
+        if not isinstance(data, dict) or data.get("version") != 1:
+            return False
+        if data.get("kind") != 0 or data.get("slot") is not None:
+            return False
+        physical = data.get("physical_path")
+        if not isinstance(physical, str) or not physical or "\0" in physical or not os.path.isabs(physical):
+            return False
+    except (OSError, ValueError, CacheError, UnicodeError):
+        return False
+    located = _canonical_under(physical, roots)
+    if located is None:
+        return False
+    canonical, root = located
+    return _probe_absent(canonical, root)
+
+
 def _tree_bytes(path: Path) -> int:
+    def fail(err: OSError) -> None:
+        raise err
+
     total = 0
-    for base, dirs, files in os.walk(path, followlinks=False):
+    for base, dirs, files in os.walk(path, followlinks=False, onerror=fail):
         for name in dirs + files:
-            try:
-                st = os.lstat(os.path.join(base, name))
-            except OSError:
-                continue
+            st = _lstat(os.path.join(base, name))
             if not stat.S_ISDIR(st.st_mode):
                 total += st.st_blocks * 512
     return total
 
 
 def cleanup_abandoned(cache: Path, allow_roots: list[Path], dry_run: bool) -> dict:
-    if not allow_roots:
-        raise CacheError("cleanup needs at least one explicit --allow-root")
-    roots = tuple(sorted({str(r.resolve(strict=False)) for r in allow_roots}))
-    if "/" in roots:
-        raise CacheError("refusing / as an allowed cleanup root")
-    cache = cache.resolve(strict=False)
+    roots = _validate_allowed_roots(allow_roots)
+    cache = absolute(cache)
+    _owned_dir(cache, "compiler cache", mode_check=True)
+    cache = Path(os.path.realpath(cache))
+    _owned_dir(cache, "compiler cache", mode_check=True)
     with exclusive_lock(cache / ".prune.lock"):
         report = {
             "ok": True, "dry_run": bool(dry_run), "cache": str(cache),
             "scanned": 0, "removed": 0, "kept": 0, "busy": 0,
             "freed_bytes": 0, "removed_stores": [],
         }
-        ws = cache / "v1" / "ws"
-        if not ws.exists():
+        v1 = cache / "v1"
+        if _owned_dir(v1, "cache v1", missing_ok=True, mode_check=False) is None:
             return report
-        wst = os.lstat(ws)
-        if not stat.S_ISDIR(wst.st_mode) or wst.st_uid != os.getuid():
-            raise CacheError(f"workspace cache is not an owned directory: {ws}")
-        for entry in sorted(os.scandir(ws), key=lambda e: e.name):
+        ws = v1 / "ws"
+        if _owned_dir(ws, "workspace cache", missing_ok=True, mode_check=False) is None:
+            return report
+        try:
+            entries = sorted(os.scandir(ws), key=lambda e: e.name)
+        except OSError as err:
+            raise CacheError(f"workspace cache is unreadable: {ws}: {err}") from err
+        for entry in entries:
             if not STORE_NAME.fullmatch(entry.name):
                 continue
             try:
                 st = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
-            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
                 continue
             report["scanned"] += 1
             store = Path(entry.path)
-            origin = store / "origin"
-            try:
-                ost = os.lstat(origin)
-                if not stat.S_ISREG(ost.st_mode) or ost.st_uid != os.getuid() or ost.st_size > ORIGIN_LIMIT:
-                    raise CacheError("unexpected origin file")
-                data = json.loads(_read_small_regular(origin, ORIGIN_LIMIT))
-                if not isinstance(data, dict) or data.get("version") != 1:
-                    raise CacheError("unsupported origin")
-                if data.get("kind") != 0 or data.get("slot") is not None:
-                    raise CacheError("not a workspace store")
-                physical = data.get("physical_path")
-                if not isinstance(physical, str) or not physical or "\0" in physical or not os.path.isabs(physical):
-                    raise CacheError("bad physical path")
-            except (OSError, ValueError, CacheError, UnicodeError):
-                report["kept"] += 1
-                continue
-            candidates = {os.path.normpath(physical), os.path.realpath(physical)}
-            if any(os.path.lexists(p) for p in candidates):
-                report["kept"] += 1
-                continue
-            if not any(_under(p, roots) for p in candidates):
+            if not _store_eligible(store, roots):
                 report["kept"] += 1
                 continue
             lock = try_store_lock(cache, entry.name)
@@ -264,17 +366,33 @@ def cleanup_abandoned(cache: Path, allow_roots: list[Path], dry_run: bool) -> di
                 report["busy"] += 1
                 continue
             try:
-                if any(os.path.lexists(p) for p in candidates):
+                # Verified with strace on Blood 0.0.27: check/test/build hold an
+                # exclusive flock on v1/locks/<workspace>.lock for the whole
+                # operation, and cache prune holds .prune.lock exclusively.
+                # Revalidate the store and its dead origin under those locks.
+                try:
+                    current = _lstat(store)
+                except OSError:
                     report["kept"] += 1
                     continue
-                size = _tree_bytes(store)
-                if not dry_run:
-                    shutil.rmtree(store)
+                if (not stat.S_ISDIR(current.st_mode) or stat.S_ISLNK(current.st_mode)
+                        or current.st_uid != os.getuid()
+                        or (current.st_dev, current.st_ino) != (st.st_dev, st.st_ino)):
+                    report["kept"] += 1
+                    continue
+                if not _store_eligible(store, roots):
+                    report["kept"] += 1
+                    continue
+                try:
+                    size = _tree_bytes(store)
+                    if not dry_run:
+                        shutil.rmtree(store)
+                except OSError:
+                    report["kept"] += 1
+                    continue
                 report["removed"] += 1
                 report["freed_bytes"] += size
                 report["removed_stores"].append(entry.name)
-            except FileNotFoundError:
-                report["kept"] += 1
             finally:
                 _close_store_lock(lock)
         return report

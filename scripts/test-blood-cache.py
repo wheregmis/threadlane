@@ -2,6 +2,7 @@
 """Exercises the controlled Blood cache helper and its cleanup guarantees."""
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import blood_cache
 
@@ -63,7 +65,7 @@ class CacheTests(unittest.TestCase):
         store = cache / "v1" / "ws" / name
         (store / "f47").mkdir(parents=True, exist_ok=True)
         (store / "f47" / "blob").write_bytes(payload)
-        if origin is json.dumps:
+        if callable(origin):
             text = origin({"version": 1, "kind": 0, "slot": None, "physical_path": str(physical)})
         else:
             text = origin
@@ -159,6 +161,8 @@ class CacheTests(unittest.TestCase):
         allow = self.root / "worktrees"
         outside = self.root / "outside"
         (allow / "live").mkdir(parents=True)
+        (allow / "live" / ".gitignore").write_text("ignored\n", encoding="utf-8")
+        (allow / "live" / "ignored").write_text("user data\n", encoding="utf-8")
         outside.mkdir()
         dead = self.store(cache, "1" * 32, allow / "gone")
         live = self.store(cache, "2" * 32, allow / "live")
@@ -210,6 +214,136 @@ class CacheTests(unittest.TestCase):
             self.assertTrue(path.exists() or path.is_symlink(), path)
         self.assertEqual((target / "keep.txt").read_text(encoding="utf-8"), "keep")
         self.assertEqual((root / "unrelated").read_text(encoding="utf-8"), "user data")
+        self.assertEqual((allow / "live" / "ignored").read_text(encoding="utf-8"), "user data\n")
+
+
+    def test_cleanup_fails_closed_on_missing_unavailable_or_symlink_roots(self):
+        root = self.root / "owned"
+        cache = Path(cli("path", "--root", str(root), "--owned", env=self.env).stdout.strip())
+        allow = self.root / "worktrees"
+        outside = self.root / "outside"
+        allow.mkdir()
+        outside.mkdir()
+        dead = self.store(cache, "a" * 32, allow / "gone")
+        (allow / "escape").symlink_to(outside, target_is_directory=True)
+        escaped = self.store(cache, "b" * 32, allow / "escape" / "T-dead" / "blood")
+
+        missing = cli("clean-abandoned", "--root", str(root), "--allow-root",
+                      str(self.root / "missing-root"), "--json", env=self.env)
+        self.assertEqual(missing.returncode, 2)
+        self.assertTrue(dead.is_dir() and escaped.is_dir())
+
+        link_root = self.root / "allow-link"
+        link_root.symlink_to(allow, target_is_directory=True)
+        linked = cli("clean-abandoned", "--root", str(root), "--allow-root",
+                     str(link_root), "--json", env=self.env)
+        self.assertEqual(linked.returncode, 2)
+        self.assertTrue(dead.is_dir() and escaped.is_dir())
+
+        real_lstat = blood_cache._lstat
+
+        def fail_root(path):
+            if os.fspath(path) == str(allow):
+                raise PermissionError(errno.EACCES, "denied", str(path))
+            return real_lstat(path)
+
+        with mock.patch.object(blood_cache, "_lstat", side_effect=fail_root):
+            with self.assertRaises(blood_cache.CacheError):
+                blood_cache.cleanup_abandoned(cache, [allow], False)
+        self.assertTrue(dead.is_dir() and escaped.is_dir())
+
+        result = cli("clean-abandoned", "--root", str(root), "--allow-root", str(allow),
+                     "--json", env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["removed"], 1)
+        self.assertEqual(report["removed_stores"], ["a" * 32])
+        self.assertFalse(dead.exists())
+        self.assertTrue(escaped.is_dir(), "a symlink escaping the allowed root must not be treated as dead")
+
+    def test_cleanup_fails_closed_on_permission_and_eio_probe_errors(self):
+        root = self.root / "owned"
+        cache = Path(cli("path", "--root", str(root), "--owned", env=self.env).stdout.strip())
+        allow = self.root / "worktrees"
+        allow.mkdir()
+        denied = self.store(cache, "c" * 32, allow / "denied")
+        io_error = self.store(cache, "d" * 32, allow / "io-error")
+        bad_origin = self.store(cache, "e" * 32, allow / "origin-denied")
+        real_lstat = blood_cache._lstat
+
+        def fail_probe(path):
+            text = os.fspath(path)
+            if text in (str(allow / "denied"), os.path.realpath(allow / "denied")):
+                raise PermissionError(errno.EACCES, "denied", text)
+            if text in (str(allow / "io-error"), os.path.realpath(allow / "io-error")):
+                raise OSError(errno.EIO, "I/O error", text)
+            if text == str(bad_origin / "origin"):
+                raise PermissionError(errno.EACCES, "denied", text)
+            return real_lstat(path)
+
+        with mock.patch.object(blood_cache, "_lstat", side_effect=fail_probe):
+            report = blood_cache.cleanup_abandoned(cache, [allow], False)
+        self.assertEqual(report["removed"], 0)
+        self.assertEqual(report["kept"], 3)
+        self.assertTrue(denied.is_dir() and io_error.is_dir() and bad_origin.is_dir())
+
+    def test_cleanup_revalidates_under_store_lock_and_rejects_symlinked_cache_parents(self):
+        root = self.root / "owned"
+        cache = Path(cli("path", "--root", str(root), "--owned", env=self.env).stdout.strip())
+        allow = self.root / "worktrees"
+        allow.mkdir()
+        race_path = allow / "race" / "blood"
+        race = self.store(cache, "f" * 32, race_path)
+        real_try = blood_cache.try_store_lock
+
+        def activate(cache_arg, name):
+            if name == "f" * 32:
+                race_path.mkdir(parents=True)
+            return real_try(cache_arg, name)
+
+        with mock.patch.object(blood_cache, "try_store_lock", side_effect=activate):
+            report = blood_cache.cleanup_abandoned(cache, [allow], False)
+        self.assertEqual(report["removed"], 0)
+        self.assertEqual(report["kept"], 1)
+        self.assertTrue(race.is_dir())
+
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "keep").write_text("keep", encoding="utf-8")
+        for parent, expected_error in (("v1", "v1"), ("ws", "ws"), ("locks", "locks")):
+            legacy = self.root / f"legacy-{parent}"
+            legacy.mkdir(mode=0o700)
+            if parent == "v1":
+                (legacy / "v1").symlink_to(outside, target_is_directory=True)
+            else:
+                (legacy / "v1" / "ws").mkdir(parents=True)
+                if parent == "ws":
+                    (legacy / "v1" / "ws").rmdir()
+                    (legacy / "v1" / "ws").symlink_to(outside, target_is_directory=True)
+                else:
+                    self.store(legacy, "9" * 32, allow / "gone-parent")
+                    (legacy / "v1" / "locks").symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(blood_cache.CacheError, msg=expected_error):
+                blood_cache.cleanup_abandoned(legacy, [allow], False)
+            self.assertEqual((outside / "keep").read_text(encoding="utf-8"), "keep")
+        self.assertFalse((outside / "keep").is_symlink())
+
+    def test_cleanup_keeps_unknown_origin_and_store_data(self):
+        root = self.root / "owned"
+        cache = Path(cli("path", "--root", str(root), "--owned", env=self.env).stdout.strip())
+        allow = self.root / "worktrees"
+        allow.mkdir()
+        unknown_origin = self.store(cache, "7" * 32, allow / "gone", origin="not json")
+        wrong_kind = self.store(cache, "8" * 32, allow / "gone", origin=lambda d: json.dumps(dict(d, kind=1)))
+        user_note = cache / "v1" / "ws" / "user-note"
+        user_note.write_text("keep", encoding="utf-8")
+        result = cli("clean-abandoned", "--root", str(root), "--allow-root", str(allow),
+                     "--json", env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["removed"], 0)
+        self.assertTrue(unknown_origin.is_dir() and wrong_kind.is_dir())
+        self.assertEqual(user_note.read_text(encoding="utf-8"), "keep")
 
     def test_cleanup_requires_allow_root_and_respects_ownership_marker(self):
         root = self.root / "owned"

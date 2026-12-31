@@ -1355,11 +1355,14 @@ a failed or interrupted validation. `make prune-cache` runs that prune directly.
 keeps its separate `$RUNNER_TEMP` cache bounded to 1 GiB.
 
 `python3 -B scripts/blood_cache.py clean-abandoned --allow-root DIR` removes only verified
-Blood workspace stores under an explicit cache whose recorded origin checkout is gone and under
-an allowed root; active stores (held by a Blood workspace lock), unknown files, worktrees,
-patches, logs, credentials and unrelated directories stay untouched. Use `--dry-run` first, and
-`--cache DIR` for an older explicit cache such as `/private/tmp/blood-cache-501`. Task worktrees
-and branches are reclaimed only by Threadlane's own cleanup, not by this cache helper.
+Blood workspace stores under an explicit cache whose recorded origin checkout is gone and whose
+canonical path is under a verified allowed root; active stores (held by a Blood workspace lock),
+unknown files, worktrees, patches, logs, credentials and unrelated directories stay untouched.
+Cleanup fails closed on missing or unreadable roots, inaccessible/EIO path probes, symlinked
+cache parents, and any path that resolves outside an allowed root, then revalidates under the
+workspace lock immediately before removal. Use `--dry-run` first, and `--cache DIR` for an older
+explicit cache such as `/private/tmp/blood-cache-501`. Task worktrees and branches are reclaimed
+only by Threadlane's own cleanup, not by this cache helper.
 
 Scripts create disposable fixtures inside an explicitly owned directory and remove them from
 their `EXIT`/`finally` path on failure or interruption. Preserve reviewer evidence under its
