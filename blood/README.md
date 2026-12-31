@@ -1413,6 +1413,15 @@ that the intended source volume is mounted and use `--dry-run` first. Use `--cac
 explicit cache such as `/private/tmp/blood-cache-501`. Task worktrees and branches are reclaimed
 only by Threadlane's own cleanup, not by this cache helper.
 
+For isolated compiler validation, run from the Blood package:
+`python3 -B ../scripts/blood_cache.py run --scratch-db -- blood test ...`.
+This creates one private compiler database under the managed cache, removes it after
+the command exits (including failure or forwarded interruption), and recognizes stale
+owned stores on a later run without touching active or unknown entries. Do not use a
+new raw temporary `--db` directory for each check. Direct agent sessions also receive
+a default cache budget when no explicit budget is configured; they keep their chosen
+cache paths and explicit environment policy.
+
 Scripts create disposable fixtures inside an explicitly owned directory and remove them from
 their `EXIT`/`finally` path on failure or interruption. Preserve reviewer evidence under its
 requested directory outside both worktrees and caches; do not bury it in a disposable temp path.
