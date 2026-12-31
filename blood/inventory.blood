@@ -90,8 +90,9 @@ fn inventory_previous(p: Project, k: u64, routine: u64) -> Option<InventoryRecor
     .None
 }
 
-fn inventory_prompt(goal: str, scan: InventoryScan, prev: Option<InventoryRecord>, retry: bool) -> str {
+fn inventory_prompt(goal: str, scan: InventoryScan, prev: Option<InventoryRecord>, retry: bool, binding: str = "") -> str {
     let prompt = "$goal$INVENTORY_FORM"
+    if !binding.is_empty() { prompt.push("\nRoutine workflow binding: $binding") }
     if prev is .Some(old) {
         if retry {
             prompt.push("\nRetry only unfinished objectives. Return only missing or skipped items and unresolved label, review or workflow evidence. Recheck changed or newly opened IDs. Never repeat completed work or pending approvals.")
