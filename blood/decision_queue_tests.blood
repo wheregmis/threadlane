@@ -127,10 +127,20 @@ test "All spaces Inbox binds PR news to its displayed batch and drops a handled 
         assert open_ask(s).is_none() && focused_news(s, matches[0]) == .Some(0)
         assert decision_allowed(s, .FixPull(231, [s.pulls[0].clone()]), "/root")
         assert !decision_allowed(s, pull_fix_click(s, 231), "/root")
+        assert !decision_allowed(s, .ReviewNews(231, s.pulls[1].url.clone()), "/root")
         assert !decision_allowed(s, .SkipNews(dismiss_key(s.pulls[1])), "/root")
         let _ = db.exec("UPDATE pulls SET news = '[]' WHERE url LIKE '%/1298'")?
         assert !decision_allowed(s, .SkipNews(dismiss_key(s.pulls[0])), "/root")
         let _ = sync(mut db, mut s)?
         assert !decision_present(s, matches[0]) && open_ask(s).is_none()
+        let info=[News {key:"review-info C",text:"Review requested"}].to_vec()
+        let _=run_sql(mut db,"UPDATE pulls SET news=? WHERE url LIKE '%/1298'",[txt(std.json.encode(info))])?
+        show_decisions(mut s,"/root")
+        let notices=s.decisions.rows.filter(|row| row.run==0 && decision_matches(row,"T231 #1298"))
+        assert notices.len()==1
+        jump_decision(mut db,mut s,"/root",notices[0].key)?
+        assert !needs_look(s.pulls[0])
+        assert decision_allowed(s,.ReviewNews(231,s.pulls[0].url.clone()),"/root")
+        assert !decision_allowed(s,.FixPull(231,[s.pulls[0].clone()]),"/root")
     }
 }

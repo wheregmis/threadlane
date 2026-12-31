@@ -83,7 +83,7 @@ fn quota_notice(body: str) -> bool {
 fn rabbit_kind(login: str, body: str, state: str) -> str {
     if login != "coderabbitai" && login != "coderabbitai[bot]" { return "" }
     let b = body.lower()
-    if state == "CHANGES_REQUESTED" || (b.contains("actionable comments posted:") && !b.contains("actionable comments posted: 0")) { return "actionable findings" }
+    if state == "CHANGES_REQUESTED" || b.contains("outside diff range comments") || (b.contains("actionable comments posted:") && !b.contains("actionable comments posted: 0")) { return "actionable findings" }
     if state.is_empty() && quota_notice(body) { return "quota" }
     if b.contains("draft") && (b.contains("skip") || b.contains("not review")) { return "draft skipped" }
     if state == "APPROVED" || state == "COMMENTED" || b.contains("review completed") || b.contains("no actionable comments") { return "review completed" }
@@ -100,6 +100,14 @@ fn rabbit_hold(c: GhComment, now: i64) -> bool {
     if c.kind != "quota" { return false }
     let stamp = std.time.parse_rfc3339(c.updatedAt) ?? return true
     c.delay == 0 || now < stamp.ns / 1000000000 + c.delay
+}
+
+// Stored 0.2.5 news has only a key and rendered text. Match our own envelope,
+// never keywords in quoted human feedback or a check name.
+fn rabbit_notice(n: News) -> bool {
+    if !n.text.ends_with(". $INDEPENDENT_REVIEW") { return false }
+    n.text.starts_with("CodeRabbit draft skipped ") || n.text.starts_with("CodeRabbit quota ") ||
+        n.text.starts_with("CodeRabbit review completed ") || n.text.starts_with("CodeRabbit review requested by ")
 }
 
 fn rabbit_news(mut p: Pull, raw: str) -> bool {
@@ -175,6 +183,7 @@ test "CodeRabbit separates requests findings and cooldown from approval" {
     assert human.kind == "review requested by human"
     assert rabbit_kind("human", "Review limit reached", "").is_empty()
     assert rabbit_kind("coderabbitai", "Review skipped: Draft", "") == "draft skipped"
+    assert rabbit_kind("coderabbitai", "Actionable comments posted: 0\nOutside diff range comments: 1", "COMMENTED") == "actionable findings"
     assert rabbit_kind("coderabbitai", "Actionable comments posted: 2", "COMMENTED") == "actionable findings"
     assert rabbit_kind("coderabbitai", "", "COMMENTED") == "review completed"
     let c = GhComment { kind: "quota", updatedAt: "1970-01-01T00:01:00Z", delay: delay_seconds("More included reviews will be available in 44 minutes.") }

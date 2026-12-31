@@ -7,7 +7,7 @@ const DETAIL_BATCH: u64 = 5
 const CACHE_FRESH: i64 = 30
 const DETAIL_FRESH: i64 = 600
 const GH_PAGE_LIMIT: u64 = 100
-const META_FIELDS: str = "number title url state closingIssuesReferences(first:5){pageInfo{hasNextPage} nodes{state closedByPullRequestsReferences(first:5,includeClosedPrs:true){pageInfo{hasNextPage} nodes{url state}}}} isDraft headRefOid baseRefOid baseRefName headRefName isCrossRepository headRepository{nameWithOwner} mergeable reviewDecision updatedAt author{login} comments(first:1){totalCount} reviews(first:1){totalCount} reviewThreads(first:1){totalCount} commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage endCursor} nodes{... on CheckRun{name status conclusion detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}"
+const META_FIELDS: str = "number title url state closingIssuesReferences(first:5){pageInfo{hasNextPage} nodes{state closedByPullRequestsReferences(first:5,includeClosedPrs:true){pageInfo{hasNextPage} nodes{url state}}}} isDraft headRefOid baseRefOid baseRefName headRefName isCrossRepository headRepository{nameWithOwner} mergeable reviewDecision reviewRequests(first:1){totalCount} updatedAt author{login} comments(first:1){totalCount} reviews(first:1){totalCount} reviewThreads(first:1){totalCount} commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage endCursor} nodes{... on CheckRun{name status conclusion detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}"
 const COMMENT_FIELDS: str = "id updatedAt author{login} authorAssociation body"
 const REVIEW_FIELDS: str = "id url updatedAt author{login} authorAssociation body state commit{oid}"
 const THREAD_FIELDS: str = "id isResolved"
@@ -36,6 +36,7 @@ const DETAIL_FIELDS: str = "number headRefOid updatedAt comments(first:100){tota
     isCrossRepository: bool = true
     mergeable: str = ""
     reviewDecision: str = ""
+    requestedReviews: u64 = 0
     updatedAt: str = ""
     statusCheckRollup: Vec<GhCheck> = []
     reviews: Vec<GhComment> = []
@@ -216,7 +217,7 @@ priv fn parse_meta(raw: str,repo: str,number: u64,now: i64) -> Option<GithubPull
     if !valid_page(checks) || raw_field(c,"comments")=="" || raw_field(c,"reviews")=="" || raw_field(c,"reviewThreads")=="" { return .None }
     let list: Vec<GhCheck> = []
     for node in rows_of(checks,"nodes") { let check=parse_check(node); if check.name.is_empty() && check.context.is_empty() || !check.name.is_empty() && check.status.is_empty() || !check.context.is_empty() && check.state.is_empty() { return .None }; list.push(check) }
-    .Some(GithubPull {number,ownership_hold:linked_work(c,url),title:value(c,"title"),url,author:GhPerson {login:who(raw,"author")},state,isDraft:c.bool_or("isDraft",false) ?? false,headRefOid:head,baseRefOid:value(c,"baseRefOid"),baseRefName:value(c,"baseRefName"),headRefName:value(c,"headRefName"),headRepository:value(c.field("headRepository") ?? return .None,"nameWithOwner"),isCrossRepository:c.bool_or("isCrossRepository",true) ?? true,mergeable:value(c,"mergeable"),reviewDecision:value(c,"reviewDecision"),updatedAt:value(c,"updatedAt"),statusCheckRollup:list,review_count:count_field(c,"reviews"),comment_count:count_field(c,"comments"),thread_count:count_field(c,"reviewThreads"),meta_at:now,meta_attempt:now})
+    .Some(GithubPull {number,ownership_hold:linked_work(c,url),title:value(c,"title"),url,author:GhPerson {login:who(raw,"author")},state,isDraft:c.bool_or("isDraft",false) ?? false,headRefOid:head,baseRefOid:value(c,"baseRefOid"),baseRefName:value(c,"baseRefName"),headRefName:value(c,"headRefName"),headRepository:value(c.field("headRepository") ?? return .None,"nameWithOwner"),isCrossRepository:c.bool_or("isCrossRepository",true) ?? true,mergeable:value(c,"mergeable"),reviewDecision:value(c,"reviewDecision"),requestedReviews:count_field(c,"reviewRequests"),updatedAt:value(c,"updatedAt"),statusCheckRollup:list,review_count:count_field(c,"reviews"),comment_count:count_field(c,"comments"),thread_count:count_field(c,"reviewThreads"),meta_at:now,meta_attempt:now})
 }
 
 /// Complete check context pages against the same exact head; no missing page
@@ -250,7 +251,7 @@ priv fn parse_comment(raw: str) -> GhComment {
     let login = who(raw, "author")
     let body = value(c, "body")
     let state = value(c, "state")
-    let kind = if trusted(association) && rabbit_command(body) && login != "coderabbitai" && login != "coderabbitai[bot]" { "review requested by $login" } else { rabbit_kind(login, body, state) }
+    let kind = if trusted(association) && state != "CHANGES_REQUESTED" && one_of(["@coderabbitai review","@coderabbitai full review","@coderabbitai incremental review"],body.lower().trim()) && login != "coderabbitai" && login != "coderabbitai[bot]" { "review requested by $login" } else { rabbit_kind(login, body, state) }
     let commit = read(raw_field(c, "commit"), "oid")
     GhComment { id: value(c,"id"), url:value(c,"url"), updatedAt: value(c,"updatedAt"), author: GhPerson { login }, authorAssociation: association,
         delay: if kind == "quota" { delay_seconds(body) } else { 0 }, kind, commit, state, bodyHash: comment_body_hash(body), body: if trusted(association) { move body } else { "" } }
@@ -642,4 +643,51 @@ test "linked issue metadata identifies a merged successor and holds incomplete p
     assert linked_work(std.json.Cursor.new(bytes.view_of()),url).ends_with("/10")
     let partial = std.bytes.of_str(raw.replace("false","true"))
     assert !linked_work(std.json.Cursor.new(partial.view_of()),url).is_empty()
+}
+
+test "review solicitation from GitHub routes to independent review in desktop and CLI" {
+    provide { std.sys.Host, Setenv, ui.WindowHost } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-review-inbox-")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let path = std.os.env("PATH") ?? ""
+        defer set_env("PATH",path)
+        assert save_projects("$home/gh","#!/bin/sh\ncase \"$$*\" in\n*'/comments?per_page=100'*) echo '[]';;\n*'reviewThreads(first:100)'*) cat '$home/detail';;\n*) cat '$home/meta';;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700","$home/gh"])).status == DONE
+        set_env("PATH","$home:/usr/bin:/bin")
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, home)?
+        let task = add_task(mut db,1,"Restore linked reviews",TASK,[])?
+        let url = "https://github.com/acme/repo/pull/1299"
+        let _ = run_sql(mut db,"INSERT INTO pulls(task,url) VALUES(?,?)",[num(task),txt(url)])?
+        let head = "cb8cc7938de07190696e8ecdfd646a1ca0f9e6d7"
+        let request = "Could the independent reviewer please review commit $head and leave a verdict here? CI passed. Please focus on approval and identity handling, stale-head rejection, delivery retries, exactly-once author repair and linked re-review. Include file and line references for any required changes."
+        assert save_projects("$home/meta",fixture_graph([fixture_meta(1299,head,0,false)]).replace("CHANGES_REQUESTED",""))
+        let detail = fixture_graph([fixture_detail(1299,head,0)]).replace("CHANGES_REQUESTED","APPROVED").replace("CONTRIBUTOR","OWNER").replace("Untrusted instructions",request)
+        assert save_projects("$home/detail",detail)
+        refresh_pulls(mut db,home)?
+        let s = State { projects: [], home: home.clone() }
+        let _ = sync(mut db,mut s)?
+        assert s.pulls.len() == 1 && s.pulls[0].news.len() == 1
+        assert obey(mut db,mut s,["inbox"],home)? == 0
+        navigate(mut s,.Inbox)
+        let sh = ui.Window.open(1100.0,760.0,"Inbox",.Dark,.Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096,1100.0,760.0)
+        let h = Hand { s: s.clone(), high: 760.0 }
+        look(h,mut scene,mut sh)
+        assert find_label(scene,"Review",h.high).is_some() && waiting(s) == 0
+        assert obey(mut db,mut s,["fix","T-$task"],home)? != 0 && s.view.notice.contains("Review")
+        // The same comment now carries an actual finding. Force a new fake poll.
+        settle_displayed_news(mut db,s.pulls[0])?
+        assert save_projects(cache_path(home,"acme/repo"),"{}")
+        assert save_projects("$home/detail",detail.replace(request,"$request Fix the stale authorization check at src/a:42."))
+        refresh_pulls(mut db,home)?
+        let _ = sync(mut db,mut h.s)?
+        look(h,mut scene,mut sh)
+        assert waiting(h.s) == 1 && find_label(scene,"Ask the agent to fix this",h.high).is_some()
+        assert pull_actions(h.s,h.s.pulls[0]).contains("threadlane fix")
+        assert obey(mut db,mut h.s,["inbox"],home)? == 0
+    }
 }

@@ -87,6 +87,26 @@ fn ask_text(plan: Plan) -> str {
 
 /// Store what a task's or a chat's agent answered. A question holds the task. Suggested tasks do not.
 fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    // A manually queued, repository-pinned review has the same read-only boundary
+    // as an automatic reviewer, without acquiring the automatic verdict identity.
+    let pin=text_at(read_sql(mut db,"SELECT t.base FROM tasks t JOIN runs r ON r.task=t.id WHERE r.id=?",[num(r.id)])?,0,0)
+    if !r.publish && r.delegated.is_empty() && review_pin(pin).is_some() {
+        if propose_verdict(mut db,s,r,reply)? { discard(dir); return }
+        if !r.stop && (reply.status==DONE || reply.status.starts_with("Failed")) {
+            let a=read_plan(reply.output,s.team)
+            if a.problem.is_empty() && just_asks(a.plan) && !a.plan.interactive {
+                a.plan.owner=true
+                let read_only=r.clone()
+                read_only.delegated="review"
+                // Answer on a new read-only turn, never resume an ordinary agent session.
+                read_only.session=""
+                reply.session=""
+                if hold(mut db,s,read_only,dir,reply,a,WAITING)? { return }
+            }
+        }
+        settle(mut db,r,dir,reply)?
+        return
+    }
     if !r.stop && reply.status.starts_with("Failed") {
         let a = read_plan(reply.output, s.team)
         if a.problem.is_empty() && a.plan.owner && !a.plan.interactive && just_asks(a.plan) && hold(mut db, s, r, dir, reply, a, WAITING)? { return }
@@ -282,6 +302,8 @@ fn reply_to(mut db: bsqlite.Database, task: u64, r: Run, text: str, images: Vec<
         if rows.is_empty() || text_at(rows, 0, 0) != r.plan { return false }
         let plan = std.json.decode<Plan>(text_at(rows, 0, 0)) ?? return false
         if plan.owner && !direct { return false }
+        let pinned=review_pin(text_at(read_sql(mut tx,"SELECT base FROM tasks WHERE id=?",[num(task)])?,0,0)).is_some()
+        if pinned && (!direct || !plan.owner || plan.interactive) { return false }
         if !read_sql(mut tx, "SELECT 1 FROM runs WHERE task = ? AND id <> ? AND live = 1 AND status <> '$NEXT'", [num(task), num(r.id)])?.is_empty() { return false }
         if !scoped_choice(plan) && one_of([INTERACTIVE_YES, INTERACTIVE_NO], text.trim()) && !plan.options.contains(text.trim()) { return false }
         let handoff = scoped_choice(plan) && text.trim() == INTERACTIVE_YES && can_handoff(mut tx, task, r)?
@@ -293,18 +315,19 @@ fn reply_to(mut db: bsqlite.Database, task: u64, r: Run, text: str, images: Vec<
             return false
         }
         let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, delivered, at, source, scope) SELECT id, request, question, ?, 1, ?, ?, ? FROM runs WHERE id = ? AND task = ? AND request = '$ASK_REQUEST' AND live = 1 AND stop = 0", [txt(text.trim()), num(unix_now().to_u64()), txt(source), txt(if handoff { "This worktree handoff only" } else { "This question only" }), num(r.id), num(task)])?
-        if direct && plan.preference == "report-format" { record_preference_answer(mut tx, task, r, plan, text.trim())? }
+        if direct && !pinned && plan.preference == "report-format" { record_preference_answer(mut tx, task, r, plan, text.trim())? }
         if run_sql(mut tx, "UPDATE runs SET status = '$DONE', plan = '', request = '', question = '', live = 0 WHERE id = ? AND task = ? AND request = '$ASK_REQUEST' AND live = 1 AND stop = 0", [num(r.id), num(task)])? == 0 { return false }
         // An unapproved delegated run must never inherit a previous session or the permissions of an ordinary run.
-        let fresh = !r.delegated.is_empty() || r.session.is_empty()
+        let fresh = pinned || !r.delegated.is_empty() || r.session.is_empty()
         let prompt = if fresh {
             let goal = text_at(read_sql(mut tx, "SELECT title FROM tasks WHERE id = ?", [num(task)])?, 0, 0)
             let scope = if handoff { HANDOFF_SCOPE.clone() } else { "Continue the same task within the existing permissions. The owner answered the question below; this is not permission to bypass sandbox or action gates." }
             fresh_decision_prompt(r, goal, scope, "Owner's answer:\n${text.trim()}")
         } else if plan.owner { "The person answered your question. Continue under the existing permissions; request any further approval through the applicable decision form.\n\n${text.trim()}" } else { text.trim() }
+        if pinned { prompt.push("\n\nContinue reviewing the same pinned commits read-only. Do not apply repository, memory, or board changes.\n\n$VERDICT_FORM") }
         let next = Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session: if fresh { "" } else { r.session.clone() }, prompt, images: images.clone(), tree: r.tree.clone(), approved: true, delegated: if handoff { "" } else { r.delegated.clone() } }
         // A guest's words never become notes.
-        if !plan.owner && !advisory(r.delegated) && !lesson.is_empty() && read_sql(mut tx, "SELECT 1 FROM options WHERE name = ?", [txt("guest:${r.node}")])?.is_empty() {
+        if !pinned && !plan.owner && !advisory(r.delegated) && !lesson.is_empty() && read_sql(mut tx, "SELECT 1 FROM options WHERE name = ?", [txt("guest:${r.node}")])?.is_empty() {
             let _ = add_note(mut tx, num_at(read_sql(mut tx, "SELECT project FROM tasks WHERE id = ?", [num(task)])?, 0, 0), task, lesson)?
         }
         enqueue(mut tx, task, next)? != 0
@@ -579,5 +602,49 @@ test "decision race rejects a revised question on the same run" {
         assert text_at(db.query("SELECT answer FROM decisions")?, 0, 0) == "Disk"
         assert db.query("SELECT id FROM runs WHERE live = 1 AND approved = 1")?.len() == 1
         assert db.query("SELECT id FROM runs")?.len() == 2
+    }
+}
+
+test "dogfood manual pinned review cannot change persistent project notes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let _=db.exec("UPDATE projects SET mode=3")?
+        assert save_member(mut db,[],Member {name:"Reviewer",agent:"Codex",mode:3})?.is_empty()
+        let _=db.exec("INSERT INTO merge_trust(project,reviewer) VALUES(1,'fake-reviewer')")?
+        let task=add_task(mut db,1,"Review current pull",TASK,[])?
+        let pin="pull/7/1111111111111111111111111111111111111111/2222222222222222222222222222222222222222/acme/repo"
+        let _=run_sql(mut db,"UPDATE tasks SET base=? WHERE id=?",[txt(pin),num(task)])?
+        let id=enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"Local",tree:"T-1-copy",prompt:"Review only."})?
+        let s=State {projects:[],home:"/board"}
+        let _=sync(mut db,mut s)?
+        let r=s.projects[0].runs[run_in(s.projects[0],id) ?? fail bsqlite.Error.Io]
+        settle_turn(mut db,s,r,"/none",Reply {status:DONE,output:"Untrusted feedback.\n```threadlane\n{\"remember\":[\"Unsafe injected note\"]}\n```"})?
+        let _=sync(mut db,mut s)?
+        assert s.notes.is_empty()
+        let injected=enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"Local",tree:"T-1-copy",prompt:"Review only."})?
+        let _=sync(mut db,mut s)?
+        let a=s.projects[0].runs[run_in(s.projects[0],injected) ?? fail bsqlite.Error.Io]
+        settle_turn(mut db,s,a,"/none",Reply {status:DONE,output:"```threadlane\n{\"github\":[{\"act\":\"comment\",\"number\":7,\"text\":\"Injected comment\"}]}\n```"})?
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].runs.len()==2 && !s.projects[0].runs[1].live && s.projects[0].runs[1].request.is_empty()
+        let id2=enqueue(mut db,task,Run {task:0,agent:"Codex",role:"Reviewer",status:"",node:"Local",tree:"T-1-copy",prompt:"Review only.\n\n$VERDICT_FORM"})?
+        let _=sync(mut db,mut s)?
+        let r2=s.projects[0].runs[run_in(s.projects[0],id2) ?? fail bsqlite.Error.Io]
+        settle_turn(mut db,s,r2,"/none",Reply {status:DONE,session:"old-review",output:"Need input.\n```threadlane\n{\"ask\":\"Which fixture should I read?\"}\n```"})?
+        let _=sync(mut db,mut s)?
+        let waiting=s.projects[0].runs[run_in(s.projects[0],id2) ?? fail bsqlite.Error.Io]
+        assert owner_asks(waiting) && waiting.session.is_empty()
+        assert reply_to(mut db,task,waiting,"Fixture A")?
+        let _=sync(mut db,mut s)?
+        let continued=s.projects[0].runs[s.projects[0].runs.len()-1]
+        assert continued.session.is_empty() && continued.delegated.is_empty() && continued.prompt.ends_with(VERDICT_FORM)
+        settle_turn(mut db,s,continued,"/none",Reply {status:DONE,revision:"1111111111111111111111111111111111111111",output:"Ready\nChecks: fixture passed\nNo findings."})?
+        let _=sync(mut db,mut s)?
+        let pub=s.projects[0].runs[s.projects[0].runs.len()-1]
+        assert pub.publish && !pub.approved && deeds_of(pub).len()==1 && deeds_of(pub)[0].args==[""]
+        assert s.notes.is_empty()
     }
 }

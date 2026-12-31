@@ -1212,6 +1212,34 @@ test "remote routine and standalone issue facts cross the worker ticket, Inbox a
     }
 }
 
+test "desktop Inbox offers review for draft notices and Fix for a failed check" {
+    provide { ui.WindowHost } {
+        let g = sample()
+        g.live = []
+        navigate(mut g, .Inbox)
+        let p = Pull { task: 1, url: "https://github.com/example/web/pull/42", state: "OPEN", words: "Draft, 2 of 3 checks running" }
+        assert rabbit_news(mut p, std.json.encode(GhComment { kind: "draft skipped", id: "IC_42", updatedAt: "2026-12-30T20:00:00Z" }))
+        g.pulls = [p.clone()]
+        let sh = ui.Window.open(1100.0, 620.0, "Inbox", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1100.0, 620.0)
+        let h = Hand { s: g.clone(), high: 620.0 }
+        look(h, mut scene, mut sh)
+        let actions = ui.key("window").child("middle").child("project").child("requests").child("pull1-${p.url}").child("act")
+        assert waiting(g) == 0 && scene.control(actions.child("fix").child("action")).is_none()
+        let (x,y) = find_label(scene, "Review", h.high) ?? { assert false; return }
+        send(mut h,mut scene,.Down { x,y })
+        send(mut h,mut scene,.Up { x,y })
+        assert h.sent.len() == 1 && h.sent[0] is .ReviewNews(1,_)
+        p.words = "Draft, 1 of 3 checks failed"
+        p.news.push(News { key: "checks abc", text: "Failed checks:\n- test" })
+        g.pulls = [p.clone()]
+        h.s = g.clone()
+        look(h,mut scene,mut sh)
+        assert find_label(scene,"Ask the agent to fix this",h.high).is_some()
+    }
+}
+
 test "GitHub approvals opt-in preset enables and revokes every scoped action for one repo" {
     provide { std.sys.Host, ui.WindowHost } {
         let tmp = std.test.TempDir.with_prefix("threadlane-preset-ui-")?

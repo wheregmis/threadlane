@@ -782,7 +782,7 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
     }
     let waiting = false
     for job in s.live { if !job.request.is_empty() { waiting = true } }
-    for p in s.pulls { if needs_look(p) || repair_intent_for_pull(s, p) is .Some(_) { waiting = true } }
+    for p in s.pulls { if !p.news.is_empty() || needs_look(p) || visible_repair(s, p) is .Some(_) { waiting = true } }
     if !waiting {
         nothing(mut v, "tray", "Nothing needs you", "Agents ask here before they start, run a command or open a pull request, and when they need a decision.") { mut _v => }
         return
@@ -798,7 +798,7 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
             if open_ask(s) == .Some(at) { request_card(s, at, many, mut v) } else { ask_line(s, job, mut v) }
         }
         for x in s.pulls {
-            if !needs_look(x) && repair_intent_for_pull(s, x) is .None { continue }
+            if x.news.is_empty() && !needs_look(x) && visible_repair(s, x) is .None { continue }
             for p in s.projects { if spot(p, x.task) is .Some(k) { pull_card(s, x, "${project_name(p)} · ${tag(p, k)} · ${headline(p.tasks[k].text, 50)}", mut v) } }
         }
     }

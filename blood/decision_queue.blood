@@ -115,7 +115,7 @@ fn question_row(s: State, job: Live, source: str) -> Option<DecisionRow> {
 }
 
 fn news_row(s: State, x: Pull, source: str) -> Option<DecisionRow> {
-    if !needs_look(x) { return .None }
+    if x.news.is_empty() && !needs_look(x) { return .None }
     let .Some((i, k)) = task_spot(s, x.task) else { return .None }
     let p = s.projects[i]
     if p.gone_as != 0 || away(p, k) != 0 { return .None }
@@ -251,7 +251,7 @@ fn decision_allowed(s: State, msg: Msg, root: str) -> bool needs { std.sys.Fs, s
     if !s.decisions.showing && s.decisions.focus is .None { return true }
     let run: Option<(u64, u64)> = match msg {
         .Answer(id, rev, _, _) | .Refuse(id, rev, _) | .Save(id, rev) | .Never(id, rev) | .Always(id, rev, _) | .Reply(id, rev, _) | .StartOnly(id, rev, _) => .Some((id, rev))
-        .FixPull(_, _) | .SkipNews(_) | .Publish(_) | .Unfollow(_, _) => .None
+        .ReviewNews(_, _) | .FixPull(_, _) | .SkipNews(_) | .Publish(_) | .Unfollow(_, _) => .None
         _ => return true
     }
     let .Some(row) = s.decisions.focus else { return false }
@@ -261,7 +261,8 @@ fn decision_allowed(s: State, msg: Msg, root: str) -> bool needs { std.sys.Fs, s
         let .Some(i) = focused_news(s, row) else { return false }
         let x = s.pulls[i]
         let exact = match msg {
-            .FixPull(task, shown) => task == row.task && shown.len() == 1 && std.json.encode(shown[0]) == std.json.encode(x)
+            .ReviewNews(task, url) => task == row.task && url == x.url && is_pull(url) && !repairable(x) && !x.news.is_empty()
+            .FixPull(task, shown) => repairable(x) && task == row.task && shown.len() == 1 && std.json.encode(shown[0]) == std.json.encode(x)
             .SkipNews(key) => key == dismiss_key(x)
             .Publish(id) => id != 0 && id == x.behind
             .Unfollow(task, url) => task == row.task && url == x.url && x.follow

@@ -202,6 +202,9 @@ test "linked reviews hand one repair to the original author and publish a fresh 
                 store_pull(mut db,shown,head)?
                 let restart = State {home:home.clone(),projects:[]}
                 let _ = sync(mut db,mut restart)?
+                assert restart.pulls[0].news.len()==shown.news.len() && restart.live.len()==1
+                assert claim_queued_news(mut db,restart.projects[0].runs[restart.live[0].index].id)?
+                let _=sync(mut db,mut restart)?
                 assert restart.pulls[0].news.is_empty() && restart.live.len() == 1
                 let repair = restart.projects[0].runs[restart.live[0].index]
                 assert repair.task == 0 && repair.session == "original" && repair.tree == tree && repair.prompt.contains("fix the upper bound")
