@@ -1401,7 +1401,7 @@ unknown files, worktrees, patches, logs, credentials and unrelated directories s
 Cleanup fails closed on missing or unreadable roots, inaccessible/EIO path probes, symlinked
 cache parents, and any path that resolves outside an allowed root, then revalidates under the
 workspace lock immediately before touching the store, including directory device and inode
-identities. Only entries matching the audited Blood 0.0.27 generated store layout (Blood 0.0.28 retains the store/cache ABI) are removed.
+identities. Only entries matching observed Blood 0.0.27/0.0.28 generated store layouts are removed.
 Unexpected files, directories, links or a concurrently replaced store are preserved by restoring
 the store or leaving it in the private `.threadlane-quarantine` directory instead of recursively
 deleting it. Locks coordinate with Blood; they are not a guarantee against arbitrary
