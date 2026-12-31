@@ -3,7 +3,7 @@ Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures
 From the repository root, run `make check`, `make test`, and `make build` (or prefix standalone Blood commands with
 `python3 -B scripts/blood_cache.py run --`) so validation shares the bounded, owned compiler cache
 described in `README.md#validation-caches-and-temporary-files`.
-Validate both workspace members after edits (the compiler auto-syncs disk).
+Validate all workspace members after edits (the compiler auto-syncs disk).
 
 For isolated compiler validation, use `python3 -B scripts/blood_cache.py run --scratch-db -- blood ...` from the workspace root. It owns and removes the disposable database instead of leaving a raw `--db` directory.
 

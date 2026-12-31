@@ -73,13 +73,15 @@ The Makefile uses `scripts/blood_cache.py` to keep the compiler cache outside ch
 
 ### Repository
 
-The Blood workspace keeps the app and its local libraries in one pinned build, with a shared dependency lock. The app stays in `blood/`; new reusable packages live under `pkg/`. `make check` and `make test` cover both workspace members.
+The Blood workspace keeps the app and its local libraries in one pinned build, with a shared dependency lock. The app stays in `blood/`; new reusable packages live under `pkg/`. `make check` and `make test` cover all workspace members.
 
 | Path | Purpose |
 |---|---|
 | [`workspace.blood`](workspace.blood) | Workspace members and Blood compiler pin |
 | [`package.lock`](package.lock) | Shared lock for fetched Blood dependencies |
 | [`pkg/identity/`](pkg/identity/) | Pure legacy identity hash, without host capabilities or FFI |
+| [`pkg/diff/`](pkg/diff/) | Pure unified diff parser and quote formatter |
+| [`pkg/check-report/`](pkg/check-report/) | Pure workflow job results and report formatter |
 | [`blood/`](blood/) | Native UI, CLI, local hub, task scheduling, approvals, workers, persisted board and tests |
 | [`ios/`](ios/) | iPhone companion and device/relay integration |
 | [`relay/`](relay/) | Optional Cloudflare Worker and Durable Object transport |

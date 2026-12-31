@@ -8,4 +8,4 @@ session.local.json
 /worker-artifact/
 
 /.blood/
-/pkg/identity/.blood/
+/pkg/*/.blood/
