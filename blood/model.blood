@@ -10,6 +10,8 @@ namespace threadlane
     @std.Json(omit_empty) review_link: Option<AutoReviewOutcome> = .None
     @std.Json(omit_empty) review_parent: Option<u64> = .None
     @std.Json(omit_empty) workflow_stage: Option<bool> = .None
+    @std.Json(omit_empty) workflow_receipt: Option<WorkflowReceipt> = .None
+    workflow_exact: bool = false
     id: u64 = 0
     text: str = ""
     // TASK, CHAT or GOAL. A goal has a lead, and `goal` is the id of the goal that this task came from, or 0.

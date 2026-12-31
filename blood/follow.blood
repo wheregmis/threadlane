@@ -97,7 +97,7 @@ const REVIEW_FORM: str = "Read the code around the changes too, and run the test
 const REVIEW_BACK: str = "This is a review of your work"
 
 /// Queue a review of a finished task. The reviewer gets a copy that has the work.
-fn review_task(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, name: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+fn review_task(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, name: str, workflow_tail: Option<WorkflowReceipt> = .None) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let p = s.projects[i]
     let id = p.tasks[k].id
     let .Some(j) = last_work(p, k) else { s.view.notice = "${tag(p, k)} has no work to review."; return 0 }
@@ -138,6 +138,10 @@ fn review_task(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, name: str
     }
     let by=change_reviewer(s,r,r.changes) ?? { s.view.notice="Local review is currently blocked: ${change_review_blocker(s,r,r.changes)} Publish the exact PR and choose Review there."; return 0 }
     db.transaction_immediate { mut tx =>
+        if workflow_tail is .Some(tail) {
+            let raw=text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(workflow_receipt_key(tail.input.run))])?,0,0)
+            if raw!=std.json.encode(tail) || tail.digest!=stored_review_author_digest(mut tx,tail.input.run)? || !workflow_input_current(mut tx,tail.input)? {return 0u64}
+        }
         let key="auto-review-outcome:$id"
         let saved=std.json.decode<AutoReviewOutcome>(text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)) ?? return 0u64
         let current=num_at(read_sql(mut tx,"SELECT COALESCE(MAX(id),0) FROM runs WHERE task=? AND publish=0",[num(id)])?,0,0)

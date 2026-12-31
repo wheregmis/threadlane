@@ -63,6 +63,30 @@ ending successfully is not proof that its goal, checks or review succeeded.
   predecessor rerun after downstream reservation; wrong checkout/commit;
   missing or failed evidence; old manual workflows remain readable.
 
+**Protocol 50 provenance slice (P1).** Fresh ordinary stages on one owned
+Git station bind the canonical workflow definition, role/provider/model,
+worker mapping, exact job and preceding commit to a durable input record in
+the board's existing options table. The worker reports its verified clean
+start/end commits and checkout identity; a no-change stage must preserve
+the exact preceding commit. The hub accepts a receipt only for the current
+claimed run and a valid complete task-outcome block with nonempty checks.
+A partial, blocker, stop/defer, missing receipt or provider error cannot
+advance or trigger a review. Existing unverified runs remain historical;
+a workflow enrolled in exact receipts cannot fall back to an older
+unverified author.
+
+These structured check descriptions are **agent-reported evidence**, not
+machine-attested command/exit results. They do not independently establish
+that a test passed. Owners still inspect evidence and start stages manually.
+An exact code review from before a no-change verification is identified as
+such, never a fresh post-check verdict. Host-owned command/exit evidence,
+fresh workflow-final review policy, cross-machine published input support,
+automatic transitions, and exact interrupted-stage resume/retry remain
+separate follow-ups. In this slice, failed/stale attempts and structured
+requests for external actions stop with an explicit reason; a fresh stage
+or separately authorized ordinary task is required. No approval is granted
+by a stage receipt.
+
 ### 2. Bounded automatic progression and repair
 
 - [ ] Add an explicit, owner-selected auto-advance mode to a workflow
