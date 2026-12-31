@@ -229,6 +229,21 @@ fn going(s: State) -> Vec<u64> {
     move out
 }
 
+priv fn sidebar_title(p: Project, k: u64) -> str {
+    if p.tasks[k].kind == CHAT { "Chat" } else { headline(topic(p, k), 80) }
+}
+
+test "running Lead messages keep their prompt in Chat and delegated work retains its title" {
+    let s = State {}
+    s.projects[0].tasks = [Task { kind: CHAT }, Task { text: "Review attachment" }]
+    s.projects[0].runs = [Run { task: 0, agent: "Lead", status: RUNNING, prompt: "Private message" }]
+    s.live = [Live { project: 0, index: 0, dir: "" }]
+    assert going(s) == [0u64]
+    assert topic(s.projects[0], 0) == "Private message"
+    assert sidebar_title(s.projects[0], 0) == "Chat"
+    assert sidebar_title(s.projects[0], 1) == "Review attachment"
+}
+
 /// How long something has gone on, as short as a sidebar needs.
 fn lasted(now: i64, since: u64) -> str {
     if since == 0 || now == 0 { return "" }
@@ -261,7 +276,7 @@ priv fn going_list(s: State, mut v: ui.View<Msg>) {
         let here = if !job.request.is_empty() { s.view.page == .Inbox && s.view.ask == ask_id(s, job) } else { s.project == job.project && (if p.tasks[r.task].kind == CHAT { s.view.page == .Chat } else { s.view.page == .Tasks && s.task == .Some(r.task) }) }
         let st = ui.Style { bg: .Some(if here { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, RAISED)), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0) }
         let when = lasted(s.now, r.since)
-        let name = headline(topic(p, r.task), 80)
+        let name = sidebar_title(p, r.task)
         press(mut v, "going${r.id}-${all[at]}", "${project_name(p)}, $name, ${r.status}${if when.is_empty() { "" } else { ", $when" }}", 0u8, ui.Box { h: .Fixed(30.0), align: .Center, gap: 9.0 }, st, going_action(s, all[at])) { mut v =>
             v.row("mark", ui.Box { w: .Fixed(17.0), justify: .Center }) { mut v =>
                 let (symbol, color) = tone(r.status)

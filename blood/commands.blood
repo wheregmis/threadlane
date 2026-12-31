@@ -339,8 +339,8 @@ priv fn skills_command(mut db: bsqlite.Database, mut s: State, move args: Vec<st
     0u8
 }
 
-priv fn approvals_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { bsqlite.Error } {
+fn approvals_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { bsqlite.Error } {
     let n = args.len()
     let usage = usage_of("approvals")
     if n == 3 && (args[1] == "ceiling" || args[1] == "default") {
@@ -352,9 +352,19 @@ priv fn approvals_command(mut db: bsqlite.Database, mut s: State, move args: Vec
         say(if ceiling { "Space approval ceiling set to ${args[2]}." } else { "New projects will use ${args[2]}." })
         return 0u8
     }
-    if n > 3 { return problem(usage) }
     if !enter(mut s, cwd) { return no_folder(cwd) }
     let id = s.projects[s.project].id
+    if n >= 2 && args[1] == "github" {
+        if n == 5 {
+            if !listed(["ask", "allow"], args[4]) || !change_github(mut db, s, s.projects[s.project], args[2], args[3], args[4] == "allow")? { return problem("Use an attached owner/repo, comment|title|labels and ask|allow.") }
+            let _ = load_rules(mut db, mut s)?
+        } else if n != 2 { return problem(usage) }
+        for repo in visible_targets(s, s.projects[s.project]) {
+            for k in 0..3 { say("$repo ${GITHUB_SCOPES[k]} ${github_setting(s, id, repo, GITHUB_SCOPES[k])}") }
+        }
+        return 0u8
+    }
+    if n > 3 { return problem(usage) }
     if n == 3 && listed(AUTO_FEATURES, args[1]) {
         if args[2] != "on" && args[2] != "off" { return problem(usage) }
         set_option(mut db, "auto-${args[1]}:$id", if args[2] == "on" { "1" } else { "0" })?
@@ -393,7 +403,8 @@ priv fn import_command(mut db: bsqlite.Database, mut s: State, move args: Vec<st
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let n = args.len()
     let usage = usage_of("import")
-    if n > 3 { return problem(usage) }
+    let preview = n == 4 && args[3] == "--preview-rules"
+    if n > 3 && !preview { return problem(usage) }
     let names: Vec<str> = []
     if n > 1 { names.push(args[1].clone()) }
     else { for entry in std.sys.Fs.list(old_spaces()) ?? [] { if !entry.name.starts_with(".") { names.push(entry.name.clone()) } } }
@@ -412,15 +423,40 @@ priv fn import_command(mut db: bsqlite.Database, mut s: State, move args: Vec<st
         let found = old_projects(mut old) catch { e => return problem("$from is not a database this app can read: ${bsqlite.error_text(e)}") }
         if n < 3 {
             say(name)
-            for p in found { say("  ${p.1}") }
+            for p in found {
+                say("  ${p.1}")
+                let workers = prior_workers(mut old, p.0) catch { e => { say("    Machine inventory unavailable: ${bsqlite.error_text(e)}"); [] } }
+                for label in workers { say("    Rust machine · ${std.json.encode(label)}") }
+            }
+            say("In Machines, pair afresh or verify an enrolled Blood worker by ID. Names can repeat. Map the project and rerun this listing to retry.")
+            for node in s.ssh {
+                let folder = route(s, node)
+                let installed = roster(folder, node)
+                let caps = capabilities_at(folder, node)
+                say("  ${worker_name(s, node)} ($node) · ${cached_build(route(s, node))}")
+                for project in s.projects {
+                    let label = place_on(s, node, project.id)
+                    let checkout = checkout_status(caps, label)
+                    say("    ${project.directory} · $label · $checkout")
+                    for member in s.team {
+                        let status = reconnect_status(role_eligible(s, node, project.id), installed, member.agent)
+                        say("    ${project.directory} · ${member.name} · $status")
+                    }
+                }
+            }
             continue
         }
         let pick = 0u64
         for p in found { if p.1.lower() == args[2].trim().lower() { pick = p.0 } }
         if pick == 0 { return problem("There is no project ${args[2]} in $name. List them with: threadlane import $name") }
+        if preview {
+            for line in compare_rules(mut old, pick)? { say(line) }
+            continue
+        }
         if !enter_or_add(mut db, mut s, cwd)? { return problem("Cannot add $cwd.") }
         let p = s.projects[s.project]
-        for line in bring(mut db, mut old, pick, p.id, memory_dir(), std.path.file_name(from) ?? "space")? { say(line) }
+        say("Current notes and shared instructions will be readable by agents in this project. Revision copies stay local for manual review.")
+        for line in bring(mut db, mut old, pick, p.id, project_memory(p.directory), memory_key(real_path(from)))? { say(line) }
         say("Imported into ${p.directory}. The Rust app's data was only read.")
     }
     if n < 3 { say("\nIn the project's folder, run: threadlane import SPACE PROJECT") }

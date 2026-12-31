@@ -19,7 +19,7 @@ namespace threadlane
 // v36 combines approval provenance and revisions, merge subjects, roster targets and machine metadata.
 // v38 combines operator follow-ups, displayed Fix news, merge controls and reviewed intent metadata.
 const MIN_FAR_VERSION: u64 = 38
-const FAR_VERSION: u64 = 41
+const FAR_VERSION: u64 = 42
 
 fn compatible_far(v: u64) -> bool { v >= MIN_FAR_VERSION && v <= FAR_VERSION }
 fn compatible_schema(s: u64) -> bool { s >= 38 && s <= SCHEMA_VERSION }
@@ -211,6 +211,12 @@ priv fn do_wish(mut db: bsqlite.Database, mut s: State, raw: str) -> str needs {
     act(mut db, mut s, w.msg, "Linked client") catch { e => { s.view.save_error = true; s.view.notice = bsqlite.error_text(e) } }
     let _ = ensure_hub(s.home)
     let p = s.projects[s.project].clone()
+    s.view.github_remote = "Linked"
+    s.view.github_project = p.id
+    s.view.github_targets = []
+    if w.msg is .Go(.Approvals) || s.view.page == .Approvals {
+        for repo in visible_targets(s, p) { s.view.github_targets.push(repo.clone()) }
+    }
     let back = Wish { msg: .Tick, view: s.view.clone(), at: place_of(s), draft: p.draft, task_draft: p.task_draft, images: packed(s) }
     drop_pictures(mut s)
     std.json.encode(back)
@@ -425,7 +431,7 @@ fn for_board(msg: Msg) -> bool {
             | .Resume(_, _) | .QueueFollowup(_) | .WithdrawFollowup(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(_) | .HoldAll(_) | .Run
             | .ChatReply(_, _) | .Submit | .AddRepos(_) | .MainRepo(_) | .MakeProject | .After(_) | .Plan | .Stop(_) | .StopAll(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .RoutineNotify(_, _) | .SaveProject | .PutProject(_)
             | .UpdateCli(_) | .SaveCli | .Option(_, _) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _, _) | .Mode(_) | .Always(_, _, _) | .Merge | .MergeRule(_, _) | .CancelMerge(_) | .CloseFlag(_, _)
-            | .Forget(_) | .Login | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .AddNote
+            | .GithubGrant(_, _, _, _) | .Forget(_) | .Login | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .AddNote
             | .RevertPage(_, _) | .SaveDraft | .KeepNote(_, _) | .FixPull(_, _) | .SkipNews(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep
             | .SyncModels | .Period(_) | .SaveBase => true
         .MachineHost(_) | .MachineName(_) | .WorkerLabel(_) | .WorkerArtifacts(_) | .MachineFolder(_) | .Asked | .SpaceHost(_) | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .SureDelete(_) | .Scan
@@ -619,6 +625,7 @@ test "a linked space has the other computer's board, and a click is done there" 
         let j = run_in(s.projects[0], run) ?? fail bsqlite.Error.Corrupt
         let _ = do_wish(mut there, mut far, std.json.encode(wish_of(s, .Answer(run, s.projects[0].runs[j].rev, "/draft", true))))?
         let history = std.json.decode<Wish>(do_wish(mut there, mut far, std.json.encode(wish_of(s, .Go(.Approvals))))?) ?? fail bsqlite.Error.Corrupt
+        assert history.view.github_remote == "Linked" && history.view.github_project == 1
         assert history.view.decided[0].provenance == "Linked client · This draft PR only"
         // The other computer can count its projects differently. A click for one that it does not have does nothing.
         let swapped = State { projects: [Project { id: 8 }, Project { id: 1, tasks: [Task { id: 5 }, Task { id: one }] }], home: "/there" }
@@ -659,7 +666,7 @@ test "a change to what linked computers exchange comes with a new version" {
                 all = "$all$shape"
             }
         }
-        assert compatible_far(38) && compatible_far(39) && compatible_far(40) && compatible_far(41) && !compatible_far(37)
+        assert compatible_far(42) && compatible_far(38) && compatible_far(39) && compatible_far(40) && compatible_far(41) && !compatible_far(37)
         assert compatible_schema(38) && !compatible_schema(37) && !all.is_empty()
     }
 }

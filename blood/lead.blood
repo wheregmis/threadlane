@@ -43,6 +43,7 @@ const PLAN_LIMIT: u64 = 12
     // Longer notes, and rules that only a nightly tidying offers the person.
     @std.Json(omit_empty) pages: Vec<NotePage> = []
     @std.Json(omit_empty) suggest: Vec<str> = []
+    @std.Json(omit_empty) github_bound: str = ""
     @std.Json(omit_empty) github: Vec<Deed> = []
     // The agent has more to do once its GitHub requests are done.
     resume: bool = false
@@ -232,8 +233,14 @@ fn plan_rows(question: str) -> (Vec<Vec<str>>, Vec<str>) {
     (move steps, move rest)
 }
 
+priv fn interrupted_inventory(message: str, reason: str) -> str {
+    let report = std.json.decode<InventoryReport>(message.trim()) ?? InventoryReport {}
+    report.blocked = "$reason ${report.blocked}".trim()
+    std.json.encode(report)
+}
+
 /// Store a lead's answer. A plan keeps the run open until the person answers it.
-fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply, survey_program: str = "") needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if !r.stop && reply.status.starts_with("Failed") {
         let a = read_plan(reply.output, s.team)
         if a.problem.is_empty() && a.plan.owner && !a.plan.interactive && just_asks(a.plan) && hold(mut db, s, r, dir, reply, a, WAITING)? { return }
@@ -241,7 +248,61 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
     if reply.status == DONE {
         let a = read_plan(reply.output, s.team)
         if a.problem.is_empty() {
-            check_label_answer(s, r, mut a, mut reply)
+            let current = s.clone()
+            if project_of(s,r.id) is .Some(index) {
+                let project = s.projects[index]
+                if r.task < project.tasks.len() && wants_labels(project.tasks[r.task].text) && !just_asks(a.plan) {
+                    for slot in 0..s.routines.len() {
+                        let routine = s.routines[slot]
+                        if routine.task != project.tasks[r.task].id { continue }
+                        if r.routine == 0 && r.prompt != project.tasks[r.task].text && !r.prompt.starts_with(SENT_BACK) { continue }
+                        let correcting = r.prompt.starts_with(SENT_BACK) && r.prompt.contains(INVENTORY_FORM)
+                        if !routine.github.starts_with(LABEL_HEADER) || r.prompt.starts_with(SENT_BACK) {
+                            let inventory = survey_labels(project.directory,survey_program)
+                            if !inventory.problem.is_empty() {
+                                if correcting {
+                                    reply.output = interrupted_inventory(a.message,inventory.problem)
+                                    settle(mut db,r,dir,reply)?
+                                    return
+                                }
+                                reply.status = "Label inventory unavailable"
+                                reply.output = "Partial inventory. No labels requested. ${inventory.problem}"
+                                settle(mut db,r,dir,reply)?
+                                return
+                            }
+                            let snapshot = "$LABEL_HEADER${std.json.encode(inventory)}"
+                            if correcting && (!r.prompt.contains("\n$snapshot$SCAN_MARK") || !routine.github.starts_with(LABEL_HEADER) || routine.github.lines()[0] != snapshot) {
+                                reply.output = interrupted_inventory(a.message,"Repository, issues or labels changed during correction. Refresh the inventory on the next survey.")
+                                settle(mut db,r,dir,reply)?
+                                return
+                            }
+                            if run_sql(mut db,"UPDATE routines SET github = ? WHERE id = ? AND task = ? AND github = ?",[txt(snapshot),num(routine.id),num(routine.task),txt(routine.github)])? == 0 {
+                                if correcting {
+                                    reply.output = interrupted_inventory(a.message,"Another survey changed the inventory. Retry on the next survey.")
+                                    settle(mut db,r,dir,reply)?
+                                    return
+                                }
+                                reply.status = "Label inventory changed"
+                                reply.output = "Partial inventory. Another run updated the evidence."
+                                settle(mut db,r,dir,reply)?
+                                return
+                            }
+                            current.routines[slot].github = snapshot
+                        }
+                        break
+                    }
+                }
+            }
+            if !just_asks(a.plan) { check_label_answer(current, r, mut a, mut reply) }
+            if !a.problem.is_empty() {
+                a.message = if r.prompt.contains(INVENTORY_FORM) { interrupted_inventory(a.message,a.problem) } else { "Partial inventory. No changes applied. ${a.problem}" }
+                if !send_back(mut db,current,r,reply,a)? {
+                    if !r.prompt.contains(INVENTORY_FORM) { reply.status = "Incomplete label inventory" }
+                    reply.output = a.message.clone()
+                    settle(mut db,r,dir,reply)?
+                } else { discard(dir) }
+                return
+            }
             if reply.status != DONE { settle(mut db, r, dir, reply)?; return }
         }
         if a.plan.interactive { a.problem = "Only delegated work on its own worktree can request an ordinary-approval handoff." }
@@ -252,7 +313,27 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
             reply.output = "${a.problem} Reply to the lead to ask for a new one.\n\n${reply.output}"
         } else {
             if hold_management(mut db, s, r, dir, reply, a)? { return }
-            if project_of(s, r.id) is .Some(i) && r.task < s.projects[i].tasks.len() && is_dream(s, s.projects[i].tasks[r.task].id) { only_notes(mut a) }
+            if project_of(s, r.id) is .Some(i) && r.task < s.projects[i].tasks.len() && is_dream(s, s.projects[i].tasks[r.task].id) {
+                only_notes(mut a)
+                let evidence: Vec<Run> = []
+                let batch = read_sql(mut db, "SELECT id FROM runs WHERE tidied = ?", [num(r.id)])?
+                for source in s.projects[i].runs {
+                    for j in 0..batch.len() {
+                        if source.id == num_at(batch, j, 0) && source.task < s.projects[i].tasks.len() {
+                            let item = source.clone()
+                            item.task = s.projects[i].tasks[source.task].id
+                            evidence.push(move item)
+                            break
+                        }
+                    }
+                }
+                let offers: Vec<str> = []
+                for suggestion in a.plan.suggest {
+                    let offer = nightly_offer(suggestion, evidence)
+                    if !offer.is_empty() { offers.push(offer) }
+                }
+                a.plan.suggest = move offers
+            }
             if delegate_goal(mut db, s, r, reply, a)? { discard(dir); return }
             note_down(mut db, s, r, mut reply, mut a)?
             if !a.plan.github.is_empty() { hand_over(mut db, s, r, dir, move reply, a)?; return }

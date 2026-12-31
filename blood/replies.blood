@@ -86,7 +86,7 @@ fn ask_text(plan: Plan) -> str {
 }
 
 /// Store what a task's or a chat's agent answered. A question holds the task. Suggested tasks do not.
-fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if !r.stop && reply.status.starts_with("Failed") {
         let a = read_plan(reply.output, s.team)
         if a.problem.is_empty() && a.plan.owner && !a.plan.interactive && just_asks(a.plan) && hold(mut db, s, r, dir, reply, a, WAITING)? { return }
@@ -170,7 +170,20 @@ fn send_back(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, a: Answer
     if !r.delegated.is_empty() || session.is_empty() || r.prompt.starts_with(SENT_BACK) { return false }
     let done = reply.clone()
     done.output = "${a.message}\n\nIts request could not be used, so it was asked to correct it. ${a.problem}".trim()
-    let next = Run { task: 0, auto: true, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session, tree: r.tree.clone(), changes: reply.changes.clone(), prompt: "$SENT_BACK${a.problem} Correct it, or say what is in the way.", approved: mode_for(s.team, p, r.role) > 0 }
+    let inventory = r.routine != 0 && r.prompt.contains(INVENTORY_FORM) && wants_labels(p.tasks[r.task].text)
+    let form = ""
+    if inventory {
+        let parts = r.prompt.split(SCAN_MARK)
+        for routine in s.routines {
+            if routine.id == r.routine && routine.task == p.tasks[r.task].id && routine.github.starts_with(LABEL_HEADER) && parts.len() > 1 {
+                form = "$INVENTORY_FORM${label_note(routine.github.lines()[0])}$SCAN_MARK${parts[parts.len()-1]}"
+                break
+            }
+        }
+        if form.is_empty() { return false }
+        done.output = std.json.encode(InventoryReport { blocked: "Correction requested. ${a.problem}" })
+    }
+    let next = Run { task: 0, routine: if inventory { r.routine } else { 0 }, auto: true, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session, tree: r.tree.clone(), changes: reply.changes.clone(), prompt: "$SENT_BACK${a.problem} Correct it, or say what is in the way.$form", approved: mode_for(s.team, p, r.role) > 0 }
     db.transaction_immediate { mut tx =>
         if !may_go_on(mut tx, p.tasks[r.task].id)? { return false }
         finish(mut tx, r, done)?
@@ -355,7 +368,7 @@ test "an agent's question waits for words, and its suggestions build on its work
 }
 
 test "a request that cannot be used goes back to the agent once" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)

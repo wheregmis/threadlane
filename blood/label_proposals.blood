@@ -12,16 +12,33 @@ const LABEL_HEADER: str = "Issue label inventory "
 @derive(std.Json) struct LabelProposal { number: u64, labels: Vec<str> = [], reason: str }
 
 fn wants_labels(goal: str) -> bool {
-    let g = goal.lower()
-    g.contains("issue") && g.contains("label") && (g.contains("propose") || g.contains("label proposal"))
+    // A planning goal can mention labelled issues without requesting any edits.
+    let text = goal.lower()
+    for mark in [".", ",", ":", ";", "!", "?", "\n", "\t", "\r"] { text = text.replace(mark, " ") }
+    let words: Vec<str> = []
+    for word in text.split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+    if !words.contains("issue") && !words.contains("issues") { return false }
+    for i in 0..words.len() {
+        if i > 0 && one_of(["not", "never", "don't", "don’t"], words[i-1]) { continue }
+        if words[i] == "propose" {
+            let j = i + 1
+            while j < words.len() && one_of(["missing", "incorrect", "existing", "appropriate", "issue", "github", "or", "and"], words[j]) { j += 1 }
+            if j < words.len() && words[j] == "labels" { return true }
+            if j + 1 < words.len() && words[j] == "label" && one_of(["additions", "changes", "corrections"], words[j+1]) { return true }
+        }
+        if i + 2 < words.len() && one_of(["prepare", "make", "submit", "generate"], words[i]) && words[i+1] == "label" && words[i+2] == "proposals" { return true }
+    }
+    false
 }
 
 // gh emits one compact JSON array per page. Decode every page, including empty
 // pages after filtering pull requests. A truncated capture is never a census.
-priv fn label_pages(dir: str, repo: str, issues: bool) -> Reply needs { std.sys.Process } {
+priv fn label_pages(dir: str, repo: str, issues: bool, program: str = "") -> Reply needs { std.sys.Process } {
     let path = if issues { "issues?state=open&per_page=100" } else { "labels?per_page=100" }
     let filter = if issues { "map(select(.pull_request == null) | {number,title,author:(.user.login // \"\"),updated:.updated_at,labels: [.labels[].name]}) | @json" } else { "map(.name) | @json" }
-    gh(dir, ["api", "repos/$repo/$path", "--paginate", "--jq", filter])
+    let args: Vec<str> = ["api", "repos/$repo/$path", "--paginate", "--jq", filter]
+    if program.is_empty() { return gh(dir,args) }
+    execute(gh_command(dir,args,.None,program))
 }
 
 priv fn catalog(raw: str) -> Option<Vec<str>> {
@@ -49,10 +66,10 @@ priv fn inventory_of(repo: str, labels: Reply, issues: Reply) -> LabelInventory 
     move all
 }
 
-fn survey_labels(dir: str) -> LabelInventory needs { std.sys.Process } {
-    let repo = github_repo(dir)
+fn survey_labels(dir: str, program: str = "") -> LabelInventory needs { std.sys.Process } {
+    let repo = if program.is_empty() { github_repo(dir) } else { execute(gh_command(dir,["repo"],.None,program)).output.trim() }
     if repo.is_empty() { return LabelInventory { problem: "Cannot identify the GitHub repository. Label proposals are blocked." } }
-    inventory_of(repo, label_pages(dir, repo, false), label_pages(dir, repo, true))
+    inventory_of(repo, label_pages(dir, repo, false,program), label_pages(dir, repo, true,program))
 }
 
 fn label_note(raw: str) -> str {
@@ -64,8 +81,12 @@ fn check_label_answer(s: State, r: Run, mut a: Answer, mut reply: Reply) {
     let p = s.projects[i]
     if r.task >= p.tasks.len() { return }
     for routine in s.routines {
-        if routine.task != p.tasks[r.task].id || !routine.github.starts_with(LABEL_HEADER) { continue }
+        if routine.task != p.tasks[r.task].id { continue }
         if r.routine == 0 && r.prompt != p.tasks[r.task].text && !r.prompt.starts_with(SENT_BACK) { continue }
+        if !routine.github.starts_with(LABEL_HEADER) {
+            if wants_labels(p.tasks[r.task].text) { a.problem = "Label proposals require a fresh routine inventory." }
+            continue
+        }
         let raw = routine.github.lines()[0]
         let all = std.json.decode<LabelInventory>(raw[LABEL_HEADER.len()..raw.len()]) ?? LabelInventory { problem: "Invalid issue inventory." }
         if !all.problem.is_empty() {
@@ -123,18 +144,31 @@ fn label_batch(deeds: Vec<Deed>) -> Vec<Deed> {
     deeds[0..DEED_LIMIT].to_vec()
 }
 
+// Ordinary edits target the project. Survey proposals also pin the origin.
+priv fn same_label_target(old: Deed, wanted: Deed) -> bool {
+    old.number == wanted.number && (old.act == "label" || old.at == wanted.at)
+}
+
 fn queue_labels(mut db: bsqlite.Database, task: u64, r: Run, deeds: Vec<Deed>) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = read_sql(mut db, "SELECT plan,runs.id FROM runs JOIN tasks ON tasks.id = runs.task WHERE live = 1 AND publish = 1 AND tasks.project = (SELECT project FROM tasks WHERE id = ?)", [num(task)])?
-    let pending: Vec<u64> = []
+    let pending: Vec<(Deed, u64)> = []
     for i in 0..rows.len() {
         let plan = std.json.decode<Plan>(text_at(rows,i,0)) ?? continue
-        for d in plan.github { if (d.act == "label" || d.act == "label_unlabelled") && d.repo.is_empty() { pending.push(d.number); inventory_proposals(mut db,r,num_at(rows,i,1),[d.clone()])? } }
+        for d in plan.github {
+            if !d.repo.is_empty() || (d.act != "label" && d.act != "label_unlabelled") { continue }
+            pending.push((d.clone(),num_at(rows,i,1)))
+        }
     }
     let remaining: Vec<Deed> = []
     let skipped: Vec<str> = []
     for d in deeds {
-        if pending.contains(d.number) { skipped.push("#${d.number}") }
-        else { remaining.push(d.clone()) }
+        let match_id = 0u64
+        for (old, id) in pending {
+            if same_label_target(old, d) { match_id = id; break }
+        }
+        if match_id == 0 { remaining.push(d.clone()); continue }
+        skipped.push("#${d.number}")
+        inventory_proposals(mut db,r,match_id,[d.clone()])?
     }
     if !remaining.is_empty() {
         let id = enqueue(mut db, task, Run { task: 0, agent: r.agent.clone(), status: "", node: r.node.clone(), tree: r.tree.clone(), publish: true, prompt: deeds_text(label_batch(remaining)) })?
@@ -272,9 +306,22 @@ test "inventory and label proposals preserve the structured report and approval 
         let _ = sync(mut db,mut s)?
         assert wake(mut db,s,s.routines[0],InventoryScan { pages:[[42u64].to_vec()],unlabelled:[42],complete:true })?
         let _ = sync(mut db,mut s)?
-        let r = s.projects[0].runs[0]
+        let r = s.projects[0].runs[0].clone()
         let all = LabelInventory { repo:"a/b",names:["bug"],issues:[LabelIssue { number:42,title:"Bug",labels:[] }] }
         s.routines[0].github = "$LABEL_HEADER${std.json.encode(all)}\nPR data"
+        let saved = s.routines[0].github.clone()
+        s.routines[0].github = ""
+        let gap = Reply { status:DONE, output:"checked" }
+        let blank = read_plan("checked",s.team)
+        check_label_answer(s,r,mut blank,mut gap)
+        assert !blank.problem.is_empty()
+        s.routines[0].github = saved
+        let retry = r.clone()
+        retry.prompt = "$SENT_BACK corrections"
+        let omitted = read_plan("checked",s.team)
+        let result = Reply { status:DONE,output:"checked" }
+        check_label_answer(s,retry,mut omitted,mut result)
+        assert omitted.problem.contains("#42")
         let report = InventoryReport { items:[InventoryItem { issue:42,checked:"reproduced",labels:"pending" }],review:"CI checked",handoff:"owned" }
         let label = LabelInput { labelProposals:[LabelProposal { number:42,labels:["bug"],reason:"repro" }] }
         settle_lead(mut db,s,r,"/gone",Reply { status:DONE,output:"${std.json.encode(report)}\n```threadlane\n${std.json.encode(label)}\n```" })?
@@ -284,5 +331,99 @@ test "inventory and label proposals preserve the structured report and approval 
         assert done.routine_result == "partial" && record.report.items[0].checked == "reproduced"
         assert record.report.items[0].proposal == s.projects[0].runs[1].id && !s.projects[0].runs[1].approved
         assert s.projects[0].runs[1].publish
+
+        // A later approval for the same number at another origin must not
+        // replace this survey's reference when the original request retries.
+        let other = add_task(mut db,1,"Other repository",GOAL,[])?
+        let d = Deed { act:"label_unlabelled",at:"a/other",number:42,labels:["bug"],text:"repro" }
+        assert queue_labels(mut db,other,Run { task:0,agent:"Codex",status:"",node:"Local" },[d.clone()])?.is_empty()
+        record.report.items[0].proposal = 0
+        inventory_save(mut db,r.id,record)?
+        d.at = "a/b"
+        assert queue_labels(mut db,other,r,[d.clone()])?.contains("#42")
+        let row = read_sql(mut db,"SELECT output FROM runs WHERE id=?",[num(r.id)])?
+        let .Some(saved) = inventory_record(text_at(row,0,0)) else { assert false; return }
+        assert saved.report.items[0].proposal == s.projects[0].runs[1].id
+    }
+}
+
+test "label proposals require a request about labels, not incidental issue planning" {
+    assert !wants_labels("Label proposals are out of scope. Propose implementation tasks for issues labelled bug.")
+    for goal in ["Propose issue labels", "Open issue inventory and propose labels", "Review all issues. Propose missing or incorrect labels through structured GitHub approval using existing labels.", "Prepare label proposals for open issues."] {
+        assert wants_labels(goal)
+    }
+    for goal in ["Propose implementation tasks for issues labelled bug", "Compare issue labels and propose a fix", "Propose an issue plan using existing labels", "Do not propose labels for issues", "Propose issue milestones. Report label proposals already pending.", "Propose label colours for the issue dashboard"] {
+        assert !wants_labels(goal)
+    }
+}
+
+test "label proposals isolate pending approval references across repository changes" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let first = add_task(mut db, 1, "Old repository", GOAL, [])?
+        let next = add_task(mut db, 1, "New repository", GOAL, [])?
+        let retry = add_task(mut db, 1, "Retry", GOAL, [])?
+        let r = Run { task: 0, agent: "Codex", status: "", node: "Local" }
+        let d = Deed { act: "label_unlabelled", at: "a/old", number: 42, labels: ["bug"], text: "repro" }
+        assert queue_labels(mut db,first,r,[d.clone()])?.is_empty()
+        assert same_label_target(Deed { act: "label", number: 42 }, d)
+        d.at = "a/new"
+        assert queue_labels(mut db,next,r,[d.clone()])?.is_empty()
+        assert queue_labels(mut db,retry,r,[d.clone()])?.contains("#42")
+        assert read_sql(mut db,"SELECT id FROM runs WHERE live=1 AND publish=1 AND approved=0",[])?.len() == 2
+    }
+}
+
+test "resumed inventory correction uses persisted pages and waits for one owner approval" {
+    provide { std.sys.Host } {
+        for outcome in ["correct","drift","omit"] {
+            let tmp = std.test.TempDir.with_prefix("inventory-session-")?
+            defer tmp.close_quiet()
+            let dir = tmp.path().clone()
+            let fake = "$dir/fixture"
+            assert save_projects(fake,"#!/bin/sh\ncase \"$$1\" in\nrepo) printf a/b;;\napi) case \"$$2\" in\nrepos/a/b/labels*) cat names;;\nrepos/a/b/issues\\?*) cat pages;;\n*) exit 1;; esac;;\n*) touch mutation; exit 1;; esac\n")
+            assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status == DONE
+            assert save_projects("$dir/names","[\"bug\",\"feature\"]")
+            assert save_projects("$dir/pages","[{\"number\":42,\"title\":\"Bug\",\"labels\":[]}]\n[{\"number\":8,\"title\":\"Export\",\"labels\":[]}]")
+            let db = open_store(dir)?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db,dir)?
+            let _ = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"Local" },"Open issue inventory and propose labels",1)?
+            let s = State { projects:[],home:dir.clone(),reads:Reads { known:true } }
+            let _ = sync(mut db,mut s)?
+            let scan = InventoryScan { pages:[[42u64].to_vec(),[8u64].to_vec()],unlabelled:[42,8],complete:true }
+            assert wake(mut db,s,s.routines[0],scan)?
+            let _ = sync(mut db,mut s)?
+            let report = InventoryReport { items:[InventoryItem { issue:42,checked:"repro",labels:"pending" },InventoryItem { issue:8,checked:"export",labels:"pending" }],review:"CI checked",handoff:"owned" }
+            let input = LabelInput { labelProposals:[LabelProposal { number:42,labels:["bug"],reason:"repro" }] }
+            let first = "${std.json.encode(report)}\n```threadlane\n${std.json.encode(input)}\n```"
+            settle_lead(mut db,s,s.projects[0].runs[0],"$dir/job",Reply { status:DONE,session:"session-1",output:first },fake)?
+            let _ = sync(mut db,mut s)?
+            assert s.projects[0].runs.len() == 2
+            let retry = s.projects[0].runs[1].clone()
+            let prompt = wake_prompt(retry)
+            assert retry.session == "session-1" && prompt.starts_with(SENT_BACK) && prompt.contains("#8")
+            let cmd = turn(Ticket { node:"Local",agent:CODEX,session:retry.session.clone(),prompt:prompt.clone() },"",dir)
+            assert cmd.args.contains("resume") && cmd.args.contains("session-1") && cmd.args[cmd.args.len()-1] == prompt
+            assert prompt.contains(label_note(s.routines[0].github)) && prompt.ends_with("$SCAN_MARK${std.json.encode(scan)}")
+            assert prompt.contains("a/b") && prompt.contains("bug") && prompt.contains("feature")
+            assert read_sql(mut db,"SELECT id FROM runs WHERE publish=1 OR question!=''",[])?.is_empty()
+            if outcome == "drift" { assert save_projects("$dir/names","[\"bug\"]") }
+            if outcome != "omit" { input.labelProposals.push(LabelProposal { number:8,labels:["feature"],reason:"export" }) }
+            settle_lead(mut db,s,retry,"$dir/retry",Reply { status:DONE,session:"session-1",output:"${std.json.encode(report)}\n```threadlane\n${std.json.encode(input)}\n```" },fake)?
+            let _ = sync(mut db,mut s)?
+            let runs = s.projects[0].runs
+            assert !(std.sys.Fs.exists("$dir/mutation") ?? true)
+            let .Some(record) = inventory_record(runs[1].output) else { assert false; return }
+            if outcome == "correct" {
+                assert runs.len() == 3 && runs[2].publish && !runs[2].approved && deeds_of(runs[2]).len() == 2
+                assert record.report.items.all(|item| item.proposal == runs[2].id)
+            } else {
+                assert runs.len() == 2 && runs[1].routine_result == "partial" && !record.report.blocked.is_empty()
+            }
+        }
     }
 }

@@ -137,7 +137,21 @@ priv fn workflow_work_problem(p: Project, w: WorkflowInstance, completed: u64) -
     ""
 }
 
+priv fn workflow_stop(p: Project, w: WorkflowInstance) -> str {
+    let next = workflow_next(p,w)
+    if next >= w.tasks.len() { return "" }
+    let k = spot(p,w.tasks[next]) ?? return ""
+    let n = last_work(p,k) ?? return ""
+    let run = p.runs[n]
+    if run.status != DONE || !stage_paused(run.output) { return "" }
+    let title = w.template.stages[next].title.lower()
+    let reason = if run.output.lower().contains("defer") { "selection deferred" } else { "no eligible issue" }
+    "Stopped at $title: $reason. Run T-${w.tasks[next]} explicitly to retry."
+}
+
 priv fn workflow_status(p: Project, w: WorkflowInstance) -> str {
+    let stop = workflow_stop(p,w)
+    if !stop.is_empty() { return stop }
     let rows: Vec<str> = ["W-${w.tasks[0]} ${w.template.name} (v${w.template.version})"]
     for i in 0..w.tasks.len() {
         let k = spot(p, w.tasks[i]) ?? continue
@@ -172,6 +186,8 @@ fn workflow_launch_problem(s: State, p: Project, w: WorkflowInstance, review: bo
     if !workflow_matches(p, w) { return WORKFLOW_CHANGED.clone() }
     if p.gone_as > 0 || p.paused { return "Resume the workflow's project first." }
     let next = workflow_next(p, w)
+    let stop = workflow_stop(p,w)
+    if !stop.is_empty() { return stop }
     let wrong = workflow_work_problem(p, w, next)
     if !wrong.is_empty() { return wrong }
     if !review {
@@ -333,5 +349,119 @@ test "workflow preview, malformed templates and unknown roles never add work" {
         assert read_workflow("missing.json", "/code") is .Err(_)
         t.reviewer = "Unknown"
         assert !workflow_problem(t, "Fix bug", []).is_empty()
+    }
+}
+
+test "W-134 successful stop and deferred selection block dependent dispatch" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        set_mode(mut db,1,0)?
+        let t = software_workflow()
+        t.stages.push(t.stages[0].clone())
+        t.stages.push(t.stages[1].clone())
+        let names = ["Verification","Selection","Implementation","Review"]
+        for i in 0..4 { t.stages[i].title = names[i].clone() }
+        let w = create_workflow(mut db,1,t,"W-134")?
+        let s = State { projects:[], home:"/board" }
+        for stage in 0..2 {
+            if stage == 1 {
+                let _ = enqueue(mut db,w.tasks[0],Run { task:0,agent:"Codex",status:"",node:"Local" })?
+                let _ = sync(mut db,mut s)?
+                finish(mut db,s.projects[0].runs[s.projects[0].runs.len()-1],Reply { status:DONE,output:"Verified issue #42" })?
+            }
+            if stage == 0 { let _ = enqueue(mut db,w.tasks[stage],Run { task:stage,agent:"Codex",status:"",node:"Local" })? }
+            let _ = sync(mut db,mut s)?
+            let run = s.projects[0].runs[stage].clone()
+            let output = if stage == 0 { "No eligible finding.\nWorkflow: stop" } else { "No issue selected.\nWorkflow: defer" }
+            finish(mut db,run,Reply { status:DONE,output:output.clone() })?
+            for attempt in 0..2 {
+                let fresh = State { projects:[],home:"/board" }
+                std.sys.Fs.make_dir_all("/board/far") ?? fail bsqlite.Error.Io
+                let _ = sync(mut db,mut fresh)?
+                let board = fresh.projects[0]
+                let expected = if stage == 0 { "Stopped at verification: no eligible issue" } else { "Stopped at selection: selection deferred" }
+                assert workflow_status(board,w).starts_with(expected)
+                for project in [1u64,0u64] {
+                    let (problem,queued) = launch_workflow(mut db,fresh,w.tasks[0],project,false)?
+                    assert queued == 0 && problem.starts_with(expected)
+                }
+                assert !unmet(board,stage+1).is_empty()
+                assert board.runs.len() >= stage*2+1 && board.runs[0].request.is_empty()
+                let cmds = ui.Cmds.new<Msg>()
+                on(mut fresh,.Task(stage+1),mut cmds)
+                if attempt == 0 {
+                    act(mut db,mut fresh,.Run)?
+                } else {
+                    let code = obey(mut db,mut fresh,["run","T-${w.tasks[stage+2]}",AGENTS[0].clone()],"/code")?
+                    assert code == 0
+                }
+                let _ = sync(mut db,mut fresh)?
+                assert fresh.projects[0].runs.any(|entry| entry.task == stage+1+attempt && entry.live)
+                assert fresh.live.all(|job| job.request.is_empty())
+                for n in 0..fresh.projects[0].runs.len() {
+                    let queued = fresh.projects[0].runs[n]
+                    if queued.task > stage {
+                        assert queued.job.is_empty() && choose(fresh,0,n).node.is_empty()
+                    }
+                }
+                if attempt == 0 { finish(mut db,run,Reply { status:DONE,output:output.clone() })? }
+            }
+        }
+    }
+}
+
+test "workflow capacity goes to Lead once while owner decisions remain visible" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let w = create_workflow(mut db,1,software_workflow(),"Capacity")?
+        for owner in [false,true] {
+            let task = w.tasks[0]
+            let id = enqueue(mut db,task,Run { task:0,agent:"Codex",status:"",node:"Local" })?
+            let s = State { projects:[],home:"/board" }
+            let _ = sync(mut db,mut s)?
+            let run = s.projects[0].runs[run_in(s.projects[0],id) ?? fail bsqlite.Error.Io]
+            let question = if owner { "Approve additional cost?" } else { "What is current capacity?" }
+            let plan = Plan { ask:question.clone(),owner }
+            settle_turn(mut db,s,run,"/none",Reply { status:DONE,output:"```threadlane\n${std.json.encode(plan)}\n```" })?
+            let fresh = State { projects:[],home:"/board" }
+            let _ = sync(mut db,mut fresh)?
+            let p = fresh.projects[0].clone()
+            let ask = p.runs[run_in(p,id) ?? fail bsqlite.Error.Io]
+            assert ask.request == ASK_REQUEST && ask.output.contains(question)
+            if !owner {
+                assert waiting(fresh) == 1
+                assert save_member(mut db, [], Member { name: LEAD, agent:"Codex", mode:3 })?.is_empty()
+                let talk = add_task(mut db,1,"Capacity",CHAT,[])?
+                let _ = enqueue(mut db,talk,Run { task:1,agent:"Codex",role:LEAD,status:"",node:"Local",prompt:"Check capacity" })?
+                let _ = sync(mut db,mut fresh)?
+                settle_turn(mut db,fresh,fresh.projects[0].runs[1],"/none",Reply { status:DONE,output:"OK",session:"lead" })?
+                let _ = sync(mut db,mut fresh)?
+            }
+            assert waiting(fresh) == (if owner { 1 } else { 0 })
+            follow_up(mut db,fresh)?
+            let reload = State { projects:[],home:"/board" }
+            let _ = sync(mut db,mut reload)?
+            follow_up(mut db,reload)?
+            assert waiting(reload) == (if owner { 1 } else { 0 })
+            if !owner {
+                let heard = reload.projects[0].runs[2].clone()
+                assert heard.auto && heard.prompt.contains(question)
+                let answer = Reply { status:DONE,output:"```threadlane\n{\"board\":[{\"act\":\"message\",\"task\":$task,\"text\":\"One slot\"}]}\n```",session:"lead" }
+                settle_turn(mut db,reload,heard,"/none",answer.clone())?
+                let _ = sync(mut db,mut reload)?
+                settle_turn(mut db,reload,heard,"/none",answer.clone())?
+            }
+
+            let _ = sync(mut db,mut fresh)?
+            assert !reply_to(mut db,task,ask,"One slot",[],false)?
+            assert fresh.projects[0].runs.len() == (if owner { 5 } else { 4 })
+            if !owner { finish(mut db,fresh.projects[0].runs[3],Reply { status:DONE,output:"Done" })? }
+        }
     }
 }

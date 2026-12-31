@@ -114,7 +114,7 @@ fn follow_up(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clo
             let left = FIX_LIMIT
             let slow: Vec<u64> = []
             for k in 0..p.tasks.len() {
-                if p.tasks[k].goal != p.tasks[g].id || away(p, k) > 0 || !followed(p, k) { continue }
+                if p.tasks[k].goal != p.tasks[g].id || away(p, k) > 0 || (!p.tasks[k].workflow_stage.is_some() && !followed(p, k)) { continue }
                 let .Some(n) = last_work(p, k) else { continue }
                 let r = p.runs[n]
                 let name = tag(p, k)
@@ -208,7 +208,7 @@ fn follow_through(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut 
     let why = ""
     for c in a.plan.board {
         let .Some(k) = spot(p, c.task) else { return false }
-        let own = p.tasks[k].goal == goal && followed(p, k)
+        let own = p.tasks[k].goal == goal && (followed(p, k) || (p.tasks[k].workflow_stage.is_some() && c.act == "message" && r.prompt.contains("\n## ${tag(p,k)} " ) && p.runs.any(|q| q.task == k && q.live && q.told && q.request == ASK_REQUEST && !owner_asks(q))))
         if p.tasks[k].kind != TASK || away(p, k) > 0 { return false }
         if news && !own { why = "T-${c.task} is not a task that it started for you" }
         let asks = last_work(p, k) is .Some(j) && p.runs[j].live && p.runs[j].request == ASK_REQUEST

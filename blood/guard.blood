@@ -21,7 +21,7 @@ const PROFILE: str = "(version 1)(allow default)(deny job-creation)(deny appleev
 (deny file-read-data (subpath (param \"HOME\")) (subpath (param \"BOARD\")) (subpath (param \"LINKS\")) (subpath (param \"POOL\")))
 (allow file-read-data (literal (param \"HOME\"))OPEN)
 (deny file-read-dataSHUT)
-(allow file-read-data (subpath (param \"PLACE\")) (subpath (param \"TOP\")) (subpath (param \"SHARED\")) (subpath (param \"JOB\")) (subpath (param \"TMP\")) (subpath (param \"NOTES\")) (subpath (param \"CACHE\"))
+(allow file-read-data (subpath (param \"PLACE\")) (subpath (param \"TOP\")) (subpath (param \"SHARED\")) (subpath (param \"JOB\")) (subpath (param \"TMP\")) (subpath (param \"CACHE\"))
  (subpath (param \"STORE1\")) (subpath (param \"STORE2\")) (subpath (param \"STORE3\")) (literal (param \"APP\"))ALSO1)
 (deny file-read-data (subpath (param \"SERVICE\")) (subpath (param \"SERVICE2\")))
 (allow file-write* (subpath \"/dev\") (subpath \"/private/tmp\") (subpath (param \"TMP\")) (subpath (param \"PLACE\")) (subpath (param \"CACHE\"))
@@ -268,7 +268,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
         // Under its own name, because show() follows links.
         let spot = if wide { place.clone() } else { root.clone() }
         let hooks = if shared.status == DONE { shared.output.trim() } else { "$spot/.git" }
-        let read: Vec<str> = [whole, hooks.clone(), memory_dir(), own_path()]
+        let read: Vec<str> = [whole, hooks.clone(), own_path()]
         let write: Vec<str> = [cache.clone()]
         if !wide { if edit { write.push(spot.clone()) } else { read.push(spot.clone()) } }
         for store in stores { write.push(store.clone()) }
@@ -301,7 +301,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
     let system = std.sys.argv_command(["/usr/bin/sw_vers", "-productVersion"])
     system.stdout = .Capture
     if trust_open(execute(system).output) { services = "$services (global-name \"$TRUST_SERVICE\")" }
-    let params: Vec<(str, str)> = [("HOME", home.clone()), ("TOP", whole), ("NOTES", memory_dir()), ("CACHE", cache.clone()), ("BOARD", root_dir()), ("LINKS", links_dir()), ("APP", std.sys.Process.self_path() ?? "/"), ("JOB", job.clone()), ("POOL", (std.path.parent(job) ?? job).clone()),
+    let params: Vec<(str, str)> = [("HOME", home.clone()), ("TOP", whole), ("CACHE", cache.clone()), ("BOARD", root_dir()), ("LINKS", links_dir()), ("APP", std.sys.Process.self_path() ?? "/"), ("JOB", job.clone()), ("POOL", (std.path.parent(job) ?? job).clone()),
         ("PLACE", place.clone()), ("GIT", "$place/.git"), ("SHARED", if shared.status == DONE { shared.output.trim() } else { "$place/.git" }), ("TMP", std.os.env("TMPDIR") ?? "/private/tmp"), ("MEMORY", "${stores[0]}/memory"), ("STORE1", stores[0].clone()), ("STORE2", stores[1].clone()), ("STORE3", stores[2].clone()),
         ("SERVICE", "$state/opencode/service.json"), ("SERVICE2", "$config/opencode/service.json")]
     for p in params {
@@ -495,6 +495,15 @@ sh -c 'nohup sh -c \"echo y > threadlane.db; echo z > ../zshrc\" &'; true"
         // A copy of another repository is open, except for its Git folder, and a folder to read stays as it is.
         for path in ["more/.git", "look"] { std.sys.Fs.make_dir_all("$root/$path")? }
         assert save_projects("$root/look/a", "seen")
+        for folder in ["memory/one", "memory/two", "memory-history"] {
+            std.sys.Fs.make_dir_all("$root/$folder")?
+            assert save_projects("$root/$folder/note", folder)
+        }
+        let scoped = SandboxPolicy {}
+        scoped.paths.allow_read.push("$root/memory/one")
+        let probe = guarded(std.sys.argv_command(["/bin/sh", "-c", "cat '$root/memory/one/note'; cat '$root/memory/two/note' '$root/memory-history/note' 2>/dev/null; true"]), 1, "$root/pool/job", "$root/tree", "$root/tree", 0, "", [], false, "", "", scoped)
+        probe.stdout = .Capture
+        assert execute(probe).output == "memory/one"
         let both = "cat '$root/look/a'; echo ok > '$root/more/file'; echo z > '$root/more/.git/hook'; true"
         for (path, edit) in [("$root/more", true), ("$root/look", false)] {
             let look = guarded(std.sys.argv_command(["/bin/sh", "-c", if edit { both.clone() } else { "$both; echo z > '$root/look/a'; echo z > '$root/tree/read'; true" }]), 1, "$root/pool/job", "$root/tree", "$root/tree", 0, "", [path.clone()], edit)

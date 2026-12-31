@@ -355,7 +355,7 @@ priv fn management_reply(m: Management) -> Reply {
     Reply { status:DONE, output:"Here's the requested change.\n```threadlane\n${std.json.encode(Plan {manage:.Some(m.clone())})}\n```", session:"session" }
 }
 
-priv fn request_management(mut db: bsqlite.Database,mut s: State,project: u64,m: Management,role: str = LEAD,auto: bool = false) -> u64 needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+priv fn request_management(mut db: bsqlite.Database,mut s: State,project: u64,m: Management,role: str = LEAD,auto: bool = false) -> u64 needs { std.sys.Process, std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
     let task = add_task(mut db,project,"Manage project",CHAT,[])?
     let id = enqueue(mut db,task,Run {task:0,agent:"Codex",role:role.clone(),node:"Local",status:"",auto})?
     let _ = sync(mut db,mut s)?
