@@ -101,7 +101,7 @@ fn current_workflow_receipt(p:Project,w:WorkflowInstance,i:u64) -> Option<Workfl
     let k=spot(p,w.tasks[i]) ?? return .None
     let r=p.runs[last_work(p,k) ?? return .None]
     let saved=p.tasks[k].workflow_receipt ?? return .None
-    if !workflow_receipt_shape(saved) || saved.input.project!=p.id || saved.input.workflow!=w.tasks[0] || saved.input.stage!=i || saved.input.task!=w.tasks[i] || saved.input.run!=r.id || saved.input.node!=r.node || saved.input.tree!=r.tree || saved.input.definition!=workflow_definition(p,w) || saved.digest.is_empty() || saved.digest!=review_author_digest(r) { return .None }
+    if r.routine_result!="complete" || stage_paused(r.output) || !workflow_receipt_shape(saved) || saved.input.project!=p.id || saved.input.workflow!=w.tasks[0] || saved.input.stage!=i || saved.input.task!=w.tasks[i] || saved.input.run!=r.id || saved.input.node!=r.node || saved.input.tree!=r.tree || saved.input.definition!=workflow_definition(p,w) || saved.digest.is_empty() || saved.digest!=review_author_digest(r) { return .None }
     .Some(saved.clone())
 }
 
@@ -155,6 +155,7 @@ fn workflow_dispatch_input(s:State,p:Project,r:Run,tree:str,job:str) -> (Option<
     let w=workflow_for(s,p,p.tasks[k].id) ?? return (.None,if p.tasks[k].workflow_stage.is_some() {"Workflow definition missing. Refresh its stages."} else {""})
     let def=workflow_definition(p,w)
     if def.is_empty() { return (.None,"Workflow dependencies or definition changed. Create a fresh exact workflow.") }
+    if !task_outcome_eligible(p.tasks[k],r) {return (.None,"Exact workflow stage requires an ordinary bounded objective and checks. Use the separate independent Review action for reviewer roles.")}
     if !role_eligible(s,r.node,p.id) || !p.others.is_empty() || (!workspace_mode_of(s,p.id).is_empty() && workspace_mode_of(s,p.id)!="worktree") || !r.session.is_empty() || !r.delegated.is_empty() || r.tries>0 { return (.None,"Exact workflow stages require a fresh single-repository worktree on an owned station. Start a fresh stage; no mutable continuation.") }
     let index=0u64
     for i in 0..w.tasks.len() { if w.tasks[i]==p.tasks[k].id {index=i;break} }
@@ -167,7 +168,7 @@ fn workflow_dispatch_input(s:State,p:Project,r:Run,tree:str,job:str) -> (Option<
     }
     let actor=cast(s.team,w.template.stages[index].agent,"") ?? return (.None,"The workflow's configured actor is unavailable.")
     let model=if actor.model.is_empty() {option_of(s,"model:${actor.agent}")} else {actor.model.clone()}
-    let pinned=route_for(s,p.id,actor.role)
+    let pinned=if actor.role.is_empty() {placement_for(s,p.id,"","Local")} else {route_for(s,p.id,actor.role)}
     if actor.agent!=r.agent || actor.role!=r.role || model!=r.model || (!pinned.is_empty() && pinned!=r.node) {return (.None,"This run does not match the workflow's configured role, provider, model or worker. Start it from Workflows.")}
     let input=WorkflowStageInput { project:p.id,workflow:w.tasks[0],stage:index,task:p.tasks[k].id,run:r.id,definition:def,job:std.path.file_name(job) ?? "",actor:r.agent.clone(),role:r.role.clone(),model:r.model.clone(),place:if r.node=="Local" {""} else {place_on(s,r.node,p.id)},node:r.node.clone(),tree:tree.clone(),base:if index==0 {base_of(p,k)} else {""},parent }
     if !workflow_input_shape(input) {return (.None,"Workflow source is not an exact supported worktree input.")}
@@ -178,25 +179,28 @@ fn workflow_dispatch_input(s:State,p:Project,r:Run,tree:str,job:str) -> (Option<
 // current immediate parent alone is insufficient if an earlier stage changed.
 fn workflow_input_current(mut db:bsqlite.Database,input:WorkflowStageInput) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
     let x=input.clone()
+    let w=get_workflow(mut db,input.workflow)? ?? return false
+    let definition=stored_workflow_definition(mut db,w)?
+    let state=State {team:load_team(mut db)?}
+    let _=load_options(mut db,mut state)?
+    let off=std.json.decode<Vec<str>>(text_at(read_sql(mut db,"SELECT off FROM projects WHERE id=? AND gone=0",[num(input.project)])?,0,0)) ?? []
     for _ in 0..WORKFLOW_STAGES {
         if !workflow_input_shape(x) {return false}
-        let w=get_workflow(mut db,x.workflow)? ?? return false
-        if w.project!=x.project || x.stage>=w.tasks.len() || w.tasks[x.stage]!=x.task || stored_workflow_definition(mut db,w)?!=x.definition {return false}
+        if w.project!=x.project || w.tasks[0]!=x.workflow || x.stage>=w.tasks.len() || w.tasks[x.stage]!=x.task || definition!=x.definition {return false}
         let latest=num_at(read_sql(mut db,"SELECT COALESCE(MAX(id),0) FROM runs WHERE task=? AND publish=0",[num(x.task)])?,0,0)
         if latest!=x.run {return false}
         let rows=read_sql(mut db,"SELECT agent,role,model,node,tree FROM runs WHERE id=? AND task=? AND publish=0",[num(x.run),num(x.task)])?
         if rows.len()!=1 || text_at(rows,0,0)!=x.actor || text_at(rows,0,1)!=x.role || text_at(rows,0,2)!=x.model || text_at(rows,0,3)!=x.node || text_at(rows,0,4)!=x.tree {return false}
-        let state=State {team:load_team(mut db)?}
-        let _=load_options(mut db,mut state)?
         let actor=cast(state.team,w.template.stages[x.stage].agent,"") ?? return false
         let model=if actor.model.is_empty() {option_of(state,"model:${actor.agent}")} else {actor.model.clone()}
-        let route=route_for(state,x.project,actor.role)
-        let off=std.json.decode<Vec<str>>(text_at(read_sql(mut db,"SELECT off FROM projects WHERE id=? AND gone=0",[num(x.project)])?,0,0)) ?? []
+        let route=if actor.role.is_empty() {placement_for(state,x.project,"","Local")} else {route_for(state,x.project,actor.role)}
         if actor.agent!=x.actor || actor.role!=x.role || model!=x.model || (!route.is_empty() && route!=x.node) || guest_of(state,x.node)>0 || off.contains(x.actor) || (!x.role.is_empty() && off.contains(x.role)) {return false}
         if x.node!="Local" && (place_on(state,x.node,x.project)!=x.place || option_of(state,"managed:${x.node}")!="1" || read_sql(mut db,"SELECT node FROM machines WHERE node=?",[txt(x.node)])?.is_empty()) {return false}
         if x.stage==0 {return true}
         let parent=x.parent ?? return false
         if parent.task!=w.tasks[x.stage-1] || parent.digest!=stored_review_author_digest(mut db,parent.run)? {return false}
+        let outcome=read_sql(mut db,"SELECT routine_result,output FROM runs WHERE id=? AND task=?",[num(parent.run),num(parent.task)])?
+        if outcome.len()!=1 || text_at(outcome,0,0)!="complete" || stage_paused(text_at(outcome,0,1)) {return false}
         let record=std.json.decode<WorkflowReceipt>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(workflow_receipt_key(parent.run))])?,0,0)) ?? return false
         if !workflow_receipt_shape(record) || record.input.stage+1!=x.stage || record.input.workflow!=x.workflow || record.input.definition!=x.definition || std.json.encode(workflow_point(record))!=std.json.encode(parent) {return false}
         x=record.input
@@ -223,6 +227,22 @@ fn workflow_result(mut db:bsqlite.Database,r:Run,mut reply:Reply) needs {std.sys
     let raw=text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(workflow_input_key(r.id))])?,0,0)
     if raw.is_empty() {reply.workflow_receipt=.None;return}
     if reply.status!=DONE {reply.workflow_receipt=.None;return}
+    let raw_outcome=reply.output.clone()
+    let (kind,_,_)=classify_task(r,reply)
+    if !reply.error.is_empty() || reply.limit || reply.wait>0 || (!stage_paused(raw_outcome) && kind!="complete" && kind!="partial" && kind!="blocker") {
+        reply.status="Workflow checks unverified"
+        reply.output="This exact stage did not report a valid complete objective and checks, or the provider reported a failure or wait. Start a fresh stage after reviewing the evidence.\n${reply.output}"
+        reply.workflow_receipt=.None
+        reply.review_proof=ReviewProof {}
+        reply.revision=""
+        return
+    }
+    if stage_paused(raw_outcome) || kind!="complete" {
+        reply.workflow_receipt=.None
+        reply.review_proof=ReviewProof {}
+        reply.revision=""
+        return
+    }
     let receipt=reply.workflow_receipt
     let live=read_sql(mut db,"SELECT id FROM runs WHERE id=? AND live=1 AND stop=0 AND job=? AND tree=? AND node=? AND tries=?",[num(r.id),txt(r.job),txt(r.tree),txt(r.node),num(r.tries)])?
     let ok=false
@@ -241,9 +261,12 @@ fn workflow_result(mut db:bsqlite.Database,r:Run,mut reply:Reply) needs {std.sys
 // Exact workflow stage tickets complete one bounded piece of work. A
 // structured request for another action is not a terminal handoff, and must
 // never reach ordinary plan/management/GitHub reducers using stale evidence.
+fn workflow_bound(mut db:bsqlite.Database,run:u64) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    !text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(workflow_input_key(run))])?,0,0).is_empty()
+}
+
 fn settle_workflow_stage(mut db:bsqlite.Database,s:State,r:Run,dir:str,reply:Reply) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
-    let key=workflow_input_key(r.id)
-    if text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0).is_empty() {return false}
+    if !workflow_bound(mut db,r.id)? {return false}
     if r.job!=dir {return true}
     let won=db.transaction_immediate {mut tx =>
         if !claim_current(mut tx,r)? {return false}
@@ -257,7 +280,7 @@ fn settle_workflow_stage(mut db:bsqlite.Database,s:State,r:Run,dir:str,reply:Rep
             terminal.revision=""
         }
         finish(mut tx,r,terminal)?
-        if terminal.status==DONE && !terminal.changes.trim().is_empty() {
+        if terminal.status==DONE && terminal.workflow_receipt.is_some() && !terminal.changes.trim().is_empty() {
             record_change_review(mut tx,s,r,terminal.changes,terminal.revision,terminal.review_proof)?
         }
         true
@@ -325,6 +348,8 @@ fn workflow_worker_finish(home:str,cwd:str,t:Ticket,start:str,proof:ReviewProof,
     .Some(WorkflowReceipt {input:input.clone(),start:start.clone(),head,proof:proof.clone()})
 }
 
+priv fn workflow_complete(text:str) -> str { "$text\n```task-outcome\n{\"outcome\":\"complete\",\"remaining\":[],\"checks\":[\"Local fixture checked\"]}\n```" }
+
 test "native workflow handoff proves unchanged verifier and rejects moved dirty or replaced source" {
     provide {std.sys.Host} {
         let tmp=std.test.TempDir.with_prefix("threadlane-flow-proof-")?
@@ -374,7 +399,7 @@ test "native workflow handoff proves unchanged verifier and rejects moved dirty 
         assert workflow_worker_finish(home,repo,t,initial,proof,"changed").is_none()
         assert git(repo,["config","branch.${branch(t.tree)}.threadlane-base",initial.clone()]).status==DONE
         let result=workflow_worker_finish(home,repo,t,initial,proof,"changed") ?? fail bsqlite.Error.Corrupt
-        let reply=Reply {status:DONE,output:"Built",changes:"changed",revision:result.head.clone(),review_proof:proof.clone(),workflow_receipt:.Some(result.clone())}
+        let reply=Reply {status:DONE,output:workflow_complete("Built"),changes:"changed",revision:result.head.clone(),review_proof:proof.clone(),workflow_receipt:.Some(result.clone())}
         finish(mut db,p.runs[0],reply)?
         set_option(mut db,"auto-reviews:1","1")?
         save_review_outcome(mut db,p,p.runs[0],result.head,"Exact source fixture",0,true,true,proof)?
@@ -389,6 +414,10 @@ test "native workflow handoff proves unchanged verifier and rejects moved dirty 
         let _=run_sql(mut db,"UPDATE runs SET job=? WHERE id=?",[txt("$home/.job-verify"),num(b)])?
         let child=WorkflowStageInput {project:1,workflow:w.tasks[0],stage:1,task:w.tasks[1],run:b,definition,job:".job-verify",actor:"Codex",role:"Reporter",node:"Local",tree:"flow-verify",parent:.Some(workflow_point(saved))}
         let verify=Ticket {node:"Local",agent:CODEX,prompt:"fixture",review:true,tree:child.tree.clone(),base:workflow_marker(child),workflow_input:.Some(child.clone())}
+        let prior_output=s.projects[0].runs[0].output.clone()
+        let _=run_sql(mut db,"UPDATE runs SET output='Workflow: defer' WHERE id=?",[num(a)])?
+        assert !bind_workflow_input(mut db,child)?
+        let _=run_sql(mut db,"UPDATE runs SET output=? WHERE id=?",[txt(prior_output),num(a)])?
         assert bind_workflow_input(mut db,child)?
         assert save_projects("${author.output}/untracked.txt","dirty")
         assert workflow_worker_checkout(home,repo,verify,"").status!=DONE
@@ -407,7 +436,7 @@ test "native workflow handoff proves unchanged verifier and rejects moved dirty 
         std.sys.Fs.remove("${author.output}/moved.txt")?
         let _=sync(mut db,mut s)?
         let checked=s.projects[0].runs[last_work(s.projects[0],1) ?? fail bsqlite.Error.Corrupt]
-        finish(mut db,checked,Reply {status:DONE,output:"Verified exact",workflow_receipt:.Some(result)})?
+        finish(mut db,checked,Reply {status:DONE,output:workflow_complete("Verified exact"),workflow_receipt:.Some(result)})?
         let _=sync(mut db,mut s)?
         assert workflow_receipt_chain(s.projects[0],w,2)
         assert workflow_review_source(s.projects[0],w)==spot(s.projects[0],w.tasks[0])
@@ -424,10 +453,7 @@ test "native workflow handoff proves unchanged verifier and rejects moved dirty 
         let _=sync(mut db,mut fresh)?
         let queued=fresh.projects[0].runs[last_work(fresh.projects[0],1) ?? fail bsqlite.Error.Corrupt]
         let _=enqueue(mut db,w.tasks[0],Run {task:0,agent:"Codex",role:"Builder",status:"",node:"Local",tree:"new-author"})?
-        assert settle_workflow_stage(mut db,fresh,queued,"$home/.job-next",Reply {status:DONE,output:"Stale receipt with a proposal
-```threadlane
-{\"github\":[{\"act\":\"issue\"}]}
-```",workflow_receipt:.Some(WorkflowReceipt {input:pending,start:start.clone(),head:start.clone(),proof:verified.clone()})})?
+        assert settle_workflow_stage(mut db,fresh,queued,"$home/.job-next",Reply {status:DONE,output:workflow_complete("Stale receipt with a proposal\n```threadlane\n{\"github\":[{\"act\":\"issue\"}]}\n```"),workflow_receipt:.Some(WorkflowReceipt {input:pending,start:start.clone(),head:start.clone(),proof:verified.clone()})})?
         let _=sync(mut db,mut fresh)?
         assert !workflow_receipt_chain(fresh.projects[0],w,2) && !workflow_input_current(mut db,child)?
         assert workflow_review_source(fresh.projects[0],w).is_none()
@@ -459,7 +485,7 @@ test "exact workflow terminal reducer rejects agent proposals and old receipts w
         assert bind_workflow_input(mut db,input)?
         let sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         let receipt=WorkflowReceipt {input,start:sha.clone(),head:sha,proof:fixture_review_proof()}
-        let reply=Reply {status:DONE,output:"Verification done.\n```threadlane\n{\\\"github\\\":[{\\\"act\\\":\\\"issue\\\",\\\"title\\\":\\\"Never publish\\\"}]}\n```",workflow_receipt:.Some(receipt)}
+        let reply=Reply {status:DONE,output:workflow_complete("Verification done.\n```threadlane\n{\"github\":[{\"act\":\"issue\"}]}\n```"),workflow_receipt:.Some(receipt)}
         let run=p.runs[0].clone()
         assert settle_workflow_stage(mut db,s,run,"/board/.job-first",reply)?
         let _=sync(mut db,mut s)?
@@ -485,7 +511,7 @@ test "actual worker emits exact no-change stage receipt and rejects wrong job be
         let oldhome=std.os.env("HOME") ?? ""
         defer set_env("PATH",oldpath)
         defer set_env("HOME",oldhome)
-        assert save_projects("$home/codex","#!/bin/sh\ncat <<'FIXTURE'\n{\"type\":\"thread.started\",\"thread_id\":\"workflow-fixture\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Verified exact checkout.\"}}\nFIXTURE\n")
+        assert save_projects("$home/codex","#!/bin/sh\ncat <<'FIXTURE'\n{\"type\":\"thread.started\",\"thread_id\":\"workflow-fixture\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Verified exact checkout.\\n```task-outcome\\n{\\\"outcome\\\":\\\"complete\\\",\\\"remaining\\\":[],\\\"checks\\\":[\\\"Checked fixture\\\"]}\\n```\"}}\nFIXTURE\n")
         assert execute(std.sys.argv_command(["/bin/chmod","700","$home/codex"])).status==DONE
         set_env("PATH","$home:/usr/bin:/bin")
         set_env("HOME",home)
@@ -522,5 +548,51 @@ test "actual worker emits exact no-change stage receipt and rejects wrong job be
         let receipt=reply.workflow_receipt ?? fail bsqlite.Error.Corrupt
         assert receipt.start==initial && receipt.head==initial && receipt.digest.is_empty() && std.json.encode(receipt.input)==std.json.encode(input)
         assert workflow_proof_ok(receipt.head,receipt.proof)
+    }
+}
+
+test "workflow provenance is not acceptance evidence without complete checks" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/repo")?
+        let w=insert_workflow(mut db,1,software_workflow(),"Build")?
+        let cases:Vec<Reply>=[
+            Reply {status:DONE,output:"Looks good."},
+            Reply {status:DONE,output:"```task-outcome\n{\"outcome\":\"complete\",\"checks\":[]}\n```"},
+            Reply {status:DONE,output:"```task-outcome\n{\"outcome\":\"partial\",\"remaining\":[\"Run tests\"],\"checks\":[\"Read source\"]}\n```"},
+            Reply {status:DONE,output:"```task-outcome\n{\"outcome\":\"blocker\",\"remaining\":[\"No compiler\"]}\n```"},
+            Reply {status:DONE,output:"Workflow: stop"},
+            Reply {status:DONE,output:"Workflow: defer"},
+            Reply {status:DONE,error:"Provider error",output:workflow_complete("Claimed")},
+            Reply {status:DONE,limit:true,output:workflow_complete("Claimed")},
+            Reply {status:DONE,wait:30,output:workflow_complete("Claimed")}
+        ]
+        for i in 0..cases.len() {
+            let job=".job-case-$i"
+            let tree="case-$i"
+            let id=enqueue(mut db,w.tasks[0],Run {task:0,agent:"Codex",status:"",node:"Local",tree:tree.clone()})?
+            let _=run_sql(mut db,"UPDATE runs SET job=? WHERE id=?",[txt("/board/$job"),num(id)])?
+            let s=State {home:"/board",projects:[]}
+            let _=sync(mut db,mut s)?
+            let p=s.projects[0]
+            let input=WorkflowStageInput {project:1,workflow:w.tasks[0],stage:0,task:w.tasks[0],run:id,definition:workflow_definition(p,w),job,actor:"Codex",node:"Local",tree}
+            assert bind_workflow_input(mut db,input)?
+            let reply=cases[i].clone()
+            let sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            reply.workflow_receipt=.Some(WorkflowReceipt {input,start:sha.clone(),head:sha,proof:fixture_review_proof()})
+            let r=p.runs[last_work(p,0) ?? fail bsqlite.Error.Corrupt]
+            assert settle_workflow_stage(mut db,s,r,r.job,reply)?
+            let _=sync(mut db,mut s)?
+            let fresh=s.projects[0]
+            assert fresh.runs.len()==i+1 && fresh.tasks[0].workflow_receipt.is_none() && !finished(fresh,0)
+            assert workflow_review_source(fresh,w).is_none()
+            let settled=fresh.runs[last_work(fresh,0) ?? fail bsqlite.Error.Corrupt]
+            if i==2 {assert settled.routine_result=="partial"}
+            else if i==3 {assert settled.routine_result=="blocker"}
+            else if i==4 || i==5 {assert stage_paused(settled.output)}
+            else {assert settled.status=="Workflow checks unverified"}
+        }
     }
 }

@@ -733,6 +733,16 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         if r.node != "Local" { temper(mut reply) }
         if !note_use(mut db, s.home, r, reply, dir)? { return }
         if r.status == APPROVED && !r.waiting.is_empty() { let _ = run_sql(mut db, "UPDATE runs SET waiting = '' WHERE id = ? AND live = 1 AND job = ? AND tries = ?", [num(r.id), txt(dir), num(r.tries)])? }
+        if workflow_bound(mut db,r.id)? {
+            note_access(mut db,r,reply)?
+            save_todo(mut db,r,reply.todo)?
+            if !note_limit_current(mut db,r,reply,dir)? {return}
+            if reply.status!=DONE || reply.limit || reply.wait>0 || !reply.error.is_empty() {
+                reply.output.push("\n\nExact workflow attempt ended. Review retained work and start a fresh stage; the original session will not be silently resumed.")
+            }
+            let _=settle_workflow_stage(mut db,s,r,dir,reply)?
+            return
+        }
         if reply.output.contains("report_threadlane_limitation") {
             if project_of(s, r.id) is .Some(i) && can_report_limitation(s, s.projects[i], r) {
                 let answer = read_plan(reply.output, s.team)
