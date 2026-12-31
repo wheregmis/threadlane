@@ -28,7 +28,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 env:
-  # Keep in step with `toolchain` in blood/package.blood.
+  # Keep in step with `toolchain` in workspace.blood.
   BLOOD_VERSION: 0.0.28
   BLOOD_CC: /usr/bin/clang
   WGPU_VERSION: 29.0.1.1
@@ -92,7 +92,7 @@ jobs:
       - name: Identify reusable cache
         id: cache-key
         env:
-          LOCK_HASH: ${{ hashFiles('blood/package.lock') }}
+          LOCK_HASH: ${{ hashFiles('package.lock') }}
         run: |
           # Include the actual runner image, native compiler, pinned Blood/WGPU and lock.
           echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
@@ -112,17 +112,13 @@ jobs:
       # Fetch/verify dependencies and lint/test/build on both misses and hits.
       # No workspace/store, cached test verdicts, executable packages, or signing material.
       - run: blood pkg fetch && git diff --exit-code -- package.lock
-        working-directory: blood
       - run: scripts/check-build-stamp.sh
       - run: python3 -B scripts/test-blood-cache.py
       - run: python3 -B scripts/test_publish_blood.py
       - run: scripts/test-ios-scroll-velocity.sh
       - run: blood check
-        working-directory: blood
       - run: blood lint
-        working-directory: blood
       - run: blood test
-        working-directory: blood
       - name: Pack the Mac app
         if: runner.os == 'macOS'
         run: scripts/bundle-blood.sh && scripts/pack-blood.sh "blood/Threadlane.app" package

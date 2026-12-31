@@ -6,3 +6,6 @@ theadline_private_key_password
 session.local.json
 
 /worker-artifact/
+
+/.blood/
+/pkg/identity/.blood/

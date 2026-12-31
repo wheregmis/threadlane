@@ -45,7 +45,7 @@ cd blood
 blood pkg fetch
 blood build threadlane.phone_open "${MODE:---release}" --emit staticlib --target "$target" --emit-header "$work/BloodApp.h" -o "$work/libthreadlane.a"
 # Blood's own UIKit host and renderer come with its ui package, in the version of package.lock.
-hash=$(awk '/hash:/ { h = $2 } $1 == "path:" && $2 == "\"pkg/ui\"" { print h }' package.lock | sed 's/.*blake3:\([0-9a-f]*\).*/\1/')
+hash=$(awk '/hash:/ { h = $2 } $1 == "path:" && $2 == "\"pkg/ui\"" { print h }' ../package.lock | sed 's/.*blake3:\([0-9a-f]*\).*/\1/')
 ui="${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}/$hash"
 [ -n "$hash" ] && [ -f "$ui/ios/BloodViewController.m" ] || { echo "Blood's ui package has no iOS host in $ui" >&2; exit 1; }
 

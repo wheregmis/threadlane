@@ -21,7 +21,8 @@ class ScopeTests(unittest.TestCase):
         self.git("config", "user.email", "fixture@localhost")
         self.git("config", "core.autocrlf", "false")
         for path in ("README.md", "blood/README.md", "blood/graph.blood",
-                     "blood/faces.blood", "blood/policy.blood", "blood/package.lock",
+                     "blood/faces.blood", "blood/policy.blood", "package.lock",
+                     "workspace.blood", "pkg/identity/identity.blood",
                      "blood/store.blood", "relay/test/relay.test.mjs", "relay/src/index.ts", "website/site.js",
                      ".github/workflows/blood.yml", "scripts/ci_scope.py"):
             self.write(path, "initial\n")
@@ -74,7 +75,8 @@ class ScopeTests(unittest.TestCase):
         self.run_case(["website/site.js", "README.md"], "site")
 
     def test_shared_store_policy_and_deps_are_full(self):
-        for path in ["blood/policy.blood", "blood/store.blood", "blood/package.lock",
+        for path in ["blood/policy.blood", "blood/store.blood", "package.lock",
+                     "workspace.blood", "pkg/identity/identity.blood",
                      "relay/src/index.ts", ".github/workflows/blood.yml", "scripts/ci_scope.py",
                      "blood/unknown.blood", "blood/palette.blood", "ios/main.m"]:
             with self.subTest(path=path):
@@ -156,6 +158,10 @@ class DailyWorkflowTests(unittest.TestCase):
         for command in ("blood check", "blood lint", "blood test",
                         "python3 -B scripts/test-blood-cache.py"):
             self.assertIn(f"      - run: {command}\n", self.workflow)
+        self.assertIn("hashFiles('package.lock')", self.workflow)
+        self.assertNotIn("hashFiles('blood/package.lock')", self.workflow)
+        for command in ("blood check", "blood lint", "blood test"):
+            self.assertNotIn(f"      - run: {command}\n        working-directory: blood", self.workflow)
         self.assertIn("|| '[\"linux-x86_64\"]'", self.workflow)
 
     def test_publish_requires_manual_main_and_all_platforms(self):
