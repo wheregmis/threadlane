@@ -1395,7 +1395,16 @@ fn claim_auto_repair(mut db: bsqlite.Database, s: State, r: Run) -> bool needs {
     let i = project_of(fresh,r.id) ?? return false
     let p = fresh.projects[i]
     let k = spot(p,x.task) ?? return false
-    if !p.runs.any(|a| "${a.id}" == source && a.task == k && a.session == r.session && a.tree == r.tree && a.agent == r.agent && a.node == r.node && a.role == r.role) { return false }
+    // Exclude only this queued repair. A later turn supersedes its source even
+    // if it already finished and reused every field of the original session.
+    let j = last_work(p,k,r.id) ?? return false
+    let owner = p.runs[j]
+    if "${owner.id}" != source || owner.id >= r.id || owner.live || owner.status != DONE || !repair_allowed(fresh,p,owner) { return false }
+    if owner.session != r.session || owner.tree != r.tree || owner.agent != r.agent || owner.node != r.node || owner.role != r.role { return false }
+    for job in fresh.live {
+        let other = fresh.projects[job.project].runs[job.index]
+        if other.id != r.id && other.node == r.node && other.agent == r.agent && other.session == r.session { return false }
+    }
     if r.task != k || !repair_allowed(fresh,p,r) || guest_of(fresh,r.node) > 0 || !has_project(fresh,r.node,p.id) { return false }
     if !fresh.pulls.any(|now| now.task == x.task && now.url == x.url && dismiss_key(now) == dismiss_key(x)) { return false }
     if fresh.pulls.filter(|other| !other.follow && other.state == "OPEN" && other.url == x.url).len() != 1 { return false }

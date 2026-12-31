@@ -737,6 +737,28 @@ test "failed check routes once to the owner after restart and desktop can cancel
         let run = active_repair(restarted,restarted.pulls[0]) ?? fail bsqlite.Error.Io
         assert waiting(restarted) == 0 && run.id != id && run.auto && run.session == "owner" && run.tree == "T-1-owner" && run.node == "Local"
         assert db.query("SELECT id FROM runs")?.len() == 2 && claim_auto_repair(mut db,restarted,run)?
+        // Keep the dispatch snapshot stale while another turn takes the owner's session.
+        let _ = db.exec("SAVEPOINT competing_turn")?
+        let next = enqueue(mut db,task,Run { task: 0, agent: "Codex", status: "", node: "Local", session: "owner", tree: "T-1-owner" },.Next)?
+        assert next > run.id
+        let _ = db.exec("UPDATE runs SET status='$RUNNING' WHERE id=$next")?
+        assert !claim_auto_repair(mut db,restarted,run)?
+        let _ = db.exec("UPDATE runs SET status='$DONE',live=0 WHERE id=$next")?
+        assert !claim_auto_repair(mut db,restarted,run)?
+        assert cancel(mut db,run.id)?
+        let after = State { projects: [], home: home.clone() }
+        let _ = sync(mut db,mut after,true)?
+        route_repairs(mut db,mut after)?
+        assert db.query("SELECT id FROM runs")?.len() == 3 && repair_head(after.pulls[0]) == head && waiting(after) == 1
+        let _ = db.exec("ROLLBACK TO competing_turn")?
+        let other = add_task(mut db,1,"Continue another task",TASK,[])?
+        let competing = enqueue(mut db,other,Run { task: 1, agent: "Codex", status: "", node: "Local", session: "owner", tree: "T-2-other" })?
+        assert competing > run.id && !claim_auto_repair(mut db,restarted,run)?
+        let _ = db.exec("UPDATE runs SET session='unrelated' WHERE id=$competing")?
+        assert claim_auto_repair(mut db,restarted,run)?
+        let _ = db.exec("ROLLBACK TO competing_turn")?
+        let _ = db.exec("RELEASE competing_turn")?
+        assert claim_auto_repair(mut db,restarted,run)?
         assert obey(mut db,mut restarted,["inbox"],home)? == 0
         set_option(mut db,"auto-repairs:1","0")?
         assert !claim_auto_repair(mut db,restarted,run)?

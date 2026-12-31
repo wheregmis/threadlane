@@ -447,10 +447,10 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
     if !lines.is_empty() { let _ = run_sql(mut db, "UPDATE runs SET output = trim(output || ?) WHERE id = ?", [txt("\n\n${std.text.join(lines, "\n")}"), num(run)])? }
 }
 
-fn last_work(p: Project, k: u64) -> Option<u64> {
+fn last_work(p: Project, k: u64, excluding: u64 = 0) -> Option<u64> {
     for n in 0..p.runs.len() {
         let j = p.runs.len() - 1 - n
-        if p.runs[j].task == k && !p.runs[j].publish { return .Some(j) }
+        if p.runs[j].task == k && !p.runs[j].publish && (excluding == 0 || p.runs[j].id != excluding) { return .Some(j) }
     }
     .None
 }
