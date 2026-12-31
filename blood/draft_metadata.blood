@@ -1,0 +1,435 @@
+namespace threadlane
+
+// Owner-editable public title and summary for a draft pull request that has no
+// wording yet. Only the exact author run's changed files and line counts may
+// supply a safe suggestion. Raw prompts, output, logs, local paths and diff
+// contents are never copied into the wording.
+const DRAFT_WORDING_KEY: str = "draft-wording:"
+const PARTIAL_WORK_NOTE: str = "Partial work: this change is not finished; review it before merging."
+
+@derive(std.Json) struct DraftWording {
+    task: u64 = 0
+    // The exact author run this wording describes.
+    run: u64 = 0
+    tree: str = ""
+    node: str = ""
+    title: str = ""
+    text: str = ""
+    edited_title: bool = false
+    edited_text: bool = false
+    // Author-requested target metadata, preserved when the Inbox path is used.
+    base: str = ""
+    replace: u64 = 0
+    // "author", "changes" or "manual".
+    source: str = ""
+    partial: bool = false
+}
+
+fn draft_wording_key(task: u64) -> str { "$DRAFT_WORDING_KEY$task" }
+
+priv fn draft_has_private(text: str) -> bool {
+    let low = text.lower()
+    for bad in ["/home/", "/users/", "/private/", "/tmp/", "/var/", "/root/", "/etc/", "/mnt/", "/opt/", "/srv/", "/workspace/", "/volumes/", "file://", "c:\\", "~/", "$$HOME", "%userprofile%", "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "glpat-", "sk-proj-", "sk-ant-", "sk-live-", "sk-test-", "sk_live_", "rk_live_", "akia", "aiza", "xoxb-", "eyj", "bearer ", "authorization:", "password=", "password:", "secret=", "secret:", "token=", "token:", "api_key", "apikey", "-----begin"] {
+        if low.contains(bad) { return true }
+    }
+    if low.contains("://") && low.contains("@") {
+        for token in low.split(" ") { if token.contains("://") && token.contains("@") { return true } }
+    }
+    false
+}
+
+priv fn draft_text_safe(text: str) -> bool {
+    if text.trim().is_empty() || text.len() > 4000 { return false }
+    if draft_has_private(text) { return false }
+    for c in text.chars() { if (c < 32 && c != 10 && c != 9) || c == 127 { return false } }
+    true
+}
+
+fn draft_public_safe(title: str, text: str) -> bool {
+    if title.trim().is_empty() || title.contains("\n") || title.contains("\r") || title.len() > 200 { return false }
+    if draft_has_private(title) { return false }
+    for c in title.chars() { if c < 32 || c == 127 { return false } }
+    draft_text_safe(text)
+}
+
+/// Keep only a normal repository-relative file name from the verified diff.
+fn draft_file_ok(path: str) -> bool {
+    if path.is_empty() || path.len() > 240 || path.starts_with("/") || path.starts_with("~") || path.starts_with("\\") { return false }
+    if path.contains("..") || path.contains("\\") { return false }
+    for c in path.chars() { if c < 32 || c == 127 { return false } }
+    if draft_has_private(path) { return false }
+    let low = path.lower()
+    for word in ["secret", "password", "credential", "id_rsa", "id_dsa", "id_ed25519", "id_ecdsa", ".ssh", ".aws", "authorized_keys", "private_key", ".env", ".pem", ".key", ".p12", ".pfx", ".p8", ".crt", ".cer", ".netrc", ".npmrc", "kubeconfig", "service-account"] { if low.contains(word) { return false } }
+    true
+}
+
+priv fn draft_basename(path: str) -> str {
+    let at = path.rfind("/") ?? 0u64
+    if at == 0 { return path.clone() }
+    path[at + 1..path.len()].clone()
+}
+
+fn draft_title_from(names: Vec<str>, total: u64) -> str {
+    if total == 0 { return "" }
+    if names.is_empty() { return if total == 1 { "Update 1 file" } else { "Update $total files" } }
+    let first = names[0]
+    if total == 1 { return "Update ${short_label(first, 60)}" }
+    "Update ${short_label(first, 40)} and ${total - 1} more"
+}
+
+fn draft_summary_from(names: Vec<str>, total: u64, added: u64, removed: u64) -> str {
+    let rows: Vec<str> = []
+    for n in 0..names.len() {
+        if n >= 5 { break }
+        rows.push(names[n].clone())
+    }
+    let shown = if names.len() > 5 { 5 } else { names.len() }
+    let more = if total > shown { " and ${total - shown} more" } else { "" }
+    let files = if rows.is_empty() { "" } else { ": ${std.text.join(rows, ", ")}$more" }
+    "Updates ${total} changed file${if total == 1 { "" } else { "s" }}$files (${added} added, ${removed} removed)."
+}
+
+fn draft_effective_text(d: DraftWording) -> str {
+    let text = d.text.trim()
+    if !d.partial { return text.clone() }
+    if text.starts_with("Partial work:") || text.starts_with(PARTIAL_WORK_NOTE) { return text.clone() }
+    if text.is_empty() { return PARTIAL_WORK_NOTE.clone() }
+    "${PARTIAL_WORK_NOTE} $text"
+}
+
+fn draft_effective_title(d: DraftWording) -> str { d.title.trim() }
+
+priv fn draft_author_deed(p: Project, r: Run) -> Option<Deed> {
+    let found = false
+    let deed = Deed {}
+    // Prefer the exact author's typed public draft deed. A publish run after
+    // this author run and on the same copy carries it when the person changed
+    // the task or the publication was declined.
+    for x in p.runs {
+        if found || !x.publish || x.live || x.id <= r.id || x.task != r.task || x.tree != r.tree || x.node != r.node { continue }
+        for d in deeds_of(x) {
+            if d.act != "pull_request" || !draft_wording(d.title, d.text) || !draft_public_safe(d.title, d.text) { continue }
+            deed = d.clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        let answer = read_plan(r.output, [])
+        if answer.problem.is_empty() {
+            for d in answer.plan.github {
+                if d.act != "pull_request" || !draft_wording(d.title, d.text) || !draft_public_safe(d.title, d.text) { continue }
+                deed = d.clone()
+                found = true
+            }
+        }
+    }
+    if !found && !r.plan.is_empty() {
+        let plan = std.json.decode<Plan>(r.plan) ?? Plan {}
+        for d in plan.github {
+            if d.act != "pull_request" || !draft_wording(d.title, d.text) || !draft_public_safe(d.title, d.text) { continue }
+            deed = d.clone()
+            found = true
+        }
+    }
+    if found { .Some(move deed) } else { .None }
+}
+
+fn draft_suggested(s: State, p: Project, k: u64, r: Run, partial: bool) -> DraftWording {
+    let out = DraftWording { task: p.tasks[k].id, run: r.id, tree: r.tree.clone(), node: r.node.clone(), partial }
+    let prefixes = title_prefixes(s, p.id)
+    if draft_author_deed(p, r) is .Some(deed) {
+        out.text = deed.text.trim()
+        out.base = deed.base.clone()
+        out.replace = deed.replace
+        if title_fits(prefixes, deed.title.trim()) { out.title = deed.title.trim() }
+        out.source = "author"
+        return move out
+    }
+    let d = read_diff(r.changes)
+    let total = d.files.len()
+    let added = 0u64
+    let removed = 0u64
+    let names: Vec<str> = []
+    for f in d.files {
+        added += f.added
+        removed += f.removed
+        if !draft_file_ok(f.path) { continue }
+        let base = draft_basename(f.path)
+        if !base.is_empty() && !names.contains(base.clone()) && names.len() < 8 { names.push(move base) }
+    }
+    if total > 0 {
+        let title = draft_title_from(names, total)
+        let summary = draft_summary_from(names, total, added, removed)
+        if draft_text_safe(summary) {
+            if title_fits(prefixes, title) && draft_public_safe(title, summary) { out.title = title }
+            out.text = summary
+            out.source = "changes"
+            return move out
+        }
+    }
+    if partial {
+        out.text = PARTIAL_WORK_NOTE.clone()
+        out.source = "changes"
+    }
+    move out
+}
+
+/// The exact author run must be the finished work whose changes are waiting to
+/// be published. Never derive wording from a live, publish or different run.
+fn draft_wording_for_run(s: State, p: Project, k: u64, run_id: u64) -> DraftWording {
+    let empty = DraftWording { task: if k < p.tasks.len() { p.tasks[k].id } else { 0 } }
+    let .Some(j) = run_in(p, run_id) else { return move empty }
+    let r = p.runs[j].clone()
+    if k >= p.tasks.len() || r.task != k || r.publish || r.live || r.status != DONE || r.tree.is_empty() || r.changes.trim().is_empty() { return move empty }
+    let partial = unfinished(r) || !left_out(r.changes).is_empty()
+    let fresh = draft_suggested(s, p, k, r, partial)
+    let raw = option_of(s, draft_wording_key(p.tasks[k].id))
+    if raw.is_empty() { return move fresh }
+    let stored = std.json.decode<DraftWording>(raw) ?? DraftWording {}
+    let out = DraftWording { task: p.tasks[k].id, run: r.id, tree: r.tree.clone(), node: r.node.clone(), base: fresh.base.clone(), replace: fresh.replace, partial }
+    if stored.edited_title {
+        out.title = stored.title.clone()
+        out.edited_title = true
+    } else {
+        out.title = fresh.title.clone()
+    }
+    if stored.edited_text {
+        out.text = stored.text.clone()
+        out.edited_text = true
+    } else {
+        out.text = fresh.text.clone()
+    }
+    out.source = if out.edited_title || out.edited_text { "manual" } else { fresh.source.clone() }
+    move out
+}
+
+fn draft_wording_for_pull(s: State, p: Project, hit: Pull) -> DraftWording {
+    let .Some(k) = spot(p, hit.task) else { return DraftWording {} }
+    let run_id = if hit.behind > 0 { hit.behind } else if last_work(p, k) is .Some(j) { p.runs[j].id } else { 0 }
+    if run_id == 0 { return DraftWording { task: p.tasks[k].id } }
+    draft_wording_for_run(s, p, k, run_id)
+}
+
+fn draft_wording_for_task(s: State, task: u64) -> DraftWording {
+    for i in 0..s.projects.len() {
+        let p = s.projects[i]
+        let .Some(k) = spot(p, task) else { continue }
+        for x in s.pulls {
+            if x.task == task && x.url.is_empty() && x.behind > 0 { return draft_wording_for_run(s, p, k, x.behind) }
+        }
+        for x in s.pulls {
+            if x.task == task && x.behind > 0 { return draft_wording_for_run(s, p, k, x.behind) }
+        }
+        if last_work(p, k) is .Some(j) { return draft_wording_for_run(s, p, k, p.runs[j].id) }
+        return DraftWording { task }
+    }
+    DraftWording {}
+}
+
+fn set_draft_option_memory(mut s: State, name: str, value: str) {
+    for i in 0..s.options.len() {
+        if s.options[i].name == name {
+            s.options[i].value = value.clone()
+            return
+        }
+    }
+    s.options.push(Choose { name: name.clone(), value: value.clone() })
+}
+
+fn update_draft_wording(mut db: bsqlite.Database, mut s: State, task: u64, title: bool, value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let d = draft_wording_for_task(s, task)
+    if d.task == 0 { return }
+    if title { d.title = value.clone(); d.edited_title = true }
+    else { d.text = value.clone(); d.edited_text = true }
+    d.source = "manual"
+    let raw = std.json.encode(d)
+    set_option(mut db, draft_wording_key(task), raw)?
+    set_draft_option_memory(mut s, draft_wording_key(task), raw)
+}
+
+fn draft_wording_notice(task: u64) -> str {
+    "Enter a title and a public summary for T-$task in Inbox. Mark unfinished work clearly."
+}
+
+test "draft wording prefers an author's public deed and never copies private evidence" {
+    let task = Task { id: 7, text: "Private prompt /home/me/.ssh/id_rsa" }
+    let diff = "diff --git a/blood/views.blood b/blood/views.blood\n@@ -1 +1 @@\n-old\n+ghp_secret_token\n"
+    let author = Run { id: 10, task: 0, agent: "Codex", status: DONE, node: "Local", tree: "T-7-copy", prompt: "Private prompt /home/me", output: "Log Bearer ghp_secret_token", changes: diff.clone() }
+    let deed = Deed { act: "pull_request", title: "Show editable draft wording", text: "The author's public summary." }
+    let published = Run { id: 11, task: 0, agent: "Codex", status: DECLINED, node: "Local", tree: "T-7-copy", publish: true, plan: std.json.encode(Plan { github: [deed] }) }
+    let p = Project { id: 1, tasks: [task], runs: [author.clone(), published] }
+    let s = State {}
+    let got = draft_wording_for_run(s, p, 0, 10)
+    assert got.title == "Show editable draft wording" && got.text == "The author's public summary." && got.source == "author" && !got.partial
+    // Without a safe author deed, derive only from the exact changed files and line counts.
+    let p2 = Project { id: 1, tasks: [Task { id: 7, text: "Private prompt /home/me" }], runs: [author.clone()] }
+    let fallback = draft_wording_for_run(State {}, p2, 0, 10)
+    assert fallback.source == "changes" && fallback.title.contains("views.blood") && fallback.text.contains("1 changed file") && fallback.text.contains("1 added, 1 removed")
+    assert !fallback.title.contains("Private") && !fallback.text.contains("Private") && !fallback.text.contains("ghp_") && !fallback.text.contains("/home/") && !fallback.text.contains("Bearer")
+    assert draft_public_safe("Safe title", "Safe summary.") && !draft_public_safe("Title", "See /home/me/private") && !draft_public_safe("Title", "ghp_example") && !draft_public_safe("two\nlines", "Summary")
+    // A typed public deed in the author output is used before any derived wording.
+    let typed = Run { id: 12, task: 0, agent: "Codex", status: DONE, node: "Local", tree: "T-7-copy", changes: diff.clone(), output: "Done.\n```threadlane\n{\"github\":[{\"act\":\"pull_request\",\"title\":\"Typed public title\",\"text\":\"Typed public summary.\"}]}\n```" }
+    let p3 = Project { id: 1, tasks: [Task { id: 7 }], runs: [typed] }
+    let chosen = draft_wording_for_run(State {}, p3, 0, 12)
+    assert chosen.title == "Typed public title" && chosen.text == "Typed public summary." && chosen.source == "author"
+    // Unsafe deed wording is ignored for the safe evidence-derived suggestion.
+    let unsafe = Run { id: 13, task: 0, agent: "Codex", status: DONE, node: "Local", tree: "T-7-copy", changes: diff, output: "```threadlane\n{\"github\":[{\"act\":\"pull_request\",\"title\":\"Safe title\",\"text\":\"See /home/me/private\"}]}\n```" }
+    let p4 = Project { id: 1, tasks: [Task { id: 7 }], runs: [unsafe] }
+    let safe = draft_wording_for_run(State {}, p4, 0, 13)
+    assert safe.source == "changes" && safe.title.contains("views.blood") && !safe.text.contains("/home/")
+    // Private paths, credential-like strings and sensitive filenames are not public wording.
+    assert !draft_public_safe("Fix ~/.ssh/config", "Safe.") && !draft_public_safe("Safe", "Read /mnt/private") && !draft_public_safe("Safe", "Use glpat-example") && !draft_public_safe("Safe", "See https://user:pass@example.test/x")
+    let sensitive = "diff --git a/deploy/server.key b/deploy/server.key\n@@ -0,0 +1 @@\n+x\ndiff --git a/home/id_ed25519 b/home/id_ed25519\n@@ -0,0 +1 @@\n+y\n"
+    let secret_run = Run { id: 14, task: 0, agent: "Codex", status: DONE, node: "Local", tree: "T-7-copy", changes: sensitive }
+    let p5 = Project { id: 1, tasks: [Task { id: 7 }], runs: [secret_run] }
+    let redacted = draft_wording_for_run(State {}, p5, 0, 14)
+    assert redacted.title == "Update 2 files" && redacted.text == "Updates 2 changed files (2 added, 0 removed)."
+    // Author-requested base and replacement metadata stay with the deed.
+    let target_deed = Deed { act: "pull_request", title: "Targeted draft", text: "Public summary.", base: "develop", replace: 42 }
+    let targeted = Run { id: 15, task: 0, agent: "Codex", status: DECLINED, node: "Local", tree: "T-7-copy", publish: true, plan: std.json.encode(Plan { github: [target_deed] }) }
+    let p6 = Project { id: 1, tasks: [Task { id: 7 }], runs: [author, targeted] }
+    let with_target = draft_wording_for_run(State {}, p6, 0, 10)
+    assert with_target.title == "Targeted draft" && with_target.text == "Public summary." && with_target.base == "develop" && with_target.replace == 42
+}
+
+test "draft wording marks partial work and keeps owner edits across evidence changes" {
+    let diff = "diff --git a/one.blood b/one.blood\n@@ -0,0 +1 @@\n+x\n"
+    let author = Run { id: 10, task: 0, agent: "Codex", status: DONE, node: "Local", tree: "T-7-copy", changes: "$diff\\ Threadlane left out a part of this change. All of it: 2 files changed", routine_result: "partial" }
+    let p = Project { id: 1, tasks: [Task { id: 7 }], runs: [author] }
+    let empty = draft_wording_for_run(State {}, p, 0, 10)
+    assert empty.partial && draft_effective_text(empty).starts_with(PARTIAL_WORK_NOTE)
+    // The owner's saved edits survive a refresh; untouched default fields follow
+    // the current exact evidence.
+    let saved = DraftWording { task: 7, run: 10, tree: "T-7-copy", node: "Local", title: "My own title", text: "", edited_title: true, source: "manual", partial: true }
+    let s = State { options: [Choose { name: draft_wording_key(7), value: std.json.encode(saved) }] }
+    let kept = draft_wording_for_run(s, p, 0, 10)
+    assert kept.title == "My own title" && kept.edited_title && kept.source == "manual"
+    assert kept.text.contains("one.blood") && !kept.text.contains("My own title")
+    assert draft_effective_text(kept).starts_with(PARTIAL_WORK_NOTE) && draft_effective_text(kept).contains("one.blood")
+    // Incidental words like "partial" or "wip" in prose or filenames do not
+    // replace the explicit partial-work marker.
+    let prose = DraftWording { task: 7, partial: true, text: "Handle partial export failures in swipe.blood" }
+    assert draft_effective_text(prose).starts_with(PARTIAL_WORK_NOTE) && draft_effective_text(prose).contains("Handle partial")
+    let already = DraftWording { task: 7, partial: true, text: "Partial work: export remains unfinished." }
+    assert draft_effective_text(already) == "Partial work: export remains unfinished."
+    // A newer exact author run refreshes unedited wording but never overwrites
+    // the owner's title.
+    let newer = Run { id: 12, task: 0, agent: "Codex", status: DONE, node: "Local", tree: "T-7-copy", changes: "diff --git a/two.blood b/two.blood\n@@ -0,0 +1 @@\n+y\n" }
+    p.runs.push(newer)
+    let refreshed = draft_wording_for_run(s, p, 0, 12)
+    assert refreshed.title == "My own title" && refreshed.text.contains("two.blood") && refreshed.run == 12
+}
+
+test "stored unedited wording rechecks a new title prefix rule" {
+    let diff = "diff --git a/one.blood b/one.blood\n@@ -0,0 +1 @@\n+x\n"
+    let author = Run { id: 10, task: 0, agent: "Codex", status: DONE, node: "Local", tree: "T-7-copy", changes: diff }
+    let p = Project { id: 1, tasks: [Task { id: 7 }], runs: [author] }
+    let stored = DraftWording { task: 7, run: 10, tree: "T-7-copy", node: "Local", title: "Update one.blood", text: "Old summary.", source: "changes" }
+    let s = State { notes: [Note { project: 1, task: 0, text: "PR title prefixes: `feat`" }], options: [Choose { name: draft_wording_key(7), value: std.json.encode(stored) }] }
+    let got = draft_wording_for_run(s, p, 0, 10)
+    assert got.title.is_empty() && got.text.contains("one.blood")
+}
+
+test "draft wording falls back to normal empty inputs when evidence is insufficient" {
+    let no_changes = Run { id: 10, task: 0, agent: "Codex", status: DONE, node: "Local", tree: "T-7-copy", changes: "" }
+    let p = Project { id: 1, tasks: [Task { id: 7 }], runs: [no_changes] }
+    let got = draft_wording_for_run(State {}, p, 0, 10)
+    assert got.title.is_empty() && got.text.is_empty() && !got.partial
+    let malformed = Run { id: 11, task: 0, agent: "Codex", status: DONE, node: "Local", tree: "T-7-copy", changes: "not a diff" }
+    p.runs.push(malformed)
+    let fallback = draft_wording_for_run(State {}, p, 0, 11)
+    assert fallback.title.is_empty() && fallback.text.is_empty()
+}
+
+test "draft publication freezes exact owner metadata and marks partial work" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Update export", TASK, [])?
+        let diff = "diff --git a/src/export.blood b/src/export.blood\n@@ -0,0 +1 @@\n+x\n"
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "T-1-copy" })?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = ?, changes = ?, routine_result = ? WHERE id = ?", [txt(DONE), txt(diff), txt("partial"), num(id)])?
+        let s = State { home: "/board", projects: [] }
+        let _ = sync(mut db, mut s)?
+        let j = run_in(s.projects[0], id) ?? fail bsqlite.Error.Io
+        publish_run(mut db, mut s, 0, j)?
+        let _ = sync(mut db, mut s)?
+        let queued = s.projects[0].runs[s.projects[0].runs.len() - 1]
+        assert queued.publish && deeds_of(queued).len() == 1
+        let exact = deeds_of(queued)[0]
+        assert exact.title == "Update export.blood" && exact.text.starts_with(PARTIAL_WORK_NOTE) && exact.text.contains("1 changed file")
+        // Later owner field edits do not change metadata already queued for approval.
+        update_draft_wording(mut db, mut s, task, false, "A newer summary after queueing.")?
+        assert deeds_of(s.projects[0].runs[s.projects[0].runs.len() - 1])[0].text == exact.text
+    }
+}
+
+test "draft publication keeps author target metadata" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Target export", TASK, [])?
+        let diff = "diff --git a/src/export.blood b/src/export.blood\n@@ -0,0 +1 @@\n+x\n"
+        let block = "Done.\n```threadlane\n{\"github\":[{\"act\":\"pull_request\",\"title\":\"Targeted export\",\"text\":\"Public summary.\",\"base\":\"release\",\"replace\":9}]}\n```"
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "T-1-copy" })?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = ?, changes = ?, output = ? WHERE id = ?", [txt(DONE), txt(diff), txt(block), num(id)])?
+        let s = State { home: "/board", projects: [] }
+        let _ = sync(mut db, mut s)?
+        let j = run_in(s.projects[0], id) ?? fail bsqlite.Error.Io
+        publish_run(mut db, mut s, 0, j)?
+        let _ = sync(mut db, mut s)?
+        let queued = s.projects[0].runs[s.projects[0].runs.len() - 1]
+        let exact = deeds_of(queued)[0]
+        assert exact.title == "Targeted export" && exact.text == "Public summary." && exact.base == "release" && exact.replace == 9
+    }
+}
+
+test "draft wording counts omitted files and prefers the first valid author deed" {
+    let files: Vec<str> = ["a", "b", "c", "d", "e", "f", "g"]
+    let diff = ""
+    let added = 0u64
+    for name in files {
+        diff = "${diff}diff --git a/$name.blood b/$name.blood\n@@ -0,0 +1 @@\n+$name\n"
+        added += 1
+    }
+    let author = Run { id: 10, task: 0, agent: "Codex", status: DONE, node: "Local", tree: "T-7-copy", changes: diff }
+    let p = Project { id: 1, tasks: [Task { id: 7 }], runs: [author.clone()] }
+    let got = draft_wording_for_run(State {}, p, 0, 10)
+    assert got.title == "Update a.blood and 6 more"
+    assert got.text.contains("a.blood, b.blood, c.blood, d.blood, e.blood") && got.text.contains("and 2 more") && !got.text.contains("f.blood") && got.text.contains("$added added")
+    let first = Run { id: 11, task: 0, agent: "Codex", status: DECLINED, node: "Local", tree: "T-7-copy", publish: true, plan: std.json.encode(Plan { github: [Deed { act: "pull_request", title: "First author deed", text: "First public summary." }] }) }
+    let second = Run { id: 12, task: 0, agent: "Codex", status: DECLINED, node: "Local", tree: "T-7-copy", publish: true, plan: std.json.encode(Plan { github: [Deed { act: "pull_request", title: "Later deed", text: "Later summary." }] }) }
+    let p2 = Project { id: 1, tasks: [Task { id: 7 }], runs: [author, first, second] }
+    let chosen = draft_wording_for_run(State {}, p2, 0, 10)
+    assert chosen.title == "First author deed" && chosen.text == "First public summary."
+}
+
+test "existing pull request update ignores stored new-draft edits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Update export", TASK, [])?
+        let url = "https://github.com/fixture/repo/pull/7"
+        let old = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "T-1-copy", publish: true })?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = ?, output = ? WHERE id = ?", [txt(DONE), txt("${PULL_LINE}$url"), num(old)])?
+        let _ = run_sql(mut db, "INSERT INTO pulls(task, url, state) VALUES(?, ?, 'OPEN')", [num(task), txt(url)])?
+        let author = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "T-1-copy" })?
+        let diff = "diff --git a/src/export.blood b/src/export.blood\n@@ -0,0 +1 @@\n+x\n"
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = ?, changes = ? WHERE id = ?", [txt(DONE), txt(diff), num(author)])?
+        set_option(mut db, draft_wording_key(task), std.json.encode(DraftWording { task, title: "", text: "", edited_title: true, edited_text: true, source: "manual", run: author }))?
+        let s = State { home: "/board", projects: [] }
+        let _ = sync(mut db, mut s)?
+        let j = run_in(s.projects[0], author) ?? fail bsqlite.Error.Io
+        publish_run(mut db, mut s, 0, j)?
+        let _ = sync(mut db, mut s)?
+        let queued = s.projects[0].runs[s.projects[0].runs.len() - 1]
+        assert queued.publish && queued.plan.is_empty()
+    }
+}

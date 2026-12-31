@@ -798,6 +798,51 @@ priv fn pull_title(p: Pull) -> str {
     if parts.len() < 2 { "Pull request" } else { "Pull request in ${parts[1]}" }
 }
 
+/// Editable public wording for a new draft, with a preview of exactly what
+/// will be shown in the approval card. No prompt, log or private path is shown.
+priv fn draft_editor(s: State, task: u64, d: DraftWording, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: .Some(rgb(v, BG)), border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 8.0, pad: ui.Insets.all(10.0) })
+    v.col("draft-wording", ui.Box { style: panel, gap: 8.0 }) { mut v =>
+        v.text("heading", "Draft pull request wording", strong(mut v))
+        para(mut v, "hint", "Edit the public title and summary. Nothing is pushed until you approve the exact commit and target in Inbox.", meta(mut v))
+        let title_box = inset(mut v)
+        v.col("title-field", ui.Box { gap: 3.0 }) { mut v =>
+            v.text("label", "Title", meta(mut v))
+            v.row("box", ui.Box { w: .Fill, style: title_box }) { mut v =>
+                entry(mut v, "title", "Public title for the pull request", d.title) { move value => .DraftTitle(task, move value) }
+            }
+        }
+        let text_box = inset(mut v)
+        v.col("summary-field", ui.Box { gap: 3.0 }) { mut v =>
+            v.text("label", "Summary", meta(mut v))
+            v.row("box", ui.Box { w: .Fill, style: text_box }) { mut v =>
+                entry(mut v, "summary", "Public summary for the pull request", d.text) { move value => .DraftText(task, move value) }
+            }
+        }
+        let title = draft_effective_title(d.clone())
+        let body = draft_effective_text(d.clone())
+        let preview = v.style(ui.Style { bg: .Some(rgb(v, CARD)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 6.0, pad: ui.Insets.all(9.0) })
+        v.col("preview", ui.Box { style: preview, gap: 4.0 }) { mut v =>
+            v.text("label", "Preview", meta(mut v))
+            let shown_title = if title.is_empty() { "No title yet" } else { title.clone() }
+            para(mut v, "title", shown_title, face(mut v, 13.0, ui.FACE_SEMIBOLD, if title.is_empty() { FAINT } else { INK }))
+            let shown_text = if body.trim().is_empty() { "No summary yet" } else { body.trim() }
+            para(mut v, "summary", shown_text, face(mut v, 12.0, ui.FACE_REGULAR, if body.trim().is_empty() { FAINT } else { SOFT }))
+            if d.partial { para(mut v, "partial", "Partial work: this change is not finished. Keep that clear in the wording.", face(mut v, 12.0, ui.FACE_MEDIUM, AMBER)) }
+            let target = if !d.base.is_empty() && d.replace > 0 { "Target branch: ${d.base} · Replaces #${d.replace}" }
+                else if !d.base.is_empty() { "Target branch: ${d.base}" }
+                else if d.replace > 0 { "Replaces #${d.replace}" }
+                else { "" }
+            if !target.is_empty() { v.text("target", target, meta(mut v)) }
+            let source = if d.source == "author" { "Suggested from the author's typed public draft." }
+                else if d.source == "changes" { "Suggested from the verified changed files and line counts. No prompt, log or file contents are shown." }
+                else if d.source == "manual" { "Edited by you." }
+                else { "Enter a normal title and summary. No safe suggestion was available." }
+            v.text("source", source, meta(mut v))
+        }
+    }
+}
+
 /// What GitHub says about the open task's pull request.
 fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
     let card = framed(mut v, 14.0)
@@ -819,6 +864,17 @@ fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
         if p.behind > 0 {
             let unsent = p.url.is_empty()
             para(mut v, "behind", if unsent { "$UNSENT Open a draft pull request? Threadlane shows you what it would push, and pushes only after you approve." } else { "$BEHIND Look at them first, then push them." }, face(mut v, 13.0, ui.FACE_REGULAR, AMBER))
+            if unsent {
+                let draft = DraftWording {}
+                let editing = false
+                for n in 0..s.projects.len() {
+                    if spot(s.projects[n], p.task) is .Some(k) {
+                        draft = draft_wording_for_pull(s, s.projects[n], p)
+                        editing = draft.task != 0
+                    }
+                }
+                if editing { draft_editor(s, p.task, draft, mut v) }
+            }
             v.row("push", ui.Box { gap: 8.0 }) { mut v =>
                 if unsent { button(mut v, "draft", "arrow.triangle.pull", "Open draft pull request", .Primary, .Publish(p.behind)) }
                 if s.task is .Some(_) && title.is_empty() { if !unsent { button(mut v, "update", "arrow.triangle.pull", "Update pull request", .Primary, .Publish(p.behind)) } }
@@ -1278,10 +1334,11 @@ test "finished work without a pull request waits for the person" {
         let _ = run_sql(mut db, ended, [txt("Ok"), txt("two"), num(second)])?
         let _ = sync(mut db, mut s)?
         assert waiting(s) == 1 && s.pulls[0].task == two
-        // The Inbox asks for public wording tied to the selected task.
+        // The Inbox asks for normal editable wording tied to the selected task.
         s.project = 0
         act(mut db, mut s, .Publish(second))?
-        assert s.view.notice.contains("PR T-3") && s.live.is_empty()
+        assert s.view.notice.contains("title") && s.view.notice.contains("T-3") && !s.view.notice.contains("PR T-") && s.live.is_empty()
+        // Legacy explicit wording keeps working for the terminal and old saved input.
         s.view.follow = "PR T-3\nPreview import rules\nPartial mapping."
         act(mut db, mut s, .Publish(second))?
         let _ = sync(mut db, mut s)?

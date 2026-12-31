@@ -1284,3 +1284,76 @@ test "GitHub approvals opt-in preset enables and revokes every scoped action for
         for scope in GITHUB_SCOPES { assert github_setting(h.s, 1, "acme/repo", scope) == "Ask" }
     }
 }
+
+test "Inbox edits draft wording from exact changes and keeps owner edits" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/code") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        set_mode(mut db, 1, 0)?
+        let task = add_task(mut db, 1, "Update export", TASK, [])?
+        let diff = "diff --git a/src/export.blood b/src/export.blood\n@@ -0,0 +1 @@\n+ghp_private_value\n"
+        let first = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "T-1-copy", prompt: "Private prompt /home/me" })?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = ?, output = ?, changes = ? WHERE id = ?", [txt(DONE), txt("Log Bearer ghp_private_value"), txt(diff), num(first)])?
+        let _ = run_sql(mut db, "INSERT INTO open_pulls(project, dir, data) VALUES(1, '/code', ?)", [txt(std.json.encode(OpenRepo { project: 1, dir: "/code" }))])?
+        let h = Hand { s: State { home: "/board", projects: [] }, high: 1400.0 }
+        let _ = sync(mut db, mut h.s)?
+        assert waiting(h.s) == 1 && h.s.pulls[0].behind == first && h.s.pulls[0].url.is_empty()
+        navigate(mut h.s, .Inbox)
+        let sh = ui.Window.open(1240.0, 1400.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(8192, 1240.0, 1400.0)
+        look(h, mut scene, mut sh)
+        assert find_label(scene, "Public title for the pull request", 1400.0).is_some() && find_label(scene, "Public summary for the pull request", 1400.0).is_some()
+        assert !visible_copy(scene, "Private prompt /home/me", 1240.0, 1400.0) && !visible_copy(scene, "ghp_private_value", 1240.0, 1400.0) && !visible_copy(scene, "Bearer", 1240.0, 1400.0)
+        // The safe suggestion comes from the changed file list, never from the prompt, log or diff.
+        let suggested = draft_wording_for_task(h.s, task)
+        assert suggested.title.contains("export.blood") && suggested.source == "changes" && !suggested.title.contains("Private") && !suggested.text.contains("ghp_") && !suggested.text.contains("/home/") && !suggested.text.contains("Bearer")
+        act(mut db, mut h.s, .DraftTitle(task, "Keep technical failures out of Needs you"))?
+        assert option_of(h.s, draft_wording_key(task)).contains("Keep technical failures out of Needs you")
+        // A sync does not overwrite the owner's edit.
+        let _ = sync(mut db, mut h.s)?
+        let kept = draft_wording_for_task(h.s, task)
+        assert kept.title == "Keep technical failures out of Needs you" && kept.edited_title
+        act(mut db, mut h.s, .DraftText(task, "Puts failed work in To do with its reason."))?
+        let _ = sync(mut db, mut h.s)?
+        assert draft_wording_for_task(h.s, task).text == "Puts failed work in To do with its reason."
+        h.s.view.follow = "Stale private follow-up text"
+        assert tap(mut h, mut db, mut scene, mut sh, "Open draft pull request")
+        assert h.s.view.follow.is_empty()
+        let sent = h.s.projects[0].runs[h.s.projects[0].runs.len() - 1]
+        assert sent.publish && deeds_of(sent).len() == 1
+        assert deeds_of(sent)[0].title == "Keep technical failures out of Needs you" && deeds_of(sent)[0].text == "Puts failed work in To do with its reason."
+    }
+}
+
+test "Inbox shows normal title and summary inputs when evidence is insufficient" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/code") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        set_mode(mut db, 1, 0)?
+        let task = add_task(mut db, 1, "Update export", TASK, [])?
+        let first = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "T-1-copy" })?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = ?, changes = ? WHERE id = ?", [txt(DONE), txt("not a diff"), num(first)])?
+        let _ = run_sql(mut db, "INSERT INTO open_pulls(project, dir, data) VALUES(1, '/code', ?)", [txt(std.json.encode(OpenRepo { project: 1, dir: "/code" }))])?
+        let h = Hand { s: State { home: "/board", projects: [] }, high: 1400.0 }
+        let _ = sync(mut db, mut h.s)?
+        navigate(mut h.s, .Inbox)
+        let sh = ui.Window.open(1240.0, 1400.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(8192, 1240.0, 1400.0)
+        look(h, mut scene, mut sh)
+        assert find_label(scene, "Public title for the pull request", 1400.0).is_some() && find_label(scene, "Public summary for the pull request", 1400.0).is_some()
+        assert tap(mut h, mut db, mut scene, mut sh, "Open draft pull request")
+        assert h.s.live.is_empty() && h.s.projects[0].runs.len() == 1 && h.s.view.notice.contains("title") && !h.s.view.notice.contains("PR T-")
+        assert write(mut h, mut db, mut scene, mut sh, "Public title for the pull request", "Describe export changes") && write(mut h, mut db, mut scene, mut sh, "Public summary for the pull request", "Summarizes the verified work.")
+        assert tap(mut h, mut db, mut scene, mut sh, "Open draft pull request")
+        let sent = h.s.projects[0].runs[h.s.projects[0].runs.len() - 1]
+        assert sent.publish && deeds_of(sent).len() == 1 && deeds_of(sent)[0].title == "Describe export changes" && deeds_of(sent)[0].text == "Summarizes the verified work."
+    }
+}

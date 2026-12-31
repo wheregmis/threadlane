@@ -1363,7 +1363,7 @@ test "dogfood a prior merged draft can be supplied new explicit public wording" 
         assert !cli_publish_input(mut s,0,i,Deed {})
         publish_run(mut db,mut s,0,i)?
         let _=sync(mut db,mut s)?
-        assert s.projects[0].runs.len()==2 && s.view.notice.contains("PR T-")
+        assert s.projects[0].runs.len()==2 && s.view.notice.contains("title") && !s.view.notice.contains("PR T-")
         assert !cli_publish_input(mut s,0,i,Deed {act:"pull_request",title:"T-1",text:"Unhelpful title."})
         assert cli_publish_input(mut s,0,i,words)
         publish_run(mut db,mut s,0,i)?

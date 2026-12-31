@@ -536,7 +536,7 @@ fn push_note(parts: Vec<Part>) -> str needs { std.sys.Process } {
         let where = if p.name.is_empty() { "" } else { " in ${p.name}" }
         let why = left_out(changes)
         if why.is_empty() { note = "$note\n\nPushes everything up to commit ${git(p.path, ["log", "-1", "--format=%h"]).output}$where. Read it under Review on the task."; continue }
-        note = "$note\n\n$why\nReview on the task does not show all of it. Read the rest in ${p.path} before you approve."
+        note = "$note\n\n$why\nReview on the task does not show all of it. Read the rest in the task's checkout on that worker before you approve."
     }
     move note
 }
