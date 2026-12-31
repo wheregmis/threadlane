@@ -307,7 +307,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     // Pushing always needs an answer, whoever wrote the ticket.
     let place = if t.tree.is_empty() { cwd.clone() } else { "a worktree of $cwd" }
     let draft = task_subject(t.tree)
-    if t.publish && t.deeds.is_empty() && t.drafts.is_empty() && !title_fits(t.titles, draft) {
+    if t.publish && t.deeds.is_empty() && (t.drafts.is_empty() || wanted.update.fresh) && !title_fits(t.titles, draft) {
         return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "Request a draft with an explicit title that fits this project." })) { 0u8 } else { 2u8 }
     }
     let question = if !wanted.update.url.is_empty() { "${wanted.update.note}${if t.deeds.is_empty() { "" } else { "\n${wanted.question}" }}${push_note(copies)}" }
@@ -322,7 +322,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     }
     if t.publish || !t.deeds.is_empty() {
         let done = if !t.deeds.is_empty() { perform_with_gh(home, t, wanted, copies, "gh", dir) }
-            else if !t.drafts.is_empty() { send_update(home, t, copies, wanted.update) }
+            else if !t.drafts.is_empty() { send_update(home, t, draft, "", copies, wanted.update) }
             else { publish(home, t, draft, "", copies, "", wanted.draft) }
         return if save_projects("$dir/result", std.json.encode(done)) { 0u8 } else { 2u8 }
     }
