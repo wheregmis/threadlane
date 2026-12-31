@@ -103,6 +103,8 @@ const TIMED_OUT: str = "Timed out"
     used: Used = Used {}
     quota_at: i64 = 0,
     quota_profile: u64 = 0,
+    // Narrow provider quota classifier from the CLI error, such as "free".
+    @std.Json(omit_empty) quota_bucket: str = ""
     @std.Json(omit_empty) revision: str = ""
     // Worker clock, only for default-account Codex observations.
     default_at: i64 = 0
@@ -280,7 +282,7 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
         let source = option_of(s, "interrupted:${p.tasks[r.task].id}")
         let primary = option_of(s, fallback_key(p.id, r.role))
         let .Some(check) = provider_check(s, "Local", unix_now()) else { return Choice { reason: "Run $source · verify Local Mac Codex availability in Machines" } }
-        if source.is_empty() || check.local_only || !route_for(s, p.id, r.role).is_empty() || !role_eligible(s, primary, p.id) || !role_eligible(s, "Local", p.id) || !has_capabilities(s, "Local", ["macos"]) || !besides(s, p).is_empty() || limited(s, r.agent, primary) || limited(s, r.agent, "Local") || !default_available(s.home, check.at + 300) {
+        if source.is_empty() || check.local_only || !route_for(s, p.id, r.role).is_empty() || !role_eligible(s, primary, p.id) || !role_eligible(s, "Local", p.id) || !has_capabilities(s, "Local", ["macos"]) || !besides(s, p).is_empty() || limited(s, r.agent, primary, r.model) || limited(s, r.agent, "Local", r.model) || !default_available(s.home, check.at + 300) {
             return Choice { reason: "Held · run $source · check placement, shared quota and Local Mac eligibility" }
         }
         verified_until = check.at + 300
@@ -301,6 +303,8 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
     let updating = ""
     let guest = ""
     let missing = ""
+    let quota = ""
+    let health_now = unix_now()
     // Prefer a machine that has the changes this task builds on.
     let order: Vec<str> = []
     if r.task < s.projects[i].tasks.len() {
@@ -348,13 +352,17 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
         if (!required.is_empty() || !preferred.is_empty() || heavy) && r.approved && guest_of(s, node) > 0 || !has_capabilities(s, node, required) { no_match = true; continue }
         // Sending a branch to GitHub is something the person asked for, so it goes on.
         if is_paused(s, node) && !r.publish { paused = node.clone(); continue }
+        if !r.publish && limited(s, r.agent, node, r.model) {
+            quota = "Quota cooldown · ${agent_words(r.agent, r.model)} is not available on ${worker_name(s, node)} right now"
+            continue
+        }
         if node == "Local" && s.free > 0 && s.free < DISK_STOP && !r.publish { pressure = "This computer has only ${size_words(s.free)} free"; continue }
         let lease = benchmark_state(s, node)
         if !r.publish && !lease.is_empty() { pressure = "$lease on ${WAIT_MACHINE}$node"; continue }
         let cap = effective_slots(s, node)
         if verified_until > 0 && (cap.sampled == 0 || cap.stats.cpu > 100 || cap.stats.memory == 0 || cap.stats.disk == 0 || cap.stats.cores == 0) { return Choice { reason: "$detail · capacity unknown" } }
         if !r.publish && cap.slots == 0 { pressure = "Resource pressure: ${WAIT_MACHINE}$node: ${cap.reason}"; continue }
-        if !awake_to_start(s.sleep, node, owner_started(r), born, r.id) { sleeping = true; continue }
+        if !awake_to_start(s.sleep, node, owner_started(r), born, r.id, worker_health_at(s, node, health_now)) { sleeping = true; continue }
         // A Local ticket count only covers this Space. The slot locks also cover
         // admitted work from other Spaces on this computer.
         if r.publish || (taken(s, node, "") < cap.slots && ((!portable && verified_until == 0) || node != "Local" || !local_slots_full(cap.slots))) {
@@ -365,7 +373,7 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
     }
     if local_wait { return Choice { node: "Local", detail } } // Questions still appear even if every eligible machine is full.
     let place = if only.is_empty() { "any machine" } else { only.clone() }
-    let reason = if sleeping && !full { WAKE_WAIT } else if !updating.is_empty() && !full { "${WAIT_MACHINE}$updating is updating" } else if !paused.is_empty() && !full { if paused == "Local" { "This computer is paused" } else { "${WAIT_MACHINE}$paused is paused" } } else if full { "$place is busy (${if only.is_empty() { "effective capacity" } else { pressure_label(effective_slots(s, only), slots_of(s, only)) }})" } else if !pressure.is_empty() { pressure } else if no_match { "$place does not have fresh required capabilities: ${std.text.join(required, ", ")}" } else if !guest.is_empty() { guest } else if !missing.is_empty() { "${project_name(s.projects[i])} is not set up on $missing. Set it up in Machines" } else { "${r.agent} is not available on $place" }
+    let reason = if sleeping && !full { WAKE_WAIT } else if !quota.is_empty() && !full { quota } else if !updating.is_empty() && !full { "${WAIT_MACHINE}$updating is updating" } else if !paused.is_empty() && !full { if paused == "Local" { "This computer is paused" } else { "${WAIT_MACHINE}$paused is paused" } } else if full { "$place is busy (${if only.is_empty() { "effective capacity" } else { pressure_label(effective_slots(s, only), slots_of(s, only)) }})" } else if !pressure.is_empty() { pressure } else if no_match { "$place does not have fresh required capabilities: ${std.text.join(required, ", ")}" } else if !guest.is_empty() { guest } else if !missing.is_empty() { "${project_name(s.projects[i])} is not set up on $missing. Set it up in Machines" } else { "${r.agent} is not available on $place" }
     Choice { reason: if policy.is_empty() { reason.clone() } else { "$detail · ${worker_wait_words(s, reason)}" } }
 }
 
@@ -547,14 +555,14 @@ fn lead_failure(reply: Reply) -> str {
     ""
 }
 
-fn finish(mut db: bsqlite.Database, r: Run, reply: Reply, pending_action: bool = false) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+fn finish(mut db: bsqlite.Database, r: Run, reply: Reply, pending_action: bool = false) needs { std.sys.Fs } fails { bsqlite.Error } {
     let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
-    let (kind, quiet, output) = classify_routine(mut db, r, reply)?
-    let finished = run_sql(mut db, "UPDATE runs SET waiting = '', failure = ?, status = ?, output = ?, session = ?, changes = ?, routine_result = ?, routine_quiet = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1 AND job = ? AND tries = ?",
-        [txt(lead_failure(reply)), txt(reply.status), txt(output), txt(session), txt(reply.changes), txt(kind), num(if quiet { 1 } else { 0 }), num(r.id), txt(r.job), num(r.tries)])?
+    let (kind, quiet, output) = if r.publish && r.routine > 0 { ("intermediate", true, reply.output.clone()) } else { classify_routine(mut db, r, reply)? }
+    let finished = run_sql(mut db, "UPDATE runs SET waiting = '', failure = ?, status = ?, output = ?, session = ?, changes = ?, routine_result = ?, routine_quiet = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
+        [txt(lead_failure(reply)), txt(reply.status), txt(output), txt(session), txt(reply.changes), txt(kind), num(if quiet { 1 } else { 0 }), num(r.id)])?
     if finished == 1 { settle_news_fix(mut db, r, reply)? }
     if finished == 1 && r.publish { remember_image_receipts(mut db, r, reply.images_sent)? }
-    if finished == 1 && r.routine > 0 && reply.status == DONE {
+    if finished == 1 && !r.publish && r.routine > 0 && reply.status == DONE {
         if r.prompt.contains(INVENTORY_FORM) {
             if kind == "partial" && !pending_action && r.auto && inventory_record(output) is .Some(record) {
                 let f = record.report
@@ -566,12 +574,15 @@ fn finish(mut db: bsqlite.Database, r: Run, reply: Reply, pending_action: bool =
             }
         } else if kind == "meaningful" { record_finding(mut db,r,output)? }
     }
-    finished == 1
 }
 
 /// Store a result, then drop the job folder. The folder stays if the store fails.
 fn settle(mut db: bsqlite.Database, r: Run, dir: str, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let finished = db.transaction_immediate { mut tx => finish(mut tx, r, reply)? }?
+    let finished = db.transaction_immediate { mut tx =>
+        if !claim_current(mut tx, r)? { return false }
+        finish(mut tx, r, reply)?
+        true
+    }?
     if finished { discard(dir) }
 }
 
@@ -632,6 +643,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
             let task = s.projects[i].tasks[r.task].id
             reply.output.push("\n\nHeld · Codex shared workspace credits exhausted on ${worker_name(s, r.node)} · run ${r.id}. Check with the workspace owner. Keep the original session and edits. Verify worktree, revision and prior external actions before continuing.")
             let saved = db.transaction_immediate { mut tx =>
+                if !claim_current(mut tx, r)? { return false }
                 if valid_merge_oid(reply.revision) && guest_of(s, r.node) == 0 {
                     if !reply.session.is_empty() && r.node != "Local" && !r.role.is_empty() && option_of(s, fallback_key(s.projects[i].id, r.role)) == r.node {
                         reply.output.push("\n\nOnly after independently verifying a clean matching Local Mac worktree and no prior external effects, enter this exact first line in the reply box, followed by new instructions on the next line:\n${review_line(r.id, reply.revision)}")
@@ -640,11 +652,12 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
                 }
                 if s.projects[i].tasks[r.task].kind != CHAT { set_option(mut tx, "interrupted:$task", "${r.id}")? }
                 finish(mut tx, r, reply)?
+                true
             }?
             if saved { discard(dir) }
             return
         }
-        if !note_limit(mut db, r, reply, dir)? { return }
+        if !note_limit_current(mut db, r, reply, dir)? { return }
         if reply.status == ACCOUNT_WAIT && reply.limit && r.tries >= LIMIT_TRIES {
             reply.status = ACCOUNT_BLOCKED
             reply.output = "The account retry limit was reached; review and resume explicitly.\n${reply.output}"
@@ -814,7 +827,9 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     report_goals(mut db, s)?
     let _ = sync(mut db, mut s)?
     follow_up(mut db, s)?
-    retry_waiting_fixes(mut db,mut s)?
+    reconcile_repair_intents(mut db, mut s, unix_now())?
+    let _ = sync(mut db,mut s)?
+    kick_repairs(mut db, mut s, unix_now())?
     let _ = sync(mut db,mut s)?
     forward_news(mut db, s)?
     let _ = sync(mut db, mut s)?
@@ -1084,7 +1099,7 @@ test "a superseded result cannot record a provider cooldown for its previous age
         assert note_use(mut db, s.home, stale, limit_reply, dir)?
         let _ = run_sql(mut db, "UPDATE runs SET job = ?, tries = 1, agent = 'Claude', node = 'Office-Linux' WHERE id = ?", [txt(next), num(id)])?
         // The late cooldown write must fail closed and leave both scopes unheld.
-        assert !note_limit(mut db, stale, limit_reply, dir)?
+        assert !note_limit_current(mut db, stale, limit_reply, dir)?
         let after = State { projects: [], home: "/board" }
         let _ = sync(mut db, mut after)?
         assert !limited(after, "OpenCode", "Local") && !limited(after, "Claude", "Office-Linux")
@@ -1092,9 +1107,9 @@ test "a superseded result cannot record a provider cooldown for its previous age
         let spent = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(id)])?, 0, 0)) ?? Spent {}
         assert spent.sum.input == 12 && spent.sum.output == 2
         // A current result still records the same scope and cooldown duration.
-        let current = Run { id, task: 0, agent: "Claude", status: RUNNING, node: "Office-Linux", job: next, tries: 1 }
+        let current = Run { id, task: 0, agent: "Claude", status: RUNNING, node: "Office-Linux", job: next.clone(), tries: 1 }
         let now = unix_now().to_u64()
-        assert note_limit(mut db, current, Reply { status: "Failed (exit 1)", output: "usage limit", session: "quota-race-s", limit: true, wait: 600 })?
+        assert note_limit_current(mut db, current, Reply { status: "Failed (exit 1)", output: "usage limit", session: "quota-race-s", limit: true, wait: 600 }, next)?
         let check = State { projects: [], home: "/board" }
         let _ = sync(mut db, mut check)?
         let until = std.json.decode<u64>(option_of(check, "limit:Claude@Office-Linux")) ?? 0

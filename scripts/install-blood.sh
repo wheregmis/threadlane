@@ -10,6 +10,7 @@ unset THREADLANE_BLOOD_HOME THREADLANE_SPACES THREADLANE_BIN_DIR THREADLANE_APP_
 bin="$HOME/.local/bin"
 apps="$HOME/Applications"
 trap '"$bin/threadlane" hub stop >/dev/null 2>&1 || true; rm -rf "$root"' EXIT
+trap 'exit 1' HUP INT TERM
 mkdir -p "$bin" "$root/release"
 fail() { echo "install-blood.sh: $*" >&2; exit 1; }
 sum() { openssl dgst -sha256 -r "$from/$1"-[0-9]*-* | cut -d' ' -f1; }

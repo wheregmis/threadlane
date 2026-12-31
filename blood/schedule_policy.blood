@@ -21,7 +21,7 @@ pub struct TimingPolicy {
     pub heartbeat_interval_ms: u64 = 5000
     pub heartbeat_ttl_ms: i64 = 20000
     pub clock_skew_ms: i64 = 5000
-    pub wake_settle_secs: u64 = 600
+    pub wake_settle_secs: u64 = 10
     pub tick_gap_secs: u64 = 120
     pub slot_poll_ms: u64 = 500
     pub slot_waiter_ttl_ms: u64 = 5000

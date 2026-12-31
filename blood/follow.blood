@@ -118,11 +118,12 @@ fn review_pull(mut db: bsqlite.Database, mut s: State, i: u64, link: str, name: 
 }
 
 // A PR's baseRefOid can lag the branch the worker fetches. Read both
-// live targets in one request before creating the task or asking for approval.
+// live targets and identity in one request before creating, approving or
+// verifying a pinned task.
 fn pin_args(url: str) -> Vec<str> {
     let (repo, number) = github_url(url) ?? return []
     let parts = repo.split("/")
-    let query = "query($$owner:String!,$$name:String!){repository(owner:$$owner,name:$$name){pullRequest(number:$number){headRefOid headRef{target{oid}} baseRef{target{oid}}}}}"
+    let query = "query($$owner:String!,$$name:String!){repository(owner:$$owner,name:$$name){nameWithOwner pullRequest(number:$number){number url state isCrossRepository headRefOid headRef{name target{oid}} baseRef{target{oid}}}}}"
     ["api", "graphql", "-f", "query=$query", "-f", "owner=${parts[0]}", "-f", "name=${parts[1]}"]
 }
 
@@ -141,6 +142,42 @@ priv fn review_commits(raw: str) -> Option<(str, str)> {
     let base = value(into, "oid")
     if !workspace_sha(head) || head != value(tip, "oid") || !workspace_sha(base) { return .None }
     .Some((head, base))
+}
+
+struct ReviewLive {
+    repo: str
+    number: u64
+    url: str
+    state: str
+    head_branch: str
+    head: str
+    base: str
+    cross_repo: bool
+}
+
+// A single coherent live view for verifying an existing pin. Missing,
+// malformed, errored or racy data is rejected instead of falling back to
+// cached baseRefOid metadata.
+priv fn review_live(raw: str) -> Option<ReviewLive> {
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if (try root.field("errors")) is .Ok(_) { return .None }
+    let data = root.field("data") ?? return .None
+    let repository = data.field("repository") ?? return .None
+    let pr = repository.field("pullRequest") ?? return .None
+    let repo = value(repository, "nameWithOwner")
+    let number = pr.u64_or("number", 0) ?? 0
+    let url = value(pr, "url")
+    let state = value(pr, "state")
+    let head = value(pr, "headRefOid")
+    let source = pr.field("headRef") ?? return .None
+    let head_branch = value(source, "name")
+    let tip = value(source.field("target") ?? return .None, "oid")
+    let target = pr.field("baseRef") ?? return .None
+    let base = value(target.field("target") ?? return .None, "oid")
+    if !workspace_sha(head) || head != tip || !workspace_sha(base) || !outside_repo(repo) || number == 0 || url.is_empty() || head_branch.is_empty() || !one_of(["OPEN","CLOSED","MERGED"], state) { return .None }
+    let cross_repo = pr.bool_or("isCrossRepository", true) ?? true
+    .Some(ReviewLive { repo, number, url, state, head_branch, head, base, cross_repo })
 }
 
 // Call only from an authorized internal coordination path. The requested

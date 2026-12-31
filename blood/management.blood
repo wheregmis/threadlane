@@ -239,7 +239,8 @@ fn hold_management(mut db: bsqlite.Database,s: State,r: Run,dir: str,reply: Repl
         if wrong.is_empty() && question.is_empty() { wrong = "Cannot verify the binding and repository. Review the current configuration again." }
         if !wrong.is_empty() {
             let done = Reply { output:"${a.message}\n\nThreadlane did not save anything: $wrong", ..reply.clone() }
-            if !finish(mut tx,r,done)? { return false }
+            if !claim_current(mut tx, r)? { return false }
+            finish(mut tx,r,done)?
             if project > 0 && change_reviewer(s,r,reply.changes) is .Some(by) { let _ = queue_change_review(mut tx,s,r,by)? }
             return true
         }

@@ -184,6 +184,7 @@ test "each CLI's own report of a limit is found" {
             unpack(mut r, a)
             judge(mut r)
             assert r.limit && r.session == "x" && r.wait == (if a == 0 { LIMIT_WAIT } else { 660 }) && r.output == r.error
+            assert r.quota_bucket == (if a == 2 { "free" } else { "" })
         }
     }
 }

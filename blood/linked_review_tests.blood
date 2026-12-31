@@ -27,6 +27,7 @@ test "verdict identity needs an authorized independent account and an open curre
 const REVIEW_FAKE: str = "#!/bin/sh
 set -eu
 if test \"$$1\" = pr; then cat live; exit; fi
+if test \"$$1\" = api && test \"$$2\" = graphql; then cat pin; exit; fi
 test \"$$2\" = --hostname
 test \"$$3\" = github.com
 case \"$$4\" in
@@ -52,6 +53,12 @@ case \"$$4\" in
   *) exit 9;;
 esac
 "
+
+priv fn fake_live_pin(repo: str, number: u64, state: str, head: str, tip: str, stale: str, base: str, branch_name: str, cross: bool, repo_name: str = "") -> str {
+    let cross_text = if cross { "true" } else { "false" }
+    let name = if repo_name.is_empty() { repo } else { repo_name.clone() }
+    "{\"data\":{\"repository\":{\"nameWithOwner\":\"$name\",\"pullRequest\":{\"number\":$number,\"url\":\"https://github.com/$repo/pull/$number\",\"state\":\"$state\",\"isCrossRepository\":$cross_text,\"headRefOid\":\"$head\",\"headRef\":{\"name\":\"$branch_name\",\"target\":{\"oid\":\"$tip\"}},\"baseRefOid\":\"$stale\",\"baseRef\":{\"target\":{\"oid\":\"$base\"}}}}}}"
+}
 
 test "linked reviews hand one repair to the original author and publish a fresh second verdict" {
     provide { std.sys.Host, Setenv } {
@@ -97,6 +104,10 @@ test "linked reviews hand one repair to the original author and publish a fresh 
             pr.detail_at = pr.meta_at
             pr.detail_mark = detail_mark(pr)
             assert save_projects("$dir/live",std.json.encode(pr))
+            // The cached PR baseRefOid is stale in this fixture; only the live
+            // direct refs decide whether the pin is still current.
+            let live_pin = fake_live_pin(repo,7,"OPEN",head,head,head,base,branch(tree),false)
+            assert save_projects("$dir/pin",live_pin)
             let target = "{\"state\":\"open\",\"head\":{\"sha\":\"$head\"},\"base\":{\"sha\":\"$base\",\"repo\":{\"full_name\":\"$repo\",\"permissions\":{\"push\":true}}},\"user\":{\"login\":\"owner\",\"node_id\":\"U1\"},\"draft\":false}"
             assert save_projects("$dir/target",target)
             let link = "$url#pullrequestreview-$round"
@@ -195,10 +206,35 @@ test "linked reviews hand one repair to the original author and publish a fresh 
                 let guard = Ticket {agent:0,node:"Local",tree:tree.clone(),prompt:"",session:"original",existing:true,review:true,base:"${REPAIR_BASE}$pin"}
                 assert save_projects("$home/ticket",std.json.encode(guard))
                 assert read_ticket(home).is_some()
-                assert repair_checkout(home,dir,guard)
+                // A stale cached PR base differs from the direct target, but
+                // the exact direct pin still matches the checkout.
                 assert save_projects("$dir/live",std.json.encode(stale))
-                assert !repair_checkout(home,dir,guard)
+                assert repair_checkout(home,dir,guard) && current_review_pin(dir,pin,tree)
                 assert save_projects("$dir/live",std.json.encode(pr))
+                // Direct target moved, head moved, head raced or data unavailable.
+                assert save_projects("$dir/pin",fake_live_pin(repo,7,"OPEN",head,head,head,head,branch(tree),false))
+                assert !current_review_pin(dir,pin) && !repair_checkout(home,dir,guard)
+                assert save_projects("$dir/pin",fake_live_pin(repo,7,"OPEN",base,base,head,base,branch(tree),false))
+                assert !current_review_pin(dir,pin) && !repair_checkout(home,dir,guard)
+                assert save_projects("$dir/pin",fake_live_pin(repo,7,"OPEN",head,base,head,base,branch(tree),false))
+                assert !current_review_pin(dir,pin) && !repair_checkout(home,dir,guard)
+                assert save_projects("$dir/pin","{\"errors\":[{\"message\":\"unavailable\"}]}")
+                assert !current_review_pin(dir,pin) && !repair_checkout(home,dir,guard)
+                assert save_projects("$dir/pin","{\"data\":{\"repository\":{\"nameWithOwner\":\"$repo\",\"pullRequest\":{\"number\":7,\"url\":\"https://github.com/$repo/pull/7\",\"state\":\"OPEN\",\"isCrossRepository\":false,\"headRefOid\":\"$head\",\"headRef\":{\"name\":\"${branch(tree)}\",\"target\":{\"oid\":\"$head\"}},\"baseRef\":{}}}}}")
+                assert !current_review_pin(dir,pin) && !repair_checkout(home,dir,guard)
+                std.sys.Fs.remove("$dir/pin")?
+                assert !current_review_pin(dir,pin) && !repair_checkout(home,dir,guard)
+                // Repository, state, owner branch and cross-repo constraints stay exact.
+                assert save_projects("$dir/pin",fake_live_pin(repo,7,"CLOSED",head,head,head,base,branch(tree),false))
+                assert !repair_checkout(home,dir,guard)
+                assert save_projects("$dir/pin",fake_live_pin(repo,7,"OPEN",head,head,head,base,branch(tree),true))
+                assert !repair_checkout(home,dir,guard) && current_review_pin(dir,pin)
+                assert save_projects("$dir/pin",fake_live_pin(repo,7,"OPEN",head,head,head,base,"other-branch",false))
+                assert !repair_checkout(home,dir,guard) && current_review_pin(dir,pin)
+                assert save_projects("$dir/pin",fake_live_pin("acme/other",7,"OPEN",head,head,head,base,branch(tree),false))
+                assert !current_review_pin(dir,pin) && !repair_checkout(home,dir,guard)
+                assert save_projects("$dir/pin",live_pin)
+                assert repair_checkout(home,dir,guard)
                 assert save_projects("$copy/manual","keep")
                 assert !repair_checkout(home,dir,guard)
                 std.sys.Fs.remove("$copy/manual")?

@@ -218,7 +218,7 @@ fn resolve_facts(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys
                 let next = fact_run(p,r,note)
                 // A lookup is neither a completed inventory nor an owner decision.
                 if read_sql(mut tx,"$OPEN_TASK_SQL AND t.id=? AND t.project=? AND t.failure_count<3 AND t.reported!=?",[num(task),num(p.id),num(STAYS_STOPPED)])?.is_empty() {
-                    let _ = finish(mut tx,r,Reply {status:FACT_BLOCK,output:"The task cannot continue automatically."})?
+                    finish(mut tx,r,Reply {status:FACT_BLOCK,output:"The task cannot continue automatically."})?
                     return
                 }
                 let _ = run_sql(mut tx,"UPDATE runs SET live=0, status='$DONE', plan='', request='', question='', waiting='', output=? WHERE id=?",[txt("${r.question}\n\n$note"),num(r.id)])?
@@ -227,7 +227,7 @@ fn resolve_facts(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys
                 let _ = run_sql(mut tx,"UPDATE runs SET waiting=? WHERE id=?",[txt(NEED_FACT),num(r.id)])?
             } else {
                 let reason = if expired { "The Lead wait expired." } else if !allowed { "Automatic continuation is unavailable." } else { "No verified answer was available from this project or its Lead." }
-                let _ = finish(mut tx,r,Reply {status:FACT_BLOCK,output:"$FACT_BLOCK · ${if key.is_empty() { "project question" } else { key }}. $reason No action was approved. Retry after the source is available."})?
+                finish(mut tx,r,Reply {status:FACT_BLOCK,output:"$FACT_BLOCK · ${if key.is_empty() { "project question" } else { key }}. $reason No action was approved. Retry after the source is available."})?
             }
         }?
     }

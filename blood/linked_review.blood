@@ -117,7 +117,8 @@ fn propose_verdict(mut db: bsqlite.Database, s: State, r: Run, reply: Reply) -> 
         if current.is_empty() { return false }
         let trusted = if r.delegated == "review" && r.role == "Reviewer" && can_delegate(s,p,r) { trusted_id(mut tx,p.id)? } else { "" }
         let d = Deed { act:"verdict", to:repo, number, at:head, base, title, method, text:reply.output.trim(), args:[trusted] }
-        if !finish(mut tx,r,reply,true)? { return false }
+        if !claim_current(mut tx, r)? { return false }
+        finish(mut tx,r,reply,true)?
         let id = enqueue(mut tx,task.id,Run {task:0,agent:r.agent.clone(),node:"Local",status:QUEUED,prompt:deed_words(d),publish:true,approved:false})?
         if id == 0 { fail bsqlite.Error.Io }
         let _ = run_sql(mut tx,"UPDATE runs SET plan=? WHERE id=?",[txt(std.json.encode(Plan {github:[d]})),num(id)])?
@@ -176,7 +177,11 @@ fn repair_checkout(home: str, cwd: str, t: Ticket) -> bool needs { std.sys.Fs, s
 
 fn current_review_pin(cwd: str, pin: str, owner_tree: str = "") -> bool needs { std.sys.Process } {
     let (repo,number,head,base) = review_pin(pin) ?? return false
-    let live = gh(cwd,["pr","view","https://github.com/$repo/pull/$number","--json","state,headRefOid,baseRefOid,headRefName,isCrossRepository"])
-    let pr = std.json.decode<GithubPull>(live.output) ?? return false
-    live.status == DONE && pr.state == "OPEN" && (owner_tree.is_empty() || (!pr.isCrossRepository && pr.headRefName == branch(owner_tree))) && pr.headRefOid == head && pr.baseRefOid == base
+    let wanted = std.json.decode<u64>(number) ?? return false
+    let url = "https://github.com/$repo/pull/$number"
+    let live = gh(cwd,pin_args(url))
+    if live.status != DONE { return false }
+    let .Some(pr) = review_live(live.output) else { return false }
+    if pr.repo.lower() != repo.lower() || pr.number != wanted || pr.url.lower() != url.lower() || pr.state != "OPEN" || pr.head != head || pr.base != base { return false }
+    owner_tree.is_empty() || (!pr.cross_repo && pr.head_branch == branch(owner_tree))
 }
