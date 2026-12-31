@@ -25,6 +25,16 @@ priv fn task_outcome(p: Project, r: Run) -> str {
     if r.publish && !r.live && r.status == DONE && last_work(p,r.task) is .Some(j) && unfinished(p.runs[j]) {
         return inventory_status(p.runs[j])
     }
+    // Stopping a continuation does not erase the explicit unfinished objective it was continuing.
+    if !r.live && (r.status == CANCELLED || r.status == STOPPED) {
+        for n in 0..p.runs.len() {
+            let old = p.runs[p.runs.len() - 1 - n]
+            if old.task != r.task || old.publish { continue }
+            if old.live || old.status != DONE { continue }
+            if unfinished(old) { return inventory_status(old) }
+            break
+        }
+    }
     inventory_status(r)
 }
 
