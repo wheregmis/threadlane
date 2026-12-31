@@ -1122,11 +1122,13 @@ test "repository permission switches work in compact and wide Approvals without 
             let sh = ui.Window.open(w, high, "Threadlane", .Dark, .Headless)
             defer sh.close()
             let scene = ui.Scene.open<Msg>(4096, w, high)
+            assert num_at(db.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
             assert tap(mut h, mut db, mut scene, mut sh, "Approvals")
-            for n in 0..3 {
+            assert num_at(db.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
+            for n in 0..GITHUB_SCOPES.len() {
                 for expected in ["Allow", "Ask"] {
                     let label = "${GITHUB_NAMES[n]} · ${if expected == "Allow" { "Ask" } else { "Allow" }}"
-                    for _ in 0..24 {
+                    for _ in 0..36 {
                         look(h, mut scene, mut sh)
                         if find_label(scene, label, high).is_some() { break }
                         send(mut h, mut scene, .Move { x: 600.0, y: 300.0 })
@@ -1135,10 +1137,11 @@ test "repository permission switches work in compact and wide Approvals without 
                     assert tap(mut h, mut db, mut scene, mut sh, label)
                     look(h, mut scene, mut sh)
                     if n == 0 { assert visible_copy(scene, "acme/repo", w, high) }
-                    assert visible_copy(scene, "${GITHUB_NAMES[n]} · $expected", w, high)
+                    if n == 0 { assert visible_copy(scene, "${GITHUB_NAMES[n]} · $expected", w, high) }
                     assert github_setting(h.s, 1, "acme/repo", GITHUB_SCOPES[n]) == expected
                 }
             }
+            assert num_at(db.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
         }
     }
 }
@@ -1206,5 +1209,50 @@ test "remote routine and standalone issue facts cross the worker ticket, Inbox a
             assert resumed.prompt.contains("T-218 run") && resumed.prompt.contains("Done") && !resumed.prompt.contains("T-219 run") && !resumed.prompt.contains("T-220 run") && !resumed.prompt.contains("Private text must stay out")
             assert db.query("SELECT id FROM decisions")?.is_empty() && !next.publish && !next.approved
         }
+    }
+}
+
+test "GitHub approvals opt-in preset enables and revokes every scoped action for one repo" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-preset-ui-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let dir = "$home/code"
+        assert execute(std.sys.argv_command(["git", "init", "-q", dir.clone()])).status == DONE
+        assert git(dir, ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, dir)?
+        let (w, high) = (1240.0f32, 760.0f32)
+        let h = Hand { s: State { home: home.clone(), projects: [] }, high }
+        let _ = sync(mut db, mut h.s)?
+        assert select_folder(mut h.s, dir)
+        let sh = ui.Window.open(w, high, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, w, high)
+        assert tap(mut h, mut db, mut scene, mut sh, "Approvals")
+        assert num_at(db.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
+        let ask = "Allow all supported repo actions · Ask"
+        for _ in 0..30 {
+            look(h, mut scene, mut sh)
+            if find_label(scene, ask, high).is_some() { break }
+            send(mut h, mut scene, .Move { x: 600.0, y: 300.0 })
+            send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: 140.0 })
+        }
+        assert tap(mut h, mut db, mut scene, mut sh, ask)
+        assert github_preset_on(h.s, 1, "acme/repo")
+        assert num_at(db.query("SELECT COUNT(*) FROM rules WHERE project = 1 AND text LIKE 'github:acme/repo:%'")?, 0, 0) == GITHUB_SCOPES.len()
+        for scope in GITHUB_SCOPES { assert github_setting(h.s, 1, "acme/repo", scope) == "Allow" }
+        let allow = "Allow all supported repo actions · Allow"
+        for _ in 0..12 {
+            look(h, mut scene, mut sh)
+            if find_label(scene, allow, high).is_some() { break }
+            send(mut h, mut scene, .Move { x: 600.0, y: 300.0 })
+            send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: -80.0 })
+        }
+        assert tap(mut h, mut db, mut scene, mut sh, allow)
+        assert !github_preset_on(h.s, 1, "acme/repo")
+        assert num_at(db.query("SELECT COUNT(*) FROM rules WHERE project = 1 AND text LIKE 'github:acme/repo:%'")?, 0, 0) == 0
+        for scope in GITHUB_SCOPES { assert github_setting(h.s, 1, "acme/repo", scope) == "Ask" }
     }
 }

@@ -356,12 +356,20 @@ fn approvals_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>
     let id = s.projects[s.project].id
     if n >= 2 && args[1] == "github" {
         if n == 5 {
-            if !listed(["ask", "allow"], args[4]) || !change_github(mut db, s, s.projects[s.project], args[2], args[3], args[4] == "allow")? { return problem("Use an attached owner/repo, comment|title|labels and ask|allow.") }
+            if !listed(["ask", "allow"], args[4]) { return problem("Use an attached owner/repo, all or a supported scope, and ask|allow.") }
+            let allow = args[4] == "allow"
+            let ok = if args[3] == "all" { change_github_preset(mut db, s, s.projects[s.project], args[2], allow)? }
+                else if one_of(["routine", "routine-pr", "routine_pr", "pr", "pr-actions"], args[3]) { change_github_routine_preset(mut db, s, s.projects[s.project], args[2], allow)? }
+                else if one_of(GITHUB_SCOPES, args[3]) { change_github(mut db, s, s.projects[s.project], args[2], args[3], allow)? }
+                else { false }
+            if !ok { return problem("Use an attached owner/repo, routine, all or ${std.text.join(GITHUB_SCOPES.to_vec(), "|")} and ask|allow.") }
             let _ = load_rules(mut db, mut s)?
         } else if n != 2 { return problem(usage) }
         for repo in visible_targets(s, s.projects[s.project]) {
-            for k in 0..3 { say("$repo ${GITHUB_SCOPES[k]} ${github_setting(s, id, repo, GITHUB_SCOPES[k])}") }
+            say("$repo routine ${if github_routine_on(s, id, repo) { "allow" } else { "ask" }}")
+            for k in 0..GITHUB_SCOPES.len() { say("$repo ${GITHUB_SCOPES[k]} ${github_setting(s, id, repo, GITHUB_SCOPES[k])}") }
         }
+        say("Repository-scoped actions only; never a shell, network access, another repository or an unlisted change. Routine PR actions never include merge, release, labels, issues, ready, security or deletes. Default Ask.")
         return 0u8
     }
     if n > 3 { return problem(usage) }
