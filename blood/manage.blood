@@ -90,8 +90,8 @@ fn plan_targets(s: State, project: u64, plan: Plan, lead: Run = Run { task: 0, a
     let targets: Vec<str> = []
     for t in plan.tasks {
         let dest = if !t.project.is_empty() && named_project(s, t.project) is .Some(i) { s.projects[i].id } else { project }
-        let name = if t.agent.is_empty() { lead.role.clone() } else { t.agent.clone() }
-        let role = if find_member(s.team, name) is .Some(m) { m.name.clone() } else { "" }
+        let member = if t.agent.is_empty() { find_member(s.team,lead.role) } else { find_member(s.team,t.agent) }
+        let role = if member is .Some(m) { m.name.clone() } else { "" }
         targets.push(route_for(s, dest, role))
     }
     move targets

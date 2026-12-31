@@ -37,21 +37,24 @@ fn named_role(team: Vec<Member>, candidates: Vec<str>, skip: str = "") -> str {
     ""
 }
 
-/// Choose named Team roles for the built-in workflow where they exist, with a clear raw fallback only when absent.
-fn software_workflow_for(team: Vec<Member>) -> WorkflowTemplate {
-    let build = named_role(team.clone(), ["Fullstack Developer", "Backend Developer", "Frontend Developer", "Engineer"], "")
-    if build.is_empty() { build = "Codex" }
-    let verify = named_role(team.clone(), ["Reporter", "Chief of Staff", "Lead", "Engineer", "Fullstack Developer"], if build == "Codex" { "" } else { build.clone() })
-    if verify.is_empty() { verify = "Codex" }
-    let reviewer = named_role(team.clone(), ["Reviewer"], "")
-    if reviewer.is_empty() { reviewer = "Claude" }
-    WorkflowTemplate { version: WORKFLOW_VERSION, name: "Software change", reviewer, stages: [
-        WorkflowStage { title: "Build", agent: build, instruction: "Implement the goal. Keep the change focused, add regression coverage and run the affected checks. Report what changed and what remains unverified." },
-        WorkflowStage { title: "Verify", agent: verify, instruction: "Check the inherited work against the goal. Run the project's relevant tests, lint and build; report actual commands, outcomes and any checks you could not run. Do not treat a skipped or failed check as a pass. Report problems for the person to decide instead of making fixes; do not publish." }
+fn software_workflow() -> WorkflowTemplate {
+    WorkflowTemplate { version: WORKFLOW_VERSION, name: "Software change", reviewer: "Claude", stages: [
+        WorkflowStage { title: "Build", agent: "Codex", instruction: "Implement the goal. Keep the change focused, add regression coverage and run the affected checks. Report what changed and what remains unverified." },
+        WorkflowStage { title: "Verify", agent: "Codex", instruction: "Check the inherited work against the goal. Run the project's relevant tests, lint and build; report actual commands, outcomes and any checks you could not run. Do not treat a skipped or failed check as a pass. Report problems for the person to decide instead of making fixes; do not publish." }
     ] }
 }
 
-fn software_workflow() -> WorkflowTemplate { software_workflow_for([]) }
+/// Choose named Team roles for the built-in workflow where they exist, with a clear raw fallback only when absent.
+fn software_workflow_for(team: Vec<Member>) -> WorkflowTemplate {
+    let template = software_workflow()
+    let build = named_role(team, ["Fullstack Developer", "Backend Developer", "Frontend Developer", "Engineer"], "")
+    if !build.is_empty() { template.stages[0].agent = build.clone() }
+    let verify = named_role(team, ["Reporter", "Chief of Staff", "Lead", "Engineer", "Fullstack Developer"], build)
+    if !verify.is_empty() { template.stages[1].agent = verify.clone() }
+    let reviewer = named_role(team, ["Reviewer"], "")
+    if !reviewer.is_empty() { template.reviewer = reviewer.clone() }
+    move template
+}
 
 priv fn workflow_problem(t: WorkflowTemplate, goal: str, team: Vec<Member>) -> str {
     if std.json.encode(t).len() > WORKFLOW_BYTES { return "The template is larger than $WORKFLOW_BYTES bytes." }

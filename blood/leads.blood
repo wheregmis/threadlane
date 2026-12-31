@@ -241,7 +241,7 @@ fn plan_raw_role_problem(plan: Plan, team: Vec<Member>) -> str {
     if team.is_empty() { return "" }
     for t in plan.tasks {
         if t.agent.is_empty() { continue }
-        if cast(team.clone(), t.agent, "") is .Some(by) && by.role.is_empty() {
+        if cast(team, t.agent, "") is .Some(by) && by.role.is_empty() {
             return "it uses raw provider ${by.agent} instead of the configured Team roles"
         }
     }
