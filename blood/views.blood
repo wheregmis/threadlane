@@ -31,7 +31,7 @@ priv fn task_outcome(p: Project, r: Run) -> str {
             let old = p.runs[p.runs.len() - 1 - n]
             if old.task != r.task || old.publish { continue }
             if old.live || old.status != DONE { continue }
-            if unfinished(old) { return inventory_status(old) }
+            if unfinished(old) && r.prompt.starts_with(continue_source_line(p.tasks[r.task].id,old.id)) { return inventory_status(old) }
             break
         }
     }
