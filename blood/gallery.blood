@@ -752,3 +752,52 @@ test "task machines wrap between title and agent in both layouts" {
         }
     }
 }
+
+
+// A small, reproducible README gallery. All data comes from the fictional
+// sample() / talked() fixtures; no live board, remote provider or login is used.
+test "gallery renders README screenshots" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.os.env("THREADLANE_GALLERY") ?? return
+        let cmds = ui.Cmds.new<Msg>()
+        let board = sample()
+        board.team = [Member {name: "Engineer", agent: "Claude"}, Member {name: "Reviewer", agent: "Codex"}]
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let proof = fixture_review_proof()
+        board.projects[0].runs[1].id = 11
+        board.projects[0].runs[1].role = "Engineer"
+        let author = board.projects[0].runs[1].clone()
+        let link = AutoReviewOutcome {run: 11, queued: 9, required: true, head: head.clone(), proof: proof.clone(), author_digest: review_author_digest(author)}
+        board.projects[0].tasks[0].review_link = .Some(link)
+        board.projects[0].tasks.push(Task {id: 8, text: "Update API response documentation"})
+        board.projects[0].runs.push(Run {id: 13, task: 7, agent: "Claude", role: "Engineer", node: "Local", status: DONE, at: 999700})
+        board.projects[0].tasks.push(Task {id: 9, text: "Review the audit export change", after: [1], review_parent: .Some(1), base: local_review_pin_text(head, author.tree, proof)})
+        board.projects[0].runs.push(Run {id: 12, task: 8, agent: "Codex", role: "Reviewer", delegated: "review", node: "Local", status: RUNNING, live: true, since: 999900, prompt: review_source_line(1, 11)})
+        assert state(board.projects[0],0) == "In review · running"
+        assert state(board.projects[0],7) == DONE
+        navigate(mut board, .Tasks)
+        shot_as(board, dir, "readme-tasks", 1440.0, 900.0)
+        let s = sample()
+        on(mut s, .Task(0), mut cmds)
+        on(mut s, .Review(1, 0), mut cmds)
+        shot_as(s, dir, "readme-review", 1440.0, 900.0)
+        let conversation = talked()
+        conversation.team = [Member { name: "Engineer", agent: "Codex" }, Member { name: "Reviewer", agent: "Claude" }]
+        navigate(mut conversation, .Chat)
+        shot_as(conversation, dir, "readme-chat", 1440.0, 900.0)
+        let workflow = sample()
+        workflow.projects[0].id = 1
+        workflow.team = [Member {name: "Engineer", agent: "Codex"}, Member {name: "Reporter", agent: "OpenCode"}, Member {name: "Reviewer", agent: "Claude"}]
+        let template = software_workflow_for(workflow.team)
+        let goal = "Add an audit log CSV export with tests."
+        workflow.projects[0].tasks.push(Task {id: 8, text: workflow_text(template, goal, 0)})
+        workflow.projects[0].tasks.push(Task {id: 9, text: workflow_text(template, goal, 1), after: [8]})
+        workflow.projects[0].runs.push(Run {id: 98, task: 7, agent: "Codex", role: "Engineer", node: "Local", tree: "build", status: DONE, at: 999700})
+        workflow.projects[0].runs.push(Run {id: 99, task: 8, agent: "OpenCode", role: "Reporter", node: "build-1", tree: "verify", status: RUNNING, live: true, since: 999900})
+        let run = WorkflowInstance {template, goal: goal.clone(), project: 1, tasks: [8, 9]}
+        assert workflow_next(workflow.projects[0], run) == 1
+        workflow.options.push(Choose {name: workflow_key(8), value: std.json.encode(run)})
+        navigate(mut workflow, .Workflows)
+        shot_as(workflow, dir, "readme-workflow", 1440.0, 900.0)
+    }
+}
