@@ -49,6 +49,7 @@ const MERGES: [str; 3] = ["merge", "squash", "rebase"]
     OpenPull
     UpdateBranch
     Ready
+    Resolve
     Merge
     Release
 }
@@ -80,18 +81,22 @@ fn valid_release_tag(tag: str) -> bool {
     true
 }
 
+priv fn plain_github_text(text: str) -> bool {
+    if text.contains("@") { return false }
+    for line in text.replace("\r", "\n").split("\n") { if line.trim().starts_with("/") { return false } }
+    true
+}
+
 fn github_action(d: Deed, repo: str, updating: bool = false) -> GithubAction {
     if d.repo != repo || !deeds_problem([d.clone()]).is_empty() { return GithubAction.Ask }
-    if d.act == "comment" {
-        for line in d.text.split("\n") { if line.trim().starts_with("/") { return GithubAction.Ask } }
-    }
+    if (d.act == "comment" || d.act == "resolve") && !plain_github_text(d.text) { return GithubAction.Ask }
     if d.act == "label" {
         for group in [d.labels.clone(), d.remove.clone()] {
             for label in group { if label.starts_with("-") || label.contains("\r") { return GithubAction.Ask } }
         }
     }
     let shape = Deed { act: d.act.clone(), repo: repo.clone() }
-    let action = if d.act == "comment" && !rabbit_request(d) && !d.text.contains("@") {
+    let action = if d.act == "comment" && !rabbit_request(d) {
         shape.number = d.number
         shape.text = d.text.clone()
         GithubAction.Comment
@@ -116,6 +121,12 @@ fn github_action(d: Deed, repo: str, updating: bool = false) -> GithubAction {
         shape.number = d.number
         shape.people = d.people.clone()
         GithubAction.Ready
+    } else if d.act == "resolve" {
+        for comment in d.comments { if comment == 0 { return GithubAction.Ask } }
+        shape.number = d.number
+        shape.comments = d.comments.clone()
+        shape.text = d.text.clone()
+        GithubAction.Resolve
     } else if d.act == "merge" {
         shape.number = d.number
         shape.method = d.method.clone()
@@ -138,6 +149,7 @@ fn action_scope(action: GithubAction) -> str {
         .OpenPull => "open"
         .UpdateBranch => "update"
         .Ready => "ready"
+        .Resolve => "resolve"
         .Merge => "merge"
         .Release => "release"
         .Ask => ""
@@ -234,6 +246,7 @@ fn deeds_problem(deeds: Vec<Deed>) -> str {
         for x in d.people { if !valid_person(x) { return "A ${d.act} request has a name that cannot be used." } }
         if d.act == "assign" { for x in d.remove { if !valid_person(x) { return "An assign request has a name that cannot be used." } } }
         if d.act == "resolve" && (d.comments.is_empty() || d.comments.len() > 50) { return "A resolve request needs the numbers of 1 to 50 review comments." }
+        if d.act == "resolve" { for comment in d.comments { if comment == 0 { return "A resolve request has an invalid review comment number." } } }
         if d.act == "retry_job" && (deeds.len() != 1 || !valid_retry_deed(d)) { return "Retry one missing job at its exact run, job, attempt and full commit SHA." }
         if d.act == "gh" && !gh_problem(d.args).is_empty() { return gh_problem(d.args) }
         if d.act == "tag" && (!valid_ref(d.tag) || (!d.at.is_empty() && !valid_ref(d.at))) { return "A tag request has a name that cannot be used." }
@@ -779,7 +792,7 @@ fn opened_pulls(output: str) -> Vec<str> {
 }
 
 /// What one target is now, in words, or the reason GitHub gave.
-struct Seen { deferred: str = "", subject: str = "", about: str = "", sha: str = "", branch: str = "", pull: bool = false, problem: str = "", dir: str = "", repo: str = "" }
+struct Seen { deferred: str = "", subject: str = "", about: str = "", sha: str = "", branch: str = "", base: str = "", base_sha: str = "", threads: str = "", pull: bool = false, problem: str = "", dir: str = "", repo: str = "" }
 
 /// Keep public endpoints in network errors. Drop URLs with userinfo, queries
 /// or fragments before scanning the rest of the diagnostic for credentials.
@@ -825,11 +838,19 @@ priv fn has(row: std.json.Cursor, key: str) -> bool {
 const THREADS: str = "query($$owner:String!,$$name:String!,$$number:Int!){repository(owner:$$owner,name:$$name){pullRequest(number:$$number){reviewThreads(last:100){nodes{id path comments(first:50){nodes{databaseId body author{login}}}}}}}}"
 const THREAD_ROWS: str = ".data.repository.pullRequest.reviewThreads.nodes[] | [.id, (.comments.nodes | map(.databaseId | tostring) | join(\",\")), .path + \" (\" + (.comments.nodes[0].author.login // \"someone\") + \": \" + (.comments.nodes[0].body | gsub(\"<[^>]*>\"; \"\") | gsub(\"[\\\\s]+\"; \" \") | .[0:120]) + \")\"] | @tsv"
 
-/// Find the review threads that hold these comments. Their ids go into `sha`.
+priv fn valid_thread_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 200 { return false }
+    for c in id.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '=' || c == '+' || c == '/') { return false }
+    }
+    true
+}
+
+/// Find the review threads that hold these comments. Their ids go into `threads`.
 // shortcut: the newest 100 threads of a pull request, read more pages if reviews get longer than that.
-priv fn see_threads(dir: str, repo: str, d: Deed, mut s: Seen) needs { std.sys.Process } {
+priv fn see_threads(dir: str, repo: str, d: Deed, granted: bool, program: str, mut s: Seen) needs { std.sys.Process } {
     let gap = repo.find("/") ?? 0
-    let r = gh(dir, ["api", "graphql", "-f", "query=$THREADS", "-f", "owner=${repo[0..gap]}", "-f", "name=${repo[gap + 1..repo.len()]}", "-F", "number=${d.number}", "--jq", THREAD_ROWS.clone()])
+    let r = grant_api(dir, ["api", "graphql", "-f", "query=$THREADS", "-f", "owner=${repo[0..gap]}", "-f", "name=${repo[gap + 1..repo.len()]}", "-F", "number=${d.number}", "--jq", THREAD_ROWS.clone()], granted, program)
     if r.status != DONE { s.problem = "Cannot read the reviews of #${d.number}: ${gh_reason(r.output)}"; return }
     let ids: Vec<str> = []
     let about: Vec<str> = []
@@ -837,13 +858,15 @@ priv fn see_threads(dir: str, repo: str, d: Deed, mut s: Seen) needs { std.sys.P
         let found = false
         for line in std.text.lines(r.output) {
             let cells = line.split("\t")
-            if cells.len() != 3 || !cells[1].split(",").contains("$c") { continue }
+            if cells.len() != 3 || !valid_thread_id(cells[0]) { continue }
+            if !cells[1].split(",").contains("$c") { continue }
             found = true
             if !ids.contains(cells[0]) { ids.push(cells[0].clone()); about.push(cells[2].clone()) }
         }
         if !found { s.problem = "#${d.number} has no review comment $c."; return }
     }
-    s.sha = std.text.join(ids, " ")
+    if ids.is_empty() { s.problem = "#${d.number} has no matching review threads."; return }
+    s.threads = std.text.join(ids, " ")
     s.about = "${s.about}, on ${std.text.join(about, "; ")}"
 }
 
@@ -853,13 +876,23 @@ priv fn grant_api(dir: str, args: Vec<str>, granted: bool, program: str) -> Repl
     execute(gh_command(dir, argv, if program == "gh" { .None } else { .Some(["GH_HOST=other.invalid"]) }, program))
 }
 
-priv fn json_non_null(raw: str, key: str) -> bool {
-    let bytes = std.bytes.of_str(raw)
-    let root = std.json.Cursor.new(bytes.view_of())
-    let field = root.field(key) ?? return false
-    let data = field.raw() ?? return false
-    let text = (std.bytes.to_str(data) ?? "").trim()
-    !text.is_empty() && text != "null"
+@derive(std.Json) priv struct ProtectionCheck { context: str = "" }
+@derive(std.Json) priv struct ProtectionChecks { contexts: Vec<str> = [], checks: Vec<ProtectionCheck> = [] }
+@derive(Copy, std.Json) priv struct ProtectionReviews { required_approving_review_count: u64 = 0 }
+@derive(std.Json) priv struct BranchProtection {
+    required_status_checks: Option<ProtectionChecks> = .None
+    required_pull_request_reviews: Option<ProtectionReviews> = .None
+}
+
+/// Empty objects and zero-count policies are not protection. Require at least
+/// one named status check and one required approving review, failing closed.
+priv fn protection_ok(raw: str) -> bool {
+    let rules = std.json.decode<BranchProtection>(raw) ?? return false
+    let .Some(checks) = rules.required_status_checks else { return false }
+    let named = checks.contexts.any(|c| !c.trim().is_empty()) || checks.checks.any(|c| !c.context.trim().is_empty())
+    if !named { return false }
+    let .Some(reviews) = rules.required_pull_request_reviews else { return false }
+    reviews.required_approving_review_count > 0
 }
 
 priv fn independent_review(raw: str, head: str, author_login: str, author_id: str) -> bool {
@@ -919,7 +952,7 @@ priv fn merge_gate_problem(dir: str, repo: str, base: str, raw: str, granted: bo
     if !success { return "At least one current check must pass on this exact head." }
     let protection = grant_api(dir, ["api", "repos/$repo/branches/$base/protection"], granted, program)
     if protection.status != DONE || protection.output.trim().is_empty() { return "Protected branch rules for $base could not be verified." }
-    if !json_non_null(protection.output, "required_status_checks") || !json_non_null(protection.output, "required_pull_request_reviews") { return "Protected branch rules for $base must require status checks and pull request reviews." }
+    if !protection_ok(protection.output.trim()) { return "Protected branch rules for $base must require status checks and pull request reviews." }
     ""
 }
 
@@ -973,7 +1006,28 @@ priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = [], granted: bool =
         let title = if d.act == "edit" { d.title.trim() } else { value(row, "title") }
         if from.starts_with(branch("")) && !title_fits(titles, title) { return Seen { problem: wrong_title(title, titles) } }
     }
-    if d.act == "resolve" { see_threads(dir, repo, d, mut s) }
+    if d.act == "resolve" {
+        let meta = grant_api(dir, ["api", "repos/$repo/pulls/${d.number}"], granted, program)
+        if meta.status != DONE || meta.output.trim().is_empty() { return Seen { problem: "Cannot verify the pull request head, base and source: ${gh_reason(meta.output)}" } }
+        let bytes = std.bytes.of_str(meta.output)
+        let root = std.json.Cursor.new(bytes.view_of())
+        let head = root.field("head") ?? return Seen { problem: "Cannot verify the pull request head and branch." }
+        let base = root.field("base") ?? return Seen { problem: "Cannot verify the pull request base." }
+        let head_repo = head.field("repo") ?? return Seen { problem: "Cannot verify the pull request source repository." }
+        let state = value(root, "state").lower()
+        let head_ref = value(head, "ref")
+        let head_sha = value(head, "sha")
+        let base_ref = value(base, "ref")
+        let base_sha = value(base, "sha")
+        if state != "open" || value(head_repo, "full_name").lower() != repo.lower() || !valid_ref(head_ref) || !valid_merge_oid(head_sha) || !valid_ref(base_ref) || !valid_merge_oid(base_sha) {
+            return Seen { problem: "Cannot verify the open pull request source branch, base and exact head." }
+        }
+        s.branch = head_ref
+        s.sha = head_sha
+        s.base = base_ref
+        s.base_sha = base_sha
+        see_threads(dir, repo, d, granted, program, mut s)
+    }
     if d.act == "merge" {
         let fields = "url,state,title,headRefOid,baseRefOid,baseRefName,headRefName,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,reviews,author"
         let view = grant_api(dir, ["pr", "view", "${d.number}", "--repo", "github.com/$repo", "--json", fields], granted, program)
@@ -1057,6 +1111,8 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Clock,
                     s.problem = "This GitHub action is not covered by the owner receipt."
                 } else if scope == "ready" && !ticket_owns_branch(t, s.branch) {
                     s.problem = "Only an agent-owned pull request branch can use this grant."
+                } else if scope == "resolve" && !resolve_seen_ok(t, s) {
+                    s.problem = "Only the exact current agent-owned pull request head, base and review threads can use this grant."
                 }
             } else if !legacy_ticket_scope_ok(d, updating) {
                 s.problem = "This GitHub action is not covered by the owner grant."
@@ -1290,12 +1346,17 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
         }
         "verdict" => post_verdict(home, t, q.seen[i], program)
         "resolve" => {
-            for id in q.seen[i].sha.split(" ") {
+            let current = see(dir, q.seen[i].repo, d, t.titles, granted, program)
+            if !current.problem.is_empty() || current.sha != q.seen[i].sha || current.branch != q.seen[i].branch || current.base != q.seen[i].base || current.base_sha != q.seen[i].base_sha || current.threads != q.seen[i].threads {
+                return Reply { status: DEED_FAILED, output: "The pull request head, base or review threads changed after you were asked, so no review thread was resolved." }
+            }
+            for id in q.seen[i].threads.split(" ") {
+                if !valid_thread_id(id) { return Reply { status: DEED_FAILED, output: "The review thread source could not be verified." } }
                 if !d.text.trim().is_empty() {
-                    let said = gh(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!,$$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$$id,body:$$body}){comment{id}}}", "-f", "id=$id", "-f", "body=${d.text}"])
+                    let said = grant_api(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!,$$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$$id,body:$$body}){comment{id}}}", "-f", "id=$id", "-f", "body=${d.text}"], granted, program)
                     if said.status != DONE { return move said }
                 }
-                let done = gh(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!){resolveReviewThread(input:{threadId:$$id}){thread{id}}}", "-f", "id=$id"])
+                let done = grant_api(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!){resolveReviewThread(input:{threadId:$$id}){thread{id}}}", "-f", "id=$id"], granted, program)
                 if done.status != DONE { return move done }
             }
             Reply { status: DONE, output: "" }

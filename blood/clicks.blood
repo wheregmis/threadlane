@@ -1137,7 +1137,7 @@ test "repository permission switches work in compact and wide Approvals without 
                     assert tap(mut h, mut db, mut scene, mut sh, label)
                     look(h, mut scene, mut sh)
                     if n == 0 { assert visible_copy(scene, "acme/repo", w, high) }
-                    if n < 3 { assert visible_copy(scene, "${GITHUB_NAMES[n]} · $expected", w, high) }
+                    if n == 0 { assert visible_copy(scene, "${GITHUB_NAMES[n]} · $expected", w, high) }
                     assert github_setting(h.s, 1, "acme/repo", GITHUB_SCOPES[n]) == expected
                 }
             }

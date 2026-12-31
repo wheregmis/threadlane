@@ -526,12 +526,16 @@ and it does not step in for another agent. What it is doing goes on.
 GitHub changes ask by default. In Approvals → GitHub, the owner can explicitly allow
 each supported action per attached repository: `comment`, `title`, `labels`, `issue`,
 `open` (draft pull request), `update` (push to an existing agent-owned branch), `ready`
-(mark ready and request reviewers), `merge`, and `release` (semantic version tag at a
-checked commit). The opt-in **Allow all supported repo actions** preset turns on all nine
-for one repository; nothing is granted by default and revoking one scope or the preset
-takes effect before the next external effect. Run `threadlane approvals github` to list
-settings, or `threadlane approvals github owner/repo merge allow`. Use `all` for the
-preset and `ask` to revoke. Every grant is scoped to that repository and project only: it
+(mark ready and request reviewers), `resolve` (reply to and resolve exact review threads
+on the current agent-owned PR at its exact head and base), `merge`, and `release`
+(semantic version tag at a checked commit). The opt-in **Routine PR actions** preset
+enables only `comment`, `title`, `open`, `update` and `resolve` for one repository; it
+never enables merge, release, labels, issues, ready, deletes, security or force-push.
+The separate **Allow all supported repo actions** preset explicitly turns on all ten for
+one repository. Nothing is granted by default and revoking one scope or a preset takes
+effect before the next external effect. Run `threadlane approvals github` to list
+settings, or `threadlane approvals github owner/repo merge allow`. Use `routine` for the
+ordinary PR preset, `all` for the full preset, and `ask` to revoke. Every grant is scoped to that repository and project only: it
 is not unrestricted shell or network access and does not allow raw `gh`, deletes,
 credential or security changes, force-push, or edits outside the listed action shapes.
 Only Local or remote runs above Ask with fresh policy and worker evidence can use a grant;

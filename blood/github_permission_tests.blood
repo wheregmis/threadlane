@@ -1,7 +1,8 @@
 namespace threadlane
 
 test "typed GitHub permissions cover exact supported repository actions only" {
-    assert GITHUB_SCOPES.len() == 9 && GITHUB_NAMES.len() == 9 && GITHUB_ABOUT.len() == 9
+    assert GITHUB_SCOPES.len() == 10 && GITHUB_NAMES.len() == 10 && GITHUB_ABOUT.len() == 10
+    assert ROUTINE_PR_SCOPES == ["comment", "title", "open", "update", "resolve"] && !one_of(ROUTINE_PR_SCOPES, "merge") && !one_of(ROUTINE_PR_SCOPES, "release")
     let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let cases: Vec<(Deed, str)> = [
         (Deed { act: "comment", number: 7, text: "Hi" }, "comment")
@@ -10,16 +11,27 @@ test "typed GitHub permissions cover exact supported repository actions only" {
         (Deed { act: "issue", title: "Bug", text: "Detail" }, "issue")
         (Deed { act: "pull_request", title: "feat: x", text: "Body" }, "open")
         (Deed { act: "ready", number: 7 }, "ready")
+        (Deed { act: "resolve", number: 7, comments: [1, 2], text: "Fixed in the latest commit." }, "resolve")
+        (Deed { act: "resolve", number: 7, comments: [1] }, "resolve")
         (Deed { act: "review", number: 7, people: ["alice"] }, "ready")
         (Deed { act: "merge", number: 7, method: "squash" }, "merge")
         (Deed { act: "tag", tag: "v1.2.3", at: sha.clone() }, "release")
     ]
     for (d, scope) in cases { assert github_scope(d, "") == scope && grantable(scope) }
     assert github_scope(Deed { act: "pull_request", title: "feat: x", text: "Body" }, "", true) == "update"
+    assert github_action(cases[6].0.clone(), "other") is .Ask
+    assert github_action(cases[6].0.clone(), "", true) is .Resolve
     // Unsupported or widened shapes never become a grantable action.
     for bad in [
         Deed { act: "comment", number: 7, text: "@bot go" }
         Deed { act: "comment", number: 7, text: "Hi\n/merge" }
+        Deed { act: "resolve", number: 7, comments: [1], text: "Ping @team" }
+        Deed { act: "resolve", number: 7, comments: [1], text: "Fixed\n /merge" }
+        Deed { act: "resolve", number: 7, comments: [1], text: "Fixed\n/retest" }
+        Deed { act: "resolve", number: 7, comments: [1], title: "extra" }
+        Deed { act: "resolve", number: 7, comments: [1], base: "main" }
+        Deed { act: "resolve", number: 7, comments: [] }
+        Deed { act: "resolve", number: 7, comments: [0] }
         Deed { act: "edit", number: 7, title: "New", text: "Body" }
         Deed { act: "edit", number: 7, title: "New", base: "main" }
         Deed { act: "label", number: 7, labels: ["-bad"] }
@@ -30,7 +42,6 @@ test "typed GitHub permissions cover exact supported repository actions only" {
         Deed { act: "close", number: 7 }
         Deed { act: "reopen", number: 7 }
         Deed { act: "assign", number: 7, people: ["alice"] }
-        Deed { act: "resolve", number: 7, comments: [1] }
         Deed { act: "image", number: 7, file: "$IMAGES_DIR/a.png" }
         Deed { act: "report", to: "other/repo", title: "Bug" }
         Deed { act: "retry_job", number: 7, at: sha.clone(), args: ["1", "2"] }
@@ -97,7 +108,7 @@ test "preset grants all supported repo actions explicitly and revocation clears 
         let _ = load_rules(mut db, mut s)?
         assert github_preset_on(s, 1, "acme/repo")
         for scope in GITHUB_SCOPES { assert github_setting(s, 1, "acme/repo", scope) == "Allow" }
-        assert num_at(db.query("SELECT COUNT(*) FROM rules WHERE project = 1 AND text LIKE 'github:acme/repo:%'")?, 0, 0) == 9
+        assert num_at(db.query("SELECT COUNT(*) FROM rules WHERE project = 1 AND text LIKE 'github:acme/repo:%'")?, 0, 0) == GITHUB_SCOPES.len()
         // Revoking one scope leaves the others intact.
         assert change_github(mut db, s, s.projects[0], "acme/repo", "merge", false)?
         let _ = load_rules(mut db, mut s)?
@@ -125,6 +136,143 @@ test "preset grants all supported repo actions explicitly and revocation clears 
         act(mut db, mut s, .GithubPreset(1, "acme/repo", true), "Phone")?
         let _ = sync(mut db, mut s)?
         assert !github_preset_on(s, 1, "acme/repo") && num_at(db.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
+    }
+}
+
+test "routine PR preset grants only ordinary PR actions and never merge or release" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-routine-preset-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let dir = "$home/code"
+        assert execute(std.sys.argv_command(["git", "init", "-q", dir.clone()])).status == DONE
+        assert git(dir, ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, dir)?
+        set_mode(mut db, 1, 2)?
+        let s = State { projects: [], home: home.clone() }
+        let _ = sync(mut db, mut s)?
+        assert change_github_routine_preset(mut db, s, s.projects[0], "ACME/Repo", true)?
+        let _ = load_rules(mut db, mut s)?
+        assert github_routine_preset_on(s, 1, "acme/repo") && github_routine_on(s, 1, "acme/repo")
+        for scope in GITHUB_SCOPES {
+            let expected = if one_of(ROUTINE_PR_SCOPES, scope) { "Allow" } else { "Ask" }
+            assert github_setting(s, 1, "acme/repo", scope) == expected
+        }
+        assert github_setting(s, 1, "acme/repo", "merge") == "Ask" && github_setting(s, 1, "acme/repo", "release") == "Ask"
+        assert github_setting(s, 1, "acme/repo", "labels") == "Ask" && github_setting(s, 1, "acme/repo", "issue") == "Ask" && github_setting(s, 1, "acme/repo", "ready") == "Ask"
+        assert num_at(db.query("SELECT COUNT(*) FROM rules WHERE project = 1 AND text LIKE 'github:acme/repo:%'")?, 0, 0) == 5
+        assert !change_github_routine_preset(mut db, s, s.projects[0], "other/repo", true)?
+        // Separate explicit grants survive toggling the routine preset off.
+        assert change_github(mut db, s, s.projects[0], "acme/repo", "merge", true)?
+        assert change_github(mut db, s, s.projects[0], "acme/repo", "release", true)?
+        assert change_github_routine_preset(mut db, s, s.projects[0], "acme/repo", false)?
+        let _ = load_rules(mut db, mut s)?
+        assert !github_routine_preset_on(s, 1, "acme/repo") && github_setting(s, 1, "acme/repo", "merge") == "Allow" && github_setting(s, 1, "acme/repo", "release") == "Allow"
+        for scope in ROUTINE_PR_SCOPES { assert github_setting(s, 1, "acme/repo", scope) == "Ask" }
+        assert change_github_preset(mut db, s, s.projects[0], "acme/repo", false)?
+        let _ = load_rules(mut db, mut s)?
+        // CLI supports the owner-only routine preset without touching other repositories.
+        assert approvals_command(mut db, mut s, ["approvals", "github", "acme/repo", "routine", "allow"], dir)? == 0
+        assert github_routine_preset_on(s, 1, "acme/repo")
+        for scope in GITHUB_SCOPES {
+            let expected = if one_of(ROUTINE_PR_SCOPES, scope) { "Allow" } else { "Ask" }
+            assert github_setting(s, 1, "acme/repo", scope) == expected
+        }
+        assert num_at(db.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 5
+        assert approvals_command(mut db, mut s, ["approvals", "github", "acme/repo", "routine", "ask"], dir)? == 0
+        assert !github_routine_preset_on(s, 1, "acme/repo") && num_at(db.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
+        // A linked or phone client cannot change owner-only preset controls.
+        act(mut db, mut s, .GithubRoutine(1, "acme/repo", true), "Phone")?
+        let _ = sync(mut db, mut s)?
+        assert !github_routine_preset_on(s, 1, "acme/repo") && num_at(db.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
+        // The owner's desktop control applies and revokes only the routine preset.
+        act(mut db, mut s, .GithubRoutine(1, "acme/repo", true))?
+        assert github_routine_preset_on(s, 1, "acme/repo") && num_at(db.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 5
+        act(mut db, mut s, .GithubRoutine(1, "acme/repo", false))?
+        assert !github_routine_preset_on(s, 1, "acme/repo") && num_at(db.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
+    }
+}
+
+test "resolve grant verifies exact agent PR head base thread source and revocation" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-resolve-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let dir = "$home/code"
+        let job = "$home/jobs/test"
+        let fake = "$home/fake"
+        std.sys.Fs.make_dir_all(job.clone())?
+        assert execute(std.sys.argv_command(["git", "init", "-q", dir.clone()])).status == DONE
+        assert git(dir, ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let base_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let other = "cccccccccccccccccccccccccccccccccccccccc"
+        assert save_projects("$home/issue", "{\"title\":\"Fix review\",\"pull_request\":{}}")
+        assert save_projects("$home/pull", "{\"state\":\"open\",\"head\":{\"ref\":\"threadlane-blood/T-1-copy\",\"sha\":\"$head\",\"repo\":{\"full_name\":\"acme/repo\"}},\"base\":{\"ref\":\"main\",\"sha\":\"$base_sha\"}}")
+        assert save_projects("$home/threads", "PRRT_one\t101,102\tfile.blood (reviewer: finding)\nPRRT_other\t201\tfile.blood (reviewer: other)\n")
+        assert save_projects(fake, "#!/bin/sh\nset -eu\necho \"$$*\" >> \"$home/calls\"\ncase \"$$*\" in\n *\"addPullRequestReviewThreadReply\"*) echo posted >> \"$home/writes\"; echo '{}';;\n *\"resolveReviewThread\"*) echo resolved >> \"$home/writes\"; echo '{}';;\n *graphql*) cat \"$home/threads\";;\n *\"repos/acme/repo/pulls/7\"*) cat \"$home/pull\";;\n *\"repos/acme/repo/issues/7\"*) cat \"$home/issue\";;\n *) exit 9;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", fake.clone()])).status == DONE
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, dir)?
+        set_mode(mut db, 1, 2)?
+        let s = State { projects: [], home: home.clone() }
+        let _ = sync(mut db, mut s)?
+        assert change_github(mut db, s, s.projects[0], "acme/repo", "resolve", true)?
+        let _ = load_rules(mut db, mut s)?
+        let task = add_task(mut db, 1, "Resolve fixed review", TASK, [])?
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "T-1-copy", prompt: "go" })?
+        let _ = sync(mut db, mut s)?
+        let author = s.projects[0].runs[0].clone()
+        let deeds: Vec<Deed> = [Deed { act: "resolve", number: 7, comments: [101, 102], text: "Fixed in the latest commit." }]
+        hand_over(mut db, s, author, "$home/old", Reply { status: DONE, output: "" }, Answer { message: "", plan: Plan { github: deeds } })?
+        let _ = run_sql(mut db, "UPDATE runs SET job = ? WHERE publish = 1 AND live = 1", [txt(job)])?
+        let _ = sync(mut db, mut s)?
+        let live = s.projects[0].runs[1].clone()
+        let .Some(rc) = bound_receipt(live) else { assert false; return }
+        let deeds = deeds_of(live)
+        assert rc.scopes == ["resolve"] && live.approved && rc.repo == "acme/repo"
+        let _ = run_sql(mut db, "INSERT INTO decisions(run, request, question, answer, delivered, auto, source, scope) VALUES(?, '/r', 'Do this?', 'allow', 1, 1, ?, '/acme/repo · resolve')", [num(live.id), txt(GRANT_SOURCE)])?
+        let seen = see(dir, "acme/repo", deeds[0], [], true, fake)
+        seen.dir = dir.clone()
+        seen.repo = "acme/repo"
+        assert seen.problem.is_empty() && seen.sha == head && seen.branch == "threadlane-blood/T-1-copy" && seen.base == "main" && seen.base_sha == base_sha && seen.threads == "PRRT_one"
+        // A comment not in this PR's review threads never becomes a resolvable thread id.
+        assert see(dir, "acme/repo", Deed { act: "resolve", number: 7, comments: [999] }, [], true, fake).problem.contains("no review comment")
+        let q = Request { seen: [seen.clone()] }
+        let ticket = Ticket { node: "Local", agent: 0, prompt: "", publish: true, tree: "T-1-copy", base: "main", github_receipt: .Some(rc.clone()), deeds: deeds.clone() }
+        assert receipt_local_ok(ticket, q, 0) && resolve_seen_ok(ticket, seen)
+        // Wrong PR branch, head, base or source thread cannot use a resolve grant.
+        let wrong_branch = Ticket { tree: "T-2-other", base: "main", ..ticket.clone() }
+        assert !resolve_seen_ok(wrong_branch, seen) && !receipt_local_ok(wrong_branch, q, 0)
+        let wrong_base = Ticket { base: "develop", ..ticket.clone() }
+        assert !resolve_seen_ok(wrong_base, seen)
+        let wrong_head = Seen { sha: "not-a-commit", ..seen.clone() }
+        assert !resolve_seen_ok(ticket, wrong_head) && !receipt_local_ok(ticket, Request { seen: [wrong_head] }, 0)
+        let wrong_threads = Seen { threads: "", ..seen.clone() }
+        assert !resolve_seen_ok(ticket, wrong_threads) && !receipt_local_ok(ticket, Request { seen: [wrong_threads] }, 0)
+        assert still_granted(job, ticket, q, 0)?
+        // Live recheck stops if head, base or thread source changed after preview.
+        assert save_projects("$home/pull", "{\"state\":\"open\",\"head\":{\"ref\":\"threadlane-blood/T-1-copy\",\"sha\":\"$other\",\"repo\":{\"full_name\":\"acme/repo\"}},\"base\":{\"ref\":\"main\",\"sha\":\"$base_sha\"}}")
+        assert perform_with_gh(job, ticket, q, [], fake, job).status == DEED_FAILED && !(std.sys.Fs.exists("$home/writes") ?? false)
+        assert save_projects("$home/pull", "{\"state\":\"open\",\"head\":{\"ref\":\"threadlane-blood/T-1-copy\",\"sha\":\"$head\",\"repo\":{\"full_name\":\"acme/repo\"}},\"base\":{\"ref\":\"main\",\"sha\":\"$other\"}}")
+        assert perform_with_gh(job, ticket, q, [], fake, job).status == DEED_FAILED && !(std.sys.Fs.exists("$home/writes") ?? false)
+        assert save_projects("$home/pull", "{\"state\":\"open\",\"head\":{\"ref\":\"threadlane-blood/T-1-copy\",\"sha\":\"$head\",\"repo\":{\"full_name\":\"acme/repo\"}},\"base\":{\"ref\":\"main\",\"sha\":\"$base_sha\"}}")
+        assert save_projects("$home/threads", "PRRT_one\t999\tfile.blood (reviewer: finding)\n")
+        assert perform_with_gh(job, ticket, q, [], fake, job).status == DEED_FAILED && !(std.sys.Fs.exists("$home/writes") ?? false)
+        assert save_projects("$home/threads", "PRRT_one\t101,102\tfile.blood (reviewer: finding)\nPRRT_other\t201\tfile.blood (reviewer: other)\n")
+        let done = perform_with_gh(job, ticket, q, [], fake, job)
+        assert done.status == DONE && (std.sys.Fs.read_text("$home/writes") ?? "") == "posted\nresolved\n"
+        // Revoking the resolve scope permanently kills this receipt; re-granting does not revive it.
+        assert change_github(mut db, s, s.projects[0], "acme/repo", "resolve", false)?
+        let _ = load_rules(mut db, mut s)?
+        assert (load_receipt(mut db, live.id)?) is .None && !receipt_current(mut db, s, s.projects[0], live, rc)?
+        assert !still_granted(job, ticket, q, 0)?
+        assert change_github(mut db, s, s.projects[0], "acme/repo", "resolve", true)?
+        let _ = load_rules(mut db, mut s)?
+        assert (load_receipt(mut db, live.id)?) is .None && !still_granted(job, ticket, q, 0)?
     }
 }
 
@@ -236,6 +384,16 @@ test "merge gate requires exact-head checks independent review protection and no
         std.sys.Fs.remove("$home/noprot")?
         assert save_projects("$home/prot", prot.replace("\"required_pull_request_reviews\":{\"required_approving_review_count\":1}", "\"required_pull_request_reviews\":null"))
         assert see(dir, "acme/repo", d, [], true, fake).problem.contains("Protected branch")
+        // Empty policy objects and zero/empty required lists must fail closed.
+        for weak in [
+            "{\"required_status_checks\":{},\"required_pull_request_reviews\":{\"required_approving_review_count\":1}}"
+            "{\"required_status_checks\":{\"contexts\":[]},\"required_pull_request_reviews\":{\"required_approving_review_count\":1}}"
+            "{\"required_status_checks\":{\"contexts\":[\"ci\"]},\"required_pull_request_reviews\":{}}"
+            "{\"required_status_checks\":{\"contexts\":[\"ci\"]},\"required_pull_request_reviews\":{\"required_approving_review_count\":0}}"
+        ] {
+            assert save_projects("$home/prot", weak)
+            assert see(dir, "acme/repo", d, [], true, fake).problem.contains("Protected branch")
+        }
         assert save_projects("$home/prot", prot)
         // A stale head or changed gate between preview and write stops before PUT.
         let q = Request { seen: [seen.clone()] }
@@ -437,6 +595,7 @@ test "old boards keep narrow legacy grants and never activate new scopes" {
                 "open" => Deed { act: "pull_request", title: "feat: x", text: "Body" }
                 "update" => Deed { act: "pull_request", title: "feat: x", text: "Body" }
                 "ready" => Deed { act: "ready", number: 7 }
+                "resolve" => Deed { act: "resolve", number: 7, comments: [1] }
                 "merge" => Deed { act: "merge", number: 7, method: "squash" }
                 _ => Deed { act: "tag", tag: "v1.2.3", at: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
             }

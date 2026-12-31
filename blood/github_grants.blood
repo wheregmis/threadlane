@@ -162,6 +162,22 @@ fn ticket_owns_branch(t: Ticket, head_branch: str) -> bool {
     false
 }
 
+fn resolve_base_matches(t: Ticket, base: str) -> bool {
+    if t.base.is_empty() || t.base == "current" || t.base.starts_with("pull/") || t.base.starts_with("repair:") { return true }
+    let expected = if t.base.starts_with("origin/") { t.base[7..t.base.len()].clone() }
+        else if t.base.starts_with("refs/heads/") { t.base[11..t.base.len()].clone() }
+        else { t.base.clone() }
+    if !valid_ref(expected) { return true }
+    expected == base
+}
+
+/// A granted resolve must stay on the current agent-owned PR, exact head and
+/// base, with thread ids derived from that PR's review comments.
+fn resolve_seen_ok(t: Ticket, seen: Seen) -> bool {
+    ticket_owns_branch(t, seen.branch) && !seen.threads.is_empty() && valid_merge_oid(seen.sha) &&
+    valid_ref(seen.base) && valid_merge_oid(seen.base_sha) && resolve_base_matches(t, seen.base)
+}
+
 fn granted_ticket(t: Ticket) -> bool { t.grant_run != 0 || t.github_receipt is .Some(_) }
 
 fn receipt_ticket_problem(t: Ticket) -> str needs { std.sys.Clock } {
@@ -190,6 +206,7 @@ fn receipt_local_ok(t: Ticket, q: Request, i: u64) -> bool needs { std.sys.Clock
         if !outside_repo(repo) || github_repo(q.seen[n].dir).lower() != repo { return false }
         let scope = github_scope(d, d.repo, updating)
         if !grantable(scope) { return false }
+        if scope == "resolve" && !resolve_seen_ok(t, q.seen[n]) { return false }
         if !needed_scopes.contains(scope) { needed_scopes.push(scope.clone()) }
         if !needed_repos.contains(repo) { needed_repos.push(repo.clone()) }
     }
@@ -300,6 +317,30 @@ fn change_github_preset(mut db: bsqlite.Database, s: State, p: Project, repo: st
         if !allow { drop_receipts_for_repo(mut tx, p.id, clean)? }
     }?
     true
+}
+
+/// Owner-only routine PR preset: only ordinary project PR actions, never merge,
+/// release, labels, issues, ready, deletes, security or force-push. Turning the
+/// preset off removes only its own grants and still revokes repo receipts.
+fn change_github_routine_preset(mut db: bsqlite.Database, s: State, p: Project, repo: str, allow: bool) -> bool needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
+    let clean = repo.lower()
+    if !outside_repo(clean) || (allow && !grant_targets(s, p).contains(clean)) { return false }
+    db.transaction_immediate { mut tx =>
+        for scope in ROUTINE_PR_SCOPES {
+            if allow { let _ = run_sql(mut tx, "INSERT OR IGNORE INTO rules(project, text) VALUES(?, ?)", [num(p.id), txt("github:$clean:$scope")])? }
+            else { let _ = run_sql(mut tx, "DELETE FROM rules WHERE project = ? AND text = ?", [num(p.id), txt("github:$clean:$scope")])? }
+        }
+        if !allow { drop_receipts_for_repo(mut tx, p.id, clean)? }
+    }?
+    true
+}
+
+fn change_github_routine(mut db: bsqlite.Database, s: State, p: Project, repo: str, allow: bool) -> bool needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
+    change_github_routine_preset(mut db, s, p, repo, allow)?
+}
+
+fn change_github_pr_preset(mut db: bsqlite.Database, s: State, p: Project, repo: str, allow: bool) -> bool needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
+    change_github_routine_preset(mut db, s, p, repo, allow)?
 }
 
 /// Whether the task already has a published draft, so publication updates an
