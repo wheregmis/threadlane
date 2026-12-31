@@ -324,7 +324,8 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if t.publish && t.deeds.is_empty() && (t.drafts.is_empty() || wanted.update.fresh) && !title_fits(t.titles, draft) {
         return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "Request a draft with an explicit title that fits this project." })) { 0u8 } else { 2u8 }
     }
-    let question = if !wanted.update.url.is_empty() { "${wanted.update.note}${if t.deeds.is_empty() { "" } else { "\n${wanted.question}" }}${push_note(copies)}" }
+    let wording_note=if !wanted.update.url.is_empty() && wanted.update.replacement_base.is_empty() && t.deeds.any(|d| d.act=="pull_request") { "\nThe existing pull request title and summary remain unchanged. Supplied wording is only used for a new draft." } else { "" }
+    let question = if !wanted.update.url.is_empty() { "${wanted.update.note}${if t.deeds.is_empty() { "" } else { "\n${wanted.question}" }}$wording_note${push_note(copies)}" }
         else if !t.deeds.is_empty() { "${wanted.question}${wanted.draft.note}" } else if t.publish { "Publish the draft pull request from $node?\nDraft title: $draft${wanted.draft.note}" }
         else { "$mode ${agent_words(AGENTS[t.agent], t.model)} on $node in $place?\n${if t.asked.is_empty() { t.prompt } else { t.asked }}" }
     let said = if t.review || t.publish || !t.deeds.is_empty() { ask(dir, question, 86400, "", .Some(t.owner_at)) } else { "allow" }
