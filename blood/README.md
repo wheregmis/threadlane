@@ -875,8 +875,12 @@ commands. They are not a sandbox.
 
 Chat and a folder that is not a Git checkout run in place and read
 only. Antigravity has no read-only switch there and follows its own settings.
-Claude's tool calls in Chat each wait for you, in Chat and in the Inbox. Worktrees are not removed
-for you. Use `git worktree remove` in the checkout.
+Claude's tool calls in Chat each wait for you, in Chat and in the Inbox. Copies of
+finished tasks stay until you remove them on Machines under **Tasks' copies of projects**
+with **Remove unused** (`threadlane copies clean`), when the task is archived, or when disk
+space is low. The hub then reclaims idle copies automatically at most once an hour, keeping
+copies with uncommitted changes and leaving branches intact. You can also use
+`git worktree remove` in the checkout.
 
 ### News from GitHub
 

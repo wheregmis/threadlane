@@ -309,8 +309,9 @@ struct State {
     guesses: Vec<Guess> = []
     upgrade: Upgrade = Upgrade {}
     upgrading: bool = false
-    // This computer's free space in KB.
+    // This computer's free space in KB, and its total space when known.
     free: u64 = 0
+    disk_total: u64 = 0
     // The newest rows already loaded from the database.
     seen_project: u64 = 0
     seen_task: u64 = 0
