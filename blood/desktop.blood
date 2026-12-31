@@ -590,6 +590,18 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
                 let _ = load_rules(mut db, mut s)?
             }
         }
+        .GithubPreset(id, repo, allow) => {
+            if source == "Desktop" && far_of(s.home).is_none() && s.projects[i].id == id {
+                let _ = change_github_preset(mut db, s, s.projects[i], repo, allow)?
+                let _ = load_rules(mut db, mut s)?
+            }
+        }
+        .GithubRoutine(id, repo, allow) => {
+            if source == "Desktop" && far_of(s.home).is_none() && s.projects[i].id == id {
+                let _ = change_github_routine_preset(mut db, s, s.projects[i], repo, allow)?
+                let _ = load_rules(mut db, mut s)?
+            }
+        }
         .Forget(id) => { let _ = drop_rule(mut db, s.projects[i].id, id)? }
         .Always(id, rev, path) => {
             let n = project_of(s, id) ?? return

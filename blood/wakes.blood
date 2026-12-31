@@ -154,7 +154,7 @@ fn follow_up(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clo
                     }
                     continue
                 }
-                if !r.told && column(r.status) == 2 && !one_of([CANCELLED, STOPPED, DECLINED], r.status) {
+                if !r.told && failed_status(r.status) && !one_of([CANCELLED, STOPPED, DECLINED], r.status) {
                     heads.push("$name failed")
                     parts.push("$title\nStatus: ${r.status}\n${short_label(r.output, 3000)}")
                     told.push(r.id)

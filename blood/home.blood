@@ -18,7 +18,7 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
         if needs > 0 {
             section(mut v, "needs", "Needs you", needs) { mut v =>
                 for job in s.live {
-                    if job.request.is_empty() { continue }
+                    if !owner_request(s, job) { continue }
                     let p = s.projects[job.project]
                     let r = p.runs[job.index]
                     let lines = std.text.lines(job.question)

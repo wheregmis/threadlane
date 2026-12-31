@@ -16,8 +16,10 @@ namespace threadlane
     existing: bool = false
     publish: bool = false
     @std.Json(omit_empty) drafts: Vec<PriorDraft> = []
-    // Local owner grant. Zero follows the ordinary approval path.
+    // Legacy local owner grant. Zero follows the ordinary approval path.
     grant_run: u64 = 0
+    // Scoped, expiring repo/project authority issued by the hub for this exact request.
+    @std.Json(omit_empty) github_receipt: Option<GithubReceipt> = .None
     // What an agent asked for on GitHub. A publish ticket without any opens a draft pull request.
     @std.Json(omit_empty) github_login: str = ""
     @std.Json(omit_empty) deeds: Vec<Deed> = []
@@ -237,6 +239,9 @@ fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     let t = std.json.decode<Ticket>(raw) ?? return .None
     let custom_ok = if t.agent_spec is .Some(spec) { !spec.builtin && valid_agent_spec(spec) } else { false }
     if (!custom_ok && t.agent >= AGENTS.len()) || t.owner_at > 253402300799 || t.session.starts_with("-") || !valid_model(t.model) || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
+    if t.github_receipt is .Some(rc) {
+        if !valid_receipt_shape(rc) || !t.publish || t.grant_run != 0 || rc.node != t.node || rc.tree != t.tree || t.agent >= AGENTS.len() || rc.agent != AGENTS[t.agent] { return .None }
+    }
     if !t.delegated.is_empty() && (!advisory(t.delegated) && t.delegated != "work" || !t.review || (advisory(t.delegated) && t.agent == ANTIGRAVITY) || t.node.is_empty() || t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.session.is_empty()) { return .None }
     if t.existing && (t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.delegated.is_empty() || !t.review) { return .None }
     if !t.revision.is_empty() && (!t.existing || !valid_merge_oid(t.revision) || t.verified_until <= 0 || !t.session.is_empty() || !t.also.is_empty() || t.node != "Local") { return .None }

@@ -213,6 +213,19 @@ fn send_update(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, ap
         now.head != approved.head || now.name != approved.name || now.old != approved.old || now.fresh != approved.fresh {
         return Reply { status: "Publish failed", output: "The approved draft changed. Review it again. ${now.problem}" }
     }
+    // A merged original followed by a fresh replacement draft is a new
+    // publication, not merely an update to an existing agent-owned branch.
+    if granted_ticket(t) {
+        let .Some(rc) = t.github_receipt else {
+            return Reply { status: "Publish failed", output: "This draft update is not covered by the owner receipt." }
+        }
+        if !now.fresh && t.drafts.len() > 0 && !rc.scopes.contains("update") {
+            return Reply { status: "Publish failed", output: "This draft update is not covered by the owner receipt." }
+        }
+        if (now.fresh || !now.replacement_base.is_empty()) && !rc.scopes.contains("open") {
+            return Reply { status: "Publish failed", output: "A new draft needs the open draft pull requests grant." }
+        }
+    }
     // Push a pinned object ID only. Never let a new checkout or a moving HEAD
     // decide the source, or fall back to creation after a failed update.
     // The exact lease closes the race between rechecking and sending. The
