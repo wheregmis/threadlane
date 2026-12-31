@@ -12,7 +12,7 @@ const CLEAN_EXPIRES: i64 = 30
 @derive(std.Json) struct CleanRow { tree: str, reason: str, kb: u64 = 0, removed: bool = false }
 @derive(std.Json) struct CleanReport { id: str = "", mode: str = "", free: u64 = 0, rows: Vec<CleanRow> = [], offset: u64 = 0, more: u64 = 0, omitted: u64 = 0, problem: str = "" }
 
-priv fn cleanup_tree(tree: str) -> bool { valid_label(tree) && tree.starts_with("T-") && tree != "T-" }
+fn cleanup_tree(tree: str) -> bool { valid_label(tree) && tree.starts_with("T-") && tree != "T-" }
 
 priv fn cleanup_dir(path: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.lstat(path) ?? return false).kind is .Dir }
 
@@ -77,7 +77,7 @@ fn cleanup_plan(mut db: bsqlite.Database, s: State, node: str, now: i64, mut rep
     candidates[start..end].to_vec()
 }
 
-priv fn clean_git(dir: str, args: Vec<str>, timeout: u64 = 3000000000) -> Reply needs { std.sys.Process } {
+fn clean_git(dir: str, args: Vec<str>, timeout: u64 = 3000000000) -> Reply needs { std.sys.Process } {
     let cmd = std.sys.argv_command(["/usr/bin/env", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "git", "-C", dir.clone(), "-c", "core.fsmonitor=false"])
     for a in args { std.sys.arg(mut cmd, a) }
     std.sys.timeout(mut cmd, timeout)
@@ -88,7 +88,7 @@ priv fn clean_git(dir: str, args: Vec<str>, timeout: u64 = 3000000000) -> Reply 
     move r
 }
 
-priv fn hex_commit(value: str) -> bool {
+fn hex_commit(value: str) -> bool {
     if value.len() != 40 && value.len() != 64 { return false }
     for c in value.chars() { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
     true
@@ -107,7 +107,7 @@ priv fn no_pending_job(root: str, tree: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-priv fn github_id(origin: str) -> str {
+fn github_id(origin: str) -> str {
     match parse_forge_url(origin) {
         .GitHub { repo, .. } => repo
         _ => ""
@@ -124,7 +124,7 @@ priv fn cleanup_gh(path: str, args: Vec<str>) -> Reply needs { std.sys.Process }
     execute(cmd)
 }
 
-priv fn check_open_pr(path: str, origin: str, tree: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+fn check_open_pr(path: str, origin: str, tree: str) -> bool needs { std.sys.Process, std.sys.Fs } {
     // A local bare repository has no hosted pull requests; other remotes must
     // be verified through the service, not inferred from a cached Git ref.
     if origin.starts_with("/") && cleanup_dir(origin) {
@@ -152,7 +152,7 @@ priv fn check_open_pr(path: str, origin: str, tree: str) -> bool needs { std.sys
     result.status == DONE && result.output.trim() == "[]"
 }
 
-priv fn remote_head(path: str) -> str needs { std.sys.Process } {
+fn remote_head(path: str) -> str needs { std.sys.Process } {
     let result = clean_git(path, ["ls-remote", "--symref", "origin", "HEAD"], 5000000000)
     if result.status != DONE { return "" }
     let ref = false
@@ -165,7 +165,7 @@ priv fn remote_head(path: str) -> str needs { std.sys.Process } {
     if ref { head.clone() } else { "" }
 }
 
-priv fn is_registered_copy(cwd: str, path: str, tree: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+fn is_registered_copy(cwd: str, path: str, tree: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     if path.contains("\n") || path.contains("\r") { return false }
     let listed = clean_git(cwd, ["worktree", "list", "--porcelain"])
     if listed.status != DONE { return false }
@@ -242,7 +242,7 @@ fn clean_worker_copy(home: str, root: str, cfg: Station, item: CleanItem, mode: 
     let sized = execute(cmd)
     if sized.status != DONE { row.reason = "Could not measure the copy."; return move row }
     row.kb = std.json.decode<u64>(sized.output[0..sized.output.find("\t") ?? 0].trim()) ?? 0
-    if mode == "preview" { row.reason = "Eligible: clean and merged."; return move row }
+    if mode != "apply" { row.reason = "Eligible: clean and merged; retained for explicit cleanup."; return move row }
     // Recheck state immediately before Git's own non-force remove. Never clean
     // ignored paths, prune entries, delete Git refs, or remove the project root.
     let fresh = clean_git(path, ["status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"])
@@ -321,9 +321,12 @@ fn link_cleanup(mut child: std.sys.IoChild, pool: str, node: str) -> bool needs 
     let _ = sync(mut db, mut s) ?? return true
     q.items = cleanup_plan(mut db, s, node, now, mut out) ?? return true
     if !out.problem.is_empty() || q.items.is_empty() { return save_projects("$pool/cleanup-report.json", std.json.encode(out)) }
+    // Older workers interpret pressure as destructive. Always send automatic inspection as preview.
+    if q.mode == "pressure" { q.mode = "preview" }
     let response = rpc(mut child, Exchange { node: node.clone(), cleanup: std.json.encode(q) }) ?? return false
     let report = std.json.decode<CleanReport>(response.cleanup) ?? return false
     if report.id != q.id || report.mode != q.mode || report.rows.len() > q.items.len() || report.rows.any(|r| !q.items.any(|i| i.tree == r.tree)) { return false }
+    if q.mode == "preview" && report.rows.any(|r| r.removed) { return false }
     out.free = report.free
     out.problem = report.problem.clone()
     for row in report.rows { out.rows.push(row.clone()) }
@@ -432,6 +435,9 @@ test "remote cleanup protects unmerged, dirty, ignored, active and non-owned wor
         assert execute(std.sys.argv_command(["/bin/ln", "-s", repo.clone(), alien.clone()])).status == DONE
         assert !clean_worker_copy(home, root, cfg, CleanItem { tree: "T-99-test", place: "mapped", at: before }, "apply", now).removed
         assert !clean_worker_copy(home, root, cfg, CleanItem { tree: "../project", place: "mapped", at: before }, "apply", now).removed
+        let pressure = clean_worker_copy(home, root, cfg, items[0], "pressure", unix_now())
+        assert !pressure.removed && pressure.reason.contains("retained for explicit cleanup")
+        assert std.sys.Fs.exists(tree_path(home, items[0].tree))?
         let applying = unix_now()
         let apply = CleanRequest { id: "cleanup-apply", mode: "apply", at: applying, items: [items[0].clone()] }
         let .Some(done) = worker_sync(Exchange { node: "worker", cleanup: std.json.encode(apply) }, cfg, root, [], home, applying, SleepWatch {}, "$home/admission") else { assert false; return }
@@ -465,4 +471,22 @@ test "cleanup hub excludes active, resumable, dependency-linked and open PR task
     s.pulls = []
     s.options.push(Choose { name: "guest:worker", value: "1" })
     assert !clean_allowed(s, "worker")
+}
+
+test "pressure rejects queued waiting review and closed unmerged work" {
+    let p = Project { directory: "/project", tasks: [Task { id: 1 }], runs: [Run { task: 0, node: "Local", tree: "T-1-test", agent: "Codex", status: DONE }] }
+    let s = State { projects: [p.clone()] }
+    assert reclaim_reason(s, "T-1-test", "/project").is_empty()
+    for state in ["OPEN", "CLOSED", "UNKNOWN"] {
+        s.pulls = [Pull { task: 1, state: state.clone() }]
+        assert !reclaim_reason(s, "T-1-test", "/project").is_empty()
+    }
+    s.pulls = []
+    for status in ["Queued", "Waiting", "In review", "Running"] {
+        s.projects[0].runs[0].status = status.clone()
+        assert !reclaim_reason(s, "T-1-test", "/project").is_empty()
+    }
+    s.projects = [p.clone()]
+    s.projects[0].tasks.push(Task { id: 2, after: [1] })
+    assert reclaim_reason(s, "T-1-test", "/project").contains("dependent")
 }
