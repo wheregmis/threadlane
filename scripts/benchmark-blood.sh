@@ -12,6 +12,10 @@ app="$PWD/threadlane"
 export HOME="$root/home"
 mkdir -p "$HOME" "$root/project" "$root/bin" "$THREADLANE_BLOOD_HOME/jobs/.job-fixture"
 export PATH="$root/bin:$PATH" THREADLANE_FIXTURE_READY="$root/slot-ready"
+# Real local jobs now consult the canonical board for durable permission receipts.
+# Initialize the disposable board before exercising ordinary worker admission.
+(cd "$root/project"; "$app" project >/dev/null)
+[[ -f "$THREADLANE_BLOOD_HOME/threadlane.db" ]]
 # Launch the actual Threadlane worker entry point with a local fixture CLI.
 # Blood lock paths have implementation-specific backing files, so a foreign
 # flock fixture could accidentally simulate the wrong lock.
@@ -29,7 +33,11 @@ TICKET
 slot_owner=$!
 for _ in {1..400}; do
   [[ -f "$root/slot-ready" ]] && break
-  kill -0 "$slot_owner"
+  if ! kill -0 "$slot_owner" 2>/dev/null; then
+    cat "$THREADLANE_BLOOD_HOME/jobs/.job-fixture/result" >&2 || true
+    echo "Fixture worker exited before acquiring its slot" >&2
+    exit 1
+  fi
   sleep .02
 done
 [[ -f "$root/slot-ready" ]]
