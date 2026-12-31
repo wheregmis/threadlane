@@ -608,7 +608,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
                 if answer.problem.is_empty() { capture_limitation(mut db, s.projects[i].id, r.id, answer.plan.report_threadlane_limitation)? }
             }
         }
-        note_use(mut db, s.home, r, reply)?
+        note_use(mut db, s.home, r, reply, dir)?
         note_access(mut db, r, reply)?
         save_todo(mut db, r, reply.todo)?
         if !r.publish && r.agent == "Codex" && workspace_empty(reply) {

@@ -93,22 +93,46 @@ fn turn_use(agent: u64, now: Used, before: Used) -> Used {
 
 fn both(a: Used, b: Used) -> Used { Used { input: a.input + b.input, output: a.output + b.output, cached: a.cached + b.cached, cost: a.cost + b.cost } }
 
+/// One durable receipt for a worker result execution. A result can still be on
+/// disk after a hub crash, so the same run, retry count and job must not be charged twice.
+@derive(std.Json, Copy) struct UseReceipt {
+    run: u64 = 0
+    tries: u64 = 0
+    job: u64 = 0
+    at: u64 = 0
+}
+
+fn use_receipt_key(r: Run, job: str) -> str {
+    "result-use:${r.id}:${r.tries}:${identity_hash(job)}"
+}
+
 /// Add a turn to its run. A run has more than one when it was tried again or asked something.
-fn note_use(mut db: bsqlite.Database, home: str, r: Run, reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+/// `job` names the worker execution; retries and identical later turns have a new one.
+fn note_use(mut db: bsqlite.Database, home: str, r: Run, reply: Reply, job: str = "") needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let attempt = if job.is_empty() { r.job.clone() } else { job.clone() }
+    let key = if attempt.is_empty() { "" } else { use_receipt_key(r, attempt) }
+    if !key.is_empty() && !read_sql(mut db, "SELECT 1 FROM options WHERE name = ?", [txt(key)])?.is_empty() { return }
     note_credits(mut db, r, reply)?
     let agent = agent_index(r.agent)
     if agent < 2 && !r.node.is_empty() && reply.quota_profile > 0 && reply.quota_at > 0 {
         let _ = store_quota(home, r.node, agent, Reading { profile: reply.quota_profile, at: reply.quota_at, windows: reply.windows.clone() }, unix_now())
     }
     let now = reply.used
-    let spent = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)) ?? Spent {}
-    if now.input + now.output + now.cost > 0 {
-        let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
-        let last = Spent {}
-        if !session.is_empty() && !r.session.is_empty() { last = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE session = ? AND agent = ? AND used <> '' ORDER BY id DESC LIMIT 1", [txt(session), txt(r.agent)])?, 0, 0)) ?? Spent {} }
-        spent = Spent { sum: both(spent.sum, turn_use(agent, now, last.raw)), raw: now }
-    }
-    let _ = run_sql(mut db, "UPDATE runs SET used = ?, at = ? WHERE id = ?", [txt(if spent.sum.input + spent.sum.output + spent.sum.cost == 0 { "" } else { std.json.encode(spent) }), num(unix_now().to_u64()), num(r.id)])?
+    let _ = db.transaction_immediate { mut tx =>
+        if !key.is_empty() && !read_sql(mut tx, "SELECT 1 FROM options WHERE name = ?", [txt(key.clone())])?.is_empty() { return false }
+        let spent = std.json.decode<Spent>(text_at(read_sql(mut tx, "SELECT used FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)) ?? Spent {}
+        if now.input + now.output + now.cost > 0 {
+            let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
+            let last = Spent {}
+            if !session.is_empty() && !r.session.is_empty() { last = std.json.decode<Spent>(text_at(read_sql(mut tx, "SELECT used FROM runs WHERE session = ? AND agent = ? AND used <> '' ORDER BY id DESC LIMIT 1", [txt(session), txt(r.agent)])?, 0, 0)) ?? Spent {} }
+            spent = Spent { sum: both(spent.sum, turn_use(agent, now, last.raw)), raw: now }
+        }
+        let changed = run_sql(mut tx, "UPDATE runs SET used = ?, at = ? WHERE id = ?", [txt(if spent.sum.input + spent.sum.output + spent.sum.cost == 0 { "" } else { std.json.encode(spent) }), num(unix_now().to_u64()), num(r.id)])?
+        if changed == 1 && !key.is_empty() {
+            set_option(mut tx, key, std.json.encode(UseReceipt { run: r.id, tries: r.tries, job: identity_hash(attempt), at: unix_now().to_u64() }))?
+        }
+        changed == 1
+    }?
 }
 
 fn token_words(n: u64) -> str {
@@ -511,5 +535,195 @@ test "linked usage refresh retains mirrored quota rather than reading local acco
         let s = State { home: "/linked", view: View { limits: [Limits { profiles: [Reading { profile: 1, at: 1, windows: [Window { name: "Week", percent: 40, resets: 5000 }] }] }] } }
         show_usage(mut s)
         assert s.view.limits.len() == 1 && s.view.limits[0].profiles[0].profile == 1
+    }
+}
+
+
+priv fn fixture_spent(mut db: bsqlite.Database, id: u64) -> Spent needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(id)])?, 0, 0)) ?? Spent {}
+}
+
+test "usage receipts keep run job and retry accounting exactly once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Usage", TASK, [])?
+        let first = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", status: "", node: "Local", prompt: "x" })?
+        let other_task = add_task(mut db, 1, "Other usage", TASK, [])?
+        let second = enqueue(mut db, other_task, Run { task: 0, agent: "OpenCode", status: "", node: "Local", prompt: "y" })?
+        assert first > 0 && second > first
+        let a = Run { id: first, task: 0, agent: "OpenCode", status: RUNNING, node: "Local", job: "/jobs/.job-a", tries: 0 }
+        let b = Run { id: first, task: 0, agent: "OpenCode", status: RUNNING, node: "Local", job: "/jobs/.job-b", tries: 1 }
+        let c = Run { id: first, task: 0, agent: "OpenCode", status: RUNNING, node: "Local", job: "/jobs/.job-c", tries: 0 }
+        let other = Run { id: second, task: 0, agent: "OpenCode", status: RUNNING, node: "Local", job: "/jobs/.job-a", tries: 0 }
+        let reply = Reply { status: DONE, output: "ok", used: Used { input: 10, output: 2, cached: 1, cost: 3 } }
+        note_use(mut db, "/board", a, reply, a.job)?
+        note_use(mut db, "/board", a, reply, a.job)?
+        note_use(mut db, "/board", a, reply)?
+        let one = fixture_spent(mut db, first)?
+        assert one.sum.input == 10 && one.sum.output == 2 && one.sum.cached == 1 && one.sum.cost == 3
+        assert one.raw.input == 10 && one.raw.output == 2
+        // A successful retry has a new job and try, even with identical per-turn usage.
+        note_use(mut db, "/board", b, reply, b.job)?
+        note_use(mut db, "/board", b, reply, b.job)?
+        let two = fixture_spent(mut db, first)?
+        assert two.sum.input == 20 && two.sum.output == 4 && two.sum.cached == 2 && two.sum.cost == 6
+        assert two.raw.input == 10
+        // A stale observer of the first job cannot add usage after the retry.
+        note_use(mut db, "/board", a, reply, a.job)?
+        let stale = fixture_spent(mut db, first)?
+        assert stale.sum.input == 20 && stale.sum.output == 4
+        // A different real attempt in another job counts separately, even at the same try count.
+        note_use(mut db, "/board", c, reply, c.job)?
+        assert fixture_spent(mut db, first)?.sum.input == 30
+        // A reused path is still a new attempt when its try number changed.
+        let d = Run { id: first, task: 0, agent: "OpenCode", status: RUNNING, node: "Local", job: "/jobs/.job-c", tries: 1 }
+        note_use(mut db, "/board", d, reply, d.job)?
+        assert fixture_spent(mut db, first)?.sum.input == 40
+        // Another run using the same job path has its own receipt.
+        note_use(mut db, "/board", other, reply, other.job)?
+        note_use(mut db, "/board", other, reply, other.job)?
+        let second_spent = fixture_spent(mut db, second)?
+        assert second_spent.sum.input == 10 && second_spent.sum.output == 2
+        let s = State { projects: [], home: "/board" }
+        let _ = load_options(mut db, mut s)?
+        assert !s.options.any(|o| o.name.starts_with("result-use:"))
+        assert num_at(read_sql(mut db, "SELECT COUNT(*) FROM options WHERE name LIKE 'result-use:%'", [])?, 0, 0) == 5
+    }
+}
+
+test "cumulative Codex and Claude reports count only their new increase once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let t1 = add_task(mut db, 1, "Codex one", TASK, [])?
+        let t2 = add_task(mut db, 1, "Codex two", TASK, [])?
+        let t3 = add_task(mut db, 1, "Claude one", TASK, [])?
+        let t4 = add_task(mut db, 1, "Claude two", TASK, [])?
+        let codex1 = enqueue(mut db, t1, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "x", session: "codex-s" })?
+        let codex2 = enqueue(mut db, t2, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "x", session: "codex-s" })?
+        let claude1 = enqueue(mut db, t3, Run { task: 0, agent: "Claude", status: "", node: "Local", prompt: "x", session: "claude-s" })?
+        let claude2 = enqueue(mut db, t4, Run { task: 0, agent: "Claude", status: "", node: "Local", prompt: "x", session: "claude-s" })?
+        let a = Run { id: codex1, task: 0, agent: "Codex", status: RUNNING, node: "Local", session: "codex-s", job: "/jobs/.job-codex-a", tries: 0 }
+        let b = Run { id: codex2, task: 0, agent: "Codex", status: RUNNING, node: "Local", session: "codex-s", job: "/jobs/.job-codex-b", tries: 0 }
+        let retry = Run { id: codex2, task: 0, agent: "Codex", status: RUNNING, node: "Local", session: "codex-s", job: "/jobs/.job-codex-c", tries: 1 }
+        let first = Reply { status: DONE, output: "ok", session: "codex-s", used: Used { input: 100, output: 10, cached: 20 } }
+        note_use(mut db, "/board", a, first, a.job)?
+        note_use(mut db, "/board", a, first, a.job)?
+        assert fixture_spent(mut db, codex1)?.sum.input == 100 && fixture_spent(mut db, codex1)?.raw.input == 100
+        let second = Reply { status: DONE, output: "ok", session: "codex-s", used: Used { input: 150, output: 15, cached: 30 } }
+        note_use(mut db, "/board", b, second, b.job)?
+        note_use(mut db, "/board", b, second, b.job)?
+        let next = fixture_spent(mut db, codex2)?
+        assert next.sum.input == 50 && next.sum.output == 5 && next.sum.cached == 10 && next.raw.input == 150
+        let third = Reply { status: DONE, output: "ok", session: "codex-s", used: Used { input: 180, output: 18, cached: 36 } }
+        note_use(mut db, "/board", retry, third, retry.job)?
+        note_use(mut db, "/board", b, second, b.job)?
+        let retried = fixture_spent(mut db, codex2)?
+        assert retried.sum.input == 80 && retried.sum.output == 8 && retried.sum.cached == 16 && retried.raw.input == 180
+        let c = Run { id: claude1, task: 0, agent: "Claude", status: RUNNING, node: "Local", session: "claude-s", job: "/jobs/.job-claude-a", tries: 0 }
+        let d = Run { id: claude2, task: 0, agent: "Claude", status: RUNNING, node: "Local", session: "claude-s", job: "/jobs/.job-claude-b", tries: 0 }
+        let claude_first = Reply { status: DONE, output: "ok", session: "claude-s", used: Used { input: 50, output: 5, cached: 10, cost: 5000 } }
+        note_use(mut db, "/board", c, claude_first, c.job)?
+        note_use(mut db, "/board", c, claude_first, c.job)?
+        let claude_one = fixture_spent(mut db, claude1)?
+        assert claude_one.sum.input == 50 && claude_one.sum.cost == 5000 && claude_one.raw.cost == 5000
+        let claude_second = Reply { status: DONE, output: "ok", session: "claude-s", used: Used { input: 60, output: 6, cached: 12, cost: 6200 } }
+        note_use(mut db, "/board", d, claude_second, d.job)?
+        note_use(mut db, "/board", d, claude_second, d.job)?
+        let claude_two = fixture_spent(mut db, claude2)?
+        assert claude_two.sum.input == 60 && claude_two.sum.output == 6 && claude_two.sum.cached == 12 && claude_two.sum.cost == 1200
+        assert claude_two.raw.cost == 6200
+    }
+}
+
+test "a crash after accounting before settle replays without charging usage twice" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = "/board/jobs/.job-crash"
+        std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Crash", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", status: "", node: "Local", prompt: "x", tree: "*" })?
+        let _ = run_sql(mut db, "UPDATE runs SET job = ?, status = ? WHERE id = ?", [txt(dir), txt(RUNNING), num(id)])?
+        let reply = Reply { status: DONE, output: "ok", used: Used { input: 40, output: 8, cached: 4, cost: 5 } }
+        assert save_projects("$dir/result", std.json.encode(reply))
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let r = s.projects[0].runs[0].clone()
+        assert r.id == id && r.job == dir && r.live
+        // The hub charged the result, then crashed before settling it.
+        note_use(mut db, s.home, r, reply, dir)?
+        assert fixture_spent(mut db, id)?.sum.input == 40
+        let fresh = open_store("/board")?
+        defer bsqlite.Database.close(move fresh)
+        let s2 = State { projects: [], home: "/board" }
+        let _ = sync(mut fresh, mut s2)?
+        let again = s2.projects[0].runs[0].clone()
+        assert std.sys.Fs.exists("$dir/result") ?? false
+        watch(mut fresh, s2, again, false)?
+        let _ = sync(mut fresh, mut s2)?
+        let done = s2.projects[0].runs[0]
+        assert done.status == DONE && !done.live && done.job.is_empty()
+        let spent = fixture_spent(mut fresh, id)?
+        assert spent.sum.input == 40 && spent.sum.output == 8 && spent.sum.cached == 4 && spent.sum.cost == 5
+        assert spent.raw.input == 40
+        // A late observer of that settled result still cannot charge it again.
+        note_use(mut fresh, s2.home, again, reply, dir)?
+        assert fixture_spent(mut fresh, id)?.sum.input == 40
+    }
+}
+
+test "a crash after accounting before a quota retry keeps retry usage separate" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let first_dir = "/board/jobs/.job-limit-a"
+        let retry_dir = "/board/jobs/.job-limit-b"
+        std.sys.Fs.make_dir_all(first_dir) ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Quota retry", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", status: "", node: "Local", prompt: "x", tree: "*" })?
+        let _ = run_sql(mut db, "UPDATE runs SET job = ?, status = ? WHERE id = ?", [txt(first_dir), txt(RUNNING), num(id)])?
+        let limited = Reply { status: "Failed (exit 1)", output: "Free usage limit reached", session: "retry-s", limit: true, wait: 600, used: Used { input: 30, output: 3 } }
+        assert save_projects("$first_dir/result", std.json.encode(limited))
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let r = s.projects[0].runs[0].clone()
+        // The hub charged the result, then crashed before postpone persisted the retry.
+        note_use(mut db, s.home, r, limited, first_dir)?
+        assert fixture_spent(mut db, id)?.sum.input == 30
+        let fresh = open_store("/board")?
+        defer bsqlite.Database.close(move fresh)
+        let s2 = State { projects: [], home: "/board" }
+        let _ = sync(mut fresh, mut s2)?
+        let again = s2.projects[0].runs[0].clone()
+        watch(mut fresh, s2, again, false)?
+        let _ = sync(mut fresh, mut s2)?
+        let waiting = s2.projects[0].runs[0]
+        assert waiting.live && waiting.job.is_empty() && waiting.tries == 1 && waiting.due > unix_now().to_u64()
+        assert fixture_spent(mut fresh, id)?.sum.input == 30
+        // The next attempt is a new job and counts its identical turn separately.
+        std.sys.Fs.make_dir_all(retry_dir) ?? fail bsqlite.Error.Io
+        let _ = run_sql(mut fresh, "UPDATE runs SET job = ?, status = ? WHERE id = ?", [txt(retry_dir), txt(RUNNING), num(id)])?
+        let retried = Reply { status: DONE, output: "retried", session: "retry-s", used: Used { input: 30, output: 3 } }
+        assert save_projects("$retry_dir/result", std.json.encode(retried))
+        let _ = sync(mut fresh, mut s2)?
+        let next = s2.projects[0].runs[0].clone()
+        assert next.tries == 1 && next.job == retry_dir
+        watch(mut fresh, s2, next, false)?
+        let _ = sync(mut fresh, mut s2)?
+        let done = s2.projects[0].runs[0]
+        assert done.status == DONE && !done.live
+        let spent = fixture_spent(mut fresh, id)?
+        assert spent.sum.input == 60 && spent.sum.output == 6
+        // Replaying the old result still leaves the retry total unchanged.
+        note_use(mut fresh, s2.home, again, limited, first_dir)?
+        assert fixture_spent(mut fresh, id)?.sum.input == 60
     }
 }
