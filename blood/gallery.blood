@@ -735,7 +735,7 @@ test "task machines wrap between title and agent in both layouts" {
             w.invalidate()
             let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
             for k in [0u64, 1, 2, 5] {
-                let lane = column(state(s.projects[0], k))
+                let lane = task_lane(s, s.projects[0], k, state(s.projects[0], k))
                 let root = if layout == 0 { page.child("lanes").child(LANES[lane]).child("cards") } else { page.child("list") }
                 let key = root.child("task$k")
                 assert w.control(key.child("action")).is_some()
