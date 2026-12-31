@@ -401,6 +401,7 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str
     std.sys.Fs.make_dir_all("$home/.threadlane-worktrees") ?? return workspace_problem("Cannot create worktree directory.")
     let name = branch(tree)
     let known = git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/$name"])
+    if fresh_only && known.status==DONE {return workspace_problem("Exact workflow branch appeared during preparation. Start a fresh stage.")}
     let _ = git(cwd, ["worktree", "prune"])
     let refreshed_origin = known.status == DONE || !base.starts_with("origin/") || fetch_branch(cwd, base)
     let into = review_baseline.clone()

@@ -58,7 +58,7 @@ fn workflow_point(r:WorkflowReceipt) -> WorkflowPoint {
 }
 
 fn workflow_input_shape(x:WorkflowStageInput) -> bool {
-    if x.project==0 || x.workflow==0 || x.task==0 || x.run==0 || x.stage>=WORKFLOW_STAGES || !workflow_digest_ok(x.definition) || (x.node!="Local" && !ssh_label(x.node)) || !safe_component(x.job,".job-") || agent_index(x.actor)>=AGENTS.len() || !valid_model(x.model) || (x.node=="Local" && !x.place.is_empty() || x.node!="Local" && !valid_label(x.place)) || !valid_label(x.tree) { return false }
+    if x.project==0 || x.workflow==0 || x.task==0 || x.run==0 || x.stage>=WORKFLOW_STAGES || !workflow_digest_ok(x.definition) || (x.node!="Local" && !ssh_label(x.node)) || !safe_component(x.job,".job-") || agent_index(x.actor)>=AGENTS.len() || x.role=="Reviewer" || !valid_model(x.model) || (x.node=="Local" && !x.place.is_empty() || x.node!="Local" && !valid_label(x.place)) || !valid_label(x.tree) { return false }
     if x.stage==0 { return x.workflow==x.task && x.parent.is_none() && (x.base.is_empty() || valid_ref(x.base)) && !x.base.starts_with("pull/") }
     let parent=x.parent ?? return false
     x.base.is_empty() && parent.task>0 && parent.task!=x.task && parent.run>0 && parent.run<x.run && parent.node==x.node && valid_label(parent.tree) && parent.tree!=x.tree && valid_merge_oid(parent.start) && workflow_proof_ok(parent.head,parent.proof) && workflow_digest_ok(parent.digest)
@@ -180,6 +180,7 @@ fn workflow_dispatch_input(s:State,p:Project,r:Run,tree:str,job:str) -> (Option<
 fn workflow_input_current(mut db:bsqlite.Database,input:WorkflowStageInput) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
     let x=input.clone()
     let w=get_workflow(mut db,input.workflow)? ?? return false
+    if w.tasks.is_empty() {return false}
     let definition=stored_workflow_definition(mut db,w)?
     let state=State {team:load_team(mut db)?}
     let _=load_options(mut db,mut state)?
@@ -545,6 +546,8 @@ test "actual worker emits exact no-change stage receipt and rejects wrong job be
         }
         let reply=std.json.decode<Reply>(std.sys.Fs.read_text("$job/result")?) ?? fail bsqlite.Error.Corrupt
         assert reply.status==DONE && reply.changes.is_empty()
+        let (result,_,_)=classify_task(Run {task:0,agent:"Codex",status:DONE},reply)
+        assert result=="complete"
         let receipt=reply.workflow_receipt ?? fail bsqlite.Error.Corrupt
         assert receipt.start==initial && receipt.head==initial && receipt.digest.is_empty() && std.json.encode(receipt.input)==std.json.encode(input)
         assert workflow_proof_ok(receipt.head,receipt.proof)
@@ -590,7 +593,7 @@ test "workflow provenance is not acceptance evidence without complete checks" {
             assert workflow_review_source(fresh,w).is_none()
             let settled=fresh.runs[last_work(fresh,0) ?? fail bsqlite.Error.Corrupt]
             if i==2 {assert settled.routine_result=="partial"}
-            else if i==3 {assert settled.routine_result=="blocker"}
+            else if i==1 || i==3 {assert settled.routine_result=="blocker"}
             else if i==4 || i==5 {assert stage_paused(settled.output)}
             else {assert settled.status=="Workflow checks unverified"}
         }
