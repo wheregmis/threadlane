@@ -443,6 +443,27 @@ exec /usr/bin/git "$@"
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.child), self.head)
         self.assertEqual((self.child / "child.txt").read_text(), "child work\n")
 
+    def test_conflicting_wip_requires_exact_reviewed_base_even_with_same_paths(self):
+        self.git("push", "-q", "origin", PARENT)
+        original = self.advance_base({"child.txt": "base work\n"}, "other")
+        moved = ""
+
+        def move():
+            nonlocal moved
+            moved = self.advance_base({"child.txt": "new conflicting contents\n"}, "later")
+
+        result = self.attempt(wip=True, answer="allow", while_waiting=move)
+        self.assertNotEqual(result["status"], "Done")
+        self.assertIn(original, self.question)
+        self.assertNotEqual(original, moved)
+        self.assertEqual(self.remote_ref(PARENT), moved)
+        self.assertEqual(self.remote_ref(CHILD), "")
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.child), self.head)
+        fresh = self.attempt(wip=True, answer="allow")
+        self.assertIn(moved, self.question)
+        self.assert_published(fresh)
+
     def test_conflicting_wip_still_requires_exact_remote_ownership(self):
         self.git("push", "-q", "origin", PARENT)
         base_sha = self.advance_base({"child.txt": "base work\n"}, "other")
