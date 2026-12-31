@@ -809,14 +809,14 @@ priv fn draft_editor(s: State, task: u64, d: DraftWording, mut v: ui.View<Msg>) 
         v.col("title-field", ui.Box { gap: 3.0 }) { mut v =>
             v.text("label", "Title", meta(mut v))
             v.row("box", ui.Box { w: .Fill, style: title_box }) { mut v =>
-                entry(mut v, "title", "Public title for the pull request", d.title) { move value => .DraftTitle(task, move value) }
+                entry(mut v, "title", "Public title for the pull request", d.title) { move value => .DraftTitle(task, draft_identity(d), move value) }
             }
         }
         let text_box = inset(mut v)
         v.col("summary-field", ui.Box { gap: 3.0 }) { mut v =>
             v.text("label", "Summary", meta(mut v))
             v.row("box", ui.Box { w: .Fill, style: text_box }) { mut v =>
-                entry(mut v, "summary", "Public summary for the pull request", d.text) { move value => .DraftText(task, move value) }
+                entry(mut v, "summary", "Public summary for the pull request", d.text) { move value => .DraftText(task, draft_identity(d), move value) }
             }
         }
         let title = draft_effective_title(d.clone())
@@ -828,6 +828,12 @@ priv fn draft_editor(s: State, task: u64, d: DraftWording, mut v: ui.View<Msg>) 
             para(mut v, "title", shown_title, face(mut v, 13.0, ui.FACE_SEMIBOLD, if title.is_empty() { FAINT } else { INK }))
             let shown_text = if body.trim().is_empty() { "No summary yet" } else { body.trim() }
             para(mut v, "summary", shown_text, face(mut v, 12.0, ui.FACE_REGULAR, if body.trim().is_empty() { FAINT } else { SOFT }))
+            if d.wip { para(mut v, "wip", "Intentionally conflicting WIP draft. This requires separate approval.", face(mut v, 12.0, ui.FACE_MEDIUM, AMBER)) }
+            if !d.prior_title.is_empty() || !d.prior_text.is_empty() {
+                para(mut v, "prior-label", "Prior owner wording (not used for the current run)", meta(mut v))
+                para(mut v, "prior-title", d.prior_title, meta(mut v))
+                para(mut v, "prior-text", d.prior_text, meta(mut v))
+            }
             if d.partial { para(mut v, "partial", "Partial work: this change is not finished. Keep that clear in the wording.", face(mut v, 12.0, ui.FACE_MEDIUM, AMBER)) }
             let target = if !d.base.is_empty() && d.replace > 0 { "Target branch: ${d.base} · Replaces #${d.replace}" }
                 else if !d.base.is_empty() { "Target branch: ${d.base}" }
@@ -880,6 +886,31 @@ fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
                 if s.task is .Some(_) && title.is_empty() { if !unsent { button(mut v, "update", "arrow.triangle.pull", "Update pull request", .Primary, .Publish(p.behind)) } }
                 else { for n in 0..s.projects.len() { if spot(s.projects[n], p.task) is .Some(k) { button(mut v, "open", "", "Open ${tag(s.projects[n], k)}", if unsent { .Secondary } else { .Primary }, .Open(n, k)) } } }
                 if p.news.is_empty() { button(mut v, "later", "", "Dismiss", .Secondary, .SkipNews(pull_key(p))) }
+            }
+        }
+        if !p.url.is_empty() {
+            let d=draft_repair_for(s,p.task,p.url)
+            if d.task!=0 {
+                let box=v.style(ui.Style {bg:.Some(rgb(v,BG)),radius:6.0,pad:ui.Insets.all(10.0)})
+                v.col("repair-wording",ui.Box {style:box,gap:6.0}) { mut v =>
+                    v.text("heading","Complete missing draft wording",strong(mut v))
+                    para(mut v,"detail","Only missing fields are editable. Existing wording stays unchanged. Review the exact draft before approving.",meta(mut v))
+                    if d.missing_title {
+                        v.text("title-label","Public title",meta(mut v))
+                        let style=inset(mut v)
+                        v.row("title",ui.Box {w:.Fill,style}) { mut v =>
+                            entry(mut v,"missing-title","Enter descriptive title",d.title) { move value => .DraftRepairField(d.task,d.url.clone(),d.identity.clone(),true,move value) }
+                        }
+                    }
+                    if d.missing_body {
+                        v.text("summary-label","Public summary",meta(mut v))
+                        let style=inset(mut v)
+                        v.row("summary",ui.Box {w:.Fill,style}) { mut v =>
+                            entry(mut v,"missing-summary","Enter concise public summary",d.text) { move value => .DraftRepairField(d.task,d.url.clone(),d.identity.clone(),false,move value) }
+                        }
+                    }
+                    button(mut v,"review-wording","","Review draft repair",.Secondary,.RepairDraft(d.task,d.url.clone(),d.identity.clone()))
+                }
             }
         }
         let intent = visible_repair(s, p)

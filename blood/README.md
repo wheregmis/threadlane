@@ -871,6 +871,12 @@ from the exact changed file list, and shows a preview. Unfinished changes are
 marked as partial, and nothing is pushed until you approve the exact commit,
 branch and target. `gh` must be signed in on the machine that ran the task.
 
+A task-owned draft with a placeholder title or empty body offers **Complete missing draft wording**.
+Edit only the missing fields and choose **Review draft repair**. Existing substantive wording is
+not included in the write. The worker checks the attached repository, draft state, exact head and
+metadata again immediately before editing; if they changed, review the fresh card. This uses an
+explicit one-time owner decision, not a standing title grant, and neither pushes nor merges.
+
 When a task moves to another worker, the original draft stays attached to
 its first publishing branch. Check the PR address, branch, old and new commits
 and base in the Inbox. The worker verifies the checkout, GitHub access and

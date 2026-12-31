@@ -7,7 +7,7 @@ const DETAIL_BATCH: u64 = 5
 const CACHE_FRESH: i64 = 30
 const DETAIL_FRESH: i64 = 600
 const GH_PAGE_LIMIT: u64 = 100
-const META_FIELDS: str = "number title url state closingIssuesReferences(first:5){pageInfo{hasNextPage} nodes{state closedByPullRequestsReferences(first:5,includeClosedPrs:true){pageInfo{hasNextPage} nodes{url state}}}} isDraft headRefOid baseRefOid baseRefName headRefName isCrossRepository headRepository{nameWithOwner} mergeable reviewDecision reviewRequests(first:1){totalCount} updatedAt author{login} comments(first:1){totalCount} reviews(first:1){totalCount} reviewThreads(first:1){totalCount} commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage endCursor} nodes{... on CheckRun{name status conclusion detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}"
+const META_FIELDS: str = "number title body url state closingIssuesReferences(first:5){pageInfo{hasNextPage} nodes{state closedByPullRequestsReferences(first:5,includeClosedPrs:true){pageInfo{hasNextPage} nodes{url state}}}} isDraft headRefOid baseRefOid baseRefName headRefName isCrossRepository headRepository{nameWithOwner} mergeable reviewDecision reviewRequests(first:1){totalCount} updatedAt author{login} comments(first:1){totalCount} reviews(first:1){totalCount} reviewThreads(first:1){totalCount} commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage endCursor} nodes{... on CheckRun{name status conclusion detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}"
 const COMMENT_FIELDS: str = "id updatedAt author{login} authorAssociation body"
 const REVIEW_FIELDS: str = "id url updatedAt author{login} authorAssociation body state commit{oid}"
 const THREAD_FIELDS: str = "id isResolved"
@@ -24,6 +24,8 @@ const DETAIL_FIELDS: str = "number headRefOid updatedAt comments(first:100){tota
     ownership_hold: str = "Waiting for linked issues."
     number: u64 = 0
     title: str = ""
+    wording_hash: str = ""
+    body_empty: bool = false
     url: str = ""
     author: GhPerson = GhPerson {}
     state: str = ""
@@ -217,7 +219,7 @@ priv fn parse_meta(raw: str,repo: str,number: u64,now: i64) -> Option<GithubPull
     if !valid_page(checks) || raw_field(c,"comments")=="" || raw_field(c,"reviews")=="" || raw_field(c,"reviewThreads")=="" { return .None }
     let list: Vec<GhCheck> = []
     for node in rows_of(checks,"nodes") { let check=parse_check(node); if check.name.is_empty() && check.context.is_empty() || !check.name.is_empty() && check.status.is_empty() || !check.context.is_empty() && check.state.is_empty() { return .None }; list.push(check) }
-    .Some(GithubPull {number,ownership_hold:linked_work(c,url),title:value(c,"title"),url,author:GhPerson {login:who(raw,"author")},state,isDraft:c.bool_or("isDraft",false) ?? false,headRefOid:head,baseRefOid:value(c,"baseRefOid"),baseRefName:value(c,"baseRefName"),headRefName:value(c,"headRefName"),headRepository:value(c.field("headRepository") ?? return .None,"nameWithOwner"),isCrossRepository:c.bool_or("isCrossRepository",true) ?? true,mergeable:value(c,"mergeable"),reviewDecision:value(c,"reviewDecision"),requestedReviews:count_field(c,"reviewRequests"),updatedAt:value(c,"updatedAt"),statusCheckRollup:list,review_count:count_field(c,"reviews"),comment_count:count_field(c,"comments"),thread_count:count_field(c,"reviewThreads"),meta_at:now,meta_attempt:now})
+    .Some(GithubPull {number,ownership_hold:linked_work(c,url),title:value(c,"title"),wording_hash:if !raw_field(c,"body").is_empty() { draft_metadata_hash(value(c,"title"),value(c,"body")) } else { "" },body_empty:!raw_field(c,"body").is_empty() && value(c,"body").trim().is_empty(),url,author:GhPerson {login:who(raw,"author")},state,isDraft:c.bool_or("isDraft",false) ?? false,headRefOid:head,baseRefOid:value(c,"baseRefOid"),baseRefName:value(c,"baseRefName"),headRefName:value(c,"headRefName"),headRepository:value(c.field("headRepository") ?? return .None,"nameWithOwner"),isCrossRepository:c.bool_or("isCrossRepository",true) ?? true,mergeable:value(c,"mergeable"),reviewDecision:value(c,"reviewDecision"),requestedReviews:count_field(c,"reviewRequests"),updatedAt:value(c,"updatedAt"),statusCheckRollup:list,review_count:count_field(c,"reviews"),comment_count:count_field(c,"comments"),thread_count:count_field(c,"reviewThreads"),meta_at:now,meta_attempt:now})
 }
 
 /// Complete check context pages against the same exact head; no missing page

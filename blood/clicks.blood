@@ -1311,13 +1311,13 @@ test "Inbox edits draft wording from exact changes and keeps owner edits" {
         // The safe suggestion comes from the changed file list, never from the prompt, log or diff.
         let suggested = draft_wording_for_task(h.s, task)
         assert suggested.title.contains("export.blood") && suggested.source == "changes" && !suggested.title.contains("Private") && !suggested.text.contains("ghp_") && !suggested.text.contains("/home/") && !suggested.text.contains("Bearer")
-        act(mut db, mut h.s, .DraftTitle(task, "Keep technical failures out of Needs you"))?
+        act(mut db, mut h.s, .DraftTitle(task, draft_identity(suggested), "Keep technical failures out of Needs you"))?
         assert option_of(h.s, draft_wording_key(task)).contains("Keep technical failures out of Needs you")
         // A sync does not overwrite the owner's edit.
         let _ = sync(mut db, mut h.s)?
         let kept = draft_wording_for_task(h.s, task)
         assert kept.title == "Keep technical failures out of Needs you" && kept.edited_title
-        act(mut db, mut h.s, .DraftText(task, "Puts failed work in To do with its reason."))?
+        act(mut db, mut h.s, .DraftText(task, draft_identity(kept), "Puts failed work in To do with its reason."))?
         let _ = sync(mut db, mut h.s)?
         assert draft_wording_for_task(h.s, task).text == "Puts failed work in To do with its reason."
         h.s.view.follow = "Stale private follow-up text"
