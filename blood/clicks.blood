@@ -170,7 +170,11 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     // The list is below the edge of the smallest window.
     look(h, mut scene, mut sh)
     send(mut h, mut scene, .Move { x: 600.0, y: 300.0 })
-    send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: 340.0 })
+    for _ in 0..24 {
+        if visible_copy(scene, "Remove npm test", w, high) { break }
+        send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: 120.0, precise: true })
+        look(h, mut scene, mut sh)
+    }
     assert h.s.projects[0].mode == 1 && tap(mut h, mut db, mut scene, mut sh, "Remove npm test") && h.s.rules.is_empty()
     // Notes: write one, remove it, bring it back.
     assert tap(mut h, mut db, mut scene, mut sh, "Notes") && write(mut h, mut db, mut scene, mut sh, "Tell every agent something about this project…", "Use tabs") && tap(mut h, mut db, mut scene, mut sh, "Add")
@@ -1059,6 +1063,46 @@ test "Machine and Usage quota rows render in the compact and wide desktop window
             for page in [Page.Machines,Page.Usage] {
                 h.s.view.page=page
                 look(h,mut scene,mut sh)
+            }
+        }
+    }
+}
+
+test "repository permission switches work in compact and wide Approvals without history" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-toggle-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let dir = "$home/code"
+        assert execute(std.sys.argv_command(["git", "init", "-q", dir.clone()])).status == DONE
+        assert git(dir, ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, dir)?
+        for (w, high) in [(860.0f32, 580.0f32), (1240.0f32, 760.0f32)] {
+            let h = Hand { s: State { home: home.clone(), projects: [] }, high }
+            let _ = sync(mut db, mut h.s)?
+            assert select_folder(mut h.s, dir)
+
+            let sh = ui.Window.open(w, high, "Threadlane", .Dark, .Headless)
+            defer sh.close()
+            let scene = ui.Scene.open<Msg>(4096, w, high)
+            assert tap(mut h, mut db, mut scene, mut sh, "Approvals")
+            for n in 0..3 {
+                for expected in ["Allow", "Ask"] {
+                    let label = "${GITHUB_NAMES[n]} · ${if expected == "Allow" { "Ask" } else { "Allow" }}"
+                    for _ in 0..24 {
+                        look(h, mut scene, mut sh)
+                        if find_label(scene, label, high).is_some() { break }
+                        send(mut h, mut scene, .Move { x: 600.0, y: 300.0 })
+                        send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: 140.0 })
+                    }
+                    assert tap(mut h, mut db, mut scene, mut sh, label)
+                    look(h, mut scene, mut sh)
+                    if n == 0 { assert visible_copy(scene, "acme/repo", w, high) }
+                    assert visible_copy(scene, "${GITHUB_NAMES[n]} · $expected", w, high)
+                    assert github_setting(h.s, 1, "acme/repo", GITHUB_SCOPES[n]) == expected
+                }
             }
         }
     }
