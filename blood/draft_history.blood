@@ -13,10 +13,11 @@ fn wants_draft(r: Run) -> bool {
     r.publish && (r.plan.is_empty() || deeds_of(r).any(|d| d.act == "pull_request"))
 }
 
+// Before enqueue the new run has no id. All stored attempts precede it.
 fn prior_drafts(runs: Vec<Run>, current: Run) -> Vec<PriorDraft> {
     let known: Vec<PriorDraft> = []
     for r in runs {
-        if r.task != current.task || r.id >= current.id || !wants_draft(r) { continue }
+        if r.task != current.task || (current.id != 0 && r.id >= current.id) || !wants_draft(r) { continue }
         let urls = opened_pulls(r.output)
         let replaces = 0u64
         for d in deeds_of(r) { if d.act == "pull_request" { replaces = d.replace } }
@@ -43,7 +44,7 @@ fn prior_drafts(runs: Vec<Run>, current: Run) -> Vec<PriorDraft> {
         let latest = ""
         let sent = ""
         for r in runs {
-            if r.task != current.task || r.id >= current.id || (r.tree == current.tree && r.node == current.node) || r.tree != x.tree || r.node != x.node { continue }
+            if r.task != current.task || (current.id != 0 && r.id >= current.id) || (r.tree == current.tree && r.node == current.node) || r.tree != x.tree || r.node != x.node { continue }
             if wants_draft(r) && (opened_pulls(r.output).contains(x.url) || x.url.is_empty()) { sent = latest.clone(); item.pending = false }
             if !r.publish && !advisory(r.delegated) {
                 if !r.changes.is_empty() { latest = r.changes.clone() }

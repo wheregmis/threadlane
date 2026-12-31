@@ -1089,9 +1089,10 @@ test "finished work without a pull request waits for the person" {
         let _ = run_sql(mut db, ended, [txt("https://github.com/a/b/pull/8"), txt(""), num(sent)])?
         let _ = sync(mut db, mut s)?
         let .Some(author) = run_in(s.projects[0], third) else { assert false; return }
-        publish_run(mut db, mut s, 0, author, .Some(Deed { act: "pull_request", title: "Reword import rules", text: "Changed." }))?
+        assert !cli_publish_input(mut s, 0, author, Deed { act: "pull_request", title: "Reword import rules", text: "Changed." })
         assert s.view.notice.contains("keeps the existing wording") && s.live.is_empty()
-        publish_run(mut db, mut s, 0, author, .Some(Deed {}))?
+        assert cli_publish_input(mut s, 0, author, Deed {})
+        publish_run(mut db, mut s, 0, author)?
         let _ = sync(mut db, mut s)?
         assert s.live.len() == 1 && s.projects[0].runs[s.projects[0].runs.len() - 1].plan.is_empty()
     }

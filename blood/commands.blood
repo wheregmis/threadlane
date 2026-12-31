@@ -1184,11 +1184,28 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
             }
         } else {
             let wording = if n == 4 { Deed { act: "pull_request", title: args[2].trim(), text: args[3].trim() } } else { Deed {} }
-            publish_run(mut db, mut s, at.project, x, .Some(wording))?
+            if !cli_publish_input(mut s, at.project, x, wording) { return problem(s.view.notice) }
+            publish_run(mut db, mut s, at.project, x)?
         }
     }
     if !s.view.notice.is_empty() { return problem(s.view.notice) }
     if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
     say(if mode_for(s.team, p, role) > 0 && verb != "publish" { "Queued." } else { "Queued. Nothing starts until you approve it: threadlane inbox" })
     0u8
+}
+
+fn cli_publish_input(mut s: State, project: u64, index: u64, words: Deed) -> bool {
+    let r = s.projects[project].runs[index]
+    let task = s.projects[project].tasks[r.task].id
+    if !prior_drafts(s.projects[project].runs, Run { id: 0, ..r.clone() }).is_empty() {
+        if words.act.is_empty() { return true }
+        s.view.notice = "An update keeps the existing wording. Use threadlane publish T-$task."
+        return false
+    }
+    if !draft_wording(words.title, words.text) {
+        s.view.notice = "Supply public wording with threadlane publish T-$task \"TITLE\" \"SUMMARY\". Mark unfinished work clearly."
+        return false
+    }
+    s.view.follow = "PR T-$task\n${words.title}\n${words.text}"
+    true
 }

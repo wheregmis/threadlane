@@ -301,6 +301,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if making_draft {
         if t.drafts.is_empty() { wanted.draft = prepare_draft(home, t, copies, requested_base) }
         else { wanted.update = check_update(home, t, copies) }
+        if !wanted.update.replacement_base.is_empty() && !t.deeds.any(|d| d.act == "pull_request" && draft_wording(d.title, d.text)) {
+            return if save_projects("$dir/result", std.json.encode(Reply { status: PUBLISH_FAILED, output: "The previous draft is no longer open. Supply a descriptive title and public summary for the new draft." })) { 0u8 } else { 2u8 }
+        }
         let problem = if t.drafts.is_empty() { wanted.draft.problem.clone() } else { wanted.update.problem.clone() }
         if !problem.is_empty() {
             let status = if t.deeds.is_empty() { PUBLISH_FAILED } else { DEED_FAILED }
@@ -309,8 +312,12 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     }
     // Pushing always needs an answer, whoever wrote the ticket.
     let place = if t.tree.is_empty() { cwd.clone() } else { "a worktree of $cwd" }
+    let draft = task_subject(t.tree)
+    if t.publish && t.deeds.is_empty() && t.drafts.is_empty() && !title_fits(t.titles, draft) {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "Request a draft with an explicit title that fits this project." })) { 0u8 } else { 2u8 }
+    }
     let question = if !wanted.update.url.is_empty() { "${wanted.update.note}${if t.deeds.is_empty() { "" } else { "\n${wanted.question}" }}${push_note(copies)}" }
-        else if !t.deeds.is_empty() { "${wanted.question}${wanted.draft.note}" }
+        else if !t.deeds.is_empty() { "${wanted.question}${wanted.draft.note}" } else if t.publish { "Publish the draft pull request from $node?\nDraft title: $draft${wanted.draft.note}" }
         else { "$mode ${agent_words(AGENTS[t.agent], t.model)} on $node in $place?\n${if t.asked.is_empty() { t.prompt } else { t.asked }}" }
     let said = if t.review || t.publish || !t.deeds.is_empty() { ask(dir, question, 86400, "", .Some(t.owner_at)) } else { "allow" }
     if said != "allow" {
@@ -321,7 +328,8 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     }
     if t.publish || !t.deeds.is_empty() {
         let done = if !t.deeds.is_empty() { perform(home, t, wanted, copies) }
-            else { send_update(home, t, copies, wanted.update) }
+            else if !t.drafts.is_empty() { send_update(home, t, copies, wanted.update) }
+            else { publish(home, t, draft, "", copies, "", wanted.draft) }
         return if save_projects("$dir/result", std.json.encode(done)) { 0u8 } else { 2u8 }
     }
     if t.verified_until != 0 && !default_available(base_dir(), t.verified_until) {
