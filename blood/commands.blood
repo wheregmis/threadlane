@@ -604,10 +604,24 @@ priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
         if !job.request.is_empty() && !r.stop { say("    ${decision_help(s, p.tasks[r.task], r).replace("\n", "\n    ")}") }
     }
     for x in s.pulls {
+        let intent = repair_intent_for_pull(s, x)
         if x.behind > 0 { count += 1; say("T-${x.task}  ${if x.url.is_empty() { UNSENT } else { "${x.url}  ${x.words}\n    $BEHIND" }}\n    Answer with: threadlane publish T-${x.task} | dismiss T-${x.task}") }
-        if x.news.is_empty() { continue }
+        if x.news.is_empty() {
+            if intent is .Some(it) {
+                count += 1
+                let kept = repair_evidence_text(it.clone())
+                let old_line = if kept.is_empty() { "" } else { "\n    Requested evidence:\n    ${kept.replace("\n", "\n    ")}" }
+                say("T-${x.task}  ${x.url}  ${x.words}\n    ${repair_intent_words(it)}$old_line\n    Answer with: threadlane dismiss T-${x.task}")
+            }
+            continue
+        }
         count += 1
-        say("T-${x.task}  ${x.url}  ${x.words}\n    ${news_text(x).replace("\n", "\n    ")}\n    ${pull_actions(s, x.task)}")
+        let state_line = if intent is .Some(it) { "\n    ${repair_intent_words(it)}" } else { "" }
+        let old_line = if intent is .Some(it) {
+            let kept = repair_evidence_text(it.clone())
+            if kept.is_empty() || kept == news_text(x) { "" } else { "\n    Requested evidence:\n    ${kept.replace("\n", "\n    ")}" }
+        } else { "" }
+        say("T-${x.task}  ${x.url}  ${x.words}\n    ${news_text(x).replace("\n", "\n    ")}$old_line$state_line\n    ${pull_actions(s, x.task)}")
     }
     if count == 0 { say(if verb == "inbox" { "No questions." } else { "Nothing in progress." }) }
     0u8
@@ -1117,6 +1131,19 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
             return 0u8
         }
         fix_pull(mut db, mut s, p.tasks[k].id, true)?
+        if verb == "fix" {
+            let _ = sync(mut db, mut s)?
+            reconcile_repair_intents(mut db, mut s, unix_now())?
+            let _ = sync(mut db, mut s)?
+            kick_repairs(mut db, mut s, unix_now())?
+            if repair_intent_of(s, task) is .Some(intent) {
+                if intent.state == REPAIR_REFRESH || intent.state == REPAIR_WAITING {
+                    let _ = ensure_hub(s.home)
+                    say(repair_intent_words(intent))
+                    return 0u8
+                }
+            }
+        }
     } else if verb == "run" {
         if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
         if args[2] == "--team" {

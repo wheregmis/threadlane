@@ -425,7 +425,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             let to = Run { task: 0, agent: AGENTS[s.view.agent], status: "", role: s.view.role.clone(), model: picked(s) }
             if !assign(mut db, s.team, s.projects[i], s.projects[i].runs[j], to)? { s.view.notice = "It has already started. Stop it, then run it with another agent." }
         }
-        .FixPull(task, shown) => fix_shown_news(mut db, mut s, task, shown, false)?
+        .FixPull(task, shown) => { fix_shown_news(mut db, mut s, task, shown, false)?; kick_repairs(mut db, mut s, unix_now())? }
         .SkipNews(url) => { for p in s.pulls { if dismiss_key(p) == url { settle_displayed_news(mut db,p)? } } }
         .AddNote => {
             let project = if s.view.note_all { 0 } else { s.projects[i].id }
@@ -656,12 +656,18 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             // The effort choice needs the list before anything is opened.
             if s.catalog.is_empty() { s.catalog = stored_models(s.home) }
             let _ = sync(mut db, mut s)?
+            if msg is .Tick {
+                reconcile_repair_intents(mut db, mut s, unix_now())?
+                let _ = sync(mut db, mut s)?
+                refresh_repair_notice(mut s)
+            }
             return
         }
         .Why(_) | .WhyText(_) | .Include(_) | .BaseText(_) | .Rewrite | .RewriteLine(_, _) | .MenuText(_) | .MenuStep(_, _) | .MenuPick(_) | .MenuScroll(_) | .MenuShut | .Palette | .AskStep(_) | .AskOpen(_) | .MentionStep(_) | .MentionPick(_, _) | .MentionShut => { return }
         _ => {}
     }
     let _ = sync(mut db, mut s)?
+    refresh_repair_notice(mut s)
 }
 
 struct PendingReview { url: str, project: u64, dir: str, name: str, model: str, until: u64 }
