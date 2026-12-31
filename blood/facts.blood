@@ -204,8 +204,10 @@ fn resolve_facts(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys
                     let url = "https://github.com/$origin/pull/${fields[2]}"
                     let refs = gh(p.directory,pin_args(url))
                     let local = s.clone()
-                    let (review,ticket_id) = coordinate_review(mut db,mut local,job.project,url,fields[3],fields[4],"Reviewer",refs)?
-                    if ticket_id > 0 { answer = "Verified internal Reviewer T-$review run $ticket_id for $url head ${fields[3]} base ${fields[4]}. No publication authorized." }
+                    let (review,ticket_id) = coordinate_review(mut db,mut local,job.project,url,fields[3],fields[4],"Reviewer",refs,r)?
+                    if ticket_id > 0 {
+                        let status = text_at(read_sql(mut db,"SELECT status FROM runs WHERE id=?",[num(ticket_id)])?,0,0)
+                        answer = "Verified internal Reviewer T-$review run $ticket_id status $status for $url head ${fields[3]} base ${fields[4]}. No publication authorized." }
                 }
             } else { answer = if key == "github" || key == "github $repo" { local_metadata(p.directory,repo) } else { board_fact(s,p,r,key,repo) } }
         }
