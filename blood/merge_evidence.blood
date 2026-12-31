@@ -487,6 +487,11 @@ fn record_local_merge_verdict(mut db: bsqlite.Database, run_id: u64, reply: Repl
 
 fn merge_evidence_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process } {
     if from_agent() { return 2u8 }
+    // Reject unrecognized verbs before opening (and possibly migrating) a board.
+    // There is no public CLI verb for manufacturing a reviewer verdict.
+    let mode = args.len() == 3 && (args[2] == EVIDENCE_HOSTED || args[2] == EVIDENCE_LOCAL) && std.text.parse_u64(args[1]).is_some()
+    let capture = args.len() >= 4 && args[1] == "capture" && std.text.parse_u64(args[2]).is_some()
+    if args.len() != 1 && !mode && !capture { return 2u8 }
     let home = base_dir()
     if home.is_empty() || far_of(home).is_some() { return 2u8 }
     let db = open_store(home) ?? return 2u8
@@ -786,7 +791,11 @@ test "pinned local capture rejects dirty, failed, changed checkouts and records 
         let id = match (collect_local_evidence(mut db,home,1,m.url,"","printf check","printf lint","printf test","",now,fake) catch { e => fail e }) { .Ok(id) => id, .Err(_) => 0u64 }
         assert id > 0
         // Arbitrary CLI/fake identities cannot approve or override the Reviewer run.
-        assert merge_evidence_cli(["--merge-evidence","verdict","$id","Reviewer","Reviewer","fake","Approved"]) == 2u8
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("THREADLANE_BLOOD_HOME","$home/never-open-board")
+            assert merge_evidence_cli(["--merge-evidence","verdict","$id","Reviewer","Reviewer","fake","Approved"]) == 2u8
+            assert !(std.sys.Fs.exists("$home/never-open-board") ?? true)
+        }
         assert !record_local_merge_verdict(mut db,999999,Reply { status: DONE, revision: head.clone(), output: "Ready\nChecks: ok\nLooks good." })?.is_empty()
         let approved_run = finish_local_review(mut db,1,"acme/repo",head.clone(),base.clone(),7,true)?
         assert approved_run > 0
