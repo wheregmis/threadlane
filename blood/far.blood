@@ -215,7 +215,7 @@ priv fn do_wish(mut db: bsqlite.Database, mut s: State, raw: str) -> str needs {
     s.view.github_project = p.id
     s.view.github_targets = []
     if w.msg is .Go(.Approvals) || s.view.page == .Approvals {
-        for repo in grant_targets(s, p) { s.view.github_targets.push(repo.clone()) }
+        for repo in visible_targets(s, p) { s.view.github_targets.push(repo.clone()) }
     }
     let back = Wish { msg: .Tick, view: s.view.clone(), at: place_of(s), draft: p.draft, task_draft: p.task_draft, images: packed(s) }
     drop_pictures(mut s)

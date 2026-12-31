@@ -573,7 +573,13 @@ priv fn see_threads(dir: str, repo: str, d: Deed, mut s: Seen) needs { std.sys.P
     s.about = "${s.about}, on ${std.text.join(about, "; ")}"
 }
 
-priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = []) -> Seen needs { std.sys.Process } {
+priv fn grant_api(dir: str, args: Vec<str>, granted: bool, program: str) -> Reply needs { std.sys.Process } {
+    let argv = args.clone()
+    if granted { argv.push("--hostname"); argv.push("github.com") }
+    execute(gh_command(dir, argv, if program == "gh" { .None } else { .Some(["GH_HOST=other.invalid"]) }, program))
+}
+
+priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = [], granted: bool = false, program: str = "gh") -> Seen needs { std.sys.Process } {
     if d.act == "pull_request" { return Seen { problem: if title_fits(titles, d.title) { "" } else { wrong_title(d.title, titles) } } }
     if d.act == "issue" || d.act == "report" || d.act == "gh" || (d.act == "image" && d.number == 0) { return Seen {} }
     if d.act == "retry_job" { return see_retry(dir, repo, d, "gh") }
@@ -583,7 +589,7 @@ priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = []) -> Seen needs {
         if r.status != DONE { return Seen { problem: "Cannot find $at: ${gh_reason(r.output)}" } }
         return Seen { about: "${if d.at.is_empty() { "the default branch" } else { at }}, commit ${r.output}", sha: r.output.clone() }
     }
-    let known = gh(dir, ["api", "repos/$repo/issues/${d.number}"])
+    let known = grant_api(dir, ["api", "repos/$repo/issues/${d.number}"], granted, program)
     if known.status != DONE { return Seen { problem: "Cannot find #${d.number}: ${gh_reason(known.output)}" } }
     let bytes = std.bytes.of_str(known.output)
     let row = std.json.Cursor.new(bytes.view_of())
@@ -592,7 +598,8 @@ priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = []) -> Seen needs {
     if (one_of(["merge", "ready", "review", "resolve", "image"], d.act) || !d.base.is_empty()) && !pull { return Seen { problem: "#${d.number} is not a pull request." } }
     if pull && !titles.is_empty() && (d.act == "ready" || (d.act == "edit" && !d.title.trim().is_empty())) {
         // Only what tasks opened follows the rule. A release tool names its own pull requests.
-        let from = gh(dir, ["api", "repos/$repo/pulls/${d.number}", "--jq", ".head.ref"])
+        let from = grant_api(dir, ["api", "repos/$repo/pulls/${d.number}", "--jq", ".head.ref"], granted, program)
+        if granted && (from.status != DONE || from.output.trim().is_empty()) { return Seen { problem: "Cannot verify the pull request branch." } }
         let title = if d.act == "edit" { d.title.trim() } else { value(row, "title") }
         if from.output.starts_with(branch("")) && !title_fits(titles, title) { return Seen { problem: wrong_title(title, titles) } }
     }
@@ -657,7 +664,7 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Clock,
         let at = 0u64
         for n in 0..known.len() { if d.act != "pull_request" && known[n].0 == d.repo { at = n } }
         if d.act == "label_unlabelled" && d.at != known[at].2.lower() { return Request { problem: "The repository changed since the issue survey." } }
-        let s = see(known[at].1, known[at].2, d, t.titles)
+        let s = see(known[at].1, known[at].2, d, t.titles, t.grant_run != 0)
         if rabbit_request(d) && s.problem.is_empty() {
             if !s.pull { return Request { problem: "CodeRabbit review needs a pull request." } }
             let check = rabbit_check(known[at].1, known[at].2, d.number, "", "gh")
@@ -777,8 +784,8 @@ priv fn run_gh_action(cmd: std.sys.Command, checks: bool) -> Reply needs { std.s
     Reply { status: DEED_FAILED, output: if err.is_empty() { move body } else { move err } }
 }
 
-priv fn post_comment(dir: str, at: str, d: Deed, program: str) -> Reply needs { std.sys.Clock, std.sys.Process } {
-    let posted = execute(gh_command(dir, ["api", "$at/issues/${d.number}/comments", "-f", "body=${d.text}", "--jq", ".html_url"], .None, program))
+priv fn post_comment(dir: str, at: str, d: Deed, program: str, granted: bool = false) -> Reply needs { std.sys.Clock, std.sys.Process } {
+    let posted = grant_api(dir, ["api", "$at/issues/${d.number}/comments", "-f", "body=${d.text}", "--jq", ".html_url"], granted, program)
     posted.output = posted.output.trim()
     move posted
 }
@@ -836,7 +843,7 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
     let at = "repos/${q.seen[i].repo}"
     match d.act {
         "pull_request" => if !t.drafts.is_empty() { send_update(home, t, copies, q.update) } else { publish(home, t, d.title, d.text, copies, d.base, q.draft) }
-        "comment" => if rabbit_request(d) { post_rabbit(home, q.seen[i], d, program) } else { post_comment(dir, at, d, program) }
+        "comment" => if rabbit_request(d) { post_rabbit(home, q.seen[i], d, program) } else { post_comment(dir, at, d, program, t.grant_run != 0) }
         "image" => post_image(copies[0].path, q.seen[i].repo, d, q.seen[i].sha, if d.number == 0 { opened } else { d.number })
         "issue" | "report" => gh(dir, ["api", "$at/issues", "-f", "title=${d.title}", "-f", "body=${d.text}", "--jq", ".html_url"])
         "ready" => gh(dir, ["pr", "ready", "${d.number}", "--repo", q.seen[i].repo.clone()])
@@ -853,7 +860,7 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
             if !d.title.trim().is_empty() { args.push("-f"); args.push("title=${d.title.trim()}") }
             if !d.text.trim().is_empty() { args.push("-f"); args.push("body=${d.text}") }
             if !d.base.is_empty() { args.push("-f"); args.push("base=${d.base}") }
-            execute(gh_command(dir, args, .None, program))
+            grant_api(dir, args, t.grant_run != 0, program)
         }
         "assign" | "review" => {
             let args: Vec<str> = [if q.seen[i].pull { "pr" } else { "issue" }, "edit", "${d.number}", "--repo", q.seen[i].repo.clone()]
@@ -884,9 +891,10 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
         "label" => {
             // The API would create a label that does not exist. These commands refuse it.
             let args: Vec<str> = [if q.seen[i].pull { "pr" } else { "issue" }, "edit", "${d.number}", "--repo", q.seen[i].repo.clone()]
+            if t.grant_run != 0 { args[4] = "github.com/${q.seen[i].repo}" }
             if !d.labels.is_empty() { args.push("--add-label"); args.push(std.text.join(d.labels, ",")) }
             if !d.remove.is_empty() { args.push("--remove-label"); args.push(std.text.join(d.remove, ",")) }
-            execute(gh_command(dir, args, .None, program))
+            execute(gh_command(dir, args, if program == "gh" { .None } else { .Some(["GH_HOST=other.invalid"]) }, program))
         }
         _ => gh(dir, ["api", "$at/git/refs", "-f", "ref=refs/tags/${d.tag}", "-f", "sha=${q.seen[i].sha}", "--jq", ".ref"])
     }
@@ -1262,7 +1270,7 @@ test "owner settings admit an exact local batch and revocation stops effects" {
         assert execute(std.sys.argv_command(["git", "init", "-q", dir.clone()])).status == DONE
         assert git(dir, ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
         let fake = "$home/fake"
-        assert save_projects(fake, "#!/bin/sh\necho \"$$*\" >> calls\necho ok\n")
+        assert save_projects(fake, "#!/bin/sh\n[ \"$$GH_HOST\" = other.invalid ] || exit 9\necho \"$$*\" >> calls\necho '{\"title\":\"Old\",\"pull_request\":{}}' \n")
         assert execute(std.sys.argv_command(["/bin/chmod", "700", fake.clone()])).status == DONE
         let db = open_store(home)?
         defer bsqlite.Database.close(move db)
@@ -1315,14 +1323,43 @@ test "owner settings admit an exact local batch and revocation stops effects" {
         assert perform_with_gh(home, t, Request { seen: [wrong.clone(), wrong.clone(), wrong.clone()] }, [], fake, job).status == DEED_FAILED
         assert !(std.sys.Fs.exists("$dir/calls") ?? true)
         let seen = Seen { dir: dir.clone(), repo: "acme/repo" }
-        let q = Request { seen: [seen.clone(), seen.clone(), seen.clone()] }
+        assert see(dir, "acme/repo", deeds[1], ["New"], true, fake).pull
+        let q = Request { seen: [seen.clone(), Seen { pull: true, ..seen.clone() }, seen.clone()] }
         let sent = perform_with_gh(home, t, q, [], fake, job)
         assert sent.status == DONE
+        let pull = Seen { pull: true, ..seen.clone() }
+        assert perform_with_gh(home, t, Request { seen: [seen.clone(), seen.clone(), pull] }, [], fake, job).status == DONE
         let calls = (std.sys.Fs.read_text("$dir/calls") ?? "")
+        assert calls.contains("pr edit 7 --repo github.com/acme/repo")
+        assert calls.contains("api repos/acme/repo/issues/7 --hostname github.com")
+        assert calls.contains("api repos/acme/repo/pulls/7 --jq .head.ref --hostname github.com")
+        assert calls.contains("body=Thanks --jq .html_url --hostname github.com")
+        assert calls.contains("title=New --hostname github.com")
+        assert calls.contains("issue edit 7 --repo github.com/acme/repo")
         assert calls.contains("body=Thanks") && calls.contains("title=New") && calls.contains("--add-label bug")
         act(mut db, mut s, .GithubGrant(1, "acme/repo", "labels", false))?
         assert perform_with_gh(home, t, q, [], fake, job).status == DEED_FAILED
         assert (std.sys.Fs.read_text("$dir/calls") ?? "") == calls
+        let extra = "$home/extra"
+        assert execute(std.sys.argv_command(["git", "init", "-q", extra.clone()])).status == DONE
+        assert git(extra, ["remote", "add", "origin", "https://github.com/acme/extra.git"]).status == DONE
+        assert link_folder(mut db, s.projects[0], extra)?.is_empty()
+        let _ = sync(mut db, mut s)?
+        act(mut db, mut s, .GithubGrant(1, "acme/extra", "comment", true))?
+        assert approvals_command(mut db, mut s, ["approvals", "github", "acme/extra", "title", "allow"], dir)? == 0
+        assert unlink_folder(mut db, s, s.projects[0], extra)?.is_empty()
+        let _ = sync(mut db, mut s)?
+        act(mut db, mut s, .Go(.Approvals))?
+        assert s.view.github_targets.contains("acme/extra")
+        assert !change_github(mut db, s, s.projects[0], "acme/extra", "labels", true)?
+        act(mut db, mut s, .GithubGrant(1, "acme/extra", "comment", false), "Linked client")?
+        assert github_setting(s, 1, "acme/extra", "comment") == "Allow"
+        act(mut db, mut s, .GithubGrant(1, "acme/extra", "comment", false))?
+        assert approvals_command(mut db, mut s, ["approvals", "github", "ACME/Extra", "title", "ask"], dir)? == 0
+        assert link_folder(mut db, s.projects[0], extra)?.is_empty()
+        let _ = sync(mut db, mut s)?
+        assert grant_targets(s, s.projects[0]).contains("acme/extra")
+        for scope in ["comment", "title"] { assert github_setting(s, 1, "acme/extra", scope) == "Ask" }
         let next = add_task(mut db, 1, "Mixed", TASK, [])?
         let id = enqueue(mut db, next, Run { task: 0, agent: "Codex", node: "Local", status: "" })?
         let _ = sync(mut db, mut s)?

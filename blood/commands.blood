@@ -359,7 +359,7 @@ fn approvals_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>
             if !listed(["ask", "allow"], args[4]) || !change_github(mut db, s, s.projects[s.project], args[2], args[3], args[4] == "allow")? { return problem("Use an attached owner/repo, comment|title|labels and ask|allow.") }
             let _ = load_rules(mut db, mut s)?
         } else if n != 2 { return problem(usage) }
-        for repo in grant_targets(s, s.projects[s.project]) {
+        for repo in visible_targets(s, s.projects[s.project]) {
             for k in 0..3 { say("$repo ${GITHUB_SCOPES[k]} ${github_setting(s, id, repo, GITHUB_SCOPES[k])}") }
         }
         return 0u8

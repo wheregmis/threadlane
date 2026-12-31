@@ -253,7 +253,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
                 if page == .Approvals {
                     s.view.github_project = s.projects[i].id
                     s.view.github_targets = []
-                    for repo in grant_targets(s, s.projects[i]) { s.view.github_targets.push(repo.clone()) }
+                    for repo in visible_targets(s, s.projects[i]) { s.view.github_targets.push(repo.clone()) }
                 }
                 s.view.decided = if page == .History { run_decisions(mut db, s.projects[i].id)? } else { decisions(mut db, s.projects[i].id)? }
                 return
