@@ -5,6 +5,7 @@ program="$(cd "$(dirname "$0")/../blood" && pwd)/threadlane"
 root="$(mktemp -d)"
 root="$(cd "$root" && pwd -P)"
 trap 'rm -rf "$root"' EXIT
+trap 'exit 1' HUP INT TERM
 home="$root/home"
 board="$root/board"
 mkdir -p "$home/tools" "$board/jobs" "$root/project"

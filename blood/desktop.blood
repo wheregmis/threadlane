@@ -82,15 +82,24 @@ fn publish_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { s
     let r = s.projects[i].runs[j].clone()
     if r.tree.is_empty() || r.changes.is_empty() { return }
     let run = Run { task: r.task, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), tree: r.tree.clone(), publish: true }
-    if prior_drafts(s.projects[i].runs, run).is_empty() {
-        let words = manual_draft(s.view.follow, s.projects[i].tasks[r.task].id)
-        if !draft_wording(words.title, words.text) {
-            s.view.notice = "In the follow-up box enter PR T-${s.projects[i].tasks[r.task].id} on its own line, then your title, then a public summary on the next line. Mark unfinished work clearly. Click Open draft pull request again."
+    let words=manual_draft(s.view.follow,s.projects[i].tasks[r.task].id)
+    let lines=std.text.lines(s.view.follow.trim())
+    let explicit=if lines.is_empty() { "" } else { lines[0].clone() }
+    if wording_needed(s,s.projects[i],run) || explicit=="PR T-${s.projects[i].tasks[r.task].id}" {
+        if !draft_wording(words.title,words.text) {
+            s.view.notice="In the follow-up box enter PR T-${s.projects[i].tasks[r.task].id} on its own line, then your title, then a public summary on the next line. Mark unfinished work clearly. Click the draft publication button again."
             return
         }
-        run.plan = std.json.encode(Plan { github: [words] })
+        run.plan=std.json.encode(Plan {github:[words]})
     }
     if queue(mut db, mut s, i, r.task, run)? && !run.plan.is_empty() { s.view.follow = "" }
+}
+
+// Cached state only decides whether to prompt now; the worker rechecks GitHub and the exact commit.
+fn wording_needed(s: State,p: Project,r: Run) -> bool {
+    let prior=prior_drafts(p.runs,Run {id:0,..r.clone()})
+    if prior.is_empty() { return true }
+    prior.len()==1 && !prior[0].url.is_empty() && s.pulls.any(|x| x.task==p.tasks[r.task].id && x.url==prior[0].url && x.state=="MERGED")
 }
 
 fn manual_draft(input: str, task: u64) -> Deed {
@@ -425,7 +434,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             let to = Run { task: 0, agent: AGENTS[s.view.agent], status: "", role: s.view.role.clone(), model: picked(s) }
             if !assign(mut db, s.team, s.projects[i], s.projects[i].runs[j], to)? { s.view.notice = "It has already started. Stop it, then run it with another agent." }
         }
-        .FixPull(task, shown) => fix_shown_news(mut db, mut s, task, shown, false)?
+        .FixPull(task, shown) => { fix_shown_news(mut db, mut s, task, shown, false)?; kick_repairs(mut db, mut s, unix_now())? }
         .SkipNews(url) => { for p in s.pulls { if dismiss_key(p) == url { settle_displayed_news(mut db,p)? } } }
         .AddNote => {
             let project = if s.view.note_all { 0 } else { s.projects[i].id }
@@ -568,6 +577,18 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
                 let _ = load_rules(mut db, mut s)?
             }
         }
+        .GithubPreset(id, repo, allow) => {
+            if source == "Desktop" && far_of(s.home).is_none() && s.projects[i].id == id {
+                let _ = change_github_preset(mut db, s, s.projects[i], repo, allow)?
+                let _ = load_rules(mut db, mut s)?
+            }
+        }
+        .GithubRoutine(id, repo, allow) => {
+            if source == "Desktop" && far_of(s.home).is_none() && s.projects[i].id == id {
+                let _ = change_github_routine_preset(mut db, s, s.projects[i], repo, allow)?
+                let _ = load_rules(mut db, mut s)?
+            }
+        }
         .Forget(id) => { let _ = drop_rule(mut db, s.projects[i].id, id)? }
         .Always(id, rev, path) => {
             let n = project_of(s, id) ?? return
@@ -609,6 +630,10 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             navigate(mut s, .Tasks)
         }
         .ReviewWork(id) => { if review_task(mut db, mut s, i, spot(s.projects[i], id) ?? return, "")? != 0 { navigate(mut s, .Tasks) } }
+        .ContinueTask(id) => {
+            let wrong = continue_task(mut db, s, i, spot(s.projects[i], id) ?? return, source)?
+            s.view.notice = if wrong.is_empty() { "Continues T-$id." } else { wrong }
+        }
         .SendReview(id) => {
             let k = spot(s.projects[i], id) ?? return
             if send_review(mut db, mut s, i, k)? { s.task = .Some(spot(s.projects[i], s.projects[i].tasks[k].after[0]) ?? k) }
@@ -652,12 +677,18 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             // The effort choice needs the list before anything is opened.
             if s.catalog.is_empty() { s.catalog = stored_models(s.home) }
             let _ = sync(mut db, mut s)?
+            if msg is .Tick {
+                reconcile_repair_intents(mut db, mut s, unix_now())?
+                let _ = sync(mut db, mut s)?
+                refresh_repair_notice(mut s)
+            }
             return
         }
         .Why(_) | .WhyText(_) | .Include(_) | .BaseText(_) | .Rewrite | .RewriteLine(_, _) | .MenuText(_) | .MenuStep(_, _) | .MenuPick(_) | .MenuScroll(_) | .MenuShut | .Palette | .AskStep(_) | .AskOpen(_) | .MentionStep(_) | .MentionPick(_, _) | .MentionShut => { return }
         _ => {}
     }
     let _ = sync(mut db, mut s)?
+    refresh_repair_notice(mut s)
 }
 
 struct PendingReview { url: str, project: u64, dir: str, name: str, model: str, until: u64 }
@@ -1144,7 +1175,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 else if state.view.notice.is_empty() { state.view.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
             }
             if msg is .Tick { show_badge(mut state); alert(mut db, mut state, state.space, unix_now(), true) }
-            let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) | .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_, _) | .QueueFollowup(_) | .WithdrawFollowup(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(false) | .HoldAll(false) | .ChatReply(_, _) | .Submit => true, _ => false }
+            let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) | .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .ContinueTask(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_, _) | .QueueFollowup(_) | .WithdrawFollowup(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(false) | .HoldAll(false) | .ChatReply(_, _) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             // A window can stay open for weeks, and a CLI's new models should not wait for the next start: every six hours.

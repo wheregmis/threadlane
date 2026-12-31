@@ -1,0 +1,576 @@
+namespace threadlane
+
+struct ImportChoices {
+    apply: bool = false
+    actions: Vec<Choose> = []
+}
+
+fn import_choices(args: Vec<str>) -> Option<ImportChoices> {
+    let choices = ImportChoices {}
+    if args.len() <= 3 { return .Some(move choices) }
+    if args[3] != "--apply" && args[3] != "--preview" { return .None }
+    choices.apply = args[3] == "--apply"
+    for i in 4..args.len() {
+        let pair = args[i].split("=")
+        if pair.len() != 2 || !import_action(choices, pair[0]).is_empty() { return .None }
+        let name = pair[0].clone()
+        let action = pair[1].clone()
+        if name.starts_with("memory-") {
+            if name.len() <= "memory-".len() || action != "replace" { return .None }
+            choices.actions.push(Choose { name: name, value: action })
+            continue
+        }
+        let key = name.split("-")
+        if key.len() != 2 || (std.num.parse_u64(key[1]) ?? 0) == 0 { return .None }
+        if key[0] == "role" {
+            let parts = action.split(":")
+            if action != "keep" && action != "skip" && action != "restore" &&
+                (parts.len() != 2 || (parts[0] != "map" && parts[0] != "rename") || parts[1].trim().is_empty()) { return .None }
+        } else if (key[0] != "task" && key[0] != "routine") || (action != "skip" && action != "restore" && action != "create") { return .None }
+        choices.actions.push(Choose { name: name, value: action.clone() })
+    }
+    .Some(move choices)
+}
+
+priv fn import_action(choices: ImportChoices, key: str) -> str {
+    for item in choices.actions { if item.name == key { return item.value.clone() } }
+    ""
+}
+
+priv struct ImportMark {
+    id: u64 = 0
+    role: str = ""
+    snapshot: str = ""
+    skipped: bool = false
+}
+
+priv fn remember_import(mut db: bsqlite.Database, key: str, mark: ImportMark) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = run_sql(mut db, "INSERT INTO rust_imports(source, destination, role, snapshot, skipped) VALUES(?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET destination=excluded.destination, role=excluded.role, snapshot=excluded.snapshot, skipped=excluded.skipped",
+        [txt(key), num(mark.id), txt(mark.role), txt(mark.snapshot), num(if mark.skipped { 1 } else { 0 })])?
+}
+
+priv fn import_marks(mut db: bsqlite.Database) -> Map<str, ImportMark> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let marks = Map.new<str, ImportMark>()
+    if db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='rust_imports'")?.len() == 0 { return move marks }
+    let rows = db.query("SELECT source, destination, role, snapshot, skipped FROM rust_imports")?
+    for i in 0..rows.len() {
+        marks.insert(text_at(rows, i, 0), ImportMark { id: num_at(rows, i, 1), role: text_at(rows, i, 2), snapshot: text_at(rows, i, 3), skipped: num_at(rows, i, 4) == 1 })
+    }
+    move marks
+}
+
+priv fn import_roles(mut db: bsqlite.Database, mut old: bsqlite.Database, space: str, choices: ImportChoices,
+    marks: Map<str, ImportMark>, mut said: Vec<str>) -> Map<u64, Member> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let team = load_team(mut db)?
+    let roles = Map.new<u64, Member>()
+    let rows = old.query("SELECT id, name, instructions, backends, models FROM agents WHERE deleted_at IS NULL ORDER BY id")?
+    let added = 0u64
+    let kept = 0u64
+    for i in 0..rows.len() {
+        let id = num_at(rows, i, 0)
+        let key = "role-$id"
+        let source = "$space/$key"
+        let mark = marks.lookup(source) ?? ImportMark {}
+        let action = import_action(choices, key)
+        let raw = text_at(rows, i, 1)
+        let name = raw.trim().replace(" ", "-")
+        let backends = text_at(rows, i, 3)
+        let models = text_at(rows, i, 4)
+        let clis = std.json.decode<Vec<str>>(backends) ?? []
+        let bytes = std.bytes.of_str(models)
+        let target = if action.contains(":") { action.split(":")[1].trim() }
+            else if !mark.role.is_empty() && action != "keep" { mark.role.clone() } else { name.clone() }
+        let existing = find_member(team, target)
+        let destination = if existing is .Some(m) { std.json.encode(m) } else { "new ${std.json.encode(target)}" }
+        let member = Member { name: target.clone(), about: text_at(rows, i, 2).trim(), agent: "" }
+        said.push("$key Rust ${std.json.encode(raw)} ${std.json.encode(member.about)} ordered CLIs ${std.json.encode(backends)} models ${std.json.encode(models)} | Blood $destination")
+        for j in 0..clis.len() {
+            let cli = clis[j]
+            let model = value(std.json.Cursor.new(bytes.view_of()), cli)
+            if agent_index(cli) >= AGENTS.len() || j >= 2 || (j == 1 && cli.lower() == clis[0].lower()) {
+                said.push("$key omitted CLI ${std.json.encode(cli)} model ${std.json.encode(model)}")
+            } else if j == 0 {
+                member.agent = full_name(cli)
+                member.model = model.clone()
+            } else {
+                member.backup = full_name(cli)
+                if !model.is_empty() { said.push("$key omitted backup model ${std.json.encode(model)}") }
+            }
+        }
+        if action == "skip" || (action.is_empty() && mark.skipped) {
+            said.push("$key skipped")
+            if choices.apply && !mark.skipped { mark.skipped = true; remember_import(mut db, source, mark)? }
+            continue
+        }
+        if existing is .Some(m) {
+            let mapped = action == "keep" || action.starts_with("map:")
+            if !mapped && (mark.role.is_empty() || mark.role.lower() != target.lower()) {
+                said.push("$key ambiguous name. Kept your $target. Choose $key=keep, $key=rename:NEW or $key=map:EXISTING.")
+                continue
+            }
+            if !mapped && mark.snapshot != memory_key(std.json.encode(m)) {
+                said.push("$key local edit. Confirm $key=map:$target before using this route.")
+                continue
+            }
+            member = m.clone()
+            kept += 1
+            said.push("$key ${if mapped { "mapped" } else { "match" }} → $target")
+        } else {
+            if action.starts_with("map:") || action == "keep" { said.push("$key missing mapping target $target"); continue }
+            if !mark.role.is_empty() && action.is_empty() { said.push("$key deleted. Use $key=restore"); continue }
+            if member.agent.is_empty() || !model_problem(agent_index(member.agent), member.model).is_empty() ||
+                !valid_label(target.replace(" ", "-")) || target.contains("  ") || agent_index(target) < AGENTS.len() {
+                said.push("Skipped $name ($key). Unsupported name, primary CLI or model. Choose an explicit mapping.")
+                continue
+            }
+            said.push("$key create ${std.json.encode(member)}")
+            if choices.apply {
+                let wrong = save_member(mut db, team, member)?
+                if !wrong.is_empty() { said.push("Skipped $key $wrong"); continue }
+            }
+            team.push(member.clone())
+            added += 1
+        }
+        if choices.apply && (mark.role.is_empty() || !action.is_empty()) {
+            remember_import(mut db, source, ImportMark { role: member.name.clone(), snapshot: memory_key(std.json.encode(member)) })?
+        }
+        if raw.trim() == "Lead" { roles.insert(0, member.clone()) }
+        roles.insert(id, move member)
+    }
+    if choices.apply { said.push("Team: $added added${if kept > 0 { ", $kept already here" } else { "" }}.") }
+    move roles
+}
+
+// Compare the destination as it was saved. A renamed row retains its identity.
+// Missing or soft-deleted rows never supply a dependency.
+priv fn imported_state(mut db: bsqlite.Database, project: u64, id: u64, routine: bool) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = if routine {
+        "SELECT t.gone,t.title,r.rule,r.agent,r.role,r.model,r.node,r.paused FROM routines r JOIN tasks t ON t.id=r.task WHERE r.project=? AND r.id=?"
+    } else {
+        "SELECT t.gone,t.title,t.after,r.output,r.role,r.agent,r.model,r.status FROM tasks t LEFT JOIN runs r ON r.task=t.id WHERE t.project=? AND t.id=? ORDER BY r.id"
+    }
+    let rows = read_sql(mut db, sql, [num(project), num(id)])?
+    if rows.len() == 0 || num_at(rows, 0, 0) == DELETED { return "" }
+    let fields: Vec<str> = []
+    for i in 0..rows.len() {
+        fields.push("${num_at(rows, i, 0)}")
+        for j in 1..8 { fields.push(text_at(rows, i, j)) }
+        if routine { fields.push("${num_at(rows, i, 7)}") }
+    }
+    memory_key(std.json.encode(fields))
+}
+
+priv struct ImportDecision { creation: str = "", existing: u64 = 0 }
+
+priv fn import_decision(mut db: bsqlite.Database, project: u64, scope: str, key: str, title: str,
+    choices: ImportChoices, marks: Map<str, ImportMark>, ambiguous: bool, mut said: Vec<str>) -> ImportDecision
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let source = "$scope/$key"
+    let mark = marks.lookup(source) ?? ImportMark {}
+    let action = import_action(choices, key)
+    let label = "$key ${std.json.encode(title)}"
+    if action == "skip" || (mark.skipped && action != "restore") {
+        said.push("$label skipped. Use $key=restore")
+        if choices.apply && !mark.skipped { mark.skipped = true; remember_import(mut db, source, mark)? }
+        return ImportDecision {}
+    }
+    if mark.id > 0 {
+        let now = imported_state(mut db, project, mark.id, key.starts_with("routine-"))?
+        if !now.is_empty() {
+            said.push("$label ${if now == mark.snapshot { "match" } else { "local edit" }} → ${mark.id}")
+            if choices.apply && mark.skipped { mark.skipped = false; remember_import(mut db, source, mark)? }
+            return ImportDecision { existing: mark.id }
+        }
+        if action != "restore" { said.push("$label deleted. Use $key=restore"); return ImportDecision {} }
+    } else if ambiguous && action != "create" && action != "restore" {
+        said.push("$label ambiguous. Use $key=create for a separate copy or $key=skip.")
+        return ImportDecision {}
+    }
+    ImportDecision { creation: "$label ${if action == "restore" { "restore" } else { "create" }}" }
+}
+
+priv fn import_work(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64, space: str, choices: ImportChoices) -> Vec<str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let said: Vec<str> = []
+    if choices.apply {
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS rust_imports(source TEXT PRIMARY KEY, destination INTEGER, role TEXT, snapshot TEXT, skipped INTEGER)")?
+    }
+    let marks = import_marks(mut db)?
+    let roles = import_roles(mut db, mut old, space, choices, marks, mut said)?
+    let scope = "$space/$from/$to"
+    // Take this inventory before inserting anything. Same-title siblings and
+    // rows already attributed to a different source are distinct records.
+    let known = Set.new<u64>()
+    let scheduled = Set.new<u64>()
+    for key in marks.keys_view() {
+        let mark = marks.lookup(key) ?? continue
+        if key.contains("/task-") { let _ = known.insert(mark.id) }
+        if key.contains("/routine-") { let _ = scheduled.insert(mark.id) }
+    }
+    let local = read_sql(mut db, "SELECT id,title FROM tasks WHERE project=? AND chat=?", [num(to), num(TASK)])?
+    let titles = Set.new<str>()
+    for i in 0..local.len() {
+        if !known.contains(num_at(local, i, 0)) { let _ = titles.insert(text_at(local, i, 1)) }
+    }
+    let tasks = read_sql(mut old, "SELECT id,title,goal,status,result,agent_id,archived_at IS NOT NULL OR status='cancelled' FROM tasks WHERE project_id=? ORDER BY id", [num(from)])?
+    let history = recovery_history(mut old, from)?
+    let links = old.query("SELECT task_id, depends_on FROM task_dependencies")?
+    let ids = Map.new<u64, u64>()
+    let fresh: Vec<(u64, u64)> = []
+    let shelved: Vec<u64> = []
+    let kept = 0u64
+    let pending: Vec<(u64,str)> = []
+    for i in 0..tasks.len() {
+        let source = num_at(tasks, i, 0)
+        let key = "task-$source"
+        let title = text_at(tasks, i, 1).trim()
+        let goal = text_at(tasks, i, 2).trim()
+        let text = if goal.is_empty() || goal == title { title.clone() } else { "$title\n\n$goal" }
+        let status = text_at(tasks, i, 3)
+        let ended = status == "done" || status == "failed"
+        let archived = num_at(tasks, i, 6) == 1
+        let decision = import_decision(mut db, to, scope, key, text, choices, marks, titles.contains(text), mut said)?
+        if decision.existing > 0 {
+            if !ended && !archived { said.push(task_recovery(source,decision.existing,status,title,text_at(tasks,i,4),history)) }
+            kept += 1
+            let gone = num_at(read_sql(mut db,"SELECT gone FROM tasks WHERE id=?",[num(decision.existing)])?,0,0)
+            let last = text_at(read_sql(mut db,"SELECT status FROM runs WHERE task=? AND publish=0 ORDER BY id DESC LIMIT 1",[num(decision.existing)])?,0,0)
+            if gone == 0 || (gone == ARCHIVED && status == "done" && last == DONE) { ids.insert(source,decision.existing) }
+            continue
+        }
+        if decision.creation.is_empty() { continue }
+        let agent = num_at(tasks, i, 5)
+        let who: Option<Member> = if agent == 0 { .None } else { roles.lookup(agent) }
+        if who is .Some(m) { said.push("$key role-$agent → ${m.name} (${m.agent})") }
+        else if ended { said.push("$key blocked. Resolve role-$agent before importing the result."); continue }
+        else { said.push("$key unresolved role-$agent. Importing as an unassigned task if dependencies are available.") }
+        pending.push((i,decision.creation))
+    }
+    // Preview and apply share the same source-identity dependency closure.
+    // Plan the dependency closure before creating anything. Archived completed
+    // history is a valid satisfied dependency; unresolved/skipped/failed archive,
+    // foreign, ambiguous and cyclic sources never make a child runnable.
+    let available = Set.new<u64>()
+    for source in ids.keys_view() { let _ = available.insert(source) }
+    let planned = Set.new<u64>()
+    let ready: Vec<(u64,str)> = []
+    for _ in 0..pending.len() {
+        let before = ready.len()
+        for (i,creation) in pending {
+            let source = num_at(tasks,i,0)
+            if planned.contains(source) { continue }
+            let missing = false
+            for j in 0..links.len() {
+                if num_at(links,j,0) == source && !available.contains(num_at(links,j,1)) { missing = true; break }
+            }
+            if missing { continue }
+            let _ = planned.insert(source)
+            if num_at(tasks,i,6) == 0 || text_at(tasks,i,3) == "done" { let _ = available.insert(source) }
+            ready.push((i,creation.clone()))
+        }
+        if ready.len() == before { break }
+    }
+    for (i,_) in pending {
+        let source = num_at(tasks,i,0)
+        if planned.contains(source) { continue }
+        for j in 0..links.len() {
+            if num_at(links,j,0) == source && !available.contains(num_at(links,j,1)) {
+                said.push("task-$source deferred: unavailable dependency task-${num_at(links,j,1)}. Resolve or restore the dependency before re-importing.")
+            }
+        }
+    }
+    // Preserve original source order in the board. All dependency edges are
+    // installed before this import transaction commits.
+    for (i,creation) in pending {
+        let source = num_at(tasks,i,0)
+        if !planned.contains(source) { continue }
+        let title = text_at(tasks,i,1).trim()
+        let goal = text_at(tasks,i,2).trim()
+        let text = if goal.is_empty() || goal == title { title.clone() } else { "$title\n\n$goal" }
+        let status = text_at(tasks,i,3)
+        let ended = status == "done" || status == "failed"
+        let archived = num_at(tasks,i,6) == 1
+        let agent = num_at(tasks,i,5)
+        let who: Option<Member> = if agent == 0 { .None } else { roles.lookup(agent) }
+        said.push(creation.clone())
+        if !choices.apply {
+            if !ended && !archived { said.push(task_recovery(source,0,status,title,text_at(tasks,i,4),history)) }
+            continue
+        }
+        let id = add_task(mut db,to,text,TASK,[])?
+        if !ended && !archived { said.push(task_recovery(source,id,status,title,text_at(tasks,i,4),history)) }
+        fresh.push((source,id))
+        if archived {
+            shelved.push(id)
+            let _ = run_sql(mut db,"UPDATE tasks SET gone=$ARCHIVED WHERE id=?",[num(id)])?
+        }
+        if !archived || status == "done" { ids.insert(source,id) }
+        if ended && who is .Some(m) {
+            let _ = run_sql(mut db, "INSERT INTO runs(task, agent, role, model, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev) SELECT ?, ?, ?, ?, ?, 'Local', '', '', '', '', '', 0, ?, '', '', '', 0, 0",
+                [num(id), txt(m.agent), txt(m.name), txt(m.model), txt(if status == "done" { DONE } else { "Failed" }), txt(old_result(text_at(tasks, i, 4)))])?
+        }
+    }
+    for (source,id) in fresh {
+        let after: Vec<u64> = []
+        for j in 0..links.len() {
+            if num_at(links,j,0) != source { continue }
+            after.push(ids.lookup(num_at(links,j,1)) ?? fail bsqlite.Error.Corrupt)
+        }
+        if !after.is_empty() { set_after(mut db,id,after)? }
+        let snapshot = imported_state(mut db,to,id,false)?
+        remember_import(mut db,"$scope/task-$source",ImportMark {id,snapshot})?
+    }
+    if choices.apply {
+        said.push("Tasks: ${fresh.len()} added${if kept > 0 { ", $kept already here" } else { "" }}${if shelved.is_empty() { "" } else { ". ${shelved.len()} of them are in the archive" }}.")
+    }
+    let timers = rust_schedules(mut old, from)?
+    for i in 0..timers.len() {
+        let key = "routine-${num_at(timers, i, 4)}"
+        let text = text_at(timers, i, 0).trim()
+        let rule = old_rule(text_at(timers, i, 1))
+        let agent = num_at(timers, i, 9)
+        let member = roles.lookup(agent)
+        let route = if member is .Some(m) { Run { task: 0, agent: m.agent.clone(), role: m.name.clone(), status: "" } }
+            else { Run { task: 0, agent: "unmapped", status: "" } }
+        let notice = rust_schedule_notice(timers, i, rule, route)
+        said.push(notice.clone())
+        let prior = read_sql(mut db, "SELECT r.id FROM routines r JOIN tasks t ON t.id=r.task WHERE r.project=? AND t.title=? AND r.rule=?", [num(to), txt(text), txt(tidy_rule(rule))])?
+        let ambiguous = false
+        for j in 0..prior.len() { if !scheduled.contains(num_at(prior, j, 0)) { ambiguous = true } }
+        let decision = import_decision(mut db, to, scope, key, text, choices, marks, ambiguous, mut said)?
+        if decision.existing > 0 {
+            let id = decision.existing
+            let prior_notice = read_sql(mut db, "SELECT o.value FROM routines r JOIN options o ON o.name='rust-schedule:' || r.project || ':' || r.task WHERE r.project=? AND r.id=?", [num(to), num(id)])?
+            if text_at(prior_notice, 0, 0) != notice {
+                said.push("Ambiguous routine match or changed Rust conditions. Skipped this schedule. Check the original before resuming.")
+            } else { said.push("Routine already here: R-$id  $rule") }
+            continue
+        }
+        if decision.creation.is_empty() { continue }
+        let .Some(who) = member else { said.push("$key blocked. Resolve the source role before importing."); continue }
+        if rule.is_empty() || text.is_empty() { said.push("$key unsupported schedule or missing instruction"); continue }
+        let first = first_due(rule)
+        let .Ok(due) = first else { said.push("$key left out: ${problem_of(first)}"); continue }
+        said.push(decision.creation.clone())
+        if !choices.apply { continue }
+        let r = Routine { project: to, rule: rule.clone(), agent: who.agent.clone(), role: who.name.clone(), model: "", node: "Local" }
+        let id = import_paused(mut db, r, text, due, notice)?
+        let _ = scheduled.insert(id)
+        let snapshot = imported_state(mut db, to, id, true)?
+        remember_import(mut db, "$scope/$key", ImportMark { id: id, snapshot: snapshot })?
+        said.push("Routine added, paused: $rule  R-$id. Review with threadlane routine preview R-$id before explicit resume.")
+    }
+    move said
+}
+
+/// Copy active memory files without overwriting local edits. The same plan
+/// runs in preview and apply, and an explicit replace keeps a durable backup.
+fn import_memory(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64, memory: str, space: str, choices: ImportChoices, apply: bool) -> Vec<str>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let said: Vec<str> = []
+    let dir = "$memory/$to/$space-$from"
+    let start = "projects/$from/"
+    let removed = read_sql(mut old, "SELECT path FROM memory_files WHERE deleted = 1 AND (path GLOB ? OR path GLOB 'space/*')", [txt("projects/$from/*")])?
+    for i in 0..removed.len() {
+        let path = text_at(removed, i, 0)
+        let short = if path.starts_with(start) { path[start.len()..path.len()].clone() } else { path.clone() }
+        if short.contains("..") || short.starts_with("/") || short.is_empty() { continue }
+        let stale = "$dir/$short"
+        if std.sys.Fs.exists(stale) ?? false {
+            if !apply {
+                said.push("Memory removed: $short (local copy will be backed up in memory-history).")
+                continue
+            }
+            let prior = std.sys.Fs.read_text(stale) ?? fail bsqlite.Error.Io
+            let backup = "$memory-history/$to/$space-$from/replaced"
+            std.sys.Fs.make_dir_all(backup) ?? fail bsqlite.Error.Io
+            if !save_projects("$backup/${memory_key(short)}-${memory_key(prior)}", prior) { fail bsqlite.Error.Io }
+            std.sys.Fs.remove(stale) ?? fail bsqlite.Error.Io
+            said.push("Memory removed: $short (local copy backed up).")
+        }
+    }
+    let files = read_sql(mut old, "SELECT path, content FROM memory_files WHERE deleted = 0 AND (path LIKE ? OR path LIKE 'space/%') ORDER BY path", [txt("projects/$from/%")])?
+    let count = 0u64
+    let copied = 0u64
+    let unchanged = 0u64
+    let kept = 0u64
+    let seen = 0u64
+    let shared = false
+    for i in 0..files.len() {
+        let path = text_at(files, i, 0)
+        let short = if path.starts_with(start) { path[start.len()..path.len()].clone() } else { path.clone() }
+        if short == "instructions.md" || short == "space/instructions.md" {
+            if apply {
+                for note in split_notes(text_at(files, i, 1)) { if add_note(mut db, to, 0, note, 4000)? { count += 1 } }
+            }
+            continue
+        }
+        if short.contains("..") || short.starts_with("/") { continue }
+        seen += 1
+        if short == "space/notes/INDEX.md" { shared = true }
+        let content = text_at(files, i, 1)
+        let file = "$dir/$short"
+        let key = "memory-$short"
+        let action = import_action(choices, key)
+        if std.sys.Fs.exists(file) ?? false {
+            let prior = std.sys.Fs.read_text(file) ?? fail bsqlite.Error.Io
+            if prior == content {
+                unchanged += 1
+                if !apply { said.push("Memory unchanged: $short.") }
+                continue
+            }
+            if action == "replace" {
+                if !apply {
+                    said.push("Memory replace: $short (your local copy will be backed up in memory-history first).")
+                    continue
+                }
+                let backup = "$memory-history/$to/$space-$from/replaced"
+                std.sys.Fs.make_dir_all(backup) ?? fail bsqlite.Error.Io
+                if !save_projects("$backup/${memory_key(short)}-${memory_key(prior)}", prior) {
+                    said.push("Cannot back up local memory $short. Kept your local edit.")
+                    kept += 1
+                    continue
+                }
+                std.sys.Fs.make_dir_all(std.path.parent(file) ?? dir) ?? {}
+                if !save_projects(file, content) {
+                    said.push("Cannot write imported memory $short. Your local copy remains backed up.")
+                    continue
+                }
+                copied += 1
+                said.push("Memory replaced: $short (local copy backed up in memory-history).")
+                continue
+            }
+            kept += 1
+            said.push("Memory local edit $short ${if apply { "kept" } else { "will be kept" }}. Use $key=replace to replace it from Rust (your copy is backed up first).")
+            continue
+        }
+        if !apply {
+            said.push("Memory new: $short.")
+            continue
+        }
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? dir) ?? {}
+        if !save_projects(file, content) { said.push("Cannot write imported memory $short."); continue }
+        copied += 1
+    }
+    if apply {
+        if seen > 0 {
+            let also = if shared { " and $dir/space/notes/INDEX.md" } else { "" }
+            let _ = add_note(mut db, to, 0, "Agents kept notes about this project in $dir. Before work that may depend on its history or on my preferences, read $dir/notes/INDEX.md$also, then only the notes that matter.", 4000)?
+        }
+        let extra: Vec<str> = []
+        if unchanged > 0 { extra.push("$unchanged unchanged") }
+        if kept > 0 { extra.push("$kept local edits kept") }
+        let summary = "Notes: $count instructions added, $copied files copied."
+        if extra.is_empty() { said.push(summary) } else { said.push("$summary ${std.text.join(extra, ", ")}.") }
+    }
+    move said
+}
+
+fn preview_import(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64, space: str, choices: ImportChoices, memory: str = "") -> Vec<str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let preview = choices.clone()
+    preview.apply = false
+    let said = import_work(mut db, mut old, from, to, space, preview)?
+    if !memory.is_empty() {
+        for line in import_memory(mut db, mut old, from, to, memory, space, choices, false)? { said.push(line.clone()) }
+    }
+    move said
+}
+
+fn apply_import(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64, space: str, choices: ImportChoices) -> Vec<str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        import_work(mut tx, mut old, from, to, space, choices)?
+    }?
+}
+
+test "Rust preview cancels cleanly and preserves decisions and dependency identities" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.SystemProcess } {
+        for dir in ["/board", ZONES] { std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io }
+        std.sys.write_text("$ZONES/UTC", "") ?? fail bsqlite.Error.Io
+        let old = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move old)
+        for sql in [
+            "CREATE TABLE agents(id INTEGER PRIMARY KEY,name TEXT,instructions TEXT,backends TEXT,models TEXT,deleted_at INTEGER)",
+            "CREATE TABLE tasks(id INTEGER PRIMARY KEY,project_id INTEGER,agent_id INTEGER,title TEXT,goal TEXT,status TEXT,result TEXT,archived_at INTEGER)",
+            "CREATE TABLE task_dependencies(task_id INTEGER,depends_on INTEGER)",
+            "CREATE TABLE timers(id INTEGER PRIMARY KEY,project_id INTEGER,agent_id INTEGER,category TEXT,recurrence TEXT,instruction TEXT,status TEXT)",
+            "INSERT INTO agents VALUES(1,'Code Review','Review.','[\"codex\",\"claude\",\"opencode\"]','{\"codex\":\"new\",\"claude\":\"sonnet\"}',NULL),(2,'Code-Review','Review.','[\"claude\"]','{}',NULL),(3,'Unsupported','Other.','[\"other\",\"codex\"]','{}',NULL)",
+            "INSERT INTO tasks VALUES(10,1,1,'Pending','context','running',NULL,NULL),(11,1,2,'Done','','done','{}',NULL),(12,1,1,'Local','','queued',NULL,NULL),(13,1,3,'Unknown','','done','{}',NULL)",
+            "INSERT INTO timers VALUES(4,1,1,'schedule','{\"rule\":\"daily\",\"hour\":17,\"minute\":0,\"zone\":\"UTC\"}','Inspect','active')"
+        ] { let _ = old.exec(sql)? }
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let preview = import_choices(["import","a","shop"]) ?? fail bsqlite.Error.Corrupt
+        assert !preview.apply && import_choices(["import","a","shop","--apply","task-10=oops"]) is .None
+        let report = std.text.join(preview_import(mut db, mut old, 1, 0, "a", preview)?, "\n")
+        assert report.contains("role-2 ambiguous") && report.contains("omitted CLI") && report.contains("opencode") && report.contains("omitted backup model") && report.contains("sonnet")
+        assert report.contains("task-13 blocked") && report.contains("fresh session")
+        assert db.query("SELECT * FROM projects")?.len() == 0 && db.query("SELECT * FROM tasks")?.len() == 0 && load_team(mut db)?.is_empty()
+        assert db.query("SELECT name FROM sqlite_master WHERE name='rust_imports'")?.len() == 0
+        add_project(mut db, "/shop")?
+        let _ = add_task(mut db, 1, "Local", TASK, [])?
+        assert save_member(mut db, [], Member { name: "Code-Review", about: "Review.", agent: "Codex", model: "original" })?.is_empty()
+        let conflict = std.text.join(preview_import(mut db, mut old, 1, 1, "a", preview)?, "\n")
+        assert conflict.contains("original") && conflict.contains("new") && conflict.contains("role-1 ambiguous") && conflict.contains("ambiguous. Use task-12=create")
+        let choices = import_choices(["import","a","shop","--apply","role-1=rename:Second","role-2=map:Code-Review","task-12=skip"]) ?? fail bsqlite.Error.Corrupt
+        let _ = apply_import(mut db, mut old, 1, 1, "a", choices)?
+        assert text_at(db.query("SELECT role FROM runs")?, 0, 0) == "Code-Review" && db.query("SELECT * FROM runs")?.len() == 1
+        assert text_at(db.query("SELECT role FROM routines WHERE paused=1")?, 0, 0) == "Second"
+        assert text_at(db.query("SELECT model FROM team WHERE name='Code-Review'")?, 0, 0) == "original"
+        let repeat = std.text.join(apply_import(mut db, mut old, 1, 1, "a", choices)?, "\n")
+        assert repeat.contains("role-1 match → Second") && repeat.contains("Tasks: 0 added")
+        // Source task 12 is explicitly skipped. A newly imported dependent must not silently become runnable.
+        let _ = old.exec("INSERT INTO tasks VALUES(15,1,1,'Needs skipped parent','','queued',NULL,NULL)")?
+        let _ = old.exec("INSERT INTO task_dependencies VALUES(15,12)")?
+        let pending_preview = std.text.join(preview_import(mut db,mut old,1,1,"a",choices)?,"\n")
+        assert pending_preview.contains("task-15 deferred: unavailable dependency task-12")
+        let pending_apply = std.text.join(apply_import(mut db,mut old,1,1,"a",choices)?,"\n")
+        assert pending_apply.contains("task-15 deferred: unavailable dependency task-12")
+        assert db.query("SELECT id FROM tasks WHERE title='Needs skipped parent'")?.is_empty()
+        assert db.query("SELECT destination FROM rust_imports WHERE source='a/1/1/task-15'")?.is_empty()
+        let _ = db.exec("UPDATE tasks SET title='Renamed' WHERE id=2")?
+        let _ = old.exec("INSERT INTO tasks VALUES(14,1,1,'Next','','queued',NULL,NULL)")?
+        let _ = old.exec("INSERT INTO task_dependencies VALUES(14,10)")?
+        let apply = ImportChoices { apply: true }
+        let again = std.text.join(apply_import(mut db, mut old, 1, 1, "a", apply)?, "\n")
+        assert again.contains("local edit") && again.contains("skipped. Use task-12=restore") && again.contains("role-1 match → Second")
+        assert text_at(db.query("SELECT after FROM tasks WHERE title='Next'")?, 0, 0) == "[2]"
+        assert db.query("SELECT * FROM routines")?.len() == 1
+        let _ = db.exec("UPDATE tasks SET gone=2 WHERE id=2")?
+        let deleted = std.text.join(apply_import(mut db, mut old, 1, 1, "a", apply)?, "\n")
+        assert deleted.contains("deleted. Use task-10=restore") && deleted.contains("Tasks: 0 added")
+        let restore = import_choices(["import","a","shop","--apply","task-10=restore","task-12=restore"]) ?? fail bsqlite.Error.Corrupt
+        let _ = apply_import(mut db, mut old, 1, 1, "a", restore)?
+        let _ = apply_import(mut db, mut old, 1, 1, "a", apply)?
+        assert db.query("SELECT * FROM tasks WHERE title='Local'")?.len() == 2
+        let parent = num_at(db.query("SELECT destination FROM rust_imports WHERE source='a/1/1/task-12'")?,0,0)
+        assert parent > 0 && parent != 1
+        let child = db.query("SELECT id,after FROM tasks WHERE title='Needs skipped parent'")?
+        assert child.len()==1 && text_at(child,0,1)=="[$parent]"
+        let restored_state = State {projects:[]}
+        let _ = sync(mut db,mut restored_state)?
+        let k = spot(restored_state.projects[0],num_at(child,0,0)) ?? fail bsqlite.Error.Io
+        assert !unmet(restored_state.projects[0],k).is_empty()
+        // Forward references import in dependency order; cycles and foreign/missing parents defer transitively.
+        let _ = old.exec("INSERT INTO tasks VALUES(16,1,1,'Forward child','','queued',NULL,NULL),(17,1,1,'Forward parent','','queued',NULL,NULL),(18,1,1,'Cycle A','','queued',NULL,NULL),(19,1,1,'Cycle B','','queued',NULL,NULL),(20,1,1,'Cycle child','','queued',NULL,NULL),(21,1,1,'Foreign child','','queued',NULL,NULL),(99,2,1,'Foreign parent','','queued',NULL,NULL)")?
+        let _ = old.exec("INSERT INTO task_dependencies VALUES(16,17),(18,19),(19,18),(20,18),(21,99)")?
+        let preview2 = std.text.join(preview_import(mut db,mut old,1,1,"a",preview)?,"\n")
+        assert preview2.contains("task-18 deferred") && preview2.contains("task-19 deferred") && preview2.contains("task-20 deferred") && preview2.contains("task-21 deferred") && !preview2.contains("task-16 deferred")
+        let _ = apply_import(mut db,mut old,1,1,"a",apply)?
+        let forward = num_at(db.query("SELECT destination FROM rust_imports WHERE source='a/1/1/task-17'")?,0,0)
+        assert forward>0 && text_at(db.query("SELECT after FROM tasks WHERE title='Forward child'")?,0,0)=="[$forward]"
+        assert db.query("SELECT id FROM tasks WHERE title IN ('Cycle A','Cycle B','Cycle child','Foreign child')")?.is_empty()
+        let _ = apply_import(mut db, mut old, 1, 1, "b", apply)?
+        assert db.query("SELECT * FROM tasks WHERE title LIKE 'Pending%'")?.len() == 2
+        assert old.query("SELECT * FROM tasks WHERE title='Pending'")?.len() == 1
+        let _ = db.exec("UPDATE team SET model='edited' WHERE name='Second'")?
+        let _ = db.exec("DELETE FROM routines")?
+        let changed = std.text.join(apply_import(mut db, mut old, 1, 1, "a", apply)?, "\n")
+        assert changed.contains("role-1 local edit") && changed.contains("deleted. Use routine-4=restore")
+        assert db.query("SELECT * FROM routines")?.len() == 0
+        let _ = db.exec("DELETE FROM team WHERE name='Second'")?
+        let removed = std.text.join(apply_import(mut db, mut old, 1, 1, "a", apply)?, "\n")
+        assert removed.contains("role-1 deleted") && find_member(load_team(mut db)?, "Second") is .None
+    }
+}

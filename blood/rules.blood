@@ -259,10 +259,37 @@ priv fn rule_mark(text: str) -> (str, str) {
     if text.starts_with("github:") { ("lock", "GitHub") } else if text.starts_with(NET_ASK) { ("globe", "Site") } else if text.contains("\n") { ("terminal", "Command") } else { ("doc.text", "Tool") }
 }
 
-const QUEUE_GUIDE: str = "Auto starts eligible work. GitHub writes ask unless you allow a supported action here in Start, Trust or Auto on Local. In Pull requests, choose Merge, then Approve merge queue. Threadlane rechecks the approved commits before merging. Older versions may lack the queue. GitHub native auto-merge is separate and its status isn’t shown here."
+const QUEUE_GUIDE: str = "Auto starts eligible work. GitHub writes ask by default and stay Ask for every unsupported action. A repository grant covers only the named actions in that repository, not shell commands, network access or other repositories. In Pull requests, choose Merge, then Approve merge queue. Threadlane rechecks current policy, worker, branch and head before each external effect, and merge also requires current exact-head checks, independent review and protected branch rules. Older versions may lack the queue. GitHub native auto-merge is separate and its status isn’t shown here."
 
-const GITHUB_SCOPES: [str; 6] = ["comment", "title", "labels", "issue", "open", "update"]
-const GITHUB_NAMES: [str; 6] = ["Post comments", "Edit issue or PR titles", "Change labels", "Create issues", "Open draft pull requests", "Update an agent-owned PR branch"]
+const GITHUB_SCOPES: [str; 10] = ["comment", "title", "labels", "issue", "open", "update", "ready", "resolve", "merge", "release"]
+const GITHUB_NAMES: [str; 10] = ["Post comments", "Edit issue or PR titles", "Change labels", "Create issues", "Open draft pull requests", "Update an agent-owned PR branch", "Mark PR ready and request reviews", "Resolve review threads", "Merge pull requests", "Create version tags and releases"]
+const GITHUB_ABOUT: [str; 10] = [
+    "Comment on issues and pull requests in this repository only."
+    "Change titles only. Body and base-branch edits still ask."
+    "Add or remove labels in this repository only."
+    "Open new issues with a title and body in this repository only."
+    "Push the task branch and open a draft pull request in this repository only."
+    "Push updates to an existing agent-owned branch and its open draft in this repository only. Force-push and unrelated branches still ask or fail closed."
+    "Mark an agent-owned pull request ready and request reviewers. Never posts a review verdict."
+    "Reply to and resolve exact review threads on the current agent-owned pull request by their exact head, base and comment source in this repository only. Mentions, slash commands and other pull requests still ask or fail closed."
+    "Merge an exact reviewed pull request only after current head CI passes, an independent approval is recorded and protected branch rules are verified. Never bypasses protections."
+    "Create a semantic version tag at a checked commit through the normal release workflow. gh release commands, deletes, credentials and security changes always ask."
+]
+// Ordinary project PR actions enabled together by the owner-only routine preset.
+// Merge, release, labels, issues and ready stay explicit separate grants.
+const ROUTINE_PR_SCOPES: [str; 5] = ["comment", "title", "open", "update", "resolve"]
+
+fn github_preset_on(s: State, project: u64, repo: str) -> bool {
+    for scope in GITHUB_SCOPES { if github_setting(s, project, repo, scope) != "Allow" { return false } }
+    true
+}
+
+fn github_routine_preset_on(s: State, project: u64, repo: str) -> bool {
+    for scope in ROUTINE_PR_SCOPES { if github_setting(s, project, repo, scope) != "Allow" { return false } }
+    true
+}
+
+fn github_routine_on(s: State, project: u64, repo: str) -> bool { github_routine_preset_on(s, project, repo) }
 
 fn github_setting(s: State, project: u64, repo: str, action: str) -> str {
     let repo = repo.lower()
@@ -285,27 +312,39 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             para(mut v,"queue-guide",QUEUE_GUIDE,body(mut v))
         }
         permission_card(s,mut v)
-        group(mut v, "github", "GitHub", "Each repository requires its own owner grant.") { mut v =>
+        group(mut v, "github", "GitHub", "Each repository requires its own owner grant. Default is Ask. Grants cover only the named repository actions below, never shell commands, network access, other repositories or unlisted changes. Revoke any action or the preset at any time.") { mut v =>
             let shown = false
             for target in s.view.github_targets {
                 if s.view.github_project != p.id { continue }
                 shown = true
                 let repo = target.clone()
+                let all_on = github_preset_on(s, p.id, repo)
+                let preset_answer = if all_on { "Allow" } else { "Ask" }
+                let routine_on = github_routine_preset_on(s, p.id, repo)
+                let routine_answer = if routine_on { "Allow" } else { "Ask" }
                 v.text("repo$repo", repo, strong(mut v))
                 v.describe_heading()
-                for n in 0..3 {
+                if !s.view.github_remote.is_empty() {
+                    para(mut v, "read-routine-$repo", "Routine PR actions · $routine_answer · Owner only", muted(mut v))
+                    para(mut v, "read-all-$repo", "All supported repo actions · $preset_answer · Owner only", muted(mut v))
+                    for n in 0..GITHUB_SCOPES.len() {
+                        let scope = GITHUB_SCOPES[n]
+                        let answer = if github_setting(s, p.id, repo, scope) == "Allow" { "Allow" } else { "Ask" }
+                        para(mut v, "read$repo$n", "${GITHUB_NAMES[n]} · $answer · Owner only", muted(mut v))
+                    }
+                    continue
+                }
+                switch_row(mut v, "github-routine-$repo", "Routine PR actions · $routine_answer", "Opt-in preset for ordinary project PR work in this repository only: comments, titles, new draft PRs, agent-owned updates and resolving exact review threads. Never enables merge, release, labels, issues, ready, deletes, security, force-push or other repositories.", routine_on, .GithubRoutine(p.id, repo.clone(), !routine_on))
+                switch_row(mut v, "github-all-$repo", "Allow all supported repo actions · $preset_answer", "Opt-in preset for this repository only. Applies only to the actions listed below, not shell commands, network access or other repositories.", all_on, .GithubPreset(p.id, repo.clone(), !all_on))
+                for n in 0..GITHUB_SCOPES.len() {
                     let scope = GITHUB_SCOPES[n]
                     let on = github_setting(s, p.id, repo, scope) == "Allow"
                     let answer = if on { "Allow" } else { "Ask" }
-                    if !s.view.github_remote.is_empty() {
-                        para(mut v, "read$repo$n", "${GITHUB_NAMES[n]} · $answer · Owner only", muted(mut v))
-                        continue
-                    }
-                    switch_row(mut v, "github$repo$n", "${GITHUB_NAMES[n]} · $answer", "", on, .GithubGrant(p.id, repo.clone(), scope.clone(), !on))
+                    rule(mut v, "github-line-$repo-$n")
+                    switch_row(mut v, "github$repo$n", "${GITHUB_NAMES[n]} · $answer", GITHUB_ABOUT[n], on, .GithubGrant(p.id, repo.clone(), scope.clone(), !on))
                 }
             }
             if !shown { para(mut v, "missing", "Ask for all actions. Open settings with a GitHub origin to configure permissions.", muted(mut v)) }
-            for n in 3..GITHUB_NAMES.len() { para(mut v, "ask$n", "${GITHUB_NAMES[n]} · Ask", muted(mut v)) }
         }
         v.col("limits", ui.Box { gap: 10.0 }) { mut v =>
             let box = framed(mut v, 4.0)

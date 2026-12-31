@@ -5,6 +5,7 @@ cd "$(dirname "$0")/../blood"
 # StrictModes checks each parent of the authorized key up to the login home.
 root=$(mktemp -d "$HOME/.threadlane-ssh.XXXXXXXX")
 trap 'if [[ -n ${server:-} ]]; then kill "$server" 2>/dev/null || true; fi; rm -rf "$root"' EXIT
+trap 'exit 1' HUP INT TERM
 for name in host client; do
   ssh-keygen -q -t ed25519 -N '' -f "$root/$name"
 done

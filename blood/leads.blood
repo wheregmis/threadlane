@@ -106,7 +106,7 @@ priv fn unfit(s: State, p: Project, node: str, agent: u64) -> str needs { std.sy
 }
 
 /// What new work would meet on a machine now, in the order in which `choose` looks.
-priv fn room_words(s: State, node: str, agent: u64, lead: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn room_words(s: State, node: str, agent: u64, lead: Run, model: str = "") -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if s.ssh.contains(node) && worker_update_busy(route(s, node)) { return "updating, so new work waits" }
     if node != "Local" && roster(route(s, node), node).is_none() { return "offline, so new work waits until it is back" }
     if is_paused(s, node) { return "paused, so new work waits" }
@@ -116,7 +116,7 @@ priv fn room_words(s: State, node: str, agent: u64, lead: Run) -> str needs { st
     let extra = if node == lead.node && !lead.publish && !lead.job.is_empty() && !s.live.any(|job| job.dir == lead.job) { 1u64 } else { 0u64 }
     let (leases, occupied) = lease_words(node)
     let slots = slot_words(s, node, cap, leases, extra)
-    let limit = if limited(s, AGENTS[agent], node) { ", ${AGENTS[agent]} is at its usage limit" } else { "" }
+    let limit = if limited(s, AGENTS[agent], node, model) { ", ${agent_words(AGENTS[agent], model)} is at its usage limit" } else { "" }
     let wait = if cap == 0 { "resource hold" } else if occupied >= cap { "lease limit reached" } else if taken(s, node, "") + extra >= cap { "dispatch limit reached" } else { "" }
     if wait.is_empty() { "$slots$limit" } else { "$slots · $wait, work can queue but execution waits$limit" }
 }
@@ -144,7 +144,7 @@ fn crew(s: State, p: Project, r: Run, starts: bool = false) -> Crew needs { std.
             else {
                 for candidate in s.nodes {
                     if !automatic_worker(s, candidate) || guest_of(s, candidate) > 0 || !has_project(s, candidate, p.id) || !offers(s, candidate, agent) { continue }
-                    choices.push("${worker_name(s, candidate)}: ${room_words(s, candidate, agent, r)}")
+                    choices.push("${worker_name(s, candidate)}: ${room_words(s, candidate, agent, r, m.model)}")
                 }
                 if choices.is_empty() { "no eligible machine currently offers ${m.agent}" } else { "" }
             }
@@ -153,7 +153,7 @@ fn crew(s: State, p: Project, r: Run, starts: bool = false) -> Crew needs { std.
         if !m.about.is_empty() { facts.push(headline(m.about, 200)) }
         facts.push("uses ${m.agent}${if m.model.is_empty() { "" } else { ", ${model_words(m.model)}" }}")
         if node.is_empty() { facts.push("automatic placement: ${std.text.join(choices, "; ")}") }
-        else { facts.push("runs on ${worker_name(s, node)}: ${room_words(s, node, agent, r)}") }
+        else { facts.push("runs on ${worker_name(s, node)}: ${room_words(s, node, agent, r, m.model)}") }
         if m.most > 0 {
             let active = taken(s, "", m.name)
             facts.push("role limit $active/${m.most} in use")
@@ -269,6 +269,7 @@ fn start_asked(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut a: 
         if run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto, delivered, source, scope) SELECT id, '$PLAN_REQUEST', ?, 'allow', ?, 1, 1, 'Automatic · Lead chat plan', 'This plan only' FROM runs WHERE id = ? AND live = 1 AND stop = 0", [txt(plan_question(plan, r, s.team)), num(unix_now().to_u64()), num(r.id)])? != 1 { return false }
         let done = reply.clone()
         done.output = a.message.clone()
+        if !claim_current(mut tx, r)? { return false }
         finish(mut tx, r, done)?
         let made = start_steps(mut tx, s, p.id, chat, r, plan)?
         let _ = run_sql(mut tx, "UPDATE runs SET plan = ? WHERE id = ?", [txt(std.json.encode(Plan { made })), num(r.id)])?
@@ -418,7 +419,7 @@ test "messages sent during an answer go in together after it, in the same sessio
         assert topic(s.projects[0], 0) == "Add export" && latest(s.projects[0], 0) == RUNNING
         // It waits, also while the agent goes on by itself.
         assert !take_turns(mut db, s)?
-        finish(mut db, first, Reply { status: DONE, output: "Reading", session: "s-1" })?
+        finish(mut db, s.projects[0].runs[0], Reply { status: DONE, output: "Reading", session: "s-1" })?
         let more = enqueue(mut db, 1, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", session: "s-1", prompt: "Here it is", auto: true })?
         let _ = sync(mut db, mut s)?
         assert more > 0 && !take_turns(mut db, s)?

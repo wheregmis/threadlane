@@ -28,6 +28,7 @@ fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
 if [ "$(uname -s)" = Darwin ]; then
   version=$("$1/Contents/MacOS/threadlane" --version)
   # The signature does not cover the name of the folder.

@@ -83,15 +83,16 @@ fn inventory_record(output: str) -> Option<InventoryRecord> {
 fn inventory_previous(p: Project, k: u64, routine: u64) -> Option<InventoryRecord> {
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len()-1-n]
-        if r.task == k && r.routine == routine && !r.live && !r.routine_result.is_empty() && r.prompt.starts_with("${p.tasks[k].text}$INVENTORY_FORM") {
+        if !r.publish && r.task == k && r.routine == routine && !r.live && !r.routine_result.is_empty() && r.prompt.starts_with("${p.tasks[k].text}$INVENTORY_FORM") {
             return inventory_record(r.output)
         }
     }
     .None
 }
 
-fn inventory_prompt(goal: str, scan: InventoryScan, prev: Option<InventoryRecord>, retry: bool) -> str {
+fn inventory_prompt(goal: str, scan: InventoryScan, prev: Option<InventoryRecord>, retry: bool, binding: str = "") -> str {
     let prompt = "$goal$INVENTORY_FORM"
+    if !binding.is_empty() { prompt.push("\nRoutine workflow binding: $binding") }
     if prev is .Some(old) {
         if retry {
             prompt.push("\nRetry only unfinished objectives. Return only missing or skipped items and unresolved label, review or workflow evidence. Recheck changed or newly opened IDs. Never repeat completed work or pending approvals.")
@@ -103,18 +104,18 @@ fn inventory_prompt(goal: str, scan: InventoryScan, prev: Option<InventoryRecord
 
 fn inventory_status(r: Run) -> str {
     if r.lead_wait { return if r.waiting == CHECK_FACT { CHECK_FACT } else { "Waiting for Lead" } }
-    if r.status != DONE || r.routine == 0 { return r.status.clone() }
+    if r.status != DONE { return r.status.clone() }
     match r.routine_result {
         "partial" => "Partial"
         "blocker" => "Blocked"
         "failure" => "Failed"
-        "unchanged" => "Checked, no change"
+        "unchanged" => if r.routine > 0 { "Checked, no change" } else { DONE }
         _ => DONE
     }
 }
 
 fn unfinished(r: Run) -> bool {
-    r.routine > 0 && (r.routine_result == "partial" || r.routine_result == "blocker" || r.routine_result == "failure")
+    r.routine_result == "partial" || r.routine_result == "blocker" || r.routine_result == "failure"
 }
 
 fn inventory_result(record: InventoryRecord, check_receipt: bool = true) -> (str, str) {
@@ -163,7 +164,7 @@ fn inventory_classify(mut db: bsqlite.Database, r: Run, reply: Reply) -> (str, b
     for i in 0..report.items.len() { report.items[i].proposal = 0 }
     let record = InventoryRecord { scan:scan.clone(), report }
     let ids = inventory_ids(scan)
-    let prior = read_sql(mut db, "SELECT output, routine_result FROM runs WHERE routine=? AND task=(SELECT task FROM runs WHERE id=?) AND id<? AND live=0 AND routine_result<>'' AND instr(prompt,?)=1 ORDER BY id DESC LIMIT 1", [num(r.routine),num(r.id),num(r.id),txt("${r.prompt.split(INVENTORY_FORM)[0]}$INVENTORY_FORM")])?
+    let prior = read_sql(mut db, "SELECT output, routine_result FROM runs WHERE publish=0 AND routine=? AND task=(SELECT task FROM runs WHERE id=?) AND id<? AND live=0 AND routine_result<>'' AND instr(prompt,?)=1 ORDER BY id DESC LIMIT 1", [num(r.routine),num(r.id),num(r.id),txt("${r.prompt.split(INVENTORY_FORM)[0]}$INVENTORY_FORM")])?
     let same = false
     if inventory_record(text_at(prior,0,0)) is .Some(old) {
         let before = inventory_ids(old.scan)

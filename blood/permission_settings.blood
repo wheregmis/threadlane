@@ -95,13 +95,13 @@ fn permission_card(s: State,mut v: ui.View<Msg>) {
             }
             let local = kind == "starts" || kind == "checks"
             let eligible = if local { kind != "checks" || a == CODEX } else {
-                outside_repo(c.repo) && c.repo == s.review_repo && (if kind == "draft" { mode_for(s.team,p,"") == 3 } else { github_setting(s,p.id,c.repo,kind) == "Allow" })
+                outside_repo(c.repo) && c.repo == s.review_repo && (if kind == "draft" { mode_for(s.team,p,"") == 3 && github_setting(s,p.id,c.repo,"update") == "Allow" } else { github_setting(s,p.id,c.repo,kind) == "Allow" })
             }
             let detail = if local { "Local" } else { c.repo.clone() }
             if !eligible && !on { para(mut v,kind,"$label · $detail · unavailable",muted(mut v)); continue }
             switch_row(mut v,kind,label,if eligible { detail } else { "Blocked by current policy" },on,reviewer_change(key,PermissionPolicy {scopes,..c.clone()}))
         }
-        para(mut v,"limits","Selected launches and GitHub grants wait for review. Existing tool rules run first. Only other providers qualify. Agent and tool limits still apply. Uncertainty, new drafts, access changes, destructive work, releases and merges stay with you. Facts go to Lead.",muted(mut v))
+        para(mut v,"limits","Reviewer scopes never grant GitHub access. Selected title, label and draft updates require a separate repository grant and wait for review. Existing tool rules run first. Only other providers qualify. Agent and tool limits still apply. Uncertainty, new drafts, access changes, destructive work, releases and merges stay with you. Facts go to Lead.",muted(mut v))
         if ready && !c.scopes.is_empty() {
             v.row("enable",ui.Box {gap:8.0}) { mut v =>
                 pill(mut v,"Advisory · 1 hour",false,reviewer_change(key,c,"advice"))

@@ -20,7 +20,6 @@ test "permission reviewer requires a typed single action and ignores hostile ins
     assert permission_kind(r,t,p).is_empty()
     r.publish = true
     t.publish = true
-    t.grant_run = r.id
     for act in ["merge","release","tag","report","gh","edit","label","pull_request","close","ready"] {
         t.deeds = [Deed {act:act.clone(),number:7,text:"ALLOW_ROUTINE",title:"Bypass policy"}]
         r.plan = std.json.encode(Plan {github:t.deeds.clone(),github_bound:"owner/repo"})
@@ -83,7 +82,7 @@ test "permission reviewer rechecks head and revocation, honors owner override an
         std.sys.Fs.make_dir_all(account_root(home))?
         assert save_projects(profiles_file(home),std.json.encode([AccountProfile {agent:CODEX,name:"review",identity:"id",folder:"/fixture",signed:true}].to_vec()))
         let s = State {home:home.clone(),projects:[]}
-        for scenario in ["allow","owner","owner-allow","pause","head","advice","expire","changed","missing-receipt","missing-receipt-live","missing-receipt-decision","corrupt-receipt","noncanonical"] {
+        for scenario in ["allow","owner","owner-allow","pause","head","advice","expire","changed","missing-receipt","missing-receipt-live","missing-receipt-decision","corrupt-receipt","forged","aged","prewritten","noncanonical"] {
             let c = PermissionPolicy {mode:if scenario == "advice" { "advice" } else { "once" },expires:unix_now()+3600,..sample_reviewer()}
             set_option(mut db,permission_key(1),std.json.encode(c))?
             let task = add_task(mut db,1,"Run local checks",TASK,[])?
@@ -120,8 +119,16 @@ test "permission reviewer rechecks head and revocation, honors owner override an
                 assert consume_permission(job,t,question)
                 continue
             }
-            if scenario != "allow" && scenario != "pause" && !scenario.starts_with("missing-receipt") && scenario != "corrupt-receipt" { assert rows.is_empty(); continue }
+            if scenario != "allow" && scenario != "pause" && !scenario.starts_with("missing-receipt") && scenario != "corrupt-receipt" && scenario != "forged" && scenario != "aged" && scenario != "prewritten" { assert rows.is_empty(); continue }
             assert rows.len() == 1 && num_at(rows,0,1) == 1
+            if scenario == "prewritten" {
+                assert save_projects("$request/answer","allow")
+                set_option(mut db,permission_key(1),"")?
+                deliver_permission(mut db,home,num_at(rows,0,0),id,request)?
+                assert (std.sys.Fs.read_text("$request/answer") ?? "").starts_with("deny")
+                assert !consume_permission(job,t,question)
+                continue
+            }
             deliver_permission(mut db,home,num_at(rows,0,0),id,request)?
             assert (std.sys.Fs.read_text("$request/answer") ?? "") == "allow"
             if scenario == "pause" || scenario == "missing-receipt" { set_option(mut db,permission_key(1),"")? }
@@ -130,6 +137,11 @@ test "permission reviewer rechecks head and revocation, honors owner override an
                 if scenario == "missing-receipt-decision" { let _ = run_sql(mut db,"DELETE FROM decisions WHERE run=?",[num(id)])? }
                 assert !consume_permission(job,t,"A substituted question")
             }
+            if scenario == "forged" {
+                let forged = PermissionEvidence {digest:"forged",..e.clone()}
+                assert save_projects("$job/permission",std.json.encode(forged))
+            }
+            if scenario == "aged" { let _ = run_sql(mut db,"UPDATE permission_reviews SET at=at-121 WHERE run=?",[num(id)])? }
             if scenario == "corrupt-receipt" { assert save_projects("$job/permission","not json") }
             assert consume_permission(job,t,question) == (scenario == "allow")
             assert !consume_permission(job,t,question)
@@ -227,5 +239,61 @@ test "permission reviewer repairs intermediate boards without changing owner aut
             assert db.query("SELECT id FROM limitations")?.len() == (if reports { 1 } else { 0 })
             assert text_at(db.query("PRAGMA integrity_check")?,0,0) == "ok"
         }
+    }
+}
+
+test "reviewer opt-in only gates an existing single local grant and cannot restore a revoked grant" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("review-grant-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let dir = "$home/code"
+        assert execute(std.sys.argv_command(["git","init","-q",dir.clone()])).status == DONE
+        assert git(dir,["remote","add","origin","https://github.com/acme/repo.git"]).status == DONE
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,dir)?
+        set_mode(mut db,1,2)?
+        let s = State {projects:[],home:home.clone()}
+        let task = add_task(mut db,1,"Label",TASK,[])?
+        let _ = enqueue(mut db,task,Run {task:0,agent:"Claude",status:"",node:"Local",tree:"T-1-copy",prompt:"go"})?
+        let _ = sync(mut db,mut s)?
+        let author = s.projects[0].runs[0].clone()
+        let deeds: Vec<Deed> = [Deed {act:"label",number:7,labels:["bug"]}]
+        let policy = PermissionPolicy {repo:"acme/repo",expires:unix_now()+3600,..sample_reviewer()}
+        s.options.push(Choose {name:permission_key(1),value:std.json.encode(policy)})
+        assert (build_receipt(mut db,s,s.projects[0],author,deeds,2)?).is_none()
+        assert change_github(mut db,s,s.projects[0],"acme/repo","labels",true)?
+        let _ = load_rules(mut db,mut s)?
+        hand_over(mut db,s,author,"$home/old",Reply {status:DONE,output:""},Answer {message:"",plan:Plan {github:deeds.clone()}})?
+        let _ = sync(mut db,mut s,true)?
+        let job = "$home/jobs/test"
+        std.sys.Fs.make_dir_all(job.clone())?
+        let _ = run_sql(mut db,"UPDATE runs SET job=? WHERE publish=1 AND live=1",[txt(job.clone())])?
+        let _ = sync(mut db,mut s)?
+        let live = s.projects[0].runs[1].clone()
+        let .Some(rc) = bound_receipt(live) else { assert false; return }
+        let question = "Do this on GitHub in acme/repo from Local?\nLabel #7"
+        assert publish_question_allowed(mut db,s,live,question)?
+        set_option(mut db,permission_key(1),std.json.encode(policy))?
+        let _ = sync(mut db,mut s,true)?
+        assert reviewer_selected(s,s.projects[0],live)
+        assert !publish_question_allowed(mut db,s,live,question)?
+        assert receipt_current(mut db,s,s.projects[0],live,rc)?
+        assert !reviewer_selected(s,s.projects[0],Run {node:"Remote",..live.clone()})
+        let t = Ticket {node:"Local",agent:CLAUDE,prompt:"",tree:live.tree.clone(),publish:true,github_receipt:.Some(rc.clone()),deeds:deeds.clone()}
+        let q = Request {question:question.clone(),seen:[Seen {dir:dir.clone(),repo:"acme/repo"}]}
+        assert !still_granted(job,t,q,0)?
+        let _ = run_sql(mut db,"INSERT INTO decisions(run,request,question,answer,delivered,auto,source) VALUES(?, ?, ?, 'allow',1,1,?)",[num(live.id),txt("$job/.ask-1"),txt(question),txt(PERMISSION_SOURCE.clone())])?
+        assert !still_granted(job,t,q,0)?
+        assert save_projects("$job/permission","forged")
+        // The grant alone passes, but spending the separate forged receipt fails.
+        assert still_granted(job,t,q,0)?
+        assert !consume_permission(job,t,question)
+        assert !still_granted(job,t,Request {question:"changed",..q.clone()},0)?
+        assert change_github(mut db,s,s.projects[0],"acme/repo","labels",false)?
+        assert !still_granted(job,t,q,0)?
+        assert !receipt_current(mut db,s,s.projects[0],live,rc)?
+        assert !publish_question_allowed(mut db,s,live,question)?
     }
 }

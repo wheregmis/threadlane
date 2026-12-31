@@ -3,6 +3,7 @@
 set -euo pipefail
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
+trap 'exit 1' HUP INT TERM
 cores=$(getconf _NPROCESSORS_ONLN)
 budget=$((cores / 4)); ((budget > 0)) || budget=1
 for n in a b; do

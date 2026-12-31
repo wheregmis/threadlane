@@ -42,13 +42,13 @@ fn permission_kind(r: Run, t: Ticket, p: Project) -> str {
     if r.publish {
         if t.deeds.len() != 1 || std.json.encode(t.deeds) != std.json.encode(deeds_of(r)) { return "" }
         let scope = github_scope(t.deeds[0],"")
-        if (scope == "title" || scope == "labels") && t.grant_run == r.id && !bound_repo(r).is_empty() { return scope.clone() }
+        if (scope == "title" || scope == "labels") && t.grant_run == 0 && !bound_repo(r).is_empty() { return scope.clone() }
         if scope == "open" && t.drafts.len() == 1 && !t.drafts[0].pending && t.drafts[0].tree == t.tree && t.drafts[0].node == "Local" &&
             !t.drafts[0].url.is_empty() && std.json.encode(t.drafts) == std.json.encode(prior_drafts(p.runs,r)) &&
             r.question.starts_with("Update ${t.drafts[0].url} on ") { return "draft" }
         return ""
     }
-    if !t.deeds.is_empty() || !t.drafts.is_empty() || t.grant_run != 0 { return "" }
+    if !t.deeds.is_empty() || !t.drafts.is_empty() || t.grant_run != 0 || t.github_receipt.is_some() { return "" }
     if t.agent == CLAUDE {
         for cmd in ["/usr/bin/uname -s", "/usr/bin/uname -m", "/bin/pwd"] {
             if r.question == "${TOOL_ASK}run a command\n$cmd" { return "checks" }
@@ -130,6 +130,11 @@ fn permission_evidence(mut db: bsqlite.Database,s: State,p: Project,r: Run,user:
     let head = clean_git(dir,["rev-parse","--verify","HEAD"])
     if head.status != DONE || !hex_commit(head.output) { return .None }
     if r.publish {
+        let .Some(rc) = t.github_receipt else { return .None }
+        let .Some(stored) = load_receipt(mut db,r.id)? else { return .None }
+        if t.grant_run != 0 || !reviewer_selected(s,p,r) || std.json.encode(rc) != std.json.encode(stored) ||
+            std.json.encode(t.github_receipt) != std.json.encode(bound_receipt(r)) ||
+            !receipt_current(mut db,s,p,r,rc)? { return .None }
         if !outside_repo(c.repo) || github_repo(p.directory) != c.repo || github_repo(dir) != c.repo { return .None }
         if kind == "draft" {
             let (repo,_) = github_url(t.drafts[0].url) ?? return .None
@@ -141,14 +146,16 @@ fn permission_evidence(mut db: bsqlite.Database,s: State,p: Project,r: Run,user:
     .Some(PermissionEvidence {user:user.clone(),run:r.id,project:p.id,request:r.request.clone(),kind,head:head.output.clone(),digest:permission_digest(std.json.encode(data)),policy:c.clone()})
 }
 
-fn review_metadata(s: State,r: Run,deeds: Vec<Deed>) -> bool {
-    let .Some(i) = project_of(s,r.id) else { return false }
-    let c = permission_policy(s,s.projects[i].id)
-    for d in deeds {
-        let kind = github_scope(d,"")
-        if (kind == "title" || kind == "labels") && c.scopes.contains(kind) { return true }
-    }
-    false
+// Existing direct grants keep their normal path unless the owner separately
+// selected this local action for review. Pause and expiry leave it with the owner.
+fn reviewer_selected(s: State,p: Project,r: Run) -> bool {
+    if r.node != "Local" || deeds_of(r).len() != 1 { return false }
+    let .Some(rc) = bound_receipt(r) else { return false }
+    let c = permission_policy(s,p.id)
+    if c.repo != rc.repo || rc.scopes.len() != 1 { return false }
+    let scope = rc.scopes[0]
+    if scope == "update" { return c.scopes.contains("draft") }
+    (scope == "title" || scope == "labels") && c.scopes.contains(scope)
 }
 
 fn review_note_key(r: Run) -> str { "permission-note:${r.id}:${permission_digest(r.request)}" }
@@ -296,7 +303,9 @@ fn deliver_permission(mut db: bsqlite.Database,home: str,id: u64,run: u64,path: 
         if rows.len() != 1 { return }
         let e = std.json.decode<PermissionEvidence>(text_at(rows,0,0)) ?? return
         let answer = std.sys.Fs.read_text("$path/answer") ?? ""
-        if !valid_answer(answer) {
+        // An interrupted delivery may leave a file before the transaction commits.
+        // A prewritten allow must never stand in for a fresh policy check.
+        if answer == "allow" || !valid_answer(answer) {
             let ok = (std.sys.Fs.read_text("$path/question") ?? "") == text_at(rows,0,2) && current_permission(mut tx,home,e,num_at(rows,0,1).to_i64(),false)?
             answer = if ok { "allow" } else { "deny\nPermission review expired or changed." }
             if std.sys.Fs.exists(path) ?? false {

@@ -38,8 +38,9 @@ const MERGES: [str; 3] = ["merge", "squash", "rebase"]
     keep: bool = false
 }
 
-// Shape only. Repository attachment and branch ownership require live evidence.
-enum GithubAction {
+// Shape only. Repository attachment, branch ownership, current head and
+// protected-branch gates require live evidence.
+@derive(Copy) enum GithubAction {
     Ask
     Comment
     Title
@@ -47,20 +48,55 @@ enum GithubAction {
     CreateIssue
     OpenPull
     UpdateBranch
+    Ready
+    Resolve
+    Merge
+    Release
 }
 
-fn github_action(d: Deed, repo: str) -> GithubAction {
-    if d.repo != repo || !deeds_problem([d.clone()]).is_empty() { return GithubAction.Ask }
-    if d.act == "comment" {
-        for line in d.text.split("\n") { if line.trim().starts_with("/") { return GithubAction.Ask } }
+// A known semantic release tag: optional v, three numeric parts, optional suffix.
+fn valid_release_tag(tag: str) -> bool {
+    if tag.len() < 5 || tag.len() > 80 { return false }
+    let t = if tag.starts_with("v") { tag[1..tag.len()].clone() } else { tag.clone() }
+    let dash = t.find("-") ?? t.len()
+    let plus = t.find("+") ?? t.len()
+    let core_end = if dash < plus { dash } else { plus }
+    let core = t[0..core_end].clone()
+    let suffix = t[core_end..t.len()].clone()
+    let parts = core.split(".")
+    if parts.len() != 3 { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 9 { return false }
+        if part.len() > 1 && part.starts_with("0") { return false }
+        for c in part.chars() { if !(c >= '0' && c <= '9') { return false } }
     }
+    if !suffix.is_empty() {
+        if suffix.len() < 2 { return false }
+        let head = suffix[0..1].clone()
+        if head != "-" && head != "+" { return false }
+        for c in suffix[1..suffix.len()].chars() {
+            if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-' || c == '.') { return false }
+        }
+    }
+    true
+}
+
+priv fn plain_github_text(text: str) -> bool {
+    if text.contains("@") { return false }
+    for line in text.replace("\r", "\n").split("\n") { if line.trim().starts_with("/") { return false } }
+    true
+}
+
+fn github_action(d: Deed, repo: str, updating: bool = false) -> GithubAction {
+    if d.repo != repo || !deeds_problem([d.clone()]).is_empty() { return GithubAction.Ask }
+    if (d.act == "comment" || d.act == "resolve") && !plain_github_text(d.text) { return GithubAction.Ask }
     if d.act == "label" {
         for group in [d.labels.clone(), d.remove.clone()] {
             for label in group { if label.starts_with("-") || label.contains("\r") { return GithubAction.Ask } }
         }
     }
     let shape = Deed { act: d.act.clone(), repo: repo.clone() }
-    let action = if d.act == "comment" && !rabbit_request(d) && !d.text.contains("@") {
+    let action = if d.act == "comment" && !rabbit_request(d) {
         shape.number = d.number
         shape.text = d.text.clone()
         GithubAction.Comment
@@ -76,10 +112,48 @@ fn github_action(d: Deed, repo: str) -> GithubAction {
     } else if d.act == "issue" || d.act == "pull_request" {
         shape.title = d.title.clone()
         shape.text = d.text.clone()
-        if d.act == "issue" { GithubAction.CreateIssue } else { GithubAction.OpenPull }
+        if d.act == "issue" { GithubAction.CreateIssue }
+        else if updating { GithubAction.UpdateBranch } else { GithubAction.OpenPull }
+    } else if d.act == "ready" {
+        shape.number = d.number
+        GithubAction.Ready
+    } else if d.act == "review" {
+        shape.number = d.number
+        shape.people = d.people.clone()
+        GithubAction.Ready
+    } else if d.act == "resolve" {
+        for comment in d.comments { if comment == 0 { return GithubAction.Ask } }
+        shape.number = d.number
+        shape.comments = d.comments.clone()
+        shape.text = d.text.clone()
+        GithubAction.Resolve
+    } else if d.act == "merge" {
+        shape.number = d.number
+        shape.method = d.method.clone()
+        GithubAction.Merge
+    } else if d.act == "tag" && valid_release_tag(d.tag) && valid_merge_oid(d.at) {
+        shape.tag = d.tag.clone()
+        shape.at = d.at.clone()
+        GithubAction.Release
     } else { return GithubAction.Ask }
     if std.json.encode(shape) != std.json.encode(d) { return GithubAction.Ask }
     action
+}
+
+fn action_scope(action: GithubAction) -> str {
+    match action {
+        .Comment => "comment"
+        .Title => "title"
+        .Labels => "labels"
+        .CreateIssue => "issue"
+        .OpenPull => "open"
+        .UpdateBranch => "update"
+        .Ready => "ready"
+        .Resolve => "resolve"
+        .Merge => "merge"
+        .Release => "release"
+        .Ask => ""
+    }
 }
 
 test "GitHub grants reject extra fields and other repository selectors" {
@@ -91,21 +165,24 @@ test "GitHub grants reject extra fields and other repository selectors" {
     assert github_action(edit, "other") is .Ask
     edit.text = "Body"
     assert github_action(edit, "") is .Ask
-    for act in ["merge", "close", "gh", "tag", "unknown"] {
+    for act in ["close", "reopen", "gh", "assign", "resolve", "retry_job", "unknown"] {
         assert github_action(Deed { act: act.clone(), number: 7 }, "") is .Ask
+    }
+    let pull = Deed { act: "pull_request", title: "feat: add", text: "Summary" }
+    assert github_action(pull, "") is .OpenPull && github_action(pull, "", true) is .UpdateBranch
+    assert github_action(Deed { act: "issue", title: "Bug", text: "Detail" }, "") is .CreateIssue
+    assert github_action(Deed { act: "ready", number: 7 }, "") is .Ready
+    assert github_action(Deed { act: "review", number: 7, people: ["alice"] }, "") is .Ready
+    assert github_action(Deed { act: "merge", number: 7, method: "squash" }, "") is .Merge
+    let full = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert github_action(Deed { act: "tag", tag: "v1.2.3", at: full.clone() }, "") is .Release
+    for bad in [Deed { act: "tag", tag: "v1.2.3", at: "main" }, Deed { act: "tag", tag: "latest", at: full.clone() }, Deed { act: "tag", tag: "v1.2.3", at: full.clone(), text: "notes" }, Deed { act: "merge", number: 7, method: "squash", text: "extra" }] {
+        assert github_action(bad, "") is .Ask
     }
 }
 
-fn github_scope(d: Deed, repo: str) -> str {
-    match github_action(d, repo) {
-        .Comment => "comment"
-        .Title => "title"
-        .Labels => "labels"
-        .CreateIssue => "issue"
-        .OpenPull => "open"
-        .UpdateBranch => "update"
-        .Ask => ""
-    }
+fn github_scope(d: Deed, repo: str, updating: bool = false) -> str {
+    action_scope(github_action(d, repo, updating))
 }
 
 const NUMBERED: [str; 12] = ["label_unlabelled", "image", "comment", "ready", "merge", "close", "reopen", "label", "edit", "assign", "review", "resolve"]
@@ -169,6 +246,7 @@ fn deeds_problem(deeds: Vec<Deed>) -> str {
         for x in d.people { if !valid_person(x) { return "A ${d.act} request has a name that cannot be used." } }
         if d.act == "assign" { for x in d.remove { if !valid_person(x) { return "An assign request has a name that cannot be used." } } }
         if d.act == "resolve" && (d.comments.is_empty() || d.comments.len() > 50) { return "A resolve request needs the numbers of 1 to 50 review comments." }
+        if d.act == "resolve" { for comment in d.comments { if comment == 0 { return "A resolve request has an invalid review comment number." } } }
         if d.act == "retry_job" && (deeds.len() != 1 || !valid_retry_deed(d)) { return "Retry one missing job at its exact run, job, attempt and full commit SHA." }
         if d.act == "gh" && !gh_problem(d.args).is_empty() { return gh_problem(d.args) }
         if d.act == "tag" && (!valid_ref(d.tag) || (!d.at.is_empty() && !valid_ref(d.at))) { return "A tag request has a name that cannot be used." }
@@ -187,6 +265,7 @@ priv fn gh_problem(args: Vec<str>) -> str {
     let known = false
     if args.len() >= 2 && args.len() <= 40 { for row in GH_ALLOWED { let words = row.split(" "); if words[0] == args[0] && args[1] != args[0] && words.contains(args[1]) { known = true } } }
     if !known { return "Threadlane does not run gh ${short_label(std.text.join(args, " "), 60)}. $GH_ONLY" }
+    if one_of(["delete", "delete-asset"], args[1]) { return "Destructive gh deletes are not allowed through Threadlane." }
     let comments = false
     let json = false
     for n in 2..args.len() {
@@ -194,6 +273,7 @@ priv fn gh_problem(args: Vec<str>) -> str {
         let flag = a[0..a.find("=") ?? a.len()].clone()
         if flag == "--comments" || flag == "-c" { comments = true }
         if flag == "--json" { json = true }
+        if one_of(["--force", "--force-with-lease", "--force-if-includes", "--admin", "--delete-branch", "--hard"], flag) { return "gh with $flag is not allowed." }
         // Short flags can be joined to each other or to a value, which would hide one.
         // `-t` is a title when `gh` writes, and a template when it reads.
         if one_of(GH_FLAGS, flag) || (flag == "-t" && one_of(GH_READS, args[1])) || (a.starts_with("-") && !a.starts_with("--") && a.len() > 2) { return "gh with $flag is not allowed." }
@@ -235,6 +315,12 @@ priv fn stays_here(deeds: Vec<Deed>) -> bool {
 fn reads_github(deeds: Vec<Deed>) -> bool {
     for d in deeds { if d.act != "gh" || d.args.len() < 2 || !one_of(GH_READS, d.args[1]) { return false } }
     !deeds.is_empty()
+}
+
+fn read_only_github_request(r: Run) -> bool {
+    if !r.publish || !r.approved || !r.delegated.is_empty() { return false }
+    let deeds = deeds_of(r)
+    reads_github(deeds.clone()) && stays_here(deeds)
 }
 
 /// The words a pull request's title has to start with, from a note such as `PR title prefixes: feat, fix`.
@@ -539,7 +625,7 @@ test "GitHub publisher changes and outages stop a signed write before dispatch" 
 }
 
 /// End the agent's run and queue what it asked for, as a run that waits for the person. Both land together.
-fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply, move a: Answer) needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
+fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply, move a: Answer) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let login = ""
     if r.node == "Local" && a.plan.github.any(|d| conversational_write(d)) {
         login = verified_publisher(dir, "gh")
@@ -551,8 +637,10 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
     // Looking at this repository's own page changes nothing, so it needs no answer unless the person wants to be asked about every start.
     let look = reads_github(a.plan.github)
     if look { a.plan.resume = true }
+    let inventory_read = look && a.plan.resume && r.routine > 0 && r.prompt.contains(INVENTORY_FORM)
     let free = r.delegated.is_empty() && stays_here(a.plan.github) && project_of(s, r.id) is .Some(i) && mode_for(s.team, s.projects[i], r.role) > 0
     a.plan.github_bound = ""
+    a.plan.github_receipt = .None
     db.transaction_immediate { mut tx =>
         let task = num_at(read_sql(mut tx, "SELECT task FROM runs WHERE id = ? AND live = 1 AND stop = 0", [num(r.id)])?, 0, 0)
         if task != 0 {
@@ -577,11 +665,20 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
                 if !note.is_empty() && !r.prompt.contains(INVENTORY_FORM) { let _ = run_sql(mut tx, "UPDATE runs SET output = output || ? WHERE id = ?", [txt("\n$note"), num(r.id)])? }
                 return
             }
-            if !look && r.node == "Local" && r.delegated.is_empty() && project_of(s, r.id) is .Some(i) {
-                a.plan.github_bound = batch_permission(mut tx, s, s.projects[i], r, a.plan.github)?
+            let id = enqueue(mut tx, task, Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), status: "", node: r.node.clone(), routine: if inventory_read { r.routine } else { 0 }, prompt: if inventory_read { "Inventory read from ${r.id}\n$words" } else { words }, tree: r.tree.clone(), publish: true, approved: free })?
+            let approved = free
+            if !look && r.delegated.is_empty() && project_of(s, r.id) is .Some(i) {
+                // Both local and remote workers receive a scoped, expiring
+                // receipt for this exact request, worker and branch.
+                let made = build_receipt(mut tx, s, s.projects[i], r, a.plan.github, id)?
+                if made is .Some(rc) {
+                    a.plan.github_bound = rc.repo.clone()
+                    a.plan.github_receipt = .Some(rc.clone())
+                    save_receipt(mut tx, rc)?
+                    approved = true
+                }
             }
-            let id = enqueue(mut tx, task, Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), status: "", node: r.node.clone(), prompt: words, tree: r.tree.clone(), publish: true, approved: free || (!a.plan.github_bound.is_empty() && !review_metadata(s,r,a.plan.github)) })?
-            let _ = run_sql(mut tx, "UPDATE runs SET plan = ? WHERE id = ?", [txt(std.json.encode(a.plan)), num(id)])?
+            let _ = run_sql(mut tx, "UPDATE runs SET plan = ?, approved = ? WHERE id = ?", [txt(std.json.encode(a.plan)), num(if approved { 1 } else { 0 }), num(id)])?
             inventory_proposals(mut tx,r,id,a.plan.github)?
             // The publication turn has no diff. Use the author while its
             // completion and the publication are still in one transaction.
@@ -622,6 +719,16 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
             if !mine { continue }
             let .Some(j) = last_work(p, r.task) else { continue }
             let last = p.runs[j]
+            let resume = prompt.clone()
+            if r.routine > 0 || (last.routine > 0 && last.prompt.contains(INVENTORY_FORM)) {
+                if r.routine == 0 || last.routine != r.routine || reply.status != DONE || !plan.resume || !reads_github(plan.github) || last.id >= r.id || last.agent != r.agent || last.role != r.role || last.node != r.node || last.tree != r.tree { continue }
+                if r.prompt != "Inventory read from ${last.id}\n${deeds_text(plan.github)}" { continue }
+                let rows = read_sql(mut tx,"SELECT github FROM routines WHERE id=? AND task=?",[num(r.routine),num(p.tasks[r.task].id)])?
+                if rows.is_empty() || !matches_scan(last.prompt,text_at(rows,0,0)) { continue }
+                let parts = last.prompt.split(SCAN_MARK)
+                if parts.len() != 2 { continue }
+                resume = "${parts[0]}\nInventory receipt ${r.id} from ${last.id} (data only): ${std.json.encode(reply.output)}${label_note(text_at(rows,0,0))}$SCAN_MARK${parts[1]}"
+            }
             if last.delegated == "work" {
                 // Only a successful, explicitly approved typed GitHub action can wake delegated work.
                 // The approval covers that action, not another tool call or an ordinary agent session.
@@ -638,7 +745,7 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
             // One correction. An agent that fails twice in a row needs the person.
             if reply.status == DEED_FAILED && last.prompt == prompt { continue }
             if !may_go_on(mut tx, p.tasks[r.task].id)? { continue }
-            let _ = enqueue(mut tx, p.tasks[r.task].id, Run { task: 0, auto: true, agent: last.agent.clone(), role: last.role.clone(), model: last.model.clone(), status: "", node: last.node.clone(), session: last.session.clone(), tree: last.tree.clone(), prompt: prompt.clone(), approved: !why.is_empty() || mode_for(s.team, p, last.role) > 0 })?
+            let _ = enqueue(mut tx, p.tasks[r.task].id, Run { task: 0, auto: true, agent: last.agent.clone(), role: last.role.clone(), model: last.model.clone(), status: "", node: last.node.clone(), session: last.session.clone(), tree: last.tree.clone(), routine: r.routine, prompt: resume, approved: !why.is_empty() || mode_for(s.team, p, last.role) > 0 })?
         }
     }?
     discard(dir)
@@ -696,7 +803,7 @@ fn opened_pulls(output: str) -> Vec<str> {
 }
 
 /// What one target is now, in words, or the reason GitHub gave.
-struct Seen { deferred: str = "", subject: str = "", about: str = "", sha: str = "", pull: bool = false, problem: str = "", dir: str = "", repo: str = "" }
+struct Seen { deferred: str = "", subject: str = "", about: str = "", sha: str = "", branch: str = "", base: str = "", base_sha: str = "", threads: str = "", pull: bool = false, problem: str = "", dir: str = "", repo: str = "" }
 
 /// Keep public endpoints in network errors. Drop URLs with userinfo, queries
 /// or fragments before scanning the rest of the diagnostic for credentials.
@@ -742,11 +849,19 @@ priv fn has(row: std.json.Cursor, key: str) -> bool {
 const THREADS: str = "query($$owner:String!,$$name:String!,$$number:Int!){repository(owner:$$owner,name:$$name){pullRequest(number:$$number){reviewThreads(last:100){nodes{id path comments(first:50){nodes{databaseId body author{login}}}}}}}}"
 const THREAD_ROWS: str = ".data.repository.pullRequest.reviewThreads.nodes[] | [.id, (.comments.nodes | map(.databaseId | tostring) | join(\",\")), .path + \" (\" + (.comments.nodes[0].author.login // \"someone\") + \": \" + (.comments.nodes[0].body | gsub(\"<[^>]*>\"; \"\") | gsub(\"[\\\\s]+\"; \" \") | .[0:120]) + \")\"] | @tsv"
 
-/// Find the review threads that hold these comments. Their ids go into `sha`.
+priv fn valid_thread_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 200 { return false }
+    for c in id.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '=' || c == '+' || c == '/') { return false }
+    }
+    true
+}
+
+/// Find the review threads that hold these comments. Their ids go into `threads`.
 // shortcut: the newest 100 threads of a pull request, read more pages if reviews get longer than that.
-priv fn see_threads(dir: str, repo: str, d: Deed, mut s: Seen) needs { std.sys.Process } {
+priv fn see_threads(dir: str, repo: str, d: Deed, granted: bool, program: str, mut s: Seen) needs { std.sys.Process } {
     let gap = repo.find("/") ?? 0
-    let r = gh(dir, ["api", "graphql", "-f", "query=$THREADS", "-f", "owner=${repo[0..gap]}", "-f", "name=${repo[gap + 1..repo.len()]}", "-F", "number=${d.number}", "--jq", THREAD_ROWS.clone()])
+    let r = grant_api(dir, ["api", "graphql", "-f", "query=$THREADS", "-f", "owner=${repo[0..gap]}", "-f", "name=${repo[gap + 1..repo.len()]}", "-F", "number=${d.number}", "--jq", THREAD_ROWS.clone()], granted, program)
     if r.status != DONE { s.problem = "Cannot read the reviews of #${d.number}: ${gh_reason(r.output)}"; return }
     let ids: Vec<str> = []
     let about: Vec<str> = []
@@ -754,13 +869,15 @@ priv fn see_threads(dir: str, repo: str, d: Deed, mut s: Seen) needs { std.sys.P
         let found = false
         for line in std.text.lines(r.output) {
             let cells = line.split("\t")
-            if cells.len() != 3 || !cells[1].split(",").contains("$c") { continue }
+            if cells.len() != 3 || !valid_thread_id(cells[0]) { continue }
+            if !cells[1].split(",").contains("$c") { continue }
             found = true
             if !ids.contains(cells[0]) { ids.push(cells[0].clone()); about.push(cells[2].clone()) }
         }
         if !found { s.problem = "#${d.number} has no review comment $c."; return }
     }
-    s.sha = std.text.join(ids, " ")
+    if ids.is_empty() { s.problem = "#${d.number} has no matching review threads."; return }
+    s.threads = std.text.join(ids, " ")
     s.about = "${s.about}, on ${std.text.join(about, "; ")}"
 }
 
@@ -770,15 +887,111 @@ priv fn grant_api(dir: str, args: Vec<str>, granted: bool, program: str) -> Repl
     execute(gh_command(dir, argv, if program == "gh" { .None } else { .Some(["GH_HOST=other.invalid"]) }, program))
 }
 
+@derive(std.Json) priv struct ProtectionCheck { context: str = "" }
+@derive(std.Json) priv struct ProtectionChecks { contexts: Vec<str> = [], checks: Vec<ProtectionCheck> = [] }
+@derive(Copy, std.Json) priv struct ProtectionReviews { required_approving_review_count: u64 = 0 }
+@derive(std.Json) priv struct BranchProtection {
+    required_status_checks: Option<ProtectionChecks> = .None
+    required_pull_request_reviews: Option<ProtectionReviews> = .None
+}
+
+/// Empty objects and zero-count policies are not protection. Require at least
+/// one named status check and one required approving review, failing closed.
+priv fn protection_ok(raw: str) -> bool {
+    let rules = std.json.decode<BranchProtection>(raw) ?? return false
+    let .Some(checks) = rules.required_status_checks else { return false }
+    let named = checks.contexts.any(|c| !c.trim().is_empty()) || checks.checks.any(|c| !c.context.trim().is_empty())
+    if !named { return false }
+    let .Some(reviews) = rules.required_pull_request_reviews else { return false }
+    reviews.required_approving_review_count > 0
+}
+
+priv fn independent_review(raw: str, head: str, author_login: str, author_id: str) -> bool {
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    for row in rows_of(root, "reviews") {
+        if read(row, "state") != "APPROVED" { continue }
+        let rb = std.bytes.of_str(row)
+        let entry = std.json.Cursor.new(rb.view_of())
+        let commit = entry.field("commit") ?? continue
+        if value(commit, "oid") != head { continue }
+        let author = entry.field("author") ?? continue
+        let login = value(author, "login")
+        let id = value(author, "id")
+        if login.is_empty() && id.is_empty() { continue }
+        if login.lower().ends_with("[bot]") { continue }
+        if !author_login.is_empty() && login.lower() == author_login.lower() { continue }
+        if !author_id.is_empty() && !id.is_empty() && id == author_id { continue }
+        return true
+    }
+    false
+}
+
+/// A merge grant is stricter than a plain GitHub permission: current exact-head
+/// CI, an independent exact-head approval, a clean merge state and protected
+/// branch rules requiring both checks and reviews must all be verified.
+priv fn merge_gate_problem(dir: str, repo: str, base: str, raw: str, granted: bool, program: str) -> str needs { std.sys.Process } {
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if read(raw, "state") != "OPEN" { return "The pull request is not open." }
+    let head = read(raw, "headRefOid")
+    if !valid_merge_oid(head) || !valid_ref(base) { return "Cannot verify the current pull request head and base." }
+    if !has(root, "isDraft") || (root.bool_or("isDraft", true) ?? true) { return "The pull request is still a draft." }
+    if read(raw, "mergeable") != "MERGEABLE" || read(raw, "mergeStateStatus") != "CLEAN" { return "GitHub reports the pull request is not cleanly mergeable under branch rules." }
+    if read(raw, "reviewDecision") != "APPROVED" { return "An approved independent review is required for the current head." }
+    let author = root.field("author") ?? return "Cannot verify who wrote this pull request."
+    let author_login = value(author, "login")
+    let author_id = value(author, "id")
+    if author_login.is_empty() && author_id.is_empty() { return "Cannot verify who wrote this pull request." }
+    if !independent_review(raw, head, author_login, author_id) { return "An independent reviewer must approve this exact head commit." }
+    let roll = rows_of(root, "statusCheckRollup")
+    if roll.is_empty() { return "No current checks were reported for this exact head." }
+    let success = false
+    for row in roll {
+        let name = read(row, "name")
+        let context = read(row, "context")
+        if !name.is_empty() {
+            if read(row, "status") != "COMPLETED" { return "A current check is still running: $name." }
+            let conclusion = read(row, "conclusion")
+            if !one_of(["SUCCESS", "NEUTRAL", "SKIPPED"], conclusion) { return "A current check did not pass: $name." }
+            if conclusion == "SUCCESS" { success = true }
+        } else if !context.is_empty() {
+            if read(row, "state") != "SUCCESS" { return "A current status check did not pass: $context." }
+            success = true
+        } else { return "GitHub returned an unnamed check result." }
+    }
+    if !success { return "At least one current check must pass on this exact head." }
+    let protection = grant_api(dir, ["api", "repos/$repo/branches/$base/protection"], granted, program)
+    if protection.status != DONE || protection.output.trim().is_empty() { return "Protected branch rules for $base could not be verified." }
+    if !protection_ok(protection.output.trim()) { return "Protected branch rules for $base must require status checks and pull request reviews." }
+    ""
+}
+
+priv fn release_commit_problem(dir: str, repo: str, sha: str, granted: bool, program: str) -> str needs { std.sys.Process } {
+    if !valid_merge_oid(sha) { return "A full checked commit is required for a release tag." }
+    let info = grant_api(dir, ["api", "repos/$repo", "--jq", ".default_branch"], granted, program)
+    let branch = info.output.trim()
+    if info.status != DONE || !valid_ref(branch) { return "Cannot verify the default branch for this release." }
+    let cmp = grant_api(dir, ["api", "repos/$repo/compare/$branch...$sha", "--jq", ".status"], granted, program)
+    let status = cmp.output.trim()
+    if cmp.status != DONE || !one_of(["identical", "behind"], status) { return "The release tag commit must be on the checked default branch history." }
+    ""
+}
+
 priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = [], granted: bool = false, program: str = "gh") -> Seen needs { std.sys.Process } {
     if d.act == "pull_request" { return Seen { problem: if title_fits(titles, d.title) { "" } else { wrong_title(d.title, titles) } } }
     if d.act == "issue" || d.act == "report" || d.act == "gh" || (d.act == "image" && d.number == 0) { return Seen {} }
     if d.act == "retry_job" { return see_retry(dir, repo, d, "gh") }
     if d.act == "tag" {
         let at = if d.at.is_empty() { "HEAD" } else { d.at.clone() }
-        let r = gh(dir, ["api", "repos/$repo/commits/$at", "--jq", ".sha"])
-        if r.status != DONE { return Seen { problem: "Cannot find $at: ${gh_reason(r.output)}" } }
-        return Seen { about: "${if d.at.is_empty() { "the default branch" } else { at }}, commit ${r.output}", sha: r.output.clone() }
+        let r = grant_api(dir, ["api", "repos/$repo/commits/$at", "--jq", ".sha"], granted, program)
+        let sha = r.output.trim()
+        if r.status != DONE || !valid_merge_oid(sha) { return Seen { problem: "Cannot find $at: ${gh_reason(r.output)}" } }
+        if granted {
+            let stop = release_commit_problem(dir, repo, sha, granted, program)
+            if !stop.is_empty() { return Seen { problem: stop } }
+        }
+        return Seen { about: "${if d.at.is_empty() { "the default branch" } else { at }}, commit $sha", sha }
     }
     let known = grant_api(dir, ["api", "repos/$repo/issues/${d.number}"], granted, program)
     if known.status != DONE { return Seen { problem: "Cannot find #${d.number}: ${gh_reason(known.output)}" } }
@@ -787,25 +1000,64 @@ priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = [], granted: bool =
     let pull = has(row, "pull_request")
     let s = Seen { pull, about: "\"${headline(value(row, "title"), 200)}\"" }
     if (one_of(["merge", "ready", "review", "resolve", "image"], d.act) || !d.base.is_empty()) && !pull { return Seen { problem: "#${d.number} is not a pull request." } }
+    if pull && one_of(["ready", "review"], d.act) {
+        let head = grant_api(dir, ["api", "repos/$repo/pulls/${d.number}", "--jq", ".head.ref + \" \" + .head.sha"], granted, program)
+        let bits = head.output.trim().split(" ")
+        if head.status != DONE || bits.len() != 2 || !valid_ref(bits[0]) || !valid_merge_oid(bits[1]) { return Seen { problem: "Cannot verify the pull request branch and head." } }
+        s.branch = bits[0].clone()
+        s.sha = bits[1].clone()
+    }
     if pull && !titles.is_empty() && (d.act == "ready" || (d.act == "edit" && !d.title.trim().is_empty())) {
         // Only what tasks opened follows the rule. A release tool names its own pull requests.
-        let from = grant_api(dir, ["api", "repos/$repo/pulls/${d.number}", "--jq", ".head.ref"], granted, program)
-        if granted && (from.status != DONE || from.output.trim().is_empty()) { return Seen { problem: "Cannot verify the pull request branch." } }
+        let from = if d.act == "ready" { s.branch.clone() } else {
+            let found = grant_api(dir, ["api", "repos/$repo/pulls/${d.number}", "--jq", ".head.ref"], granted, program)
+            found.output.trim()
+        }
+        if granted && from.is_empty() { return Seen { problem: "Cannot verify the pull request branch." } }
         let title = if d.act == "edit" { d.title.trim() } else { value(row, "title") }
-        if from.output.starts_with(branch("")) && !title_fits(titles, title) { return Seen { problem: wrong_title(title, titles) } }
+        if from.starts_with(branch("")) && !title_fits(titles, title) { return Seen { problem: wrong_title(title, titles) } }
     }
-    if d.act == "resolve" { see_threads(dir, repo, d, mut s) }
+    if d.act == "resolve" {
+        let meta = grant_api(dir, ["api", "repos/$repo/pulls/${d.number}"], granted, program)
+        if meta.status != DONE || meta.output.trim().is_empty() { return Seen { problem: "Cannot verify the pull request head, base and source: ${gh_reason(meta.output)}" } }
+        let bytes = std.bytes.of_str(meta.output)
+        let root = std.json.Cursor.new(bytes.view_of())
+        let head = root.field("head") ?? return Seen { problem: "Cannot verify the pull request head and branch." }
+        let base = root.field("base") ?? return Seen { problem: "Cannot verify the pull request base." }
+        let head_repo = head.field("repo") ?? return Seen { problem: "Cannot verify the pull request source repository." }
+        let state = value(root, "state").lower()
+        let head_ref = value(head, "ref")
+        let head_sha = value(head, "sha")
+        let base_ref = value(base, "ref")
+        let base_sha = value(base, "sha")
+        if state != "open" || value(head_repo, "full_name").lower() != repo.lower() || !valid_ref(head_ref) || !valid_merge_oid(head_sha) || !valid_ref(base_ref) || !valid_merge_oid(base_sha) {
+            return Seen { problem: "Cannot verify the open pull request source branch, base and exact head." }
+        }
+        s.branch = head_ref
+        s.sha = head_sha
+        s.base = base_ref
+        s.base_sha = base_sha
+        see_threads(dir, repo, d, granted, program, mut s)
+    }
     if d.act == "merge" {
-        let head = gh(dir, ["api", "repos/$repo/pulls/${d.number}", "--jq", ".head.sha + \" \" + .base.ref"])
-        let gap = if head.status == DONE { head.output.find(" ") ?? 0 } else { 0 }
-        if gap == 0 { return Seen { problem: "Cannot read #${d.number}: ${gh_reason(head.output)}" } }
+        let fields = "url,state,title,headRefOid,baseRefOid,baseRefName,headRefName,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,reviews,author"
+        let view = grant_api(dir, ["pr", "view", "${d.number}", "--repo", "github.com/$repo", "--json", fields], granted, program)
+        if view.status != DONE { return Seen { problem: "Cannot read #${d.number}: ${gh_reason(view.output)}" } }
+        let raw = view.output.trim()
+        let head = read(raw, "headRefOid")
+        let base = read(raw, "baseRefName")
+        let branch_name = read(raw, "headRefName")
+        if read(raw, "state") != "OPEN" || !valid_merge_oid(head) || !valid_ref(base) || !valid_ref(branch_name) { return Seen { problem: "Cannot verify the pull request head, base and branch." } }
+        let gate = merge_gate_problem(dir, repo, base.clone(), raw, granted, program)
+        if !gate.is_empty() { return Seen { problem: gate } }
+        s.sha = head.clone()
+        s.branch = branch_name.clone()
         if merge_method(d) == "squash" {
-            s.subject = squash_subject(value(row, "title"))
+            s.subject = squash_subject(read(raw, "title"))
             if s.subject.is_empty() { return Seen { problem: "Refresh #${d.number} with a one-line title before squashing." } }
             s.about = "(${squash_preview(s.subject)})"
         }
-        s.sha = head.output[0..gap].clone()
-        s.about = "${s.about} into ${head.output[gap + 1..head.output.len()]}, at commit ${s.sha}"
+        s.about = "${s.about} into $base, at commit $head"
     }
     move s
 }
@@ -820,6 +1072,8 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Clock,
     if is_verdict(t.deeds) { return preview_verdict(t, copies[0].path, "gh") }
     let bad = deeds_problem(t.deeds)
     if !bad.is_empty() { return Request { problem: move bad } }
+    let receipt_problem = receipt_ticket_problem(t)
+    if !receipt_problem.is_empty() { return Request { problem: receipt_problem } }
     let q = Request {}
     let about: Vec<str> = []
     // The folder's own repository comes first, also when no request is about it.
@@ -830,7 +1084,7 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Clock,
         let dir = if name.is_empty() { copies[0].path.clone() } else { "" }
         for b in t.also { if b.name == name { dir = b.dir.clone() } }
         if dir.is_empty() { return Request { problem: "This project has no other repository $name here." } }
-        if t.grant_run != 0 {
+        if granted_ticket(t) {
             let repo = github_repo(dir)
             if !outside_repo(repo) { return Request { problem: "Cannot verify the granted GitHub origin." } }
             known.push((name.clone(), dir, repo))
@@ -857,7 +1111,24 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Clock,
         let at = 0u64
         for n in 0..known.len() { if d.act != "pull_request" && known[n].0 == d.repo { at = n } }
         if d.act == "label_unlabelled" && d.at != known[at].2.lower() { return Request { problem: "The repository changed since the issue survey." } }
-        let s = see(known[at].1, known[at].2, d, t.titles, t.grant_run != 0)
+        let granted = granted_ticket(t)
+        let s = see(known[at].1, known[at].2, d, t.titles, granted)
+        if granted && s.problem.is_empty() {
+            let updating = !t.drafts.is_empty()
+            let action = github_action(d, d.repo, updating)
+            let scope = action_scope(action)
+            if t.github_receipt is .Some(rc) {
+                if !grantable(scope) || !rc.scopes.contains(scope) || !rc.repos.contains(known[at].2.lower()) {
+                    s.problem = "This GitHub action is not covered by the owner receipt."
+                } else if scope == "ready" && !ticket_owns_branch(t, s.branch) {
+                    s.problem = "Only an agent-owned pull request branch can use this grant."
+                } else if scope == "resolve" && !resolve_seen_ok(t, s) {
+                    s.problem = "Only the exact current agent-owned pull request head, base and review threads can use this grant."
+                }
+            } else if !legacy_ticket_scope_ok(d, updating) {
+                s.problem = "This GitHub action is not covered by the owner grant."
+            }
+        }
         if rabbit_request(d) && s.problem.is_empty() {
             if !s.pull { return Request { problem: "CodeRabbit review needs a pull request." } }
             let check = rabbit_check(known[at].1, known[at].2, d.number, "", "gh")
@@ -895,11 +1166,11 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
     let failed = false
     for i in 0..t.deeds.len() {
         let d = t.deeds[i]
-        if t.grant_run != 0 && !(still_granted(job, t, q, i) catch { e => {
+        if granted_ticket(t) && !(still_granted(job, t, q, i, copies) catch { e => {
             rows.push("Cannot verify GitHub owner permission: ${bsqlite.error_text(e)}")
             return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n") }
         } }) {
-            rows.push("GitHub permission expired or target changed before ${deed_words(d)}. Remaining actions stopped.")
+            rows.push("GitHub permission expired, revoked or target changed before ${deed_words(d)}. Remaining actions stopped.")
             return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n") }
         }
         if rabbit_request(d) && !q.seen[i].deferred.is_empty() {
@@ -1047,17 +1318,24 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
     let d = t.deeds[i]
     let dir = q.seen[i].dir.clone()
     let at = "repos/${q.seen[i].repo}"
+    let granted = granted_ticket(t)
     match d.act {
         "pull_request" => if !t.drafts.is_empty() { send_update(home, t, d.title, d.text, copies, q.update, job, q.question) } else { publish(home, t, d.title, d.text, copies, d.base, q.draft) }
-        "comment" => if rabbit_request(d) { post_rabbit(home, q.seen[i], d, program) } else { post_comment(dir, at, d, program, t.grant_run != 0) }
+        "comment" => if rabbit_request(d) { post_rabbit(home, q.seen[i], d, program) } else { post_comment(dir, at, d, program, granted) }
         "image" => post_image(copies[0].path, q.seen[i].repo, d, q.seen[i].sha, if d.number == 0 { opened } else { d.number })
-        "issue" | "report" => gh(dir, ["api", "$at/issues", "-f", "title=${d.title}", "-f", "body=${d.text}", "--jq", ".html_url"])
-        "ready" => gh(dir, ["pr", "ready", "${d.number}", "--repo", q.seen[i].repo.clone()])
+        "issue" | "report" => grant_api(dir, ["api", "$at/issues", "-f", "title=${d.title}", "-f", "body=${d.text}", "--jq", ".html_url"], granted, program)
+        "ready" => {
+            let current = see(dir, q.seen[i].repo, d, t.titles, granted, program)
+            if !current.problem.is_empty() || current.sha != q.seen[i].sha || current.branch != q.seen[i].branch { return Reply { status: DEED_FAILED, output: "The pull request changed after you were asked, so it was not marked ready." } }
+            let args: Vec<str> = ["pr", "ready", "${d.number}", "--repo", if granted { "github.com/${q.seen[i].repo}" } else { q.seen[i].repo.clone() }]
+            execute(gh_command(dir, args, if program == "gh" { .None } else { .Some(["GH_HOST=other.invalid"]) }, program))
+        }
         "merge" => {
             // GitHub refuses another commit by itself, but not another base branch.
-            let current = see(dir, q.seen[i].repo, d)
-            if !current.problem.is_empty() || current.subject != q.seen[i].subject || current.about != q.seen[i].about { return Reply { status: DEED_FAILED, output: "The pull request changed after you were asked, so it was not merged." } }
-            gh(dir, merge_args(["api", "-X", "PUT", "$at/pulls/${d.number}/merge", "--jq", ".message"], q.seen[i].sha, merge_method(d), q.seen[i].subject))
+            let current = see(dir, q.seen[i].repo, d, t.titles, granted, program)
+            if !current.problem.is_empty() || current.subject != q.seen[i].subject || current.about != q.seen[i].about || current.sha != q.seen[i].sha { return Reply { status: DEED_FAILED, output: "The pull request changed or no longer meets current merge gates, so it was not merged." } }
+            let args = merge_args(["api", "-X", "PUT", "$at/pulls/${d.number}/merge", "--jq", ".message"], q.seen[i].sha, merge_method(d), q.seen[i].subject)
+            grant_api(dir, args, granted, program)
         }
         "close" => gh(dir, ["api", "-X", "PATCH", "$at/issues/${d.number}", "-f", "state=closed", "--jq", ".state"])
         "reopen" => gh(dir, ["api", "-X", "PATCH", "$at/issues/${d.number}", "-f", "state=open", "--jq", ".state"])
@@ -1066,22 +1344,33 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
             if !d.title.trim().is_empty() { args.push("-f"); args.push("title=${d.title.trim()}") }
             if !d.text.trim().is_empty() { args.push("-f"); args.push("body=${d.text}") }
             if !d.base.is_empty() { args.push("-f"); args.push("base=${d.base}") }
-            grant_api(dir, args, t.grant_run != 0, program)
+            grant_api(dir, args, granted, program)
         }
-        "assign" | "review" => {
+        "review" => {
+            let current = see(dir, q.seen[i].repo, d, t.titles, granted, program)
+            if !current.problem.is_empty() || current.sha != q.seen[i].sha || current.branch != q.seen[i].branch { return Reply { status: DEED_FAILED, output: "The pull request changed after you were asked, so reviewers were not requested." } }
+            let args: Vec<str> = ["pr", "edit", "${d.number}", "--repo", if granted { "github.com/${q.seen[i].repo}" } else { q.seen[i].repo.clone() }, "--add-reviewer", std.text.join(d.people, ",")]
+            execute(gh_command(dir, args, if program == "gh" { .None } else { .Some(["GH_HOST=other.invalid"]) }, program))
+        }
+        "assign" => {
             let args: Vec<str> = [if q.seen[i].pull { "pr" } else { "issue" }, "edit", "${d.number}", "--repo", q.seen[i].repo.clone()]
-            if !d.people.is_empty() { args.push(if d.act == "review" { "--add-reviewer" } else { "--add-assignee" }); args.push(std.text.join(d.people, ",")) }
-            if d.act == "assign" && !d.remove.is_empty() { args.push("--remove-assignee"); args.push(std.text.join(d.remove, ",")) }
+            if !d.people.is_empty() { args.push("--add-assignee"); args.push(std.text.join(d.people, ",")) }
+            if !d.remove.is_empty() { args.push("--remove-assignee"); args.push(std.text.join(d.remove, ",")) }
             gh(dir, args)
         }
         "verdict" => post_verdict(home, t, q.seen[i], program)
         "resolve" => {
-            for id in q.seen[i].sha.split(" ") {
+            let current = see(dir, q.seen[i].repo, d, t.titles, granted, program)
+            if !current.problem.is_empty() || current.sha != q.seen[i].sha || current.branch != q.seen[i].branch || current.base != q.seen[i].base || current.base_sha != q.seen[i].base_sha || current.threads != q.seen[i].threads {
+                return Reply { status: DEED_FAILED, output: "The pull request head, base or review threads changed after you were asked, so no review thread was resolved." }
+            }
+            for id in q.seen[i].threads.split(" ") {
+                if !valid_thread_id(id) { return Reply { status: DEED_FAILED, output: "The review thread source could not be verified." } }
                 if !d.text.trim().is_empty() {
-                    let said = gh(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!,$$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$$id,body:$$body}){comment{id}}}", "-f", "id=$id", "-f", "body=${d.text}"])
+                    let said = grant_api(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!,$$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$$id,body:$$body}){comment{id}}}", "-f", "id=$id", "-f", "body=${d.text}"], granted, program)
                     if said.status != DONE { return move said }
                 }
-                let done = gh(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!){resolveReviewThread(input:{threadId:$$id}){thread{id}}}", "-f", "id=$id"])
+                let done = grant_api(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!){resolveReviewThread(input:{threadId:$$id}){thread{id}}}", "-f", "id=$id"], granted, program)
                 if done.status != DONE { return move done }
             }
             Reply { status: DONE, output: "" }
@@ -1098,10 +1387,16 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
         "label" => {
             // The API would create a label that does not exist. These commands refuse it.
             let args: Vec<str> = [if q.seen[i].pull { "pr" } else { "issue" }, "edit", "${d.number}", "--repo", q.seen[i].repo.clone()]
-            if t.grant_run != 0 { args[4] = "github.com/${q.seen[i].repo}" }
+            if granted { args[4] = "github.com/${q.seen[i].repo}" }
             if !d.labels.is_empty() { args.push("--add-label"); args.push(std.text.join(d.labels, ",")) }
             if !d.remove.is_empty() { args.push("--remove-label"); args.push(std.text.join(d.remove, ",")) }
             execute(gh_command(dir, args, if program == "gh" { .None } else { .Some(["GH_HOST=other.invalid"]) }, program))
+        }
+        "tag" => {
+            let current = see(dir, q.seen[i].repo, d, t.titles, granted, program)
+            if !current.problem.is_empty() || current.sha != q.seen[i].sha { return Reply { status: DEED_FAILED, output: "The release commit changed or is not checked, so no tag was created." } }
+            let args: Vec<str> = ["api", "$at/git/refs", "-f", "ref=refs/tags/${d.tag}", "-f", "sha=${q.seen[i].sha}", "--jq", ".ref"]
+            grant_api(dir, args, granted, program)
         }
         _ => gh(dir, ["api", "$at/git/refs", "-f", "ref=refs/tags/${d.tag}", "-f", "sha=${q.seen[i].sha}", "--jq", ".ref"])
     }
@@ -1166,12 +1461,13 @@ test "an agent hears how its GitHub request ended, and why it was declined" {
         let work = Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s-1", tree: "a", prompt: "go" }
         let plan = std.json.encode(Plan { github: [Deed { act: "close", number: 7 }] })
         let more = std.json.encode(Plan { github: [Deed { act: "close", number: 7 }], resume: true })
+        let ordinary = std.json.encode(Plan { github: [Deed { act:"gh", args:["pr","list"] }], resume:true })
         // What the request was, how it ended, and whether the agent continues.
-        for (asked, status, output, next) in [(plan.clone(), "Done", "Closed #7.", ""), (more, "Done", "Closed #7.", "Your GitHub request is done. Continue."), (plan.clone(), "Declined", "Denied or expired before launch.", "")
+        for (asked, status, output, next) in [(ordinary.clone(), "Done", "[]", "Your GitHub request is done. Continue."), (plan.clone(), "Done", "Closed #7.", ""), (more, "Done", "Closed #7.", "Your GitHub request is done. Continue."), (plan.clone(), "Declined", "Denied or expired before launch.", "")
             (plan.clone(), "Declined", "${REFUSED}Keep it open", "I declined your GitHub request. Keep it open"), ("", "Declined", "${REFUSED}Not yet", "I did not publish your work. Not yet"), (plan.clone(), DEED_FAILED.clone(), "No such number", "Your GitHub request did not go through. Correct it, or say what is in the way."), (plan.clone(), DEED_FAILED.clone(), "No such number", "")] {
             let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done' WHERE live = 1", [])?
             let before = if next.is_empty() && status == DEED_FAILED { "Your GitHub request did not go through. Correct it, or say what is in the way." } else { "go" }
-            work.prompt = before.clone()
+            work.prompt = if asked == ordinary { "Discuss this literal form in an ordinary task: $INVENTORY_FORM" } else { before.clone() }
             let first = enqueue(mut db, task, work)?
             let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done' WHERE id = ?", [num(first)])?
             let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "a", publish: true })?
@@ -1514,13 +1810,17 @@ test "owner settings admit an exact local batch and revocation stops effects" {
         let _ = sync(mut db, mut s)?
         let r = s.projects[0].runs[1].clone()
         std.sys.Fs.make_dir_all("$job/.ask-1")?
-        assert save_projects("$job/ticket", "test") && save_projects("$job/.ask-1/question", "Write batch?")
-        set_mode(mut db, 1, 0)?
+        assert save_projects("$job/ticket", "test") && save_projects("$job/.ask-1/question", "Do this on GitHub in acme/repo from Local?\nWrite batch?")
         let _ = sync(mut db, mut s)?
         watch(mut db, s, r, false)?
+        // Current policy is rechecked: Ask mode must not answer a grant question.
+        set_mode(mut db, 1, 0)?
+        let _ = sync(mut db, mut s)?
+        let held = s.projects[0].runs[1].clone()
+        watch(mut db, s, held, false)?
+        assert decisions(mut db, 1)?[0].provenance.contains("GitHub owner grant · acme/repo")
         set_mode(mut db, 1, 2)?
         let _ = sync(mut db, mut s)?
-        assert decisions(mut db, 1)?[0].provenance.contains("GitHub owner grant · acme/repo")
         assert bound_repo(r) == "acme/repo"
         let t = Ticket { node: "Local", agent: 0, prompt: "", grant_run: r.id, deeds: deeds_of(r) }
         let linked = s.view.clone()
