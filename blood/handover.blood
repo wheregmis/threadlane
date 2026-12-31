@@ -25,16 +25,30 @@ fn limit_model_free(model: str) -> bool {
     base.ends_with("-free") || limit_model_provider(model).ends_with("-free")
 }
 
+// Go paid models share an allowance. We do not have a verified Go member/account
+// identity binding across workers, so a Go hold conservatively covers that family
+// across this Space. Never infer separate allowance identities from machine names.
+fn go_allowance_model(agent: str, model: str) -> bool {
+    agent=="OpenCode" && limit_model_provider(model)=="opencode-go" && !limit_model_free(model)
+}
+const GO_ALLOWANCE_HOLD: str = "limit:OpenCode/go-allowance"
+
 fn limit_bucket(r: Run, reply: Reply) -> str {
-    let base = base_model(r.model)
-    if reply.quota_bucket == "model" {
-        if base.is_empty() { return "" }
+    let base=base_model(r.model)
+    let error=reply.error.lower()
+    let free=reply.quota_bucket=="free" || error.contains("free usage") || error.contains("free-limit") || error.contains("free model")
+    let go=reply.quota_bucket=="go" || error.contains("opencode go usage limit") || error.contains("opencode go allowance")
+    if reply.quota_bucket=="model" {
+        if base.is_empty() || free || go { return "" }
         return "model:$base"
     }
-    let error = reply.error.lower()
-    let free = reply.quota_bucket == "free" || error.contains("free usage") || error.contains("free-limit") || error.contains("free model")
-    if !free { return "" }
-    let provider = limit_model_provider(r.model)
+    if go {
+        return if !free && go_allowance_model(r.agent,r.model) { "go:allowance" } else { "" }
+    }
+    // A free-tier label is narrow only if the reporting model is known to be free.
+    // Contradictory or unknown aliases hold the shared provider conservatively.
+    if !free || r.agent!="OpenCode" || !limit_model_free(r.model) { return "" }
+    let provider=limit_model_provider(r.model)
     if provider.is_empty() { return "" }
     "free:$provider"
 }
@@ -42,15 +56,24 @@ fn limit_bucket(r: Run, reply: Reply) -> str {
 fn limit_shared_key(agent: str, node: str) -> str { "limit:$agent@$node" }
 fn limit_scoped_key(agent: str, node: str, bucket: str) -> str { "limit:$agent@$node/$bucket" }
 
+priv fn keep_limit(mut db: bsqlite.Database,key: str,until: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Late/shorter observations cannot shorten a previously established hold.
+    let _=run_sql(mut db,"INSERT INTO options(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=CASE WHEN CAST(excluded.value AS INTEGER)>CAST(options.value AS INTEGER) THEN excluded.value ELSE options.value END",[txt(key),txt(until)])?
+}
+
 fn note_limit(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    if !reply.limit || reply.wait <= 0 { return }
-    let until = "${unix_now().to_u64() + reply.wait}"
-    let bucket = limit_bucket(r, reply)
-    if bucket.is_empty() {
-        set_option(mut db, limit_shared_key(r.agent, r.node), until)?
-    } else {
-        set_option(mut db, limit_scoped_key(r.agent, r.node, bucket), until)?
+    if !reply.limit || reply.wait<=0 { return }
+    let until="${unix_now().to_u64()+reply.wait}"
+    let bucket=limit_bucket(r,reply)
+    if bucket=="go:allowance" {
+        keep_limit(mut db,GO_ALLOWANCE_HOLD,until)?
+        return
     }
+    let key=if bucket.is_empty() { limit_shared_key(r.agent,r.node) } else { limit_scoped_key(r.agent,r.node,bucket) }
+    keep_limit(mut db,key,until)?
+    // Unknown Go scope must also hold sibling Go jobs on other workers. The
+    // legacy machine-wide hold remains until the reporting scope is known.
+    if bucket.is_empty() && go_allowance_model(r.agent,r.model) { keep_limit(mut db,GO_ALLOWANCE_HOLD,until)? }
 }
 
 priv fn limit_value_active(raw: str, now: u64) -> bool {
@@ -64,6 +87,7 @@ fn limited(s: State, agent: str, node: str, model: str = "") -> bool needs { std
     let now = unix_now().to_u64()
     let prefix = limit_shared_key(agent, node)
     if limit_value_active(option_of(s, prefix), now) { return true }
+    if agent=="OpenCode" && (model.is_empty() || go_allowance_model(agent,model)) && limit_value_active(option_of(s,GO_ALLOWANCE_HOLD),now) { return true }
     let base = base_model(model)
     let provider = limit_model_provider(model)
     if model.is_empty() {
@@ -320,5 +344,65 @@ test "free OpenCode quota hold is scoped so approved Go Flash remains eligible w
         // An expired scoped hold no longer blocks.
         let expired = State { options: [Choose { name: limit_scoped_key("OpenCode", "office", "free:opencode"), value: "${unix_now().to_u64() - 1}" }] }
         assert !limited(expired, "OpenCode", "office", "opencode/deepseek-v4.1-flash-free")
+    }
+}
+
+test "dogfood review unknown free notice must hold its reporting model" {
+    let model = "opencode-go/deepseek-v4.1-flash"
+    let r = Run { task: 0, agent: "OpenCode", node: "office", model: model.clone(), status: "" }
+    let reply = Reply { status: "Failed", output: "", limit: true, wait: 60, error: "Free usage limit reached" }
+    let bucket = limit_bucket(r, reply)
+    assert bucket.is_empty() || bucket == "model:$model" || limit_model_free(model)
+}
+
+test "dogfood review quota observations never shorten holds and contradictory aliases stay held" {
+    provide { std.sys.MemFs,std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let free = Run {task:0,agent:"OpenCode",node:"office",model:"opencode/deepseek-v4.1-flash-free",status:RUNNING}
+        let go = Run {task:0,agent:"OpenCode",node:"office",model:"opencode-go/deepseek-v4.1-flash",status:RUNNING}
+        let long = Reply {status:"Failed",output:"",error:"Free usage limit reached",limit:true,wait:600}
+        let short = long.clone()
+        short.wait=30
+        note_limit(mut db,free,long)?
+        note_limit(mut db,free,short)?
+        let s = State {home:"/board"}
+        let _ = load_options(mut db,mut s)?
+        assert limited(s,"OpenCode","office",free.model) && !limited(s,"OpenCode","office",go.model)
+        let free_until = option_of(s,limit_scoped_key("OpenCode","office","free:opencode"))
+        assert free_until == "${unix_now().to_u64()+600}"
+        note_limit(mut db,go,long)?
+        note_limit(mut db,go,short)?
+        let _ = load_options(mut db,mut s)?
+        assert limited(s,"OpenCode","office",go.model)
+        assert option_of(s,limit_shared_key("OpenCode","office")) == "${unix_now().to_u64()+600}"
+    }
+}
+
+test "dogfood OpenCode Go allowance cooldown follows the shared model family across workers" {
+    provide { std.sys.MemFs,std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let go=Run {task:0,agent:"OpenCode",node:"office",model:"opencode-go/deepseek-v4.1-flash",status:RUNNING}
+        note_limit(mut db,go,Reply {status:"Failed",output:"",error:"OpenCode Go allowance exhausted",limit:true,wait:600,quota_bucket:"go"})?
+        let s=State {home:"/board"}
+        let _=load_options(mut db,mut s)?
+        assert limited(s,"OpenCode","other-worker","opencode-go/model-b")
+        assert !limited(s,"OpenCode","office","opencode/deepseek-v4.1-flash-free")
+        assert !limited(s,"OpenCode","other-worker","opencode/deepseek-v4.1-flash-free")
+        assert limited(s,"OpenCode","other-worker","")
+        assert !limited(s,"Codex","other-worker","")
+        let unknown=Reply {status:"Failed",output:"",error:"Usage limit reached",limit:true,wait:900}
+        note_limit(mut db,go,unknown)?
+        let _=load_options(mut db,mut s)?
+        assert limited(s,"OpenCode","office","opencode/deepseek-v4.1-flash-free")
+        assert limited(s,"OpenCode","other-worker","opencode-go/model-b")
+        assert !limited(s,"OpenCode","other-worker","opencode/deepseek-v4.1-flash-free")
+        assert option_of(s,GO_ALLOWANCE_HOLD)=="${unix_now().to_u64()+900}"
+        note_limit(mut db,go,Reply {status:"Failed",output:"",error:"OpenCode Go usage limit reached",limit:true,wait:30})?
+        let _=load_options(mut db,mut s)?
+        assert option_of(s,GO_ALLOWANCE_HOLD)=="${unix_now().to_u64()+900}"
     }
 }

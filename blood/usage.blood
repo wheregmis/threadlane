@@ -383,6 +383,9 @@ fn provider_status(s: State, node: str, a: u64, limits: Vec<Limits>, now: i64) -
     if a == 0 && option_of(s, "codex-credits") != "" { status = "$status · Workspace credits exhausted shared or unknown scope" }
     let prefix = limit_shared_key(AGENTS[a], node)
     let held: Vec<str> = []
+    if a==OPENCODE && now>0 && (std.json.decode<u64>(option_of(s,GO_ALLOWANCE_HOLD)) ?? 0)>now.to_u64() {
+        held.push("Go allowance, shared or unverified")
+    }
     for o in s.options {
         if o.name != prefix && !o.name.starts_with("$prefix/") { continue }
         let until = std.json.decode<u64>(o.value) ?? 0
@@ -521,4 +524,12 @@ test "linked usage refresh retains mirrored quota rather than reading local acco
         show_usage(mut s)
         assert s.view.limits.len() == 1 && s.view.limits[0].profiles[0].profile == 1
     }
+}
+
+
+test "Go allowance cooldown is visible on every worker without asserting free-model exhaustion" {
+    let s=State {options:[Choose {name:GO_ALLOWANCE_HOLD,value:"500"}]}
+    assert provider_status(s,"other-worker",OPENCODE,[],100).contains("Go allowance, shared or unverified")
+    assert !provider_status(s,"other-worker",CODEX,[],100).contains("Go allowance")
+    assert !provider_status(s,"other-worker",OPENCODE,[],501).contains("Go allowance")
 }

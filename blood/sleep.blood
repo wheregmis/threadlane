@@ -16,6 +16,8 @@ const WAKE_WAIT: str = "Waiting for fresh machine health after reconnect or slee
     since: u64
     woke: i64 = 0
     floor: Option<u64> = .None
+    health_after: i64 = 0
+    health_floor: Option<u64> = .None
 }
 
 @derive(std.Json) struct SleepWatch {
@@ -25,6 +27,8 @@ const WAKE_WAIT: str = "Waiting for fresh machine health after reconnect or slee
     since: u64 = 0
     woke: i64 = 0
     floor: Option<u64> = .None
+    health_after: i64 = 0
+    health_floor: Option<u64> = .None
     backwards: bool = false
     high_wall: i64 = 0
     workers: Vec<LinkWake> = []
@@ -47,9 +51,13 @@ fn sleep_beat(mut w: SleepWatch, now: u64, wall: i64) {
             w.backwards = w.backwards || wall < w.wall || drift < -CLOCK_SKEW
         }
     }
+    // The short debounce expires independently of the required health epoch.
+    // Persist the epoch (and owner insertion boundary) even after the marker clears.
+    if w.woke != 0 { w.health_after = w.woke; w.health_floor = w.floor }
     if w.woke != 0 && now >= w.since && now - w.since >= WAKE_SETTLE { w.woke = 0; w.floor = .None }
     for x in mut w.workers {
         if x.since > now { x.since = now; x.woke = wall / 1000000000; x.floor = .None }
+        if x.woke != 0 { x.health_after = x.woke; x.health_floor = x.floor }
         if x.woke != 0 && now - x.since >= WAKE_SETTLE { x.woke = 0; x.floor = .None }
     }
     // Keep rollback distrust through another maintenance wake until the old wall
@@ -128,6 +136,7 @@ fn awake_to_start(w: SleepWatch, node: str, owner: bool, born: i64, run: u64 = 0
         if w.last < w.since || w.last - w.since < WAKE_SETTLE { return false }
         if health_at >= 0 && (health_at <= 0 || health_at < w.woke) { return false }
     }
+    if w.woke == 0 && w.health_after > 0 && health_at >= 0 && !fresh_owner(owner,born,run,w.health_after,w.health_floor,w.backwards) && (health_at <= 0 || health_at < w.health_after) { return false }
     for x in w.workers {
         if x.node != node { continue }
         // A heartbeat can become fresh after observe_sleep but before choose.
@@ -137,6 +146,7 @@ fn awake_to_start(w: SleepWatch, node: str, owner: bool, born: i64, run: u64 = 0
             if w.last < x.since || w.last - x.since < WAKE_SETTLE { return false }
             if health_at >= 0 && (health_at <= 0 || health_at < x.woke) { return false }
         }
+        if x.woke == 0 && x.health_after > 0 && health_at >= 0 && !fresh_owner(owner,born,run,x.health_after,x.health_floor,w.backwards) && (health_at <= 0 || health_at < x.health_after) { return false }
     }
     true
 }
@@ -330,4 +340,35 @@ test "only actual owner requests qualify for wake admission, not agent-created G
     run.auto = false
     run.tries = 1
     assert !owner_started(run)
+}
+
+test "dogfood review reconnect requires postwake sample even after debounce" {
+    let w = SleepWatch {}
+    let epoch = 1000000000000i64
+    sleep_beat(mut w, 1000000000, epoch)
+    link_beat(mut w, "office", false)
+    link_beat(mut w, "office", true)
+    sleep_beat(mut w, 12000000000, epoch + 11000000000)
+    assert !awake_to_start(w, "office", false, 0, 0, 0)
+    assert awake_to_start(w, "office", false, 0, 0, 1011)
+}
+
+test "dogfood review global wake health epoch and insertion boundary survive debounce and restart" {
+    let w = SleepWatch {}
+    let epoch = 1000000000000i64
+    sleep_beat(mut w,1000000000,epoch)
+    link_beat(mut w,"office",true)
+    let morning = epoch + 28800000000000
+    sleep_beat(mut w,2000000000,morning)
+    w.floor = .Some(10)
+    let woke = morning / 1000000000
+    sleep_beat(mut w,13000000000,morning+11000000000)
+    assert w.woke==0 && w.health_after==woke
+    let restored = std.json.decode<SleepWatch>(std.json.encode(w)) ?? SleepWatch {}
+    for node in ["Local","office"] {
+        assert !awake_to_start(restored,node,false,0,0,woke-1)
+        assert !awake_to_start(restored,node,true,woke+1,10,0)
+        assert awake_to_start(restored,node,true,woke-1,11,0)
+        assert awake_to_start(restored,node,false,0,0,woke)
+    }
 }
