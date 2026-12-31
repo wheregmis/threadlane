@@ -86,14 +86,24 @@ priv fn change_words(p: Project, c: Change) -> str {
 }
 
 /// Stable machine IDs for the targets shown to the person. Empty means automatic.
-fn plan_targets(s: State, project: u64, plan: Plan) -> Vec<str> {
+fn plan_targets(s: State, project: u64, plan: Plan, lead: Run = Run { task: 0, agent: "", status: "" }) -> Vec<str> {
     let targets: Vec<str> = []
     for t in plan.tasks {
         let dest = if !t.project.is_empty() && named_project(s, t.project) is .Some(i) { s.projects[i].id } else { project }
-        let role = if find_member(s.team, t.agent) is .Some(m) { m.name.clone() } else { "" }
+        let member = if t.agent.is_empty() { find_member(s.team,lead.role) } else { find_member(s.team,t.agent) }
+        let role = if member is .Some(m) { m.name.clone() } else { "" }
         targets.push(route_for(s, dest, role))
     }
     move targets
+}
+
+/// Targets for plans that start without a separate decision: show the same fallback
+/// machine that start_steps will assign when no role or project route wins.
+fn automatic_plan_targets(s: State, project: u64, plan: Plan, lead: Run) -> Vec<str> {
+    let targets = plan_targets(s, project, plan, lead.clone())
+    let out: Vec<str> = []
+    for node in targets { out.push(if node.is_empty() { lead.node.clone() } else { node.clone() }) }
+    move out
 }
 
 /// The question that covers a plan's tasks and its changes to the board.

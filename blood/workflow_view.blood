@@ -23,7 +23,7 @@ fn project_workflows(s: State, project: u64) -> Vec<WorkflowInstance> {
 fn open_workflow_editor(mut s: State, id: u64) {
     if s.view.page != .Workflows || linked(s).is_some() || s.projects[s.project].gone_as > 0 { return }
     let p = s.projects[s.project]
-    let t = software_workflow()
+    let t = software_workflow_for(s.team)
     if id > 0 {
         let found = for w in project_workflows(s, p.id) { if w.tasks[0] == id { t = w.template.clone(); break true } } else { false }
         if !found { s.view.notice = "That workflow is no longer here."; return }
@@ -59,7 +59,9 @@ fn edit_workflow_step(mut s: State, action: str, i: u64) {
     let n = d.template.stages.len()
     if action == "add" {
         if n >= WORKFLOW_STAGES { return }
-        d.template.stages.push(WorkflowStage { title: "Stage ${n + 1}", agent: "Codex", instruction: "" })
+        let default_template = software_workflow_for(s.team)
+        let default_agent = default_template.stages[0].agent.clone()
+        d.template.stages.push(WorkflowStage { title: "Stage ${n + 1}", agent: default_agent, instruction: "" })
     } else {
         if i >= n { return }
         if action == "remove" {
@@ -177,12 +179,14 @@ priv fn workflow_card(s: State, p: Project, w: WorkflowInstance, local: bool, mu
             let k = spot(p, w.tasks[i])
             let status = if k is .Some(at) { if away(p, at) > 0 { "Archived or removed" } else { state(p, at) } } else { "Missing" }
             let stage = w.template.stages[i]
-            workflow_node(mut v, "stage$i", WorkflowNode { number: "${i + 1}", title: stage.title.clone(), detail: "${stage.agent} · T-${w.tasks[i]}", status, open: if k is .Some(at) { .Some(Msg.Open(s.project, at)) } else { .None } })
+            workflow_node(mut v, "stage$i", WorkflowNode { number: "${i + 1}", title: stage.title.clone(), detail: "${workflow_actor_words(s.team, stage.agent, s, p.id)} · T-${w.tasks[i]}", status, open: if k is .Some(at) { .Some(Msg.Open(s.project, at)) } else { .None } })
             workflow_arrow(mut v, "next$i")
         }
         let review: Option<u64> = if w.review > 0 { spot(p, w.review) } else { .None }
         let status = if review is .Some(k) { state(p, k) } else { "Not requested" }
-        workflow_node(mut v, "review", WorkflowNode { number: "R", title: "Independent review", detail: w.template.reviewer.clone(), status, open: if review is .Some(k) { .Some(Msg.Open(s.project, k)) } else { .None } })
+        let last_stage = w.template.stages[w.template.stages.len() - 1]
+        let review_node = workflow_stage_node(s.team, last_stage.agent, s, p.id)
+        workflow_node(mut v, "review", WorkflowNode { number: "R", title: "Independent review", detail: workflow_actor_words(s.team, w.template.reviewer, s, p.id, true, review_node), status, open: if review is .Some(k) { .Some(Msg.Open(s.project, k)) } else { .None } })
         workflow_arrow(mut v, "decision-arrow")
         workflow_node(mut v, "approval", WorkflowNode { number: "✓", title: "Your decision", detail: "Inspect evidence, open PR, approve any merge", status: "Manual" })
         if valid && review.is_some() {
@@ -230,9 +234,10 @@ priv fn workflow_editor(s: State, d: WorkflowDraft, mut v: ui.View<Msg>) {
         workflow_field(mut v, "name", WorkflowInput { hint: "Template name", value: d.template.name.clone(), field: "name", index: 0 })
         workflow_field(mut v, "goal", WorkflowInput { hint: "Workflow goal", value: d.goal.clone(), field: "goal", index: 0 })
         if v.measure_text(d.goal, ui.Font.sized(14.0, ui.FACE_REGULAR)) > v.width() - 300.0 { para(mut v, "goal-preview", short_label(d.goal, 400), meta(mut v)) }
-        let actors = AGENTS.to_vec()
-        for m in s.team { if !actors.contains(m.name) { actors.push(m.name.clone()) } }
-        para(mut v, "agents", "Available agents and roles: ${std.text.join(actors, ", ")}. Roles use their Team settings.", meta(mut v))
+        let actors: Vec<str> = []
+        for m in s.team { actors.push(m.name.clone()) }
+        for agent in AGENTS { if !actors.contains(agent) { actors.push(agent.clone()) } }
+        para(mut v, "agents", "Available Team roles first, then raw providers: ${std.text.join(actors, ", ")}. Use exact Team role names; roles use their current provider, model and machine.", meta(mut v))
         for i in 0..d.template.stages.len() {
             let stage = d.template.stages[i]
             v.col("edit-stage$i", ui.Box { w: .Fill, gap: 7.0, style: framed(mut v, 12.0) }) { mut v =>
@@ -252,7 +257,8 @@ priv fn workflow_editor(s: State, d: WorkflowDraft, mut v: ui.View<Msg>) {
                         workflow_field(mut v, "stage-agent", WorkflowInput { hint: "Agent or team role", value: stage.agent.clone(), field: "agent", index: i })
                     }
                 }
-                workflow_agent_choices(mut v, stage.agent, "agent", i)
+                workflow_agent_choices(s.team, mut v, stage.agent, "agent", i)
+                para(mut v, "stage-route$i", workflow_actor_words(s.team, stage.agent, s, d.project, false, ""), meta(mut v))
                 workflow_field(mut v, "stage-instruction", WorkflowInput { hint: "Stage instructions", value: stage.instruction.clone(), field: "instruction", index: i })
                 if !stage.instruction.is_empty() { para(mut v, "instruction-preview", short_label(stage.instruction, 800), meta(mut v)) }
             }
@@ -262,7 +268,10 @@ priv fn workflow_editor(s: State, d: WorkflowDraft, mut v: ui.View<Msg>) {
         v.col("review-box", ui.Box { w: .Fill, gap: 7.0, style: framed(mut v, 12.0) }) { mut v =>
             v.text("heading", "Independent review", strong(mut v))
             workflow_field(mut v, "reviewer", WorkflowInput { hint: "Reviewer agent or role", value: d.template.reviewer.clone(), field: "reviewer", index: 0 })
-            workflow_agent_choices(mut v, d.template.reviewer, "reviewer", 0)
+            workflow_agent_choices(s.team, mut v, d.template.reviewer, "reviewer", 0)
+            let last_stage = d.template.stages[d.template.stages.len() - 1]
+            let review_node = workflow_stage_node(s.team, last_stage.agent, s, d.project)
+            para(mut v, "reviewer-route", workflow_actor_words(s.team, d.template.reviewer, s, d.project, true, review_node), meta(mut v))
             para(mut v, "note", "Starts in a separate session after you inspect the preceding stage results.", meta(mut v))
         }
         workflow_arrow(mut v, "last-arrow")
@@ -281,8 +290,9 @@ priv fn workflow_field(mut v: ui.View<Msg>, key: str, f: WorkflowInput) {
     }
 }
 
-priv fn workflow_agent_choices(mut v: ui.View<Msg>, chosen: str, field: str, index: u64) {
+priv fn workflow_agent_choices(team: Vec<Member>, mut v: ui.View<Msg>, chosen: str, field: str, index: u64) {
     v.row("agent-choices", ui.Box { gap: 3.0, align: .Center }) { mut v =>
+        for m in team { pill(mut v, m.name.clone(), chosen == m.name, .WorkflowField(field.clone(), index, m.name.clone())) }
         for agent in AGENTS { pill(mut v, agent.clone(), chosen == agent, .WorkflowField(field.clone(), index, agent.clone())) }
     }
 }

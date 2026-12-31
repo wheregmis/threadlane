@@ -263,7 +263,7 @@ fn hold(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply, a: A
     let question = if asks { ask_text(plan) } else {
         let p = if project_of(s, r.id) is .Some(i) { s.projects[i].clone() } else { Project {} }
         // Never trust routing metadata from the reply.
-        plan.targets = plan_targets(s, p.id, plan)
+        plan.targets = plan_targets(s, p.id, plan, r)
         whole_question(p, plan, r, s)
     }
     let text = if asks { "${a.message}\n\n$question".trim() } else { a.message.clone() }

@@ -35,12 +35,15 @@ fn find_member(team: Vec<Member>, name: str) -> Option<Member> {
 }
 
 /// A run by a team member or a plain CLI, whichever has this name. A model given here wins over the member's.
+/// Named Team roles win first, so a role never loses its provider, model or identity to a bare provider name.
 fn cast_with(reg: ProviderRegistry, team: Vec<Member>, name: str, model: str) -> Option<Run> {
+    if find_member(team, name) is .Some(m) {
+        return .Some(Run { task: 0, agent: m.agent.clone(), status: "", role: m.name.clone(), model: if model.is_empty() { m.model.clone() } else { model.clone() } })
+    }
     if resolve_agent(reg, name) is .Some(spec) {
         return .Some(Run { task: 0, agent: spec.name.clone(), status: "", model: model.clone() })
     }
-    let m = find_member(team, name) ?? return .None
-    .Some(Run { task: 0, agent: m.agent.clone(), status: "", role: m.name.clone(), model: if model.is_empty() { m.model.clone() } else { model.clone() } })
+    .None
 }
 
 fn cast(team: Vec<Member>, name: str, model: str) -> Option<Run> {
@@ -93,6 +96,7 @@ fn save_member(mut db: bsqlite.Database, team: Vec<Member>, m: Member) -> str ne
 fn drop_member(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate { mut tx =>
         if run_sql(mut tx, "DELETE FROM team WHERE name = ?", [txt(name)])? != 1 { return false }
+        let _ = run_sql(mut tx, "UPDATE role_memory SET state = 'Forgotten', revision = revision + 1 WHERE role = ? AND state IN ('Active','Suggested')", [txt(name)])?
         let tail = ":${name.lower()}"
         let _ = run_sql(mut tx, "DELETE FROM options WHERE (substr(name, 1, 13) = 'role-machine:' OR name LIKE 'fallback:%') AND substr(name, -?) = ?", [num(tail.len()), txt(tail)])?
         true
@@ -183,6 +187,7 @@ fn team_page(s: State, mut v: ui.View<Msg>) {
     v.scroll("members", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
         for m in s.team {
             let card = framed(mut v, 14.0)
+            if s.project < s.projects.len() { memory_panel(s, s.projects[s.project].id, m.name, mut v) }
             v.row("member-${m.name}", ui.Box { style: card, gap: 12.0, align: .Center }) { mut v =>
                 portrait(mut v, "face", m.name, 40.0)
                 v.col("words", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>

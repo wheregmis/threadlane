@@ -75,9 +75,9 @@ struct Answer {
 
 const PLAN_FORM: str = "To propose tasks, end your reply with one block in exactly this form:
 ```threadlane
-{\"tasks\":[{\"title\":\"Short imperative title\",\"goal\":\"What to do, where, and what done looks like\",\"agent\":\"Codex\",\"after\":[]}]}
+{\"tasks\":[{\"title\":\"Short imperative title\",\"goal\":\"What to do, where, and what done looks like\",\"agent\":\"Fullstack Developer\",\"after\":[]}]}
 ```
-Optional `required` lists exact capabilities (e.g. [\"macos\",\"ios\"] or [\"linux\",\"cargo\"]), `prefer` is an optional machine ID, and `heavy` is true for build/test-intensive tasks. Routing requirements need explicit owner approval. `after` lists the numbers of earlier tasks in this block, starting at 1, that must finish first. A task starts from the changes of the tasks it waits for. Tasks without `after` run at the same time in separate copies of the project, so tasks that edit the same lines must wait for each other."
+Name an exact Team role in `agent` whenever a configured role fits the task, such as \"Fullstack Developer\", \"Backend Developer\" or \"Reporter\". Only name a raw provider such as \"Codex\" when the person explicitly asks for that provider or no matching Team role is configured. An omitted agent follows the lead's own role. Optional `required` lists exact capabilities (e.g. [\"macos\",\"ios\"] or [\"linux\",\"cargo\"]), `prefer` is an optional machine ID, and `heavy` is true for build/test-intensive tasks. Routing requirements need explicit owner approval. `after` lists the numbers of earlier tasks in this block, starting at 1, that must finish first. A task starts from the changes of the tasks it waits for. Tasks without `after` run at the same time in separate copies of the project, so tasks that edit the same lines must wait for each other."
 
 fn lead_prompt(goal: str, agents: Vec<str>, own: str, board: str, routine: str) -> str {
     let known = if board.is_empty() { "" } else { "\n\n$board" }
@@ -88,7 +88,7 @@ You are the lead for this project. The text above is the goal. Read the code as 
 
 $PLAN_FORM
 
-Available agents: ${std.text.join(agents, ", ")}. Use $own unless the goal asks for another, or an agent with a role in parentheses fits the task better. Name an agent without its role. Before the block, say in two or three sentences how you split the work. If the goal is only a question, answer it without a block.
+Available agents: ${std.text.join(agents, ", ")}. Use the exact Team role name for each task, not the provider or bare CLI. Prefer $own unless the goal asks for another, or a role in parentheses fits the task better. Only use a raw provider when the person explicitly asks for it or no corresponding Team role is configured. Before the block, say in two or three sentences how you split the work. If the goal is only a question, answer it without a block.
 
 $ASK_FORM
 
@@ -160,12 +160,12 @@ fn read_plan(text: str, team: Vec<Member>) -> Answer {
 
 fn step_text(t: Step) -> str { if t.goal.trim().is_empty() { t.title.trim() } else { "${t.title.trim()}\n\n${t.goal.trim()}" } }
 
-/// Who does a step. The lead's own CLI and model are the default, and a model fits only its own CLI.
+/// Who does a step. The lead's own role, CLI and model are the default, and a model fits only its own CLI.
+/// An explicit role keeps its current Team binding; an explicit raw provider stays a raw override.
 fn step_run(t: Step, lead: Run, team: Vec<Member>) -> Run {
-    let own = Run { task: 0, agent: lead.agent.clone(), status: "", model: lead.model.clone() }
+    let own = Run { task: 0, agent: lead.agent.clone(), role: lead.role.clone(), status: "", model: lead.model.clone() }
     if t.agent.is_empty() { return move own }
-    let r = cast(team, t.agent, "") ?? return move own
-    if r.role.is_empty() && r.agent == own.agent { own } else { r }
+    cast(team, t.agent, "") ?? move own
 }
 
 /// Everything the approval covers, in words.
@@ -244,12 +244,14 @@ priv fn interrupted_inventory(message: str, reason: str) -> str {
 
 /// Store a lead's answer. A plan keeps the run open until the person answers it.
 fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply, survey_program: str = "") needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    if !r.stop && reply.status.starts_with("Failed") {
+    let night = project_of(s,r.id) is .Some(index) && r.task < s.projects[index].tasks.len() && is_dream(s,s.projects[index].tasks[r.task].id)
+    if !night && !r.stop && reply.status.starts_with("Failed") {
         let a = read_plan(reply.output, s.team)
         if a.problem.is_empty() && a.plan.owner && !a.plan.interactive && just_asks(a.plan) && hold(mut db, s, r, dir, reply, a, WAITING)? { return }
     }
     if reply.status == DONE {
         let a = read_plan(reply.output, s.team)
+        if night { only_notes(mut a) }
         if a.problem.is_empty() {
             let current = s.clone()
             if project_of(s,r.id) is .Some(index) {
@@ -334,18 +336,15 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
         } else {
             if hold_management(mut db, s, r, dir, reply, a)? { return }
             if project_of(s, r.id) is .Some(i) && r.task < s.projects[i].tasks.len() && is_dream(s, s.projects[i].tasks[r.task].id) {
-                only_notes(mut a)
                 let evidence: Vec<Run> = []
-                let batch = read_sql(mut db, "SELECT id FROM runs WHERE tidied = ?", [num(r.id)])?
+                let batch = read_sql(mut db, "SELECT id FROM runs WHERE tidied = ? AND role = ''", [num(r.id)])?
+                let included = Set.new<u64>()
+                for j in 0..batch.len() { let _ = included.insert(num_at(batch,j,0)) }
                 for source in s.projects[i].runs {
-                    for j in 0..batch.len() {
-                        if source.id == num_at(batch, j, 0) && source.task < s.projects[i].tasks.len() {
-                            let item = source.clone()
-                            item.task = s.projects[i].tasks[source.task].id
-                            evidence.push(move item)
-                            break
-                        }
-                    }
+                    if !included.contains(source.id) || source.task >= s.projects[i].tasks.len() { continue }
+                    let item = source.clone()
+                    item.task = s.projects[i].tasks[source.task].id
+                    evidence.push(move item)
                 }
                 let offers: Vec<str> = []
                 for suggestion in a.plan.suggest {
@@ -364,6 +363,10 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
     settle(mut db, r, dir, reply)?
 }
 
+priv fn decline_plan(mut tx: bsqlite.Database, run: u64, why: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = run_sql(mut tx, "UPDATE runs SET status = ?, live = 0, plan = '', output = ? WHERE id = ?", [txt(DECLINED), txt(why), num(run)])?
+}
+
 /// Turn an approved plan into queued tasks. The answer, the tasks and their runs land together, so it happens once.
 fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let only = only_of(said)
@@ -376,29 +379,64 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
         let made: Vec<u64> = []
         if ok {
             let plan = std.json.decode<Plan>(text_at(rows, 0, 0)) ?? Plan {}
-            // Recheck every selected assignment under the write lock, before creating even the first task.
+            // Recheck every selected effective assignment under the write lock, before creating even the first task.
             let team = load_team(mut tx)?
-            let names: Vec<str> = []
+            let project = num_at(rows, 0, 4)
+            let lead = Run { task: 0, agent: text_at(rows, 0, 2), role: text_at(rows, 0, 10), status: "", model: text_at(rows, 0, 5) }
+            let source_off = std.json.decode<Vec<str>>(text_at(read_sql(mut tx,"SELECT off FROM projects WHERE id=?", [num(project)])?,0,0)) ?? []
             for i in 0..plan.tasks.len() {
-                if only.is_empty() || only.contains(i + 1) { names.push(plan.tasks[i].agent.clone()) }
-            }
-            if said != "later" { for c in plan.board { names.push(c.agent.clone()) } }
-            for name in names {
-                if !name.is_empty() && cast(team, name, "").is_none() {
-                    let why = "The plan was not started because $name is no longer available. Ask for a new plan and review it again."
-                    let _ = run_sql(mut tx, "UPDATE runs SET status = ?, live = 0, plan = '', output = ? WHERE id = ?", [txt(DECLINED), txt(why), num(run)])?
+                if !only.is_empty() && !only.contains(i + 1) { continue }
+                let t = plan.tasks[i]
+                let by = if t.agent.is_empty() {
+                    let inherited = step_run(t.clone(), lead.clone(), team.clone())
+                    if inherited.role.is_empty() { inherited }
+                    else {
+                        let .Some(member) = find_member(team, inherited.role) else {
+                            decline_plan(mut tx, run, "The plan was not started because ${inherited.role} is no longer available. Ask for a new plan and review it again.")?
+                            return
+                        }
+                        // The role's current provider must also be enabled wherever this step runs.
+                        let .Some(casted) = cast(team, member.name, "") else {
+                            decline_plan(mut tx, run, "The plan was not started because ${member.name} is no longer available. Ask for a new plan and review it again.")?
+                            return
+                        }
+                        casted
+                    }
+                } else {
+                    let .Some(casted) = cast(team, t.agent, "") else {
+                        decline_plan(mut tx, run, "The plan was not started because ${t.agent} is no longer available. Ask for a new plan and review it again.")?
+                        return
+                    }
+                    casted
+                }
+                let dest = if !t.project.is_empty() && named_project(s, t.project) is .Some(n) { s.projects[n].id } else { project }
+                let off = if dest == project { source_off.clone() } else { std.json.decode<Vec<str>>(text_at(read_sql(mut tx,"SELECT off FROM projects WHERE id=?", [num(dest)])?,0,0)) ?? [] }
+                if off.contains(by.agent) || !by.role.is_empty() && off.contains(by.role) {
+                    let where = if dest == project { "this project" } else { "its destination project" }
+                    decline_plan(mut tx, run, "The plan was not started because ${run_name(by)} is switched off in $where. Ask for a new plan and review it again.")?
                     return
                 }
             }
+            if said != "later" {
+                for c in plan.board {
+                    if c.agent.is_empty() { continue }
+                    let .Some(by) = cast(team, c.agent, "") else {
+                        decline_plan(mut tx, run, "The plan was not started because ${c.agent} is no longer available. Ask for a new plan and review it again.")?
+                        return
+                    }
+                    if source_off.contains(by.agent) || !by.role.is_empty() && source_off.contains(by.role) {
+                        decline_plan(mut tx, run, "The plan was not started because ${run_name(by)} is switched off in this project. Ask for a new plan and review it again.")?
+                        return
+                    }
+                }
+            }
             // A decision covers the machines shown when the plan was held, even across a hub restart.
-            let project = num_at(rows, 0, 4)
             let current = State { projects: s.projects.clone(), team: team.clone() }
             let _ = load_options(mut tx, mut current)?
-            let targets = plan_targets(current, project, plan)
+            let targets = plan_targets(current, project, plan, lead.clone())
             if targets != plan.targets {
                 plan.targets = move targets
                 let p = if project_of(s, run) is .Some(i) { s.projects[i].clone() } else { Project { id: project } }
-                let lead = Run { task: 0, agent: text_at(rows, 0, 2), status: "", model: text_at(rows, 0, 5) }
                 let question = "Placement changed. ${whole_question(p, plan, lead, current)}"
                 let _ = run_sql(mut tx, "UPDATE runs SET status = ?, request = ?, question = ?, plan = ? WHERE id = ?", [txt(WAITING), txt(PLAN_REQUEST), txt(question), txt(std.json.encode(plan)), num(run)])?
                 return
@@ -406,8 +444,8 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
             if said != "later" { changes = plan.board.clone() }
             // Tasks that a task suggests start from its changes, and count toward the same goal.
             let goal = if said == "later" { 0 } else if num_at(rows, 0, 7) != TASK { num_at(rows, 0, 1) } else { num_at(rows, 0, 6) }
-            // Inherit the Lead's CLI and model only. Bind the approved target below.
-            let own = Run { task: 0, agent: text_at(rows, 0, 2), status: "", model: text_at(rows, 0, 5) }
+            // Inherit the Lead's role, CLI and model. Bind the approved target below.
+            let own = Run { task: 0, agent: text_at(rows, 0, 2), role: text_at(rows, 0, 10), status: "", model: text_at(rows, 0, 5) }
             let _ = tx.exec("DELETE FROM options WHERE name GLOB 'plan-target:*' AND NOT EXISTS (SELECT 1 FROM runs WHERE id = CAST(substr(options.name, 13) AS INTEGER) AND live = 1)")?
             let ids: Vec<u64> = []
             let unwanted: Vec<str> = []
@@ -769,5 +807,115 @@ test "declining delegated suggestions continues the same restricted task, not an
         let next = s.projects[0].runs[1]
         assert next.live && next.agent == "Claude" && next.role == "Engineer" && next.model == "sonnet" && next.node == "Local" && next.tree == "T-1-copy"
         assert next.delegated == "work" && next.session.is_empty() && !next.approved && next.prompt.contains("Build the feature") && next.prompt.contains("Finish this task instead")
+    }
+}
+
+test "role-first plans keep named roles, explicit providers and actual machine previews" {
+    let team: Vec<Member> = [
+        Member { name: LEAD, agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free", mode: 3 },
+        Member { name: "Fullstack Developer", agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free", mode: 3 },
+        Member { name: "Reviewer", agent: "Codex", model: "gpt-6-luna", mode: 3 },
+    ]
+    let s = State { team: team.clone(), nodes: ["Local", "Office-Linux"], ssh: ["Office-Linux"], options: [
+        Choose { name: "auto-workers:1", value: "1" },
+        Choose { name: "place:Office-Linux:1", value: "code" },
+        Choose { name: role_key(1, LEAD), value: "Office-Linux" },
+        Choose { name: role_key(1, "Fullstack Developer"), value: "Office-Linux" },
+        Choose { name: role_key(1, "Reviewer"), value: "Local" },
+    ] }
+    let lead = Run { task: 0, agent: "OpenCode", role: LEAD, model: "opencode/deepseek-v4.1-flash-free", status: "", node: "Office-Linux" }
+    let a = read_plan("Plan.\n```threadlane\n{\"tasks\":[{\"title\":\"Inherit\"},{\"title\":\"Build\",\"agent\":\"Fullstack Developer\"},{\"title\":\"Review\",\"agent\":\"Reviewer\"},{\"title\":\"Raw\",\"agent\":\"Codex\"}]}\n```", team.clone())
+    assert a.problem.is_empty() && a.plan.tasks.len() == 4
+    let own = step_run(a.plan.tasks[0], lead.clone(), team.clone())
+    let build = step_run(a.plan.tasks[1], lead.clone(), team.clone())
+    let review = step_run(a.plan.tasks[2], lead.clone(), team.clone())
+    let raw = step_run(a.plan.tasks[3], lead.clone(), team.clone())
+    assert own.role == LEAD && own.agent == "OpenCode" && own.model == "opencode/deepseek-v4.1-flash-free"
+    assert build.role == "Fullstack Developer" && build.agent == "OpenCode" && build.model == "opencode/deepseek-v4.1-flash-free"
+    assert review.role == "Reviewer" && review.agent == "Codex" && review.model == "gpt-6-luna"
+    assert raw.role.is_empty() && raw.agent == "Codex" && raw.model.is_empty()
+    let targets = plan_targets(s.clone(), 1, a.plan.clone(), lead.clone())
+    assert targets == ["Office-Linux", "Office-Linux", "Local", ""]
+    let shown = targets.map(|node| if node.is_empty() { "Automatic (compatible machine)" } else { worker_name(s.clone(), node) })
+    let q = plan_question(a.plan, lead, team, shown)
+    assert q.contains("Fullstack Developer (OpenCode), opencode/deepseek-v4.1-flash-free") && q.contains("Target: Office-Linux")
+    assert q.contains("Reviewer (Codex), gpt-6-luna") && q.contains("Target: Local")
+    assert q.contains("Raw (Codex)") && q.contains("Target: Automatic")
+    // The same role pin lets an automatic plan stay on the lead's machine without asking.
+    let p = Project { id: 1, mode: 3, ceiling: 3 }
+    assert held_back(s, p, lead, Plan { tasks: [Step { title: "Build", agent: "Fullstack Developer" }] }).is_empty()
+    assert held_back(s, p, lead, Plan { tasks: [Step { title: "Raw", agent: "Codex" }] }).contains("raw provider")
+}
+
+test "routine and workflow built-ins choose named roles before falling back" {
+    let team: Vec<Member> = [
+        Member { name: "Fullstack Developer", agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free" },
+        Member { name: "Reporter", agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free" },
+        Member { name: "Reviewer", agent: "Codex", model: "gpt-6-luna" },
+    ]
+    let t = software_workflow_for(team.clone())
+    assert t.stages[0].agent == "Fullstack Developer" && t.stages[1].agent == "Reporter" && t.reviewer == "Reviewer"
+    assert workflow_problem(t.clone(), "Ship it", team.clone()).is_empty()
+    let legacy = software_workflow_for([])
+    assert legacy.stages[0].agent == "Codex" && legacy.stages[1].agent == "Codex" && legacy.reviewer == "Claude"
+    let s = State { team: team.clone(), nodes: ["Local", "Office-Linux"], options: [
+        Choose { name: role_key(1, "Fullstack Developer"), value: "Office-Linux" },
+        Choose { name: role_key(1, "Reporter"), value: "Office-Linux" },
+        Choose { name: role_key(1, "Reviewer"), value: "Local" },
+    ] }
+    let preview = workflow_preview(t.clone(), "Ship it", team.clone(), s, 1)
+    assert preview.contains("Fullstack Developer (OpenCode, opencode/deepseek-v4.1-flash-free) on Office-Linux")
+    assert preview.contains("Reporter (OpenCode, opencode/deepseek-v4.1-flash-free) on Office-Linux")
+    assert preview.contains("Final review: Reviewer (Codex, gpt-6-luna) on Local")
+    let bad = t.clone()
+    bad.reviewer = "Fullstack Developer"
+    assert !workflow_problem(bad, "Ship it", team).is_empty()
+}
+
+test "automatic plan targets mirror start-steps fallback while approved plans stay automatic" {
+    let team: Vec<Member> = [Member { name: LEAD, agent: "Codex", mode: 3 }]
+    let s = State { team, nodes: ["Local"], projects: [Project { id: 1, tasks: [Task { id: 1, text: "Hi", kind: CHAT }] }] }
+    let r = Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", prompt: "Go" }
+    let plan = Plan { tasks: [Step { title: "A" }] }
+    assert plan_targets(s.clone(), 1, plan.clone(), r.clone()) == [""]
+    assert automatic_plan_targets(s, 1, plan, r) == ["Local"]
+}
+
+test "approved plan rejects removed lead role and disabled destination role before creating children" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/code") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        add_project(mut db, "/other")?
+        assert save_member(mut db, [], Member { name: LEAD, agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free", mode: 3 })?.is_empty()
+        assert save_member(mut db, [], Member { name: "Fullstack Developer", agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free", mode: 3 })?.is_empty()
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        // Omitted agent inherits Lead.role; removing that role after approval must reject the whole plan.
+        let goal = add_task(mut db, 1, "Ship", GOAL, [])?
+        let first = enqueue(mut db, goal, Run { task: 0, agent: "OpenCode", role: LEAD, model: "opencode/deepseek-v4.1-flash-free", status: "", node: "Local", session: "lead", prompt: "Ship" })?
+        let plan = Plan { targets: [""], tasks: [Step { title: "Inherited" }] }
+        let _ = run_sql(mut db, "UPDATE runs SET request = '$PLAN_REQUEST', question = 'Start?', plan = ? WHERE id = ?", [txt(std.json.encode(plan)), num(first)])?
+        let _ = sync(mut db, mut s)?
+        assert drop_member(mut db, LEAD)?
+        assert fixture_answer(mut db, first, PLAN_REQUEST, true)?
+        deliver(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 1 && s.projects[0].runs[0].status == DECLINED
+        assert s.projects[0].runs[0].output.contains("Lead")
+        // A cross-project step is checked against the destination project's off list, not only the source.
+        let second = enqueue(mut db, goal, Run { task: 0, agent: "Codex", role: "", status: "", node: "Local", session: "lead2", prompt: "Ship elsewhere" })?
+        let cross = Plan { targets: [""], tasks: [Step { title: "Other build", agent: "Fullstack Developer", project: "other" }] }
+        let _ = run_sql(mut db, "UPDATE runs SET request = '$PLAN_REQUEST', question = 'Start?', plan = ? WHERE id = ?", [txt(std.json.encode(cross)), num(second)])?
+        let off: Vec<str> = ["Fullstack Developer".clone()]
+        let _ = run_sql(mut db, "UPDATE projects SET off = ? WHERE id = 2", [txt(std.json.encode(off))])?
+        let _ = sync(mut db, mut s)?
+        assert fixture_answer(mut db, second, PLAN_REQUEST, true)?
+        deliver(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 1 && s.projects[1].tasks.is_empty()
+        assert s.projects[0].runs[1].status == DECLINED && s.projects[0].runs[1].output.contains("switched off")
     }
 }

@@ -92,8 +92,10 @@ fn delegate_goal(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, a: An
     if plan.tasks.is_empty() || plan.tasks.len() > max_tasks { return false }
     if !allow_mixed && (!plan.ask.is_empty() || !plan.board.is_empty() || !plan.github.is_empty() || !plan.wake.is_empty() || !plan.until.is_empty() || !plan.flag.is_empty() || !plan.remember.is_empty() || !plan.forget.is_empty() || !plan.pages.is_empty() || !plan.suggest.is_empty()) { return false }
     let goal = p.tasks[r.task].id
+    if !plan_raw_role_problem(plan.clone(), s.team.clone()).is_empty() { return false }
     for t in plan.tasks {
         let by = step_run(t, r, s.team)
+        // A pinned role still requires approval when it would run away from the lead's machine.
         by.node = r.node.clone()
         by.task = r.task
         if has_routing(t) || !t.project.is_empty() || !can_delegate(s, p, by) { return false }
@@ -101,7 +103,9 @@ fn delegate_goal(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, a: An
     db.transaction_immediate { mut tx =>
         let rows = read_sql(mut tx, "SELECT id FROM runs WHERE task = ? AND id <= ? ORDER BY id LIMIT 2", [num(goal), num(r.id)])?
         if rows.len() != 1 || !read_sql(mut tx, "SELECT task FROM routines WHERE task = ?", [num(goal)])?.is_empty() { return false }
-        let question = plan_question(plan, r, s.team)
+        let targets = automatic_plan_targets(s, p.id, plan, r)
+        let shown = targets.map(|node| if node.is_empty() { "Automatic (compatible machine)" } else { worker_name(s, node) })
+        let question = plan_question(plan, r, s.team, shown)
         if run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto, delivered, source, scope) SELECT id, '$PLAN_REQUEST', ?, 'allow', ?, 1, 1, 'Automatic · goal plan', 'This plan only' FROM runs WHERE id = ? AND live = 1 AND stop = 0", [txt(question), num(unix_now().to_u64()), num(r.id)])? != 1 { return false }
         let done = reply.clone()
         done.output = "${a.message}\n\nStarted automatically after checking the project, agents and dependencies.\n$question".trim()
@@ -122,7 +126,7 @@ fn start_steps(mut db: bsqlite.Database, s: State, project: u64, goal: u64, r: R
         ids.push(id)
         let _ = run_sql(mut db, "UPDATE tasks SET base = (SELECT base FROM tasks WHERE id = ?) WHERE id = ?", [num(goal), num(id)])?
         let by = step_run(t, r, s.team)
-        by.node = r.node.clone()
+        by.node = placement_for(s, project, by.role, r.node)
         by.prompt = step_text(t)
         by.tree = "*"
         by.delegated = "work"
@@ -134,7 +138,12 @@ fn start_steps(mut db: bsqlite.Database, s: State, project: u64, goal: u64, r: R
 // The same eligibility and read-only prompt are used for normal results and
 // task results that have first been held for a management decision.
 fn reviewer_name(s: State, r: Run) -> str {
-    if find_member(s.team, "Reviewer").is_some() { "Reviewer" } else if r.agent == "Antigravity" { "Codex" } else if !r.role.is_empty() { r.role.clone() } else { r.agent.clone() }
+    if find_member(s.team, "Reviewer") is .Some(m) && m.name.lower() != r.role.lower() { return m.name.clone() }
+    if r.agent == "Antigravity" { return "Codex" }
+    if !r.role.is_empty() && r.role.lower() != "reviewer" { return r.role.clone() }
+    if r.role.is_empty() { return r.agent.clone() }
+    for a in AGENTS { if a != r.agent { return a.clone() } }
+    r.agent.clone()
 }
 
 fn review_worker(s: State, project: u64, role: str, author: str) -> str {
@@ -165,6 +174,7 @@ fn change_review_blocker(s: State, r: Run, changes: str) -> str {
     by.node = review_worker(s,p.id,by.role,r.node)
     by.task = k
     by.delegated = "review"
+    if by.node != r.node { return "Reviewer: the work to review is on ${worker_name(s, r.node)}, but ${run_name(by)} is assigned to ${worker_name(s, by.node)}." }
     if is_paused(s, by.node) { return "The review machine is paused." }
     let reviewer = delegation_blocker(s,p,by)
     if !reviewer.is_empty() { return "Reviewer: $reviewer" }
@@ -464,11 +474,11 @@ test "automatic review honors a reviewer role pinned to an owned mapped worker" 
         set_option(mut db, "managed:linux", "1")?
         set_option(mut db, "place:linux:1", "code")?
         set_option(mut db, "auto-workers:1", "1")?
-        set_option(mut db, "machine:1", "Local")?
+        set_option(mut db, "machine:1", "linux")?
         set_option(mut db, "role-machine:1:reviewer", "linux")?
         assert save_member(mut db, [], Member { name: "Reviewer", about: "Check it.", agent: "Codex", mode: 3 })?.is_empty()
         let task = add_task(mut db, 1, "Change report", TASK, [])?
-        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", role: "", status: "", node: "Local", tree: "report", prompt: "Fix report" })?
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", role: "", status: "", node: "linux", tree: "report", prompt: "Fix report" })?
         let s = State { projects: [], home: "/board" }
         let _ = sync(mut db, mut s)?
         let author = s.projects[0].runs[0].clone()
@@ -483,7 +493,15 @@ test "automatic review honors a reviewer role pinned to an owned mapped worker" 
         assert p.tasks[1].after[0] == task
         assert review_outcome_words(s, task, head).contains("Queued task")
         assert review_outcome_words(s, task, head).contains("Review task now")
+        // A different machine for the reviewer would leave the review waiting forever.
+        set_option(mut db, "machine:1", "")?
+        let other = add_task(mut db, 1, "Local change", TASK, [])?
+        let _ = enqueue(mut db, other, Run { task: 0, agent: "Codex", role: "", status: "", node: "Local", tree: "local-report", prompt: "Fix locally" })?
+        let _ = sync(mut db, mut s)?
+        let local_author = s.projects[0].runs[2].clone()
+        assert change_review_blocker(s, local_author, "file").contains("work to review is on Local")
         // A stricter reviewer member limit remains a genuine blocker.
+        set_option(mut db, "machine:1", "linux")?
         assert save_member(mut db, s.team, Member { name: "Reviewer", about: "Check it.", agent: "Codex", mode: 2 })?.is_empty()
         let _ = sync(mut db, mut s)?
         assert change_review_blocker(s, s.projects[0].runs[0], "file") == "Reviewer: The effective approval mode is not Auto."

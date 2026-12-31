@@ -452,12 +452,13 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             let prompt = if r.tries > 0 && !r.session.is_empty() { "$CONTINUE${r.prompt}" } else if r.publish || p.tasks[r.task].kind != GOAL || !r.session.is_empty() { wake_prompt(r) } else {
                 let who = crew(s, p, r, auto_enabled(s, p.id, "plans") && can_delegate(s, p, r) && !r.auto)
                 let board = lead_context(s, i, r.task)
-                lead_prompt(r.prompt, who.names, r.agent, "${crew_notes(who)}${if board.is_empty() { "" } else { "\n\n$board" }}", "${routine_note(s, p, r.task)}${if r.routine > 0 && !r.prompt.contains(INVENTORY_FORM) { ROUTINE_RESULT_FORM } else { "" }}")
+                lead_prompt(r.prompt, who.names, if r.role.is_empty() { r.agent.clone() } else { r.role.clone() }, "${crew_notes(who)}${if board.is_empty() { "" } else { "\n\n$board" }}", "${routine_note(s, p, r.task)}${if r.routine > 0 && !r.prompt.contains(INVENTORY_FORM) { ROUTINE_RESULT_FORM } else { "" }}")
             }
             let guest = guest_of(s, r.node) > 0 || advisory(r.delegated)
             let night = !r.publish && is_dream(s, p.tasks[r.task].id)
+            let sent: Vec<RoleMemory> = []
             if night { prompt = dream_prompt(mut db, s, p, p.tasks[r.task].id, r.id)? }
-            if !night && r.session.is_empty() && !r.publish && !guest { prompt = "$prompt${notes_text(s, p.id)}${past_text(s, p, j)}" }
+            if !night && r.session.is_empty() && !r.publish && !guest { prompt = "$prompt${notes_text(s, p.id)}${role_context(mut db,s,p.id,r,mut sent)?}${past_text(s, p, j)}" }
             if r.session.is_empty() && can_report_limitation(s, p, r) { prompt.push(limitation_prompt(mut db, p.id)?) }
             let shelf: Vec<Paper> = if r.publish || guest { [] } else { pages_for(mut db, p.id)? }
             if !r.publish && !guest {
@@ -568,6 +569,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 else if r.node == "Local" && !launch(dir, p.directory) { if std.sys.Fs.exists(p.directory) ?? false { "Threadlane could not start its own program for this. Quit Threadlane, open it again, and send this again." } else { "The project's folder is not there: ${p.directory}. Put it back, or add the project from its new place." } }
                 else { "" }
             if !err.is_empty() { settle(mut db, r, dir, Reply { status: NO_START, output: move err })? }
+            else { record_delivery(mut db,sent,r.id)? }
             return
         }
         pick.reason = "Cannot write to $pool"
@@ -598,6 +600,7 @@ fn finish(mut db: bsqlite.Database, r: Run, reply: Reply, pending_action: bool =
     let finished = run_sql(mut db, "UPDATE runs SET waiting = '', failure = ?, status = ?, output = ?, session = ?, changes = ?, routine_result = ?, routine_quiet = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
         [txt(lead_failure(reply)), txt(reply.status), txt(output), txt(session), txt(reply.changes), txt(kind), num(if quiet { 1 } else { 0 }), num(r.id)])?
     if finished == 1 && r.delegated == "review" { record_task_verdict(mut db,r,reply)? }
+    if finished == 1 && !r.role.is_empty() { finish_delivery(mut db,r,reply)? }
     if finished == 1 { settle_news_fix(mut db, r, reply)? }
     if finished == 1 && r.publish { remember_image_receipts(mut db, r, reply.images_sent)? }
     if finished == 1 && !r.publish && r.routine > 0 && reply.status == DONE {
