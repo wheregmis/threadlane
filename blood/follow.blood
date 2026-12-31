@@ -312,6 +312,12 @@ test "portable PR reviews wait for their role worker and dispatch once" {
         dispatch(mut db, s, 0, 1)?
         assert text_at(read_sql(mut db, "SELECT waiting FROM runs WHERE id = ? AND job = '' AND node = ''", [num(r.id)])?, 0, 0).contains("busy")
         s.live = []
+        s.nodes = ["Local-test"]
+        assert choose(s, 0, 1).reason.contains("not available on Office-Linux")
+        dispatch(mut db, s, 0, 1)?
+        assert review_pull(mut db, mut s, 0, "https://github.com/acme/repo/pull/7", "Reviewer")? == 2
+        assert text_at(read_sql(mut db, "SELECT waiting FROM runs WHERE id = ? AND job = '' AND node = ''", [num(r.id)])?, 0, 0).contains("not available")
+        s.nodes = ["Local-test", "Office-Linux"]
         dispatch(mut db, s, 0, 1)?
         let job = text_at(read_sql(mut db, "SELECT job FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)
         let ticket = read_ticket(job) ?? fail bsqlite.Error.Io
@@ -356,7 +362,8 @@ test "portable PR reviews wait for their role worker and dispatch once" {
             assert worker_checkout(home, worker, legacy, prefix).status == NO_START
             for changed in ["pull/7/$base/$base/acme/repo", "pull/7/$head/$head/acme/repo"] {
                 let stale = Ticket { base: changed.clone(), ..t.clone() }
-                assert worker_checkout(home, worker, stale, prefix).output.contains("changed after you chose")
+                let rejected = worker_checkout(home, worker, stale, prefix)
+                assert rejected.status == NO_START && rejected.output.contains("Fetched head $head and base $base")
             }
             assert git(repo, ["update-ref", "-d", "refs/pull/7/head"]).status == DONE
             assert worker_checkout(home, worker, t, prefix).status == NO_START
