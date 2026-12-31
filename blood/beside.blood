@@ -307,7 +307,11 @@ fn resolve_mapped(t: Ticket,cfg: Station,cwd: str) -> MappedParts needs { std.sy
 // path) cannot impersonate the original station checkout.
 priv fn mapping_stat(path: str) -> str needs { std.sys.Process } {
     let args: Vec<str> = if std.os.macos() { ["/usr/bin/stat","-f","%d:%i",path.clone()] } else { ["/usr/bin/stat","-c","%d:%i","--",path.clone()] }
-    let got = execute(std.sys.argv_command(args))
+    let cmd = std.sys.argv_command(args)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd,2000000000)
+    let got = execute(cmd)
     let words = got.output.trim()
     let parts = words.split(":")
     if got.status != DONE || parts.len() != 2 { return "" }
@@ -413,6 +417,7 @@ test "remote linked mapping is all or none and preserves worktrees across discon
         // the missing mapping is first detected or after a reconnect.
         assert worker_sync(Exchange {version:45,..q.clone()},cfg,root,["Codex"]).is_none()
         let failed = worker_sync(q,missing,root,["Codex"]) ?? fail bsqlite.Error.Io
+        if !failed.result.contains("hub-api") { std.sys.Stdio.write_out("mapping fixture diagnosis: ${failed.result}; main stat=${mapping_stat(target)} metadata stat=${mapping_stat("$target/.git")}; resolved=${resolve_mapped(t,cfg,target).problem}; mac=${std.os.macos()}\n")? }
         assert failed.result.contains("hub-api") && !(std.sys.Fs.exists("$root/.job-linked/claimed") ?? true)
         let again = worker_sync(q,cfg,root,["Codex"]) ?? fail bsqlite.Error.Io
         assert again.result == failed.result
