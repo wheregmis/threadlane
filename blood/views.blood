@@ -35,6 +35,10 @@ priv fn task_outcome(p: Project, r: Run) -> str {
             break
         }
     }
+    if r.status == DONE && !unfinished(r) {
+        let phase = review_phase(p,r.task)
+        if !phase.is_empty() { return phase }
+    }
     inventory_status(r)
 }
 
@@ -42,6 +46,7 @@ priv fn task_outcome(p: Project, r: Run) -> str {
 fn tag(p: Project, k: u64) -> str { if k < p.tasks.len() { "T-${p.tasks[k].id}" } else { "T-${k + 1}" } }
 
 fn column(status: str) -> u64 {
+    if status == "In review" || status.starts_with("In review · ") { return 4 }
     match status {
         "Running" | "Declining" => 1u64
         "Done" | "Checked, no change" => 3
@@ -313,7 +318,8 @@ fn board(s: State, mut v: ui.View<Msg>) {
     if s.view.layout == 2 && !phone(mut v) { graph(p, mut v); return }
     let info = task_displays(p, s.now, s)
     let workflows = project_workflows(s, p.id)
-    if s.view.layout == 1 || phone(mut v) {
+    let reviewing = open.any(|k| column(info[k].status) == 4)
+    if s.view.layout == 1 || phone(mut v) || (reviewing && v.width() < 1200.0) {
         let cards = phone(mut v)
         v.scroll("list", ui.Box { h: .Fill, w: .Fill, gap: if cards { 8.0 } else { 0.0 } }) { mut v =>
             // One limit for all three parts, so a long list is short to draw and its end is near.
@@ -330,21 +336,22 @@ fn board(s: State, mut v: ui.View<Msg>) {
         }
         return
     }
-    let lanes: Vec<Vec<u64>> = [[], [], [], []]
+    let lanes: Vec<Vec<u64>> = [[], [], [], [], []]
     for k in ordered_tasks(p, open, workflows) { lanes[column(info[k].status)].push(k) }
     let lane = v.style(ui.Style { bg: .Some(rgb(v, LANE)), radius: 11.0, pad: ui.Insets.all(8.0) })
     v.row("lanes", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
-        for i in 0..4u64 {
+        for i in [0u64, 1, 4, 2, 3] {
+            if i == 4 && !reviewing { continue }
             v.col(LANES[i], ui.Box { w: .Fill, h: .Fill, style: lane, gap: 8.0 }) { mut v =>
                 v.row("title", ui.Box { align: .Center, gap: 7.0, h: .Fixed(28.0), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
-                    let dot = v.style(ui.Style { bg: .Some(rgb(v, [MUTED, BLUE, AMBER, GREEN][i])), radius: 4.0 })
+                    let dot = v.style(ui.Style { bg: .Some(rgb(v, [MUTED, BLUE, AMBER, GREEN, BLUE][i])), radius: 4.0 })
                     v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot })
                     let name = strong(mut v)
                     let quiet = meta(mut v)
                     v.text("lane", LANES[i], name)
                     v.text("count", "${lanes[i].len()}", quiet)
                 }
-                if lanes[i].is_empty() { para(mut v, "none", ["New tasks wait here.", "Nothing is running.", "Nothing needs you.", "Nothing is finished yet."][i], v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(v, FAINT)), pad: ui.Insets.xy(6.0, 4.0) })); return }
+                if lanes[i].is_empty() { para(mut v, "none", ["New tasks wait here.", "Nothing is running.", "Nothing needs you.", "Nothing is finished yet.", ""][i], v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(v, FAINT)), pad: ui.Insets.xy(6.0, 4.0) })); return }
                 v.scroll("cards", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }) { mut v =>
                     let room = 50 * (s.view.more + 1)
                     for n in 0..lanes[i].len() {
@@ -442,6 +449,15 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                     if spot(p, id) is .Some(at) && !finished(p, at) { button(mut v, "dependency$id", "", "Inspect T-$id", .Quiet, .Task(at)) }
                 }
                 for w in project_workflows(s, p.id) { if w.tasks.contains(p.tasks[k].id) { button(mut v, "workflow", "", "Inspect workflow W-${w.tasks[0]}", .Secondary, .Go(.Workflows)); break } }
+            }
+            if p.tasks[k].review_link is .Some(link) && review_phase(p,k)=="In review · blocked" && !link.reason.is_empty() {
+                para(mut v,"review-blocker",if link.head.is_empty() { "The author commit is unverified. Inspect the exact checkout or request a pinned pull request review; an unrelated verdict will not release work." } else { link.reason.clone() },meta(mut v))
+            }
+            if p.tasks[k].review_link is .Some(link) && spot(p,link.queued) is .Some(at) && at!=k && away(p,at)!=DELETED {
+                button_sized(mut v,"inspect-review","","Inspect reviewer ${tag(p,at)} · ${state(p,at)}",.Secondary,.Fill,.Task(at))
+            }
+            if p.tasks[k].review_parent is .Some(parent) && spot(p,parent) is .Some(at) && at!=k && away(p,at)!=DELETED {
+                button_sized(mut v,"inspect-author","","Inspect author ${tag(p,at)}",.Quiet,.Fill,.Task(at))
             }
             recovery_controls(s,p,k,mut v)
             if !s.view.notice.is_empty() { banner(mut v, "notice", "info.circle", AMBER, s.view.notice, "", .Refresh) }
@@ -1123,7 +1139,9 @@ test "a new checkout renders an empty state and newly created cards are actionab
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert w.control(body.child("empty").child("create").child("action")).is_some()
     let left = 0.0f32
-    for i in 0..4u64 {
+    assert column("In review · waiting for worker") == 4
+    assert w.rect_of(body.child("lanes").child("In review")).is_none()
+    for i in 0..5u64 {
         s.projects[0].tasks.push(Task { text: "Run check $i" })
         if i > 0 {
             s.projects[0].runs.push(Run { task: i, agent: "Claude", node: "Local", status: LANES[i] })
@@ -1131,7 +1149,7 @@ test "a new checkout renders an empty state and newly created cards are actionab
     }
     w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    for i in 0..4u64 {
+    for i in [0u64, 1, 4, 2, 3] {
         let id = body.child("lanes").child(LANES[i]).child("cards").child("task$i").child("action")
         assert w.control(id).is_some()
         let .Some(rect) = w.rect_of(id) else { assert false; return }
@@ -1336,4 +1354,25 @@ test "combined task metadata retains workflow ordering, recovery and dependency 
     assert rows[0].status == "Worker failed" && rows[0].workflow.starts_with("W-1 · 1/2")
     assert rows[0].recovery.contains("T-1 → T-3") && rows[0].recovery.contains("Recovery awaiting start")
     assert rows[1].status == "Not started" && rows[1].dependency == "Waiting for T-1" && rows[1].workflow.starts_with("W-1 · 2/2")
+}
+
+
+test "linked review and author controls remain discoverable in the task board" {
+    let s=State {}
+    s.projects[0].directory="/dev/threadlane"
+    s.projects[0].tasks=[Task {id:1,text:"Author",review_link:.Some(AutoReviewOutcome {queued:2})},Task {id:2,text:"Reviewer",review_parent:.Some(1)}]
+    let (open,_,_)=board_tasks(s.projects[0])
+    assert open.contains(0) && open.contains(1)
+    let w=ui.Scene.open<Msg>(2048,860.0,640.0)
+    let sh=ui.Window.headless(.Dark)
+    let cmds=ui.Cmds.new<Msg>()
+    let base=ui.key("window").child("middle").child("project").child("task").child("main")
+    on(mut s,.Task(0),mut cmds)
+    w.invalidate()
+    let _=w.step_with(s,mut sh,ui.OutlineText {},draw)
+    assert w.control(base.child("inspect-review").child("action")).is_some()
+    on(mut s,.Task(1),mut cmds)
+    w.invalidate()
+    let _=w.step_with(s,mut sh,ui.OutlineText {},draw)
+    assert w.control(base.child("inspect-author").child("action")).is_some()
 }
