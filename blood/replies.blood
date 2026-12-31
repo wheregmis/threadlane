@@ -665,7 +665,9 @@ test "dogfood manual pinned review cannot change persistent project notes" {
         settle_turn(mut db,s,continued,"/none",Reply {status:DONE,revision:"1111111111111111111111111111111111111111",output:"Ready\nChecks: fixture passed\nNo findings."})?
         let _=sync(mut db,mut s)?
         let pub=s.projects[0].runs[s.projects[0].runs.len()-1]
-        assert pub.publish && !pub.approved && deeds_of(pub).len()==1 && deeds_of(pub)[0].args==[""]
+        // This fixture has no live GitHub identity or refs. A plain model
+        // verdict must not stand in for the final worker/hub pin check.
+        assert !pub.publish && pub.status=="Review evidence could not be verified"
         assert s.notes.is_empty()
     }
 }

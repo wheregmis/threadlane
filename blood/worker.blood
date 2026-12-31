@@ -263,6 +263,9 @@ fn decode_ticket(raw: str) -> Option<Ticket> {
         let (_,author,_)=local_review_pin(t.base) ?? return .None
         if t.delegated!="review" || t.existing || t.bases!=[author.clone()] || t.tree==author || !t.also.is_empty() || !t.mapped.is_empty() { return .None }
     } else if !t.base.is_empty() && !valid_ref(t.base) && review_pin(t.base).is_none() { return .None }
+    if !t.publish && review_pin(t.base).is_some() {
+        if !t.review || t.tree.is_empty() || !t.session.is_empty() || !t.deeds.is_empty() || t.existing || (!t.delegated.is_empty() && t.delegated!="review") || t.agent==ANTIGRAVITY || !t.also.is_empty() || !t.mapped.is_empty() || !t.bases.is_empty() { return .None }
+    }
     for base in t.bases { if !valid_label(base) { return .None } }
     // Another machine takes no folders from a hub, only its own workspace.
     if t.node != "Local" && !t.also.is_empty() || t.node == "Local" && !t.mapped.is_empty() || !mapped_shape(t.mapped,t.place) { return .None }
@@ -438,6 +441,15 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         if mapped_worktree_mode && !t.tree.is_empty() && (!t.session.is_empty() || t.existing || mapped_work_started(home,cwd,t)) && !mapped_copies_exist(home,cwd,t) {
             return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"The original multi-repository session's worktrees are not all present. Restore them on this worker; no substitute was created."})) { 0u8 } else { 2u8 }
         }
+    }
+    // Explicit manual PR review tickets may carry no delegated marker. The
+    // owner's original launch receipt was checked above; now narrow their
+    // execution to the same fresh read-only review boundary, never a writer.
+    if !t.publish && (review_pin(t.base).is_some() || local_review_pin(t.base).is_some()) {
+        t.delegated="review"
+        let policy=t.sandbox.clone()
+        apply_sandbox_ceiling(mut policy,.Strict,true)
+        t.sandbox=move policy
     }
     // Explicit per-child environment: never mutate the shared worker's process environment.
     let note = ""
@@ -649,7 +661,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             if diff.status == DONE && !diff.output.is_empty() { reply.changes = short_label(diff.output, CHANGES_LIMIT) }
         }
     }
-    if reply.status==DONE && t.delegated=="review" && (review_pin(t.base).is_some() || local_review_pin(t.base).is_some()) {
+    if reply.status==DONE && !t.publish && (review_pin(t.base).is_some() || t.delegated=="review" && local_review_pin(t.base).is_some()) {
         if ws_mode is .Worktree && !root.is_empty() && verified_review_checkout(home,cwd,t) { reply.revision=clean_revision(home,cwd,t.tree) }
         else { reply.status="Review checkout changed"; reply.revision="" }
     }

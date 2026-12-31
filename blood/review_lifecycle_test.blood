@@ -4,7 +4,7 @@ namespace threadlane
 // remote source/board history and the separate reviewer checkout gets Git's
 // exact published pull ref. No provider or external service is called.
 test "assisted Linux author enters review and Mac reviewer fetches exact published commit" {
-    provide {std.sys.Host, Setenv} {
+    provide {std.sys.Host,std.tasks.PoolTasks,Setenv} {
         let tmp=std.test.TempDir.with_prefix("threadlane-cross-review-")?
         defer tmp.close_quiet()
         let home=tmp.path().clone()
@@ -31,7 +31,8 @@ test "assisted Linux author enters review and Mac reviewer fetches exact publish
         assert git(checkout,["remote","set-url","origin","https://github.com/acme/repo.git"]).status==DONE
         assert save_projects("$home/git","#!/bin/sh\ncase \" $$* \" in\n *' fetch '*) exec /usr/bin/git -c 'url.$source.insteadOf=https://github.com/acme/repo.git' \"$$@\" ;;\n *) exec /usr/bin/git \"$$@\" ;;\nesac\n")
         assert save_projects("$home/gh","#!/bin/sh\nif test \"$$1\" = api; then cat '$home/pin'; else printf 'main\\n'; fi\n")
-        assert save_projects("$home/codex","#!/bin/sh\nexit 99\n")
+        let fake_output="{\"type\":\"thread.started\",\"thread_id\":\"fixture-review\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Ready\\nChecks: fixture passed\\nLooks good.\"}}"
+        assert save_projects("$home/codex","#!/bin/sh\ncase \" $$* \" in *' --sandbox read-only '*) ;; *) exit 99;; esac\ncat <<'FIXTURE'\n$fake_output\nFIXTURE\n")
         assert execute(std.sys.argv_command(["/bin/chmod","700","$home/git","$home/gh","$home/codex"])).status==DONE
         set_env("PATH","$home:/usr/bin:/bin")
         let db=open_store(board)?
@@ -108,6 +109,46 @@ test "assisted Linux author enters review and Mac reviewer fetches exact publish
         assert !verified_review_checkout(home,checkout,ticket) && !propose_verdict(mut db,s,reviewer,Reply {status:DONE,output:"Ready\nChecks: fixture passed\nLooks good.",revision:head.clone()})?
         assert !finished(s.projects[0],0)
         assert save_projects("$home/pin",fake_live_pin(repo,7,"OPEN",head,head,head,base,branch(tree),false))
+        let manual=Ticket {delegated:"",tree:"T-4-manual-review",budget_off:true,owner_at:unix_now().to_u64(),..ticket.clone()}
+        let job="$home/explicit-job"
+        std.sys.Fs.make_dir_all(job)?
+        assert save_projects("$job/ticket",std.json.encode(manual))
+        let oldhome=std.os.env("HOME") ?? ""
+        defer set_env("HOME",oldhome)
+        set_env("HOME",home)
+        scope {
+            let answer=fork {
+                let pending_job=Live {project:0,index:0,dir:job.clone()}
+                for _ in 0..200u64 {
+                    pending(mut pending_job)
+                    if !pending_job.request.is_empty() || (std.sys.Fs.exists("$job/result") ?? false) { break }
+                    std.sys.Clock.sleep(std.time.millis(50))
+                }
+                if !pending_job.request.is_empty() { assert save_projects("${pending_job.request}/answer","allow") }
+                else { assert save_projects("$job/stop","") }
+                pending_job.question
+            }
+            let code=work(job,"Local",checkout)
+            let question=std.tasks.Task.join_ok(move answer)
+            assert code==0 && question.starts_with("Start Codex")
+        }
+        set_env("HOME",oldhome)
+        let actual_reply=std.json.decode<Reply>(std.sys.Fs.read_text("$job/result")?) ?? fail bsqlite.Error.Corrupt
+        assert actual_reply.status==DONE && actual_reply.revision==head && review_result(actual_reply.output)=="Approved" && actual_reply.changes.is_empty() && actual_reply.review_proof.identity.is_empty()
+        let manual_home="$home/manual-board"
+        std.sys.Fs.make_dir_all(manual_home)?
+        let manual_db=open_store(manual_home)?
+        defer bsqlite.Database.close(move manual_db)
+        add_project(mut manual_db,checkout)?
+        let manual_task=add_task(mut manual_db,1,"Manual exact review",TASK,[])?
+        let _=run_sql(mut manual_db,"UPDATE tasks SET base=? WHERE id=?",[txt(manual.base),num(manual_task)])?
+        let _=enqueue(mut manual_db,manual_task,Run {task:0,agent:"Codex",node:"Local",status:"",tree:manual.tree.clone(),prompt:"Review only.\n\n$VERDICT_FORM"})?
+        let manual_s=State {home:manual_home,projects:[]}
+        let _=sync(mut manual_db,mut manual_s)?
+        settle_turn(mut manual_db,manual_s,manual_s.projects[0].runs[0],"$home/no-job",actual_reply)?
+        let _=sync(mut manual_db,mut manual_s)?
+        let publication=manual_s.projects[0].runs[1]
+        assert publication.publish && !publication.approved && deeds_of(publication)[0].args==[""]
         let wrong=Ticket {base:"pull/7/$base/$head/acme/repo",..ticket.clone()}
         assert worker_checkout(home,checkout,wrong,Reply {status:DONE,output:""}).status==NO_START
         assert !propose_verdict(mut db,s,reviewer,Reply {status:DONE,output:"Ready\nChecks: fixture passed\nLooks good.",revision:base.clone()})?
