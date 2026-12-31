@@ -382,10 +382,10 @@ fn decision_id(r: Run) -> str { "${r.id}-r${r.rev}" }
 const STALE_DECISION: str = "This decision changed or closed. Check Inbox for the current decision."
 
 /// Record an answer for the hub to deliver. It counts only for the question that is still open.
-fn answer(mut db: bsqlite.Database, run: u64, rev: u64, request: str, ok: bool, note: str = "", source: str = "", rule: str = "") -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn answer(mut db: bsqlite.Database, run: u64, rev: u64, request: str, ok: bool, note: str = "", source: str = "", rule: str = "", wake_home: str = "") -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     // An agent's question needs words, see reply_to.
     if request.is_empty() || request == ASK_REQUEST { return false }
-    db.transaction_immediate { mut tx =>
+    let committed = db.transaction_immediate { mut tx =>
         let made = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, source, scope) SELECT id, request, question, ?, ?, ?, CASE WHEN request = '$PLAN_REQUEST' THEN 'This plan only' WHEN publish = 1 AND plan = '' THEN 'This draft PR only' WHEN publish = 1 THEN 'This GitHub batch only' ELSE ? END FROM runs WHERE id = ? AND rev = ? AND request = ? AND live = 1 AND stop = 0",
             [txt(if ok && request == PLAN_REQUEST && (note == "later" || !only_of(note).is_empty()) { note.clone() } else if ok { "allow" } else if note.trim().is_empty() { "deny" } else { "$DENY_NOTE${short_label(note.trim(), 2000)}" }), num(unix_now().to_u64()), txt(source), txt(if rule.is_empty() { "This request only" } else { rule_scope(rule) }), num(run), num(rev), txt(request)])?
         if made == 1 {
@@ -394,6 +394,11 @@ fn answer(mut db: bsqlite.Database, run: u64, rev: u64, request: str, ok: bool, 
         }
         made == 1
     }?
+    // The decision row owns delivery. Coalesce hints across writers after commit.
+    if committed && !wake_home.is_empty() {
+        let _ = save_projects("$wake_home/decision-ready", "$run-r$rev")
+    }
+    committed
 }
 
 const TAKEN: str = "Taken back"
