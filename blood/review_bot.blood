@@ -102,6 +102,14 @@ fn rabbit_hold(c: GhComment, now: i64) -> bool {
     c.delay == 0 || now < stamp.ns / 1000000000 + c.delay
 }
 
+// Stored 0.2.5 news has only a key and rendered text. Match our own envelope,
+// never keywords in quoted human feedback or a check name.
+fn rabbit_notice(n: News) -> bool {
+    if !n.text.ends_with(". $INDEPENDENT_REVIEW") { return false }
+    n.text.starts_with("CodeRabbit draft skipped ") || n.text.starts_with("CodeRabbit quota ") ||
+        n.text.starts_with("CodeRabbit review completed ") || n.text.starts_with("CodeRabbit review requested by ")
+}
+
 fn rabbit_news(mut p: Pull, raw: str) -> bool {
     if read(raw, "kind").is_empty() { return false }
     let c = std.json.decode<GhComment>(raw) ?? return false

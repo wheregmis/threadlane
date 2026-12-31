@@ -84,8 +84,9 @@ fn able(s: State, p: Project) -> str {
 }
 
 /// Who reviews: the team's Reviewer if there is one, or whoever is able.
-fn reviewer(s: State) -> str {
-    let p = s.projects[s.project]
+fn reviewer(s: State) -> str { project_reviewer(s, s.projects[s.project]) }
+
+fn project_reviewer(s: State, p: Project) -> str {
     if find_member(s.team, "Reviewer") is .Some(m) && switched_off(p, m.agent, m.name).is_empty() { return m.name.clone() }
     able(s, p)
 }

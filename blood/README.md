@@ -890,6 +890,10 @@ the Inbox, once each:
 - reviews and comments from people with write access to the repository. Others, and most
   bots, are left out, because their words would reach your agent.
 
+CodeRabbit draft skips, quota notices and clean completions stay visible without an Inbox badge.
+**Review** checks the current commits in a separate session. A bot notice grants no approval.
+If a fix is waiting for a worker, **Cancel fix** keeps the feedback in Inbox.
+
 **Ask the agent to fix this** continues the agent's session with the news. Look at the
 result, then choose **Update pull request** to push it. Until then the task, Home and the Inbox say that
 the latest changes are not on GitHub yet, and a conflict stays in the pull request's line until GitHub sees none.

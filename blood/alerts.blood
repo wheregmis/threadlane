@@ -98,7 +98,7 @@ fn announce(mut s: State, now: i64) -> (Vec<Alert>, Vec<str>) {
         open.push(ask_alert(p, r, job))
     }
     for x in s.pulls {
-        if x.news.is_empty() { continue }
+        if !repairable(x) { continue }
         for p in s.projects {
             let .Some(k) = spot(p, x.task) else { continue }
             open.push(Alert { id: "pull-${x.url}-${x.news.len()}", title: "${project_name(p)}: news from GitHub", body: "${task_name(p, k)}\n${short_label(x.words, 300)}" })

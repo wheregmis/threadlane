@@ -405,6 +405,17 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             let to = Run { task: 0, agent: AGENTS[s.view.agent], status: "", role: s.view.role.clone(), model: picked(s) }
             if !assign(mut db, s.team, s.projects[i], s.projects[i].runs[j], to)? { s.view.notice = "It has already started. Stop it, then run it with another agent." }
         }
+        .CancelFix(task, expected) => cancel_waiting_fix(mut db,task,expected)?
+        .ReviewNews(task, url) => {
+            if !s.pulls.any(|p| p.task == task && p.url == url && is_open(p)) { s.view.notice = "Refresh Inbox before reviewing."; return }
+            for n in 0..s.projects.len() {
+                if spot(s.projects[n], task).is_some() {
+                    if n != s.project { select_project(mut s,n) }
+                    board_action(mut db,mut s,.ReviewLink(url.clone()),source)?
+                    return
+                }
+            }
+        }
         .FixPull(task, shown) => fix_shown_news(mut db, mut s, task, shown, false)?
         .SkipNews(url) => { for p in s.pulls { if dismiss_key(p) == url { settle_displayed_news(mut db,p)? } } }
         .AddNote => {
@@ -1041,7 +1052,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 state.view.save_error = true
                 state.view.notice = bsqlite.error_text(e)
             } } }
-            if msg is .Tick || msg is .ReviewLink(_) {
+            if msg is .Tick || msg is .ReviewLink(_) || msg is .ReviewNews(_, _) {
                 if poll_review(mut db, mut state, mut lookup, mut pins) catch { e => { state.view.notice = bsqlite.error_text(e); false } } { let _ = ensure_hub(state.home) }
             }
             if !waited && state.asked is .Some(_) { cmds.after(std.time.millis(50), .Asked); return }
@@ -1095,7 +1106,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 else if state.view.notice.is_empty() { state.view.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
             }
             if msg is .Tick { show_badge(mut state); alert(mut db, mut state, state.space, unix_now(), true) }
-            let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) | .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_, _) | .QueueFollowup(_) | .WithdrawFollowup(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(false) | .HoldAll(false) | .ChatReply(_, _) | .Submit => true, _ => false }
+            let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) | .FollowLink | .ReviewNews(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_, _) | .QueueFollowup(_) | .WithdrawFollowup(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(false) | .HoldAll(false) | .ChatReply(_, _) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             // A window can stay open for weeks, and a CLI's new models should not wait for the next start: every six hours.
@@ -1394,6 +1405,12 @@ test "desktop review waits for delayed GitHub pins without blocking input or dup
         let _ = sync(mut db, mut s)?
         assert s.projects[0].tasks.len() == 1
 
+        s.pulls = [Pull { task: existing, url: url.clone(), state: "OPEN" }]
+        act(mut db,mut s,.ReviewNews(existing,url.clone()))?
+        while s.pending_review.is_some() && std.sys.Clock.now() - start < 6000000000 {
+            let _ = poll_review(mut db,mut s,mut child,mut out)?
+        }
+        assert s.view.notice.contains("Queued a review") && s.projects[0].tasks.len() == 1
         act(mut db, mut s, .ReviewLink(url))?
         assert !poll_review(mut db, mut s, mut child, mut out)?
         assert git(repo, ["remote", "set-url", "origin", "https://github.com/acme/other.git"]).status == DONE
