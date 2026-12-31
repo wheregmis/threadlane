@@ -12,7 +12,20 @@ fn state(p: Project, k: u64) -> str {
     if p.tasks[k].kind == GOAL && latest(p, k) == DONE {
         for run in p.runs { if run.live && run.task < p.tasks.len() && p.tasks[run.task].goal == p.tasks[k].id { return RUNNING } }
     }
-    if last_run(p, k) is .None { "Not started" } else { latest(p, k) }
+    if last_run(p, k) is .None { "Not started" } else {
+        for n in 0..p.runs.len() {
+            let r = p.runs[p.runs.len()-1-n]
+            if r.task == k && r.status != NEXT && !taken_back(r) { return task_outcome(p,r) }
+        }
+        QUEUED
+    }
+}
+
+priv fn task_outcome(p: Project, r: Run) -> str {
+    if r.publish && !r.live && r.status == DONE && last_work(p,r.task) is .Some(j) && unfinished(p.runs[j]) {
+        return inventory_status(p.runs[j])
+    }
+    inventory_status(r)
 }
 
 /// The task's number, the same one the terminal commands use.
@@ -20,9 +33,9 @@ fn tag(p: Project, k: u64) -> str { if k < p.tasks.len() { "T-${p.tasks[k].id}" 
 
 fn column(status: str) -> u64 {
     match status {
-        "Running" | "Approved" | "Declining" => 1u64
-        "Done" => 3
-        "Queued" | "Not started" => 0
+        "Running" | "Declining" => 1u64
+        "Done" | "Checked, no change" => 3
+        "Queued" | "Approved" | "Not started" => 0
         _ => 2
     }
 }
@@ -30,7 +43,10 @@ fn column(status: str) -> u64 {
 /// Whether this task already has a run in progress.
 fn active(s: State, k: u64) -> bool {
     for job in s.live {
-        if job.project == s.project && s.projects[job.project].runs[job.index].task == k { return true }
+        if job.project != s.project { continue }
+        let p = s.projects[job.project]
+        let r = p.runs[job.index]
+        if r.task == k && !dormant(p, r) { return true }
     }
     false
 }
@@ -56,10 +72,84 @@ fn worker_line(p: Project, k: u64, options: Vec<Choose> = []) -> str {
 }
 
 // Render-only metadata. Index once per board, not once for every card, lane and row.
-priv struct TaskDisplay { status: str, who: str = "", when: str = "" }
+priv struct TaskDisplay { status: str, who: str = "", when: str = "", machine: str = "", workflow: str = "", dependency: str = "", recovery: str = "" }
 
-priv fn task_displays(p: Project, now: i64, options: Vec<Choose> = []) -> Vec<TaskDisplay> {
-    let labels = options.filter(|o| o.name.starts_with("machine-name:"))
+priv fn task_worker(mut info: TaskDisplay, s: State, project: u64, r: Run, labels: Vec<Choose>) {
+    info.who = run_name(r)
+    if pending_placement(r) {
+        let (target, detail) = queued_machine(s, project, r)
+        info.machine = if target.is_empty() { "Unassigned" } else { "Target: $target" }
+        info.who = "${info.who}$detail"
+    } else if !r.node.is_empty() {
+        let name = task_machine_name(labels, r.node)
+        // Approval can reserve a worker before startup (#1177). A claim and
+        // retained retry output cannot prove this attempt started. Cancelled
+        // automatic wakes also keep their node and finish as DONE.
+        if r.live && r.status == APPROVED {
+            info.machine = "Target: $name"
+            if !r.waiting.is_empty() { info.who = "${info.who} · ${worker_wait_words(s, r.waiting)}" }
+        } else if r.status == DONE && (r.began || (!(r.auto && r.due > 0) && !r.output.is_empty())) {
+            info.machine = "Ran on $name"
+        } else if r.status != NEXT { info.machine = "Machine: $name" }
+    }
+}
+
+priv fn machine_line(mut v: ui.View<Msg>, machine: str) {
+    if machine.is_empty() { return }
+    v.row("machine", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+        icon(mut v, "icon", "desktopcomputer", 13.0, BLUE)
+        let label = face(mut v, 12.0, ui.FACE_MEDIUM, INK)
+        para(mut v, "name", machine, label)
+    }
+}
+
+// Render saved membership, not an inference from task titles. Keep the actual
+// dependency edges authoritative, including edited or removed predecessors.
+priv fn start_detail(p: Project, k: u64, status: str) -> str {
+    if p.tasks[k].gone > 0 { return "Archived or set aside" }
+    if status != "Not started" && status != QUEUED && status != APPROVED { return "" }
+    let waiting = unmet(p, k)
+    if !waiting.is_empty() { return "Waiting for $waiting" }
+    if status == "Not started" { return "Awaiting start" }
+    ""
+}
+
+priv fn workflow_labels(p: Project, workflows: Vec<WorkflowInstance>) -> Map<u64, str> {
+    let labels = Map.new<u64, str>()
+    for w in workflows {
+        let complete = 0u64
+        for id in w.tasks { if spot(p, id) is .Some(k) && finished(p, k) { complete += 1 } }
+        for i in 0..w.tasks.len() {
+            labels.insert(w.tasks[i], "W-${w.tasks[0]} · ${i + 1}/${w.tasks.len()} · $complete finished")
+        }
+    }
+    move labels
+}
+
+// Emit a workflow's stages in execution order where the latest member would
+// otherwise appear. Standalone tasks retain their normal newest-first order.
+priv fn ordered_tasks(p: Project, part: Vec<u64>, workflows: Vec<WorkflowInstance>) -> Vec<u64> {
+    let groups = Map.new<u64, u64>()
+    for i in 0..workflows.len() { for id in workflows[i].tasks { groups.insert(id, i) } }
+    let seen = Set.new<u64>()
+    let included = Set.new<u64>()
+    for k in part { let _ = included.insert(k) }
+    let out: Vec<u64> = []
+    for n in 0..part.len() {
+        let k = part[part.len() - 1 - n]
+        if seen.contains(k) { continue }
+        if groups.lookup(p.tasks[k].id) is .Some(i) {
+            for id in workflows[i].tasks {
+                if spot(p, id) is .Some(at) && included.contains(at) && !seen.contains(at) { out.push(at); let _ = seen.insert(at) }
+            }
+        } else { out.push(k); let _ = seen.insert(k) }
+    }
+    move out
+}
+
+priv fn task_displays(p: Project, now: i64, s: State) -> Vec<TaskDisplay> {
+    let labels = s.options.filter(|o| o.name.starts_with("machine-name:"))
+    let workflow = workflow_labels(p, project_workflows(s, p.id))
     let last: Vec<u64> = Vec.filled(p.tasks.len(), p.runs.len())
     let statuses: Vec<u64> = Vec.filled(p.tasks.len(), p.runs.len())
     let children = Set.new<u64>()
@@ -74,11 +164,15 @@ priv fn task_displays(p: Project, now: i64, options: Vec<Choose> = []) -> Vec<Ta
     let out: Vec<TaskDisplay> = []
     for k in 0..p.tasks.len() {
         let j = last[k]
-        if j == p.runs.len() { out.push(TaskDisplay { status: "Not started" }); continue }
-        let usual = if statuses[k] == p.runs.len() { QUEUED } else { p.runs[statuses[k]].status.clone() }
+        if j == p.runs.len() { out.push(TaskDisplay { status: "Not started", workflow: if workflow.lookup(p.tasks[k].id) is .Some(w) { w.clone() } else { "" }, dependency: start_detail(p, k, "Not started") }); continue }
+        let usual = if statuses[k] == p.runs.len() { QUEUED } else { task_outcome(p,p.runs[statuses[k]]) }
         let status = if p.tasks[k].kind == GOAL && usual == DONE && children.contains(p.tasks[k].id) { RUNNING } else { usual }
         let r = p.runs[j]
-        out.push(TaskDisplay { status: status.clone(), who: worker(r, labels), when: if !r.live && column(status) != 1 { ago(now, r.at) } else { "" } })
+        let info = TaskDisplay { status: status.clone(), workflow: if workflow.lookup(p.tasks[k].id) is .Some(w) { w.clone() } else { "" }, dependency: start_detail(p, k, status), recovery: short_label(recovery_summary(s,p,k),160), when: if !r.live && column(status) != 1 { ago(now, r.at) } else { "" } }
+        // A scheduled follow-up does not own the displayed status or its machine.
+        let shown = if statuses[k] == p.runs.len() { j } else { statuses[k] }
+        task_worker(mut info, s, p.id, p.runs[shown], labels)
+        out.push(move info)
     }
     move out
 }
@@ -90,10 +184,14 @@ fn task_card(p: Project, k: u64, info: TaskDisplay, mut v: ui.View<Msg>) {
     }
     let status = info.status
     let name = headline(p.tasks[k].text, 110)
-    press(mut v, "task$k", "${tag(p, k)}, $name, $status", 0u8, ui.Box {  }, card, .Task(k)) { mut v =>
+    press(mut v, "task$k", "${tag(p, k)}, $name, $status${if info.machine.is_empty() { "" } else { ", ${info.machine}" }}, ${info.who}, ${info.workflow}, ${info.dependency}, ${info.recovery}", 0u8, ui.Box {  }, card, .Task(k)) { mut v =>
         v.col("lines", ui.Box { gap: 8.0 }) { mut v =>
             let title = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
             para(mut v, "title", name, title)
+            machine_line(mut v, info.machine)
+            if !info.workflow.is_empty() { para(mut v, "workflow", info.workflow, meta(mut v)) }
+            if !info.dependency.is_empty() { para(mut v, "dependency", info.dependency, meta(mut v)) }
+            if !info.recovery.is_empty() { para(mut v,"recovery",info.recovery,meta(mut v)) }
             let quiet = meta(mut v)
             let worker = info.who
             let when = info.when
@@ -110,19 +208,30 @@ fn ended_ago(p: Project, k: u64, now: i64) -> str {
     if last_run(p, k) is .Some(j) && !p.runs[j].live && column(state(p, k)) != 1 { ago(now, p.runs[j].at) } else { "" }
 }
 
-fn task_row(p: Project, k: u64, now: i64, mut v: ui.View<Msg>, tight: bool = false, options: Vec<Choose> = []) {
-    task_row_with(p, k, TaskDisplay { status: state(p, k), who: worker_line(p, k, options), when: ended_ago(p, k, now) }, mut v, tight)
+fn task_row(p: Project, k: u64, now: i64, mut v: ui.View<Msg>, tight: bool, s: State) {
+    let status = state(p, k)
+    let workflow = workflow_labels(p, project_workflows(s, p.id))
+    let info = TaskDisplay { status: status.clone(), workflow: if workflow.lookup(p.tasks[k].id) is .Some(w) { w.clone() } else { "" }, dependency: start_detail(p, k, status), recovery: short_label(recovery_summary(s,p,k),160), when: ended_ago(p, k, now) }
+    if last_run(p, k) is .Some(j) {
+        let shown = j
+        if p.runs[j].status == NEXT {
+            for i in 0..j { if p.runs[i].task == k && p.runs[i].status != NEXT && !taken_back(p.runs[i]) { shown = i } }
+        }
+        task_worker(mut info, s, p.id, p.runs[shown], s.options)
+    }
+    task_row_with(p, k, info, mut v, tight)
 }
 
 priv fn task_row_with(p: Project, k: u64, info: TaskDisplay, mut v: ui.View<Msg>, tight: bool = false) {
-    let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
+    let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, if info.machine.is_empty() { 0.0 } else { 6.0 }) }
     let status = info.status
     let name = headline(p.tasks[k].text, 90)
-    let small = tight || narrow(mut v)
+    let expanded = !info.machine.is_empty() || !info.workflow.is_empty() || !info.dependency.is_empty() || !info.recovery.is_empty()
+    let small = expanded || tight || narrow(mut v)
     let who = info.who
     let when = info.when
     let detail = "$who${if !who.is_empty() && !when.is_empty() { " · " } else { "" }}$when"
-    press(mut v, "task$k", "${tag(p, k)}, $name, $status${if detail.is_empty() { "" } else { ", $detail" }}", 0u8, ui.Box { h: .Fixed(if small && !detail.is_empty() { 48.0 } else { 40.0 }), align: .Center, gap: 12.0 }, st, .Task(k)) { mut v =>
+    press(mut v, "task$k", "${tag(p, k)}, $name, $status${if info.machine.is_empty() { "" } else { ", ${info.machine}" }}${if detail.is_empty() { "" } else { ", $detail" }}, ${info.workflow}, ${info.dependency}, ${info.recovery}", 0u8, ui.Box { h: if expanded { .Hug } else { .Fixed(if small && !detail.is_empty() { 48.0 } else { 40.0 }) }, align: .Center, gap: 12.0 }, st, .Task(k)) { mut v =>
         let quiet = meta(mut v)
         let title = body(mut v)
         v.text_box("id", tag(p, k), .Fixed(44.0), .Hug, quiet)
@@ -130,6 +239,10 @@ priv fn task_row_with(p: Project, k: u64, info: TaskDisplay, mut v: ui.View<Msg>
             // Give the prompt the space of the former worker column, keeping its metadata below.
             v.col("summary", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                 v.text_box("title", name, .Fill, .Hug, title)
+                machine_line(mut v, info.machine)
+                if !info.workflow.is_empty() { para(mut v, "workflow", info.workflow, quiet) }
+                if !info.dependency.is_empty() { para(mut v, "dependency", info.dependency, quiet) }
+                if !info.recovery.is_empty() { para(mut v,"recovery",info.recovery,quiet) }
                 if !detail.is_empty() { v.text_box("detail", detail, .Fill, .Hug, quiet) }
             }
             v.row("slot", ui.Box { w: .Fixed(116.0) }) { mut v => chip(mut v, "state", status) }
@@ -155,7 +268,7 @@ priv fn board_tasks(p: Project) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
     let later: Vec<u64> = []
     for k in 0..p.tasks.len() {
         // An ordinary or unsaid chat never appears in the board; skip its run-history scan.
-        if p.tasks[k].kind == CHAT && p.tasks[k].gone == 0 { continue }
+        if p.tasks[k].kind == RECOVERY_TASK || (p.tasks[k].kind == CHAT && p.tasks[k].gone == 0) { continue }
         let gone = away(p, k)
         if gone == 0 { open.push(k) }
         else if gone == LATER { later.push(k) }
@@ -188,26 +301,27 @@ fn board(s: State, mut v: ui.View<Msg>) {
     }
     if p.paused { banner(mut v, "paused", "pause.fill", AMBER, "This project is paused. Running agents finish, and nothing new starts.", "", .Refresh) }
     if s.view.layout == 2 && !phone(mut v) { graph(p, mut v); return }
-    let info = task_displays(p, s.now, s.options)
+    let info = task_displays(p, s.now, s)
+    let workflows = project_workflows(s, p.id)
     if s.view.layout == 1 || phone(mut v) {
         let cards = phone(mut v)
         v.scroll("list", ui.Box { h: .Fill, w: .Fill, gap: if cards { 8.0 } else { 0.0 } }) { mut v =>
-            for n in 0..open.len() { let k = open[open.len() - 1 - n]; if cards { task_card(p, k, info[k], mut v) } else { task_row_with(p, k, info[k], mut v) } }
-            if !later.is_empty() {
-                let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
-                v.row("later", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("label", "Later", quiet) }
-                for n in 0..later.len() { let k = later[later.len() - 1 - n]; if cards { task_card(p, k, info[k], mut v) } else { task_row_with(p, k, info[k], mut v) } }
-            }
-            if !old.is_empty() {
-                let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
-                v.row("archived", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("label", "Archived", quiet) }
-                for n in 0..old.len() { let k = old[old.len() - 1 - n]; if cards { task_card(p, k, info[k], mut v) } else { task_row_with(p, k, info[k], mut v) } }
+            // One limit for all three parts, so a long list is short to draw and its end is near.
+            let room = 100 * (s.view.more + 1)
+            let all: Vec<u64> = []
+            for part in [open.clone(), later.clone(), old] { for k in ordered_tasks(p, part, workflows) { all.push(k) } }
+            for n in 0..all.len() {
+                if n == room { rest(mut v, "Show more tasks", all.len() - n); break }
+                if n == open.len() && !later.is_empty() { part_head(mut v, "later", "Later") }
+                if n == open.len() + later.len() { part_head(mut v, "archived", "Archived") }
+                let k = all[n]
+                if cards { task_card(p, k, info[k], mut v) } else { task_row_with(p, k, info[k], mut v) }
             }
         }
         return
     }
     let lanes: Vec<Vec<u64>> = [[], [], [], []]
-    for n in 0..open.len() { let k = open[open.len() - 1 - n]; lanes[column(info[k].status)].push(k) }
+    for k in ordered_tasks(p, open, workflows) { lanes[column(info[k].status)].push(k) }
     let lane = v.style(ui.Style { bg: .Some(rgb(v, LANE)), radius: 11.0, pad: ui.Insets.all(8.0) })
     v.row("lanes", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
         for i in 0..4u64 {
@@ -222,11 +336,20 @@ fn board(s: State, mut v: ui.View<Msg>) {
                 }
                 if lanes[i].is_empty() { para(mut v, "none", ["New tasks wait here.", "Nothing is running.", "Nothing needs you.", "Nothing is finished yet."][i], v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(v, FAINT)), pad: ui.Insets.xy(6.0, 4.0) })); return }
                 v.scroll("cards", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }) { mut v =>
-                    for k in lanes[i] { task_card(p, k, info[k], mut v) }
+                    let room = 50 * (s.view.more + 1)
+                    for n in 0..lanes[i].len() {
+                        if n == room { rest(mut v, "Show more", lanes[i].len() - n); break }
+                        task_card(p, lanes[i][n], info[lanes[i][n]], mut v)
+                    }
                 }
             }
         }
     }
+}
+
+priv fn part_head(mut v: ui.View<Msg>, key: str, label: str) {
+    let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
+    v.row(key, ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("label", label, quiet) }
 }
 
 /// The agent and machine for the next run.
@@ -261,7 +384,7 @@ fn order(s: State, k: u64, mut v: ui.View<Msg>) {
     for n in 0..k {
         let other = k - 1 - n
         let picked = p.tasks[k].after.contains(p.tasks[other].id)
-        if picked || (rows.len() < 6 && away(p, other) == 0 && p.tasks[other].kind != CHAT) { rows.push(other) }
+        if p.tasks[other].kind != RECOVERY_TASK && (picked || (rows.len() < 6 && away(p, other) == 0 && p.tasks[other].kind != CHAT)) { rows.push(other) }
     }
     if rows.is_empty() { return }
     let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
@@ -270,7 +393,7 @@ fn order(s: State, k: u64, mut v: ui.View<Msg>) {
         v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
         for other in rows {
             let picked = p.tasks[k].after.contains(p.tasks[other].id)
-            choice(mut v, "after$other", short_label("${tag(p, other)} ${headline(p.tasks[other].text, 40)}", if finished(p, other) { 14 } else { 20 }), if finished(p, other) { "Done" } else { "" }, picked, .After(p.tasks[other].id), true)
+            choice(mut v, "after$other", "${tag(p, other)} ${headline(p.tasks[other].text, 40)}", if finished(p, other) { "Done" } else { "" }, picked, .After(p.tasks[other].id), true, (if narrow(mut v) { 134.0 } else { 164.0 }) - (if finished(p, other) { 40.0 } else { 0.0 }))
         }
     }
 }
@@ -280,6 +403,7 @@ fn narrow(mut v: ui.View<Msg>) -> bool { v.width() < 1000.0 }
 
 fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
+    if p.tasks[k].kind == RECOVERY_TASK { recovery_page(s, k, mut v); return }
     let running = active(s, k)
     let lead = p.tasks[k].kind == GOAL
     let task = p.tasks[k].text
@@ -287,7 +411,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
     v.row("task", ui.Box { h: .Fill, gap: if narrow(mut v) { 10.0 } else { 24.0 } }) { mut v =>
         v.col("main", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
             v.row("crumb", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                if narrow(mut v) { ui.kit.icon_button(mut v, "back", "Back to Tasks", "chevron.left", .Sm, .Secondary, theme(v), .Go(.Tasks)) }
+                if narrow(mut v) { icon_button(mut v, "back", "Back to Tasks", "chevron.left", .Secondary, .Go(.Tasks)) }
                 else { button(mut v, "back", "chevron.left", "Tasks", .Secondary, .Go(.Tasks)) }
                 let quiet = muted(mut v)
                 v.text("id", tag(p, k), quiet)
@@ -301,21 +425,48 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 para(mut v, "title", name, title)
                 v.describe_heading()
             } else { task_editor(s, mut v) }
+            if away(p, k) == 0 {
+                let detail = start_detail(p, k, state(p, k))
+                if !detail.is_empty() { para(mut v, "start-state", detail, meta(mut v)) }
+                for id in p.tasks[k].after {
+                    if spot(p, id) is .Some(at) && !finished(p, at) { button(mut v, "dependency$id", "", "Inspect T-$id", .Quiet, .Task(at)) }
+                }
+                for w in project_workflows(s, p.id) { if w.tasks.contains(p.tasks[k].id) { button(mut v, "workflow", "", "Inspect workflow W-${w.tasks[0]}", .Secondary, .Go(.Workflows)); break } }
+            }
+            recovery_controls(s,p,k,mut v)
             if !s.view.notice.is_empty() { banner(mut v, "notice", "info.circle", AMBER, s.view.notice, "", .Refresh) }
             // One reply box continues the newest session. Older ones resume from their own row.
             let last: Option<u64> = .None
             for j in 0..p.runs.len() { if p.runs[j].task == k && (p.runs[j].request == ASK_REQUEST || !p.runs[j].session.is_empty()) && !taken_back(p.runs[j]) { last = .Some(j) } }
-            let asked = last is .Some(j) && p.runs[j].request == ASK_REQUEST
+            let asked = last is .Some(j) && p.runs[j].request == ASK_REQUEST && !p.runs[j].lead_wait
             let waits = last is .Some(j) && waits_only(p.runs[j])
-            if away(p, k) == 0 && (!running || asked || waits) && last is .Some(j) {
+            let pending = pending_followup(s, p.tasks[k].id)
+            if pending is .Some(q) {
+                v.row("pending", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text_box("message", "Queued follow-up · ${short_label(q.message, 100)}\n${follow_when(p, q)}", .Fill, .Hug, body(mut v))
+                    button(mut v, "withdraw", "", "Withdraw", .Secondary, .WithdrawFollowup(q.id))
+                }
+            }
+            if pending.is_none() && last_run(p, k) is .Some(j) && accepts_followup(p, p.runs[j]) {
+                let id = p.runs[j].id
+                v.text_box("when", FOLLOW_WHEN, .Fill, .Hug, meta(mut v))
+                quoted_chip(s, mut v)
+                waiting_pictures(s, text_room(mut v, 0.0, 260.0), mut v)
+                let box = framed(mut v, 8.0)
+                v.row("queue", ui.Box { align: .Center, gap: 8.0, style: box }) { mut v =>
+                    talk(s, mut v, "follow", REPLY_BOX, "Follow up after this run…", s.view.follow, .QueueFollowup(id)) { move text => .Follow(move text) }
+                    button(mut v, "send", "", "Queue follow-up", .Primary, .QueueFollowup(id))
+                }
+                unread_strip(s, p.runs[j], mut v)
+            } else if away(p, k) == 0 && (!running || asked || waits) && last is .Some(j) {
                 quoted_chip(s, mut v)
                 waiting_pictures(s, text_room(mut v, 0.0, 260.0), mut v)
                 let box = framed(mut v, 8.0)
                 v.row("reply", ui.Box { align: .Center, gap: 8.0, style: box }) { mut v =>
                     let who = if p.runs[j].role.is_empty() { p.runs[j].agent.clone() } else { p.runs[j].role.clone() }
-                    talk(s, mut v, "follow", REPLY_BOX, if asked { "Answer $who…" } else { "Ask $who for a change…" }, s.view.follow, .Resume(p.runs[j].id)) { move text => .Follow(move text) }
+                    talk(s, mut v, "follow", REPLY_BOX, if asked { "Answer $who…" } else { "Ask $who for a change…" }, s.view.follow, .Resume(p.runs[j].id, p.runs[j].rev)) { move text => .Follow(move text) }
                     if !phone(mut v) { button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics) }
-                    button(mut v, "send", "arrow.up", if asked { "Answer" } else if phone(mut v) { "Send" } else { "Resume ${short_label(who, 14)}" }, .Primary, .Resume(p.runs[j].id))
+                    button(mut v, "send", "arrow.up", if asked { "Answer" } else if phone(mut v) { "Send" } else { "Resume ${short_label(who, 14)}" }, .Primary, .Resume(p.runs[j].id, p.runs[j].rev))
                 }
             }
             // Where the reply was written, because the cards below can be long.
@@ -333,7 +484,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 if k < p.tasks.len() { for x in pulls_of(s, p.tasks[k].id) { pull_card(s, x, "", mut v) } }
                 let more = if task.trim().starts_with("$name\n") { task.trim()[name.len()..task.trim().len()].trim().clone() } else { task.clone() }
                 if s.view.rewrite.is_empty() && name != task.trim() { prose(mut v, "brief", more, text_room(mut v, 0.0, 260.0)) }
-                if lead { for c in 0..p.tasks.len() { if p.tasks[c].goal == p.tasks[k].id && away(p, c) == 0 { task_row(p, c, s.now, mut v, true, s.options) } } }
+                if lead { for c in 0..p.tasks.len() { if p.tasks[c].goal == p.tasks[k].id && away(p, c) == 0 { task_row(p, c, s.now, mut v, true, s) } } }
                 let any = false
                 for n in 0..p.runs.len() {
                     let j = p.runs.len() - 1 - n
@@ -360,7 +511,35 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             }
             run_buttons(s, k, running, mut v)
             // In the small window it scrolls, so the choices keep their room.
-            if !narrow(mut v) { run_policy(s, lead, mut v) }
+            if !narrow(mut v) && !running { run_policy(s, lead, mut v) }
+        }
+    }
+}
+
+// Recovery history remains accessible through search and the Inbox, but is not an
+// agent conversation or a runnable board task. Never render its internal JSON scope.
+priv fn recovery_page(s: State, k: u64, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    v.col("recovery", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
+        v.row("crumb", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            button(mut v, "inbox", "chevron.left", "Inbox", .Secondary, .Go(.Inbox))
+            v.text("id", tag(p, k), muted(mut v))
+        }
+        para(mut v, "title", p.tasks[k].text, face(mut v, 19.0, ui.FACE_SEMIBOLD, INK))
+        para(mut v, "kind", "Read-only supervisor decision history. This is not a runnable task.", muted(mut v))
+        v.scroll("history", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
+            for at in 0..s.live.len() {
+                if s.live[at].project == s.project && p.runs[s.live[at].index].task == k && s.live[at].request == ASK_REQUEST { request_card(s, at, 0, mut v) }
+            }
+            for n in 0..p.runs.len() {
+                let r = p.runs[p.runs.len() - 1 - n]
+                if r.task != k || r.live { continue }
+                let card = framed(mut v, 12.0)
+                v.col("closed${r.id}", ui.Box { style: card, gap: 6.0 }) { mut v =>
+                    v.row("state", ui.Box { align: .Center, gap: 8.0 }) { mut v => chip(mut v, "status", inventory_status(r)); v.text("time", ago(s.now, r.at), muted(mut v)) }
+                    para(mut v, "decision", r.output, muted(mut v))
+                }
+            }
         }
     }
 }
@@ -372,11 +551,15 @@ priv fn run_choices(s: State, k: u64, mut v: ui.View<Msg>) {
     let who = chosen(s)
     let detail = picked(s).replace("#", " · ")
     let quiet = muted(mut v)
-    para(mut v, "next-agent", if detail.is_empty() { "New run with $who" } else { "New run with $who · $detail" }, quiet)
+    if active(s, k) {
+        // Only a run that no agent has begun can still change hands or wait for more.
+        if last_run(p, k) is .Some(j) && !unstarted(p.runs[j]) { para(mut v, "next-agent", "You can choose who does the next run when this one ends.", quiet); return }
+        para(mut v, "next-agent", "This run has not started. You can still give it to someone else.", quiet)
+    } else { para(mut v, "next-agent", if detail.is_empty() { "New run with $who" } else { "New run with $who · $detail" }, quiet) }
     button_sized(mut v, "customize", "", if s.view.customizing { "Hide run options" } else { "Customize this run" }, .Secondary, .Fill, .CustomizeRun)
     if s.view.customizing { pickers(s, mut v); task_routing_options(s, p.tasks[k].id, mut v) }
     if p.tasks[k].kind != CHAT && !lead { order(s, k, mut v) }
-    if narrow(mut v) { run_policy(s, lead, mut v) }
+    if narrow(mut v) && !active(s, k) { run_policy(s, lead, mut v) }
 }
 
 /// Run the task or stop it.
@@ -387,7 +570,7 @@ priv fn run_buttons(s: State, k: u64, running: bool, mut v: ui.View<Msg>) {
     if s.view.customizing { model_menu(s, mut v, true) }
     if running {
         v.row("busy", ui.Box { align: .Center, gap: 8.0, h: .Fixed(30.0) }) { mut v =>
-            ui.kit.spinner(mut v, "spin", 12.0, rgb(v, BLUE))
+            if before_start(state(p, k)) { icon(mut v, "wait", "clock", 12.0, MUTED) } else { spinner(mut v, "spin", 12.0, rgb(v, BLUE)) }
             let quiet = muted(mut v)
             // The small window has no room for this beside "Stopping…", and the title's badge says it too.
             if !narrow(mut v) { v.text("label", if state(p, k) == RUNNING { "In progress" } else { state(p, k) }, quiet) }
@@ -395,7 +578,14 @@ priv fn run_buttons(s: State, k: u64, running: bool, mut v: ui.View<Msg>) {
             if last_run(p, k) is .Some(j) { button(mut v, "stop", "stop.fill", if p.runs[j].stop { "Stopping…" } else { "Stop" }, .Secondary, .Stop(p.runs[j].id)) }
         }
         if last_run(p, k) is .Some(j) { give_button(s, j, mut v) }
-    } else if away(p, k) > 0 {
+    } else if away(p, k) > 0 || p.gone_as > 0 {
+        for job in s.live {
+            if job.project != s.project { continue }
+            let turn = p.runs[job.index]
+            if turn.task == k && dormant(p, turn) {
+                button(mut v, "cancel-${turn.id}", "stop.fill", if turn.status == NEXT { "Cancel follow-up" } else { "Cancel queued run" }, .Secondary, .Stop(turn.id))
+            }
+        }
         let quiet = muted(mut v)
         para(mut v, "archived", if away(p, k) == LATER { "Set aside for later. Move it to the tasks to run it." } else { "Archived. Restore this task to work on it again. Delete removes its text and results for good, and leaves its branch." }, quiet)
     } else {
@@ -412,6 +602,12 @@ fn asks_first(s: State) -> bool { mode_for(s.team, s.projects[s.project], s.view
 
 priv fn run_policy(s: State, lead: bool, mut v: ui.View<Msg>) {
     let quiet = meta(mut v)
+    let project = s.projects[s.project].id
+    let primary = option_of(s, fallback_key(project, s.view.role))
+    if !lead && !primary.is_empty() {
+        let pin = if s.view.route_default { route_for(s, project, s.view.role) } else { new_task_target(s) }
+        para(mut v, "placement", if pin.is_empty() { "Prefer ${worker_name(s, primary)} → Local Mac · Codex · shared workspace · new tasks only" } else { "Strict · ${worker_name(s, pin)} · no fallback" }, quiet)
+    }
     para(mut v, "policy", if lead { "The lead reads the project and proposes tasks. You approve the plan once in Inbox, and it reports back when they end." } else { "${if asks_first(s) { "You approve the launch first." } else { "It starts at once." }} The agent works on its own branch, in a separate copy of the project." }, quiet)
 }
 
@@ -424,13 +620,14 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             let name = strong(mut v)
             let quiet = meta(mut v)
             v.text("agent", if run.publish { publish_name(run) } else { run_name(run) }, name)
-            if run.node != "Local" && !run.node.is_empty() { v.text("where", "on ${worker_name(s, run.node)}", quiet) }
+            if !active_place(run) && run.node != "Local" && !run.node.is_empty() { v.text("where", "on ${worker_name(s, run.node)}", quiet) }
             if !run.model.is_empty() && !phone(mut v) { v.text("model", model_words(run.model), quiet) }
             push(mut v)
-            if resumable && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(run.id)) }
+            if resumable && !run.lead_wait && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(run.id, run.rev)) }
             let when = if run.live { "" } else { ago(s.now, run.at) }
             if !when.is_empty() { v.text("when", when, quiet) }
-            chip(mut v, "status", run.status)
+            copy_button(s, run, mut v)
+            chip(mut v, "status", inventory_status(run))
         }
         if run.publish { if !run.plan.is_empty() { prose(mut v, "asked", run.prompt, text_room(mut v, 0.0, 290.0)) } }
         else if run.auto { by_itself(mut v, run.prompt) }
@@ -441,9 +638,15 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
         }
         else if !run.prompt.is_empty() && run.prompt != s.projects[s.project].tasks[run.task].text { said(mut v, run.prompt) }
         sent_pictures(mut v, run.names)
-        if !run.waiting.is_empty() && run.waiting != SOON {
+        if option_of(s, "interrupted:${s.projects[s.project].tasks[run.task].id}") == "${run.id}" {
+            para(mut v, "original", "Original run ${run.id} · ${worker_name(s, run.node)} · ${run.tree}", muted(mut v))
+        }
+        if active_place(run) {
             let quiet = muted(mut v)
-            para(mut v, "waiting", run.waiting, quiet)
+            para(mut v, "placement", placed_worker(s, s.projects[s.project].id, run), quiet)
+        } else if !run.waiting.is_empty() && run.waiting != SOON {
+            let quiet = muted(mut v)
+            para(mut v, "waiting", worker_wait_words(s, run.waiting), quiet)
         }
         if !spoken(run).is_empty() { prose(mut v, "output", spoken(run), text_room(mut v, 0.0, 290.0)) }
         if !run.changes.is_empty() { changes(run, j, if !idle { 0 } else if open_pull(s, s.projects[s.project], run) { 2 } else { 1 }, besides(s, s.projects[s.project]), mut v) }
@@ -511,6 +714,11 @@ fn pill(mut v: ui.View<Msg>, label: str, selected: bool, move msg: Msg, who: str
 }
 
 fn inbox(s: State, mut v: ui.View<Msg>) {
+    if s.desktop {
+        if s.decisions.showing { decision_list(s, mut v); return }
+        button(mut v, "all-spaces", "tray", "All spaces", .Secondary, inbox_message(.AllSpaces))
+        if s.decisions.focus is .Some(row) { focused_decision(s, row, mut v); return }
+    }
     let waiting = false
     for job in s.live { if !job.request.is_empty() { waiting = true } }
     for p in s.pulls { if needs_look(p) { waiting = true } }
@@ -522,7 +730,6 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
     for job in s.live { if !job.request.is_empty() { many += 1 } }
     if s.view.menu.kind == 0 { ask_keys(s, mut v) }
     v.scroll("requests", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
-        if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
         for at in 0..s.live.len() {
             let job = s.live[at]
             if job.request.is_empty() { continue }
@@ -542,6 +749,7 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
     let i = job.project
     let j = job.index
     let run = s.projects[i].runs[j]
+    let chat_reply = many == 0 && job.request == ASK_REQUEST && s.projects[i].tasks[run.task].kind == CHAT && !owner_asks(run)
     let name = ask_id(s, job)
     let writing = s.view.why_for == name
     let card = framed(mut v, 16.0)
@@ -549,22 +757,22 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
         v.row("source", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER)
             let quiet = muted(mut v)
-            v.text("words", if many == 0 { "${worker(run, s.options)} is waiting for you" } else { "${project_name(s.projects[i])} · ${called(s.projects[i], run.task)} · ${worker(run, s.options)}" }, quiet)
+            v.text("words", if chat_reply { "Text reply to ${worker(run, s.options)} · Same permissions" } else if many == 0 { "${worker(run, s.options)} is waiting for you" } else { "${project_name(s.projects[i])} · ${called(s.projects[i], run.task)} · ${worker(run, s.options)}" }, quiet)
         }
-        let lines = std.text.lines(job.question)
+        let plan = std.json.decode<Plan>(run.plan) ?? Plan {}
+        let lines = std.text.lines(if job.request == ASK_REQUEST && !plan.ask.is_empty() { plan.ask.clone() } else { job.question.clone() })
         let title = face(mut v, 16.0, ui.FACE_SEMIBOLD, INK)
         if !lines.is_empty() { para(mut v, "title", ask_title(worker_text(s.options, run.node, lines[0])), title) }
         // The rows below already show an agent's choices.
         let offered = choices(run)
-        let shown = !offered.is_empty() && lines.len() == offered.len() + 1
         // A plan with several tasks has a row for each, to tick only some.
-        let managed = (std.json.decode<Plan>(run.plan) ?? Plan {}).manage.is_some()
+        let managed = plan.manage.is_some()
         let (steps, rest) = plan_rows(if job.request == PLAN_REQUEST && !managed { job.question.clone() } else { "" })
         let cleared = cleared_of(s, job)
         if steps.len() > 1 {
             v.col("steps", ui.Box { gap: 6.0 }) { mut v => for n in 0..steps.len() { step_row(mut v, steps[n], n + 1, !cleared.contains(n + 1)) } }
             for n in 0..rest.len() { para(mut v, "rest$n", if rest[n].is_empty() { " " } else { rest[n].clone() }, face(mut v, 12.0, ui.FACE_MONO, SOFT)) }
-        } else if lines.len() > 1 && !shown {
+        } else if lines.len() > 1 {
             // Approving runs exactly this text, so show all of it unformatted.
             let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), radius: 8.0, pad: ui.Insets.all(12.0) })
             v.col("detail", ui.Box { gap: 4.0, style: well }) { mut v =>
@@ -573,22 +781,26 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
             }
         }
         if job.request == ASK_REQUEST {
+            let recovery = s.projects[i].tasks[run.task].kind == RECOVERY_TASK
+            if !chat_reply { para(mut v, "effect", decision_effect(s, run, recovery), muted(mut v)) }
             if owner_asks(run) {
-                para(mut v, "owner", "Only you can answer this decision. Existing permissions still apply.", meta(mut v))
+                para(mut v, "owner", "Only you can answer.", meta(mut v))
                 let context = spoken(run)
                 if !context.is_empty() { para(mut v, "context", context, muted(mut v)) }
             }
+            let suggestion=format_suggestion(s,s.projects[i],run)
+            if !suggestion.is_empty() { para(mut v,"saved-format",suggestion,meta(mut v)) }
             let (pick, why) = recommended(run)
-            v.col("choices", ui.Box { gap: 6.0 }) { mut v => for n in 0..offered.len() { answer_row(mut v, offered[n], if n < 9 && many > 0 { n + 1 } else { 0 }, n + 1 == pick, if n + 1 == pick { why.clone() } else { "" }, .Reply(run.id, offered[n].clone())) } }
+            v.col("choices", ui.Box { gap: 6.0 }) { mut v => for n in 0..offered.len() { answer_row(mut v, offered[n], if n < 9 && many > 0 { n + 1 } else { 0 }, n + 1 == pick, if n + 1 == pick { why.clone() } else { "" }, .Reply(run.id, run.rev, offered[n].clone())) } }
             if pick > 0 && !owner_asks(run) && !advisory(run.delegated) { para(mut v, "saved", "Another choice is saved in Notes, so later agents know.", meta(mut v)) }
-            if many == 0 { return }
+            if many == 0 || recovery { return }
             if writing {
                 let box = framed(mut v, 8.0)
                 v.row("reason", ui.Box { style: box, gap: 8.0, align: .Center }) { mut v =>
                     entry(mut v, "text", "Answer ${run_name(run)}…", s.view.why) { move text => .WhyText(move text) }
-                    v.on_key(.Enter, ui.Mods {}, .Reply(run.id, s.view.why.clone()))
+                    v.on_key(.Enter, ui.Mods {}, .Reply(run.id, run.rev, s.view.why.clone()))
                     button(mut v, "cancel", "", "Cancel", .Quiet, .Why(name.clone()))
-                    button(mut v, "send", "arrow.up", "Answer", .Primary, .Reply(run.id, s.view.why.clone()))
+                    button(mut v, "send", "arrow.up", "Answer", .Primary, .Reply(run.id, run.rev, s.view.why.clone()))
                 }
                 return
             }
@@ -601,7 +813,7 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
         }
         v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
             if approval(s, job) is .Some(yes) { button(mut v, "Approve once", "checkmark", if cleared.is_empty() { "Approve once" } else { "Approve ${steps.len() - cleared.len()} of ${steps.len()}" }, .Primary, yes.clone()) }
-            button(mut v, "Decline", "", "Decline", .Secondary, .Answer(run.id, job.request.clone(), false))
+            button(mut v, "Decline", "", "Decline", .Secondary, .Answer(run.id, run.rev, job.request.clone(), false))
             button(mut v, "why", "", if writing { "Cancel" } else { "Say why" }, .Quiet, .Why(name.clone()))
             if !phone(mut v) { more_answers(s, job, mut v) }
         }
@@ -610,8 +822,8 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
             let box = framed(mut v, 8.0)
             v.row("reason", ui.Box { style: box, gap: 8.0, align: .Center }) { mut v =>
                 entry(mut v, "text", "Tell the agent what to do instead…", s.view.why) { move text => .WhyText(move text) }
-                v.on_key(.Enter, ui.Mods {}, .Refuse(run.id, job.request.clone()))
-                button(mut v, "send", "", if phone(mut v) { "Decline" } else { "Decline with this note" }, .Primary, .Refuse(run.id, job.request.clone()))
+                v.on_key(.Enter, ui.Mods {}, .Refuse(run.id, run.rev, job.request.clone()))
+                button(mut v, "send", "", if phone(mut v) { "Decline" } else { "Decline with this note" }, .Primary, .Refuse(run.id, run.rev, job.request.clone()))
             }
         } else if many > 0 { hint(mut v, "⌘↩ approves, ⌘⌫ declines${if many > 1 { ", ↑ and ↓ move between questions" } else { "" }}") }
     }
@@ -622,12 +834,12 @@ priv fn more_answers(s: State, job: Live, mut v: ui.View<Msg>) {
     let run = s.projects[job.project].runs[job.index]
     if job.request == PLAN_REQUEST && cleared_of(s, job).is_empty() && run.plan.contains("\"title\"") && (std.json.decode<Plan>(run.plan) ?? Plan {}).manage.is_none() {
         push(mut v)
-        button(mut v, "later", "", "Later", .Quiet, .Save(run.id))
-        button(mut v, "never", "", "Never suggest", .Quiet, .Never(run.id))
+        button(mut v, "later", "", "Later", .Quiet, .Save(run.id, run.rev))
+        button(mut v, "never", "", "Never suggest", .Quiet, .Never(run.id, run.rev))
     }
     if !rule_for(job.question).is_empty() {
         push(mut v)
-        button(mut v, "always", "", if job.question.starts_with("${TOOL_ASK}run") { "Always allow this command here" } else { "Always allow ${rule_label(rule_for(job.question))}" }, .Quiet, .Always(run.id, job.request.clone()))
+        button(mut v, "always", "", if job.question.starts_with("${TOOL_ASK}run") { "Always allow this command here" } else { "Always allow ${rule_label(rule_for(job.question))}" }, .Quiet, .Always(run.id, run.rev, job.request.clone()))
     }
 }
 
@@ -694,6 +906,12 @@ fn upgrade_words(s: State) -> str {
 }
 
 fn machines(s: State, mut v: ui.View<Msg>) {
+    if s.project < s.projects.len() {
+        let p = s.projects[s.project]
+        if p.id > 0 {
+            button(mut v, "team", "person.2", "Team · ${project_name(p)}", .Secondary, .Go(.Team))
+        }
+    }
     if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     v.scroll("nodes", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
         if linked(s) is .None {
@@ -726,6 +944,7 @@ fn machines(s: State, mut v: ui.View<Msg>) {
                     v.text("name", if i == 0 { "This computer" } else { worker_name(s, name) }, title)
                     let way = if i == 0 { "Local" } else if cloud_machine(s, name) { "Relay" } else if s.ssh.contains(name) { "SSH" } else { "Shared folder" }
                     para(mut v, "agents", "$way · $status", quiet)
+
                 }
                 if guest_of(s, name) > 0 { chip(mut v, "guest", "Guest") }
                 if is_paused(s, name) { chip(mut v, "paused", "Paused") }
@@ -735,6 +954,10 @@ fn machines(s: State, mut v: ui.View<Msg>) {
             if picked {
                 let box = framed(mut v, 14.0)
                 v.col("options$i", ui.Box { style: box, gap: 10.0 }) { mut v => machine_options(s, name, mut v) }
+                let quiet = muted(mut v)
+                for a in 0..AGENTS.len() {
+                    para(mut v, "provider$i-$a", provider_status(s, name, a, s.view.limits, s.view.use_now), quiet)
+                }
             }
         }
         let box = framed(mut v, 14.0)
@@ -811,26 +1034,71 @@ fn history(s: State, mut v: ui.View<Msg>) {
         return
     }
     let done = 0u64
-    for run in p.runs { if run.status == DONE { done += 1 } }
+    for run in p.runs { if run.status == DONE && !unfinished(run) { done += 1 } }
     let quiet = muted(mut v)
     v.text("summary", "${p.runs.len()} runs · $done done", quiet)
     v.scroll("runs", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let room = 100 * (s.view.more + 1)
+        let shown = 0u64
+        let decision = 0u64
         for n in 0..p.runs.len() {
             let j = p.runs.len() - 1 - n
             let run = p.runs[j]
             if run.task >= p.tasks.len() || away(p, run.task) == DELETED { continue }
+            if shown == room {
+                let left = 0u64
+                for i in 0..j + 1 { if p.runs[i].task < p.tasks.len() && away(p, p.runs[i].task) != DELETED { left += 1 } }
+                rest(mut v, "Show older runs", left)
+                break
+            }
+            shown += 1
             let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
             let name = if run.publish { "${publish_name(run)}: ${headline(p.tasks[run.task].text, 70)}" } else if p.tasks[run.task].kind == CHAT { headline(run.prompt, 90) } else { headline(p.tasks[run.task].text, 90) }
-            press(mut v, "run$j", "$name, ${run.agent}, ${run.status}", 0u8, ui.Box { h: .Fixed(44.0), align: .Center, gap: 12.0 }, st, .Task(run.task)) { mut v =>
+            let placed = active_place(run)
+            let who = if placed { placed_worker(s, p.id, run) } else { worker(run, s.options) }
+            press(mut v, "run$j", "$name, $who, ${inventory_status(run)}", 0u8, ui.Box { h: if placed { .Hug } else { .Fixed(44.0) }, align: .Center, gap: 12.0 }, st, .Task(run.task)) { mut v =>
                 let ink = body(mut v)
                 let small = meta(mut v)
                 v.text_box("id", called(p, run.task), .Fixed(44.0), .Hug, small)
+                if placed {
+                    v.col("summary", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        para(mut v, "title", name, ink)
+                        para(mut v, "detail", who, small)
+                    }
+                    v.row("slot", ui.Box { w: .Fixed(116.0) }) { mut v => chip(mut v, "state", inventory_status(run)) }
+                    return
+                }
                 v.text_box("task", name, .Fill, .Hug, ink)
                 let used = use_words(run.used)
                 if !narrow(mut v) && !used.is_empty() { v.text("used", used, small) }
-                run_columns(mut v, worker(run, s.options), if run.live { "" } else { ago(s.now, run.at) }, run.status)
+                run_columns(mut v, who, if run.live { "" } else { ago(s.now, run.at) }, inventory_status(run))
+            }
+            while decision < s.view.decided.len() && s.view.decided[decision].run >= run.id {
+                let d = s.view.decided[decision]
+                if d.run == run.id && d.task == p.tasks[run.task].id {
+                    para(mut v, "decision$decision", "${d.verdict} · ${decision_detail(d)}", meta(mut v))
+                }
+                decision += 1
             }
         }
+    }
+}
+
+test "the choices for a run show only while they can still count" {
+    let s = State { projects: [Project { directory: "/code", tasks: [Task { id: 1, text: "Add export" }], runs: [Run { id: 1, task: 0, agent: "Codex", status: QUEUED, live: true }] }] }
+    s.task = .Some(0)
+    s.view.page = .Tasks
+    let choices = ui.key("window").child("middle").child("project").child("task").child("options").child("choices")
+    for (status, job, shown) in [(QUEUED, "", true), (RUNNING, "/job", false), (DONE, "/job", true)] {
+        s.projects[0].runs[0].status = status.clone()
+        s.projects[0].runs[0].job = job.clone()
+        s.projects[0].runs[0].live = status != DONE
+        s.live = if status == DONE { [] } else { [Live { project: 0, index: 0, dir: "/j" }] }
+        let w = ui.Scene.open<Msg>(2048, 1240.0, 760.0)
+        let sh = ui.Window.headless(.Dark)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.rect_of(choices.child("next-agent")).is_some() && w.rect_of(choices.child("customize")).is_some() == shown
     }
 }
 
@@ -911,6 +1179,77 @@ test "compact task rows keep the title wide and the worker and time below it" {
     assert s.task == .Some(0)
 }
 
+test "task machines do not infer execution from a claim or earlier output" {
+    let s = State { options: [Choose { name: "machine-name:worker-123", value: "Office-Linux" }] }
+    let p = Project { tasks: [Task {}], runs: [Run { task: 0, agent: "Codex", node: "worker-123", job: "claimed", live: true, status: RUNNING }] }
+    for wait in ["", "Waiting for approval", "Waiting for worktree lock", "Waiting for a free slot"] {
+        p.runs[0].waiting = wait.clone()
+        assert task_displays(p, 0, s)[0].machine == "Machine: Office-Linux"
+    }
+    p.runs[0].output = "Previous attempt"
+    p.runs[0].tries = 1
+    assert task_displays(p, 0, s)[0].machine == "Machine: Office-Linux"
+    p.runs[0].status = APPROVED
+    assert task_displays(p, 0, s)[0].machine == "Target: Office-Linux"
+}
+
+test "task machines do not credit a cancelled scheduled wake" {
+    let p = Project { tasks: [Task {}], runs: [Run { task: 0, agent: "Codex", node: "Local", auto: true, due: 123, status: DONE }] }
+    assert task_displays(p, 0, State {})[0].machine == "Machine: Local"
+    p.runs[0].output = "Timer cancelled"
+    assert task_displays(p, 0, State {})[0].machine == "Machine: Local"
+    p.runs[0].began = true
+    p.runs[0].output = "Scheduled work completed"
+    assert task_displays(p, 0, State {})[0].machine == "Ran on Local"
+}
+
+test "task machines resolve guest refusal names even after removal" {
+    let s = State { nodes: ["worker-123"], options: [Choose { name: "machine-name:worker-123", value: "Studio" }] }
+    let p = Project { tasks: [Task {}], runs: [Run { task: 0, agent: "Codex", node: "worker-123", live: true, status: QUEUED }] }
+    for reason in [" is a guest for another project", " is a guest, so it gets tasks but no plans or chats", " is a guest, so it only gets tasks that you send there"] {
+        p.runs[0].waiting = "${WAIT_MACHINE}worker-123$reason"
+        let info = task_displays(p, 0, s)[0]
+        assert info.machine == "Target: Studio" && info.who.contains("Studio$reason") && !info.who.contains("worker-123")
+        assert !task_displays(p, 0, State {})[0].who.contains("worker-123")
+        assert worker_wait_words(s, "worker-123$reason") == "worker-123$reason"
+    }
+}
+
+test "task machines distinguish intended, started and completed work" {
+    let s = State { nodes: ["Local", "worker-123"], options: [
+        Choose { name: "machine-name:worker-123", value: "Studio" },
+        Choose { name: role_key(1, "Reviewer"), value: "Local" }
+    ] }
+    let p = Project { id: 1, tasks: [Task {}], runs: [Run { task: 0, role: "Reviewer", agent: "Codex", status: QUEUED, live: true }] }
+    assert task_displays(p, 0, s)[0].machine == "Target: Local"
+    p.runs[0].node = "worker-123"
+    p.runs[0].session = "prior"
+    let queued = task_displays(p, 0, s)[0]
+    assert queued.machine == "Target: Studio" && queued.who.contains("existing session") && !queued.who.contains("worker-")
+    s.options[0].value = "Office-Linux"
+    p.runs[0].status = APPROVED
+    assert task_displays(p, 0, s)[0].machine == "Target: Office-Linux"
+    p.runs[0].status = RUNNING
+    let running = task_displays(p, 0, s)[0]
+    assert running.machine == "Machine: Office-Linux" && running.who == "Reviewer (Codex)"
+    p.runs[0].status = DONE
+    p.runs[0].live = false
+    p.runs[0].output = "Finished review"
+    assert task_displays(p, 0, s)[0].machine == "Ran on Office-Linux"
+    p.runs[0].node = ""
+    assert task_displays(p, 0, s)[0].machine.is_empty()
+    s.options = []
+    p.runs[0] = Run { task: 0, agent: "Codex", status: QUEUED, live: true }
+    assert task_displays(p, 0, s)[0].machine == "Unassigned"
+    p.runs[0].status = RUNNING
+    p.runs[0].node = "Local"
+    assert task_displays(p, 0, s)[0].machine == "Machine: Local"
+    for node in ["worker-123", "user@host.example"] {
+        p.runs[0].node = node.clone()
+        assert task_displays(p, 0, s)[0].machine == "Machine: Unnamed machine"
+    }
+}
+
 test "indexed board metadata matches the task detail helpers" {
     let p = Project { tasks: [
         Task { id: 1, kind: GOAL }, Task { id: 2, goal: 1 }, Task { id: 3, kind: CHAT }, Task { id: 4 }, Task { id: 5 }, Task { id: 6 }, Task { id: 7, kind: GOAL }
@@ -918,17 +1257,19 @@ test "indexed board metadata matches the task detail helpers" {
         Run { task: 0, status: DONE, agent: "Codex", at: 100 },
         Run { task: 1, status: RUNNING, agent: "Claude", live: true },
         Run { task: 2, status: CANCELLED, output: TAKEN, agent: "Codex" },
-        Run { task: 3, status: DONE, agent: "Claude", role: "Reviewer", at: 120 },
+        Run { task: 3, status: DONE, agent: "Claude", role: "Reviewer", node: "Local", output: "Reviewed", at: 120 },
         Run { task: 3, status: NEXT, agent: "Codex", node: "remote", at: 130 },
         Run { task: 4, status: NEXT, agent: "Codex", live: true },
         Run { task: 6, status: DONE, agent: "Codex", at: 90 },
         Run { task: 99, status: RUNNING, agent: "Claude", live: true }
     ] }
-    let info = task_displays(p, 200)
+    let info = task_displays(p, 200, State {})
     assert info.len() == p.tasks.len()
     for k in 0..info.len() {
-        assert info[k].status == state(p, k) && info[k].who == worker_line(p, k) && info[k].when == ended_ago(p, k, 200)
+        assert info[k].status == state(p, k) && info[k].when == ended_ago(p, k, 200)
+        if k != 3 { assert info[k].who == worker_line(p, k) }
     }
+    assert info[3].who == "Reviewer (Claude)" && info[3].machine == "Ran on Local"
     assert info[0].status == RUNNING && info[3].status == DONE && info[2].status == "Not started" && info[4].status == QUEUED && info[6].status == DONE
 }
 
@@ -952,4 +1293,37 @@ test "indexed board task groups preserve archived, hidden and unsaid chat behavi
         assert open == expected_open && old == expected_old && later == expected_later
         assert open == [0u64] && old == [1u64, 6] && later == [2u64, 7]
     }
+}
+
+test "inventory task status and history distinguish objective outcomes" {
+    for (kind,shown,lane) in [("partial","Partial",2u64),("blocker","Blocked",2u64),("unchanged","Checked, no change",3u64)] {
+        let p = Project { tasks:[Task { id:1,kind:GOAL }],runs:[Run { task:0,status:DONE,agent:"Codex",routine:1,routine_result:kind.clone() }] }
+        assert task_displays(p,200,State {})[0].status == shown
+        assert state(p,0) == shown && column(shown) == lane
+    }
+}
+
+test "workflow tasks retain stage order, actual dependencies and unrelated tasks" {
+    let p = Project { id: 1, tasks: [Task { id: 1 }, Task { id: 2, after: [1] }, Task { id: 3, after: [2] }, Task { id: 4 } ] }
+    let w = WorkflowInstance { project: 1, template: software_workflow(), goal: "Goal", tasks: [1, 2, 3] }
+    assert ordered_tasks(p, [0, 1, 2, 3], [w.clone()]) == [3u64, 0, 1, 2]
+    assert start_detail(p, 0, "Not started") == "Awaiting start"
+    assert start_detail(p, 1, "Not started") == "Waiting for T-1"
+    assert start_detail(p, 2, QUEUED) == "Waiting for T-2"
+    p.tasks[1].gone = ARCHIVED
+    assert ordered_tasks(p, [0, 2, 3], [w.clone()]) == [3u64, 0, 2]
+    assert start_detail(p, 1, "Not started") == "Archived or set aside"
+    p.tasks[2].after = [4]
+    assert start_detail(p, 2, "Not started") == "Waiting for T-4"
+    assert workflow_labels(p, [w]).lookup(2) == .Some("W-1 · 2/3 · 0 finished")
+}
+
+test "combined task metadata retains workflow ordering, recovery and dependency state" {
+    let w = WorkflowInstance { project:1, template:software_workflow(), goal:"Goal", tasks:[1,2] }
+    let p = Project { id:1, tasks:[Task { id:1,kind:TASK },Task { id:2,kind:TASK,after:[1] },Task { id:3,kind:TASK }],runs:[Run { id:7,task:0,agent:"Codex",status:"Worker failed" }] }
+    let s = State { projects:[p.clone()],options:[Choose { name:workflow_key(1),value:std.json.encode(w) },Choose { name:recovery_key(1),value:std.json.encode(RecoveryLink { target:3,failed:7 }) }] }
+    let rows = task_displays(p,200,s)
+    assert rows[0].status == "Worker failed" && rows[0].workflow.starts_with("W-1 · 1/2")
+    assert rows[0].recovery.contains("T-1 → T-3") && rows[0].recovery.contains("Recovery awaiting start")
+    assert rows[1].status == "Not started" && rows[1].dependency == "Waiting for T-1" && rows[1].workflow.starts_with("W-1 · 2/2")
 }

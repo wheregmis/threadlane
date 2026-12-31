@@ -1,0 +1,150 @@
+namespace threadlane
+
+priv fn cfg_out(text: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("$text\n") ?? {}
+}
+
+priv fn parse_project_flag(mut args: Vec<str>) -> u64 {
+    let raw = flag(mut args, "--project")
+    if raw.is_empty() { 0 } else { std.json.decode<u64>(raw) ?? 0 }
+}
+
+priv fn scoped_key(base: str, project: u64) -> str {
+    if project > 0 { "$base:$project" } else { base.clone() }
+}
+
+fn config_command(mut db: bsqlite.Database, mut s: State, verb: str, move args: Vec<str>, cwd: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let _ = cwd
+    let project = parse_project_flag(mut args)
+    let sub = if args.len() > 1 { args[1].clone() } else { "show" }
+    match verb {
+        "policy" => {
+            let key = scoped_key("policy", project)
+            match sub {
+                "show" => { cfg_out(std.json.encode(policy_for(s, project))); 0u8 }
+                "reset" => { set_option(mut db, key, "")?; cfg_out("Policy reset."); 0u8 }
+                "set" => {
+                    if args.len() < 3 { return problem("Usage: threadlane policy set <json> [--project <id>]") }
+                    let p = std.json.decode<PolicyProfile>(args[2]) ?? return problem("Invalid PolicyProfile JSON.")
+                    set_option(mut db, key, std.json.encode(p))?
+                    cfg_out("Policy updated."); 0u8
+                }
+                _ => problem("Usage: threadlane policy [show|set <json>|reset] [--project <id>]")
+            }
+        }
+        "sandbox" => {
+            let key = scoped_key("sandbox", project)
+            match sub {
+                "show" => { cfg_out(std.json.encode(sandbox_for(s, project, false))); 0u8 }
+                "reset" => { set_option(mut db, key, "")?; cfg_out("Sandbox policy reset."); 0u8 }
+                "set" => {
+                    if args.len() < 3 { return problem("Usage: threadlane sandbox set <json> [--project <id>]") }
+                    let sp = std.json.decode<SandboxPolicy>(args[2]) ?? return problem("Invalid SandboxPolicy JSON.")
+                    set_option(mut db, key, std.json.encode(sp))?
+                    cfg_out("Sandbox policy updated."); 0u8
+                }
+                _ => problem("Usage: threadlane sandbox [show|set <json>|reset] [--project <id>]")
+            }
+        }
+        "workspace" => {
+            let key = scoped_key("workspace-mode", project)
+            match sub {
+                "show" => {
+                    let cur = workspace_mode_of(s, project)
+                    cfg_out(if cur.is_empty() { "auto" } else { cur })
+                    0u8
+                }
+                "reset" => { set_option(mut db, key, "")?; cfg_out("Workspace mode reset to auto."); 0u8 }
+                "set" => {
+                    if args.len() < 3 { return problem("Usage: threadlane workspace set <auto|worktree|inplace|copy> [--project <id>]") }
+                    let mode = args[2].trim().lower()
+                    if mode == "auto" {
+                        set_option(mut db, key, "")?
+                        cfg_out("Workspace mode set to auto."); return 0u8
+                    }
+                    if parse_workspace_mode(mode).is_none() { return problem("Choose auto, worktree, inplace or copy.") }
+                    set_option(mut db, key, mode)?
+                    cfg_out("Workspace mode updated."); 0u8
+                }
+                _ => problem("Usage: threadlane workspace [show|set <auto|worktree|inplace|copy>] [--project <id>]")
+            }
+        }
+        "agents" => {
+            match sub {
+                "list" | "show" => {
+                    let reg = load_registry(s)
+                    let rows: Vec<str> = []
+                    for spec in reg.specs { rows.push("${spec.id}\t${spec.name}\t${spec.bin}\t${if spec.builtin { "builtin" } else { "custom" }}") }
+                    cfg_out(std.text.join(rows, "\n"))
+                    0u8
+                }
+                "add" => {
+                    if args.len() < 3 { return problem("Usage: threadlane agents add <json>") }
+                    let spec = std.json.decode<AgentSpec>(args[2]) ?? return problem("Invalid AgentSpec JSON.")
+                    spec.id = spec.id.trim().lower()
+                    spec.name = spec.name.trim()
+                    spec.builtin = false
+                    if !valid_agent_spec(spec) { return problem("Invalid agent specification.") }
+                    let cur = std.json.decode<Vec<AgentSpec>>(option_of(s, "custom-agents")) ?? []
+                    let next: Vec<AgentSpec> = []
+                    for c in cur { if c.id != spec.id { next.push(c.clone()) } }
+                    next.push(spec)
+                    set_option(mut db, "custom-agents", std.json.encode(next))?
+                    cfg_out("Custom agent saved."); 0u8
+                }
+                "remove" => {
+                    if args.len() < 3 { return problem("Usage: threadlane agents remove <id>") }
+                    let id = args[2].trim().lower()
+                    let cur = std.json.decode<Vec<AgentSpec>>(option_of(s, "custom-agents")) ?? []
+                    let next: Vec<AgentSpec> = []
+                    for c in cur { if c.id != id { next.push(c.clone()) } }
+                    if next.len() == cur.len() { return problem("No custom agent named $id.") }
+                    set_option(mut db, "custom-agents", if next.is_empty() { "" } else { std.json.encode(next) })?
+                    cfg_out("Custom agent removed."); 0u8
+                }
+                _ => problem("Usage: threadlane agents [list|add <json>|remove <id>]")
+            }
+        }
+        "schedule" => {
+            match sub {
+                "show" => {
+                    let cap = std.json.encode(capacity_policy_of(s))
+                    let tim = std.json.encode(timing_policy_of(s))
+                    let bld = std.json.encode(build_limit_policy_of(s, "Local"))
+                    cfg_out("{\"capacity\":$cap,\"timing\":$tim,\"build\":$bld}"); 0u8
+                }
+                "reset" => { set_option(mut db, "capacity-policy", "")?; cfg_out("Schedule capacity policy reset."); 0u8 }
+                "set" => {
+                    if args.len() < 3 { return problem("Usage: threadlane schedule set <json>") }
+                    let cp = std.json.decode<CapacityPolicy>(args[2]) ?? return problem("Invalid CapacityPolicy JSON.")
+                    set_option(mut db, "capacity-policy", std.json.encode(cp))?
+                    cfg_out("Schedule capacity policy updated."); 0u8
+                }
+                _ => problem("Usage: threadlane schedule [show|set <json>|reset]")
+            }
+        }
+        _ => problem(usage_of(verb))
+    }
+}
+
+test "config CLI commands persist policy, sandbox, workspace, agents and schedule options" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/board")?
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let s = State {}
+        assert config_command(mut db, mut s, "sandbox", ["sandbox", "set", "{\"mode\":\"Permissive\"}", "--project", "1"], "/board")? == 0u8
+        assert config_command(mut db, mut s, "policy", ["policy", "set", "{\"mcp_tools\":\"Allow\"}"], "/board")? == 0u8
+        assert config_command(mut db, mut s, "workspace", ["workspace", "set", "inplace", "--project", "1"], "/board")? == 0u8
+        assert config_command(mut db, mut s, "agents", ["agents", "add", "{\"id\":\"aider\",\"name\":\"Aider\",\"bin\":\"aider\"}"], "/board")? == 0u8
+        assert config_command(mut db, mut s, "schedule", ["schedule", "set", "{\"max_worker_slots\":12}"], "/board")? == 0u8
+
+        let _ = load_options(mut db, mut s)?
+        assert sandbox_for(s, 1, false).mode is .Permissive
+        assert policy_for(s, 1).mcp_tools is .Some(.Allow)
+        assert workspace_mode_of(s, 1) == "inplace"
+        assert resolve_agent(load_registry(s), "aider") is .Some(_)
+        assert capacity_policy_of(s).max_worker_slots == 12
+    }
+}

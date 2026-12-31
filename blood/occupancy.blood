@@ -1,0 +1,88 @@
+namespace threadlane
+
+// What a live run is doing, for people. Admission counts job folders and slot locks, and never looks at these words.
+
+// Written to "progress" when the agent's process starts, until the agent says something. It is blank, so no page
+// shows it, and it crosses the relay like any progress.
+const AGENT_BEGAN: str = "\n"
+// Followed by the machine's ID, see worker_wait_words.
+const SLOT_WAIT: str = "Waiting for a free slot on "
+const NOT_BEGUN: str = "Approved. The agent has not started yet"
+
+/// Whether no agent works on a run with this status yet. An approval is not a start.
+fn before_start(status: str) -> bool { status == QUEUED || status == APPROVED }
+
+/// Whether its worker said that it waits for a free slot. Silence from a worker is not that, and can mean trouble.
+fn awaits_slot(r: Run) -> bool { r.status == APPROVED && r.waiting != NOT_BEGUN }
+
+/// The status of a run with a job and no open question. A worker claims a job before it asks whether it may start, so
+/// a claim proves nothing about the agent.
+fn run_phase(r: Run, dir: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("$dir/claimed") ?? false) { return if r.status == APPROVED { APPROVED } else { QUEUED } }
+    if std.sys.Fs.exists("$dir/holding") ?? false { return APPROVED }
+    if std.sys.Fs.exists("$dir/progress") ?? false { return RUNNING }
+    // GitHub work has no agent and takes no slot. It goes on as soon as it is approved.
+    if r.publish && r.status == APPROVED { return RUNNING }
+    // Running stays, for workers of an earlier build that go on through an update.
+    if one_of([APPROVED, DECLINING, RUNNING], r.status) { r.status.clone() } else { QUEUED }
+}
+
+/// Why an approved run has no agent yet.
+fn start_wait(mut db: bsqlite.Database, s: State, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    // A worker behind a link does not say that it waits for a slot, so do not guess it.
+    if !(std.sys.Fs.exists("${r.job}/holding") ?? false) { return NOT_BEGUN.clone() }
+    let born = num_at(read_sql(mut db, "SELECT COALESCE(MIN(at), 0) FROM steps WHERE run = ?", [num(r.id)])?, 0, 0).to_i64()
+    if !awake_to_start(s.sleep, r.node, owner_started(r), born, r.id) { return WAKE_WAIT.clone() }
+    let name = "$WAIT_MACHINE${r.node}"
+    if is_paused(s, r.node) { return if r.node == "Local" { "This computer is paused" } else { "$name is paused" } }
+    let lease = benchmark_state(s, r.node)
+    if !lease.is_empty() { return "$lease on $name" }
+    let cap = effective_slots(s, r.node)
+    let most = slots_of(s, r.node)
+    let why = if cap.slots == most { "$most at once" } else { "${cap.slots} of $most allowed now · ${cap.reason}" }
+    "$SLOT_WAIT$name ($why)"
+}
+
+// Ticket states belong to this Space. Physical leases span Spaces and overlap
+// these tickets, so never add the two counts or infer leases from run status.
+fn ticket_words(s: State, node: str, extra: u64 = 0) -> str {
+    let running = 0u64
+    let waiting = 0u64
+    let reserved = extra
+    for job in s.live {
+        let r = s.projects[job.project].runs[job.index]
+        if job.dir.is_empty() || r.publish || r.node != node { continue }
+        if r.status == RUNNING { running += 1 }
+        else if awaits_slot(r) && !r.waiting.is_empty() { waiting += 1 }
+        else { reserved += 1 }
+    }
+    "Space tickets: $running running, $reserved reserved, $waiting waiting"
+}
+
+fn lease_words(node: str) -> (str, u64) needs { std.sys.Fs, std.sys.Env } {
+    let unknown = ("running leases unknown", 0u64)
+    if node != "Local" { return unknown }
+    let turns = physical_slots()
+    if turns.is_empty() || !(std.sys.Fs.exists(turns) ?? false) { return unknown }
+    let .Some(gate) = (std.sys.Fs.try_lock_path("$turns/admission") ?? return unknown) else { return unknown }
+    defer gate.release()
+    let n = occupied_slots(turns) ?? return unknown
+    ("$n running leases across Spaces", n)
+}
+
+fn slot_words(s: State, node: str, cap: u64, leases: str, extra: u64 = 0) -> str {
+    "configured slots ${slots_of(s, node)}, dynamic limit $cap, $leases · ${ticket_words(s, node, extra)}"
+}
+
+fn queue_report(s: State, node: str, cap: Capacity) -> str needs { std.sys.Fs, std.sys.Env } {
+    let (leases, _) = lease_words(node)
+    slot_words(s, node, cap.slots, leases)
+}
+
+// Refresh outside rendering. Linked windows must never probe the viewer's Local locks.
+fn update_queue_reports(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    s.queue_reports.clear()
+    for node in s.nodes {
+        s.queue_reports.push(queue_report(s, node, effective_slots(s, node)))
+    }
+}

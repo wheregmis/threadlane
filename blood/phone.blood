@@ -50,6 +50,8 @@ priv linear struct Phone {
     next_beat: u64 = 0
     next_call: u64 = 0
     since: u64 = 0
+    pan: PhonePan = PhonePan {}
+    last_touch: u64 = 0
 }
 
 /// Whether the window is as narrow as a phone. Pages that are shared with the desktop lay themselves out by it.
@@ -90,6 +92,8 @@ priv fn retie(mut p: Phone, move tie: Tie) -> bool needs { std.sys.Fs, std.sys.E
     p.tie = move tie
     p.call = Call {}
     p.next_call = 0
+    p.pan = PhonePan {}
+    p.last_touch = 0
     true
 }
 
@@ -121,9 +125,11 @@ priv fn hang_up(mut p: Phone, why: str) needs { std.sys.Net, std.sys.Clock } {
     if p.a.s.asked is .None { return }
     p.a.s.asked = .None
     p.wish = ""
-    p.a.s.view.notice = if p.sent { "$why Look whether it was done before you try again." } else { "$why Nothing was done." }
+    // The banner at the top says why already.
+    p.a.s.view.notice = if p.sent { "The connection ended. Look whether it was done before you try again." } else { NOT_DONE }
 }
 
+const NOT_DONE: str = "Nothing was done. Try again once your Mac is connected."
 const NO_MAC: str = "Cannot reach Threadlane on your Mac. Its window has to be open, with the phone switched on in Settings."
 
 priv fn no_mac(tie: Tie) -> str { if tie.code == RELAY { "$NO_MAC If this iPhone was removed there, press Disconnect in Settings here and scan a new code." } else { NO_MAC } }
@@ -155,7 +161,10 @@ priv fn beat(mut p: Phone) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Cloc
         p.since = now
         if !open { hang_up(mut p, no_mac(p.tie)); return true }
     }
+    let had = p.heard.len()
     let open = match p.wire { .Some(fd) => hear(fd, mut p.heard, PART_MOST), .None => false }
+    // A large board takes a while. Only silence means that the Mac is gone.
+    if p.heard.len() > had { p.since = now }
     if whole_line(mut p.heard) is .Some(line) { return take_line(mut p, line) }
     if !open || (p.out || !p.greeted) && now > p.since + FAR_WAIT * 1000000000 {
         lose(mut p, no_mac(p.tie))
@@ -245,7 +254,7 @@ priv fn do_later(mut p: Phone, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sy
         return
     }
     if !for_board(msg) { act(mut p.db, mut p.a.s, msg) catch { e => p.a.s.view.notice = bsqlite.error_text(e) }; return }
-    if !p.greeted { p.a.s.view.notice = "${no_mac(p.tie)} Nothing was done."; return }
+    if !p.greeted { p.a.s.view.notice = NOT_DONE; return }
     let now = std.sys.Clock.now()
     p.wish = std.json.encode(wish_of(p.a.s, msg))
     p.sent = false
@@ -274,14 +283,31 @@ pub fn phone_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64,
     provide { std.sys.Host, std.sys.ProcSys, ui.WindowHost } {
         let .Some(p) = std.hot.try_box_take<Phone>(handle) else { return 0u32 }
         defer std.hot.box_put<Phone>(handle, move p)
+        let preference = if still != 0 { ui.MotionPref.Reduced } else { ui.MotionPref.Full }
+        if p.surf.window.motion.pref != preference { p.surf.window.prefer(preference) }
         let i = p.a.s.project
         let before = draft_text(p.a.s.projects[i])
-        if kind == ui.engine.EV_COMMIT || kind == ui.engine.EV_PREEDIT {
+        if kind == ui.engine.EV_KEY && a == ui.engine.HOST_KEY_ENTER && empty_field(p.surf.window) { close_keys(mut p) }
+        else if kind == ui.engine.EV_COMMIT || kind == ui.engine.EV_PREEDIT {
             // UIKit sends the whole text of the field, so it replaces what is there.
             let all = std.text.from_utf8_lossy(text)
             type_in(mut p, .Key { key: .Char { ch: 97 }, mods: ui.Mods { cmd: true } })
             type_in(mut p, if all.is_empty() { .Key { key: .Backspace } } else { .Commit { text: all } })
-        } else { ui.ios.route_with(mut p.surf.window, mut p.a, ui.engine.HostEvent { kind, mods, a, b, t_ns }, |a, mut v| draw(a.s, mut v), |mut a, move msg, move cmds| { press_here(mut a, move msg, mut cmds); cmds }) }
+        } else {
+            let (extra, routed) = phone_pan(mut p.pan, ui.engine.HostEvent { kind, mods, a, b, t_ns }, still != 0)
+            let coasting = kind == ui.engine.EV_TICK && p.pan.momentum && extra is .Some(ev) && ev.b != 0
+            let scroll_rev = p.surf.window.eph.scroll_clock
+            for e in [extra, routed] {
+                if e is .Some(ev) { ui.ios.route_with(mut p.surf.window, mut p.a, ev, |a, mut v| draw(a.s, mut v), |mut a, move msg, move cmds| { press_here(mut a, move msg, mut cmds); cmds }) }
+            }
+            // Once the engine pins a fling at an edge, stop asking for frames.
+            if coasting && p.surf.window.eph.scroll_clock == scroll_rev {
+                p.pan = PhonePan {}
+                ui.ios.route_with(mut p.surf.window, mut p.a, pan_event(t_ns, 0, .None, .Ended), |a, mut v| draw(a.s, mut v), |mut a, move msg, move cmds| { press_here(mut a, move msg, mut cmds); cmds })
+            }
+            if kind == ui.engine.EV_SCROLL && b != 0 { close_keys(mut p); p.last_touch = std.sys.Clock.now() }
+            if coasting { p.last_touch = std.sys.Clock.now() }
+        }
         let todo = std.mem.take(mut p.a.later)
         if !todo.is_empty() {
             if i < p.a.s.projects.len() { save_drafts(mut p.db, before, p.a.s.projects[i]) catch { e => p.a.s.view.notice = bsqlite.error_text(e) } }
@@ -291,22 +317,34 @@ pub fn phone_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64,
         }
         let now = std.sys.Clock.now()
         let changed = !todo.is_empty()
-        if now >= p.next_beat {
+        if phone_can_beat(kind, now, p.next_beat, p.last_touch, p.pan.dragging || p.pan.momentum, p.a.s.asked.is_some() || !p.wish.is_empty() || !p.a.s.linking.is_empty()) {
             p.next_beat = now + 90000000
             if beat(mut p) { changed = true }
             let clock = unix_now()
             // Times on screen go on, those of a run by the second.
-            if clock != p.a.s.now && (!p.a.s.live.is_empty() || clock % 20 == 0) { changed = true }
+            if clock != p.a.s.now && ((p.a.s.view.page != .Home && !p.a.s.live.is_empty()) || clock % 20 == 0) { changed = true }
             p.a.s.now = clock
             on(mut p.a.s, .Tick, mut ui.Cmds.new<Msg>())
         }
-        if changed { p.surf.window.invalidate() }
+        let typing = in_field(p.surf.window)
+        if changed || typing != p.a.s.typing { p.surf.window.invalidate() }
+        p.a.s.typing = typing
         keep_latest(mut p.a.s, mut p.surf.window)
-        p.surf.frame_with(p.a.s, handle, draw)
-        let typing = ui.engine.current_field(p.surf.window, p.surf.window.eph.focus) is .Some(_)
-        p.surf.requests(if typing { FIELD_BYTES } else { 0u32 }, false)
+        if phone_paint_now(kind, p.pan.dragging) { p.surf.frame_with(p.a.s, handle, draw) }
+        p.surf.requests(if in_field(p.surf.window) { FIELD_BYTES } else { 0u32 }, false) | if p.pan.dragging || p.pan.momentum { ui.ios.REQ_WANTS_FRAME } else { 0u32 }
     }
 }
+
+priv fn in_field(w: ui.Scene<Msg>) -> bool { ui.engine.current_field(w, w.eph.focus) is .Some(_) }
+
+/// Whether the person writes in a field with nothing in it. The keyboard's blue key then has nothing to send.
+priv fn empty_field(w: ui.Scene<Msg>) -> bool {
+    if !in_field(w) { return false }
+    match ui.engine.current_span(w, w.eph.focus) { .Some((_, len)) => len == 0u32, .None => false }
+}
+
+/// Leave the field, which closes the keyboard.
+priv fn close_keys(mut p: Phone) { if in_field(p.surf.window) { type_in(mut p, .Focus { id: ui.Id.none() }) } }
 
 priv fn type_in(mut p: Phone, ev: ui.Input) {
     p.surf.window.input_with(mut p.a, ev, |a, mut v| draw(a.s, mut v), |mut a, move msg, move cmds| { press_here(mut a, move msg, mut cmds); cmds })
@@ -325,7 +363,7 @@ pub fn phone_close(handle: u64) {
 }
 
 priv fn close_phone(move p: Phone) needs { std.sys.Fs, std.sys.Net } {
-    let Phone { a: _, surf: _, db, tie: _, wire, heard: _, greeted: _, out: _, call: _, wish: _, sent: _, next_beat: _, next_call: _, since: _ } = move p
+    let Phone { a: _, surf: _, db, tie: _, wire, heard: _, greeted: _, out: _, call: _, wish: _, sent: _, next_beat: _, next_call: _, since: _, pan: _, last_touch: _ } = move p
     if move wire is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     bsqlite.Database.close(move db)
 }
@@ -337,7 +375,7 @@ fn phone_draw(s: State, mut v: ui.View<Msg>) {
         menu_shade(s, mut v)
         waiting_for(s, mut v)
         v.col("middle", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            let there = linked(s) is .Some(_)
+            let there = s.desktop || linked(s) is .Some(_)
             v.col("project", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 8.0 } }) { mut v =>
                 if !there { connect_page(s, mut v); return }
                 phone_header(s, mut v)
@@ -347,12 +385,12 @@ fn phone_draw(s: State, mut v: ui.View<Msg>) {
                     .Inbox => inbox(s, mut v)
                     .Chat => transcript(s, mut v)
                     .Tasks => if s.task is .Some(k) { task_page(s, k, mut v) } else { board(s, mut v) }
-                    .Settings => phone_settings_page(s, mut v)
+                    .Settings => if s.desktop { settings_page(s, mut v) } else { phone_settings_page(s, mut v) }
                     _ => home_page(s, mut v)
                 }
             }
             // The keyboard leaves no room for them.
-            if there && v.height() > 560.0 { phone_tabs(s, mut v) }
+            if there && !s.typing { phone_tabs(s, mut v) }
         }
     }
 }
@@ -507,5 +545,35 @@ test "a phone takes in the Mac's board, and a press is done there" {
         let _ = run_sql(mut p.db, "DROP TABLE machines", [])?
         let read = sync_copy(mut p.db, mut p.a.s) catch { e => { p.a.s.view.notice = bsqlite.error_text(e); true } }
         assert read && p.a.s.projects.len() == 1
+    }
+}
+
+test "the keyboard closes on an empty return key and gives its room to the page" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Net.Live, ui.WindowHost } {
+        let (s, db) = open_copy(Tie {})?
+        s.projects = [Project { id: 1, directory: "/code/shop" }]
+        s.spaces = [Space { name: MAIN, waiting: 0, host: THE_MAC, trouble: "" }]
+        s.view.page = .Chat
+        let p = Phone { a: Hands { s }, surf: ui.ios.Surface.new<Msg>(4096, .Dark), db, tie: Tie {} }
+        defer close_phone(move p)
+        let sh = ui.Window.open(402.0, 573.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        type_in(mut p, .Resize { width: 402.0, height: 573.0 })
+        let entry = chat_column().child("composer").child("chat-entry").child("text")
+        let tabs = ui.key("window").child("middle").child("tabs").child("Home").child("action")
+        let _ = p.surf.window.step_host_with(p.a.s, mut sh, draw)
+        assert p.surf.window.control(tabs).is_some() && !empty_field(p.surf.window)
+        type_in(mut p, .Focus { id: entry })
+        p.a.s.typing = in_field(p.surf.window)
+        p.surf.window.invalidate()
+        let _ = p.surf.window.step_host_with(p.a.s, mut sh, draw)
+        assert p.a.s.typing && empty_field(p.surf.window) && p.surf.window.control(tabs).is_none()
+        // With words in it, the key sends them.
+        p.a.s.projects[0].draft = "Hello"
+        p.surf.window.invalidate()
+        let _ = p.surf.window.step_host_with(p.a.s, mut sh, draw)
+        assert !empty_field(p.surf.window)
+        close_keys(mut p)
+        assert !in_field(p.surf.window)
     }
 }

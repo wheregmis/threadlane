@@ -125,6 +125,23 @@ test "gallery renders Routines" {
     }
 }
 
+test "gallery renders an approved run that waits for a slot" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.os.env("THREADLANE_GALLERY") ?? return
+        let g = sample()
+        g.projects[0].runs.push(Run { id: 92, task: 5, agent: "Codex", node: "Local", status: APPROVED, live: true, job: "unused", waiting: "Waiting for a free slot on Local (4 at once)", prompt: "Rename the billing columns" })
+        g.live.push(Live { project: 0, index: 6, dir: "unused" })
+        for (page, name) in [(Page.Tasks, "slot-board"), (Page.Home, "slot-home"), (Page.History, "slot-history")] {
+            navigate(mut g, page)
+            shot(mut g, dir, name, 1240.0, 760.0)
+            shot(mut g, dir, "$name-small", 860.0, 560.0)
+        }
+        g.view.page = .Tasks
+        g.task = .Some(5)
+        shot(mut g, dir, "slot-task", 1240.0, 760.0)
+    }
+}
+
 test "gallery renders every screen to THREADLANE_GALLERY" {
     provide { std.sys.Host, ui.WindowHost } {
         let dir = std.os.env("THREADLANE_GALLERY") ?? return
@@ -437,6 +454,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.view.sheet = Draft {}
         navigate(mut g, .Machines)
         shot(mut g, dir, "nodes", 860.0, 560.0)
+        shot(mut g, dir, "nodes-large", 1240.0, 760.0)
         navigate(mut g, .Team)
         shot(mut g, dir, "team-empty", 1240.0, 760.0)
         g.team = [Member { name: "Engineer", about: "You build and fix things. Make the smallest change that fully does the task, follow the patterns already in the code, and run the tests you affect.", agent: "Codex", backup: "Claude" }
@@ -655,5 +673,82 @@ test "gallery renders how an iPhone is connected" {
         shot(mut s, dir, "phone-expired", 1240.0, 760.0)
         s.relay = PhoneLink { helper: true, host: "relay.example.com", name: "iPhone-1a2b", step: .Linked }
         shot(mut s, dir, "phone-linked", 1240.0, 760.0)
+    }
+}
+
+test "gallery renders Chat on a phone" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.os.env("THREADLANE_GALLERY") ?? return
+        let s = State { space: MAIN, projects: [Project { id: 1, directory: "/code/shop", title: "Shop" }] }
+        s.spaces = [Space { name: MAIN, waiting: 0, host: "your Mac", trouble: "" }]
+        s.view.page = .Chat
+        shot(mut s, dir, "phone-chat", 440.0, 860.0)
+        // The room above the keyboard, on a large and on a small phone.
+        s.typing = true
+        shot(mut s, dir, "phone-chat-typing", 440.0, 573.0)
+        s.spaces[0].trouble = NO_MAC
+        s.view.notice = NOT_DONE
+        shot(mut s, dir, "phone-chat-lost", 440.0, 573.0)
+        shot(mut s, dir, "phone-chat-lost-small", 375.0, 390.0)
+    }
+}
+
+priv fn machine_sample() -> State {
+    let s = sample()
+    s.options = [Choose { name: "machine-name:build-1", value: "Office-Linux" }]
+    s.projects[0].runs[1].role = "Developer"
+    s.projects[0].runs[3].live = true
+    s.projects[0].runs[3].role = "Reviewer"
+    s.projects[0].runs[5].live = true
+    s.projects[0].runs[5].role = "Reporter"
+    s.projects[0].runs[5].node = "build-1"
+    s.projects[0].runs[5].waiting = "build-1 is busy"
+    s.projects[0].runs.push(Run { task: 5, role: "Developer", agent: "Codex", status: RUNNING, live: true, node: "Local" })
+    s.live.push(Live { project: 0, index: 6, dir: "unused" })
+    navigate(mut s, .Tasks)
+    move s
+}
+
+test "gallery renders task machines" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.os.env("THREADLANE_GALLERY") ?? return
+        let s = machine_sample()
+        for layout in 0..2u64 {
+            s.view.layout = layout
+            let mode = if layout == 0 { "board" } else { "list" }
+            shot_as(s, dir, "1197-$mode-compact", 860.0, 760.0)
+            shot_as(s, dir, "1197-$mode-wide", 1440.0, 850.0)
+        }
+    }
+}
+
+test "task machines wrap between title and agent in both layouts" {
+    let s = machine_sample()
+    let part = "12345678901234567890123456789012"
+    s.options[0].value = "$part$part$part"
+    let page = ui.key("window").child("middle").child("project")
+    for width in [860.0f32, 1440.0] {
+        let w = ui.Scene.open<Msg>(4096, width, 850.0)
+        let sh = ui.Window.headless(.Dark)
+        for layout in 0..2u64 {
+            s.view.layout = layout
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            for k in [0u64, 1, 2, 5] {
+                let lane = column(state(s.projects[0], k))
+                let root = if layout == 0 { page.child("lanes").child(LANES[lane]).child("cards") } else { page.child("list") }
+                let key = root.child("task$k")
+                assert w.control(key.child("action")).is_some()
+                let lines = key.child("face").child(if layout == 0 { "lines" } else { "summary" })
+                let .Some(row) = w.rect_of(key) else { assert false; return }
+                let .Some(title) = w.rect_of(lines.child("title")) else { assert false; return }
+                let .Some(label) = w.rect_of(lines.child("machine").child("name")) else { assert false; return }
+                let .Some(detail) = w.rect_of(lines.child(if layout == 0 { "meta" } else { "detail" })) else { assert false; return }
+                assert label.w > 40.0 && label.h > 0.0 && title.y + title.h <= label.y + 1.0
+                assert label.x >= row.x && label.x + label.w <= row.x + row.w + 1.0
+                assert label.y + label.h <= detail.y + 1.0 && detail.y + detail.h <= row.y + row.h + 1.0
+                if k == 2 && width == 860.0 { assert label.h > 20.0 }
+            }
+        }
     }
 }

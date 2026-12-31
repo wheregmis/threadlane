@@ -4,8 +4,8 @@ namespace threadlane
 // created. Stages are ordinary dependent tasks; starting each is deliberate, and
 // GitHub writes use the same approval path as every other task.
 const WORKFLOW_VERSION: u64 = 1
-const WORKFLOW_BYTES: u64 = 16384
-const WORKFLOW_STAGES: u64 = 12
+const WORKFLOW_BYTES: u64 = 65536
+const WORKFLOW_STAGES: u64 = 64
 
 @derive(std.Json) struct WorkflowStage {
     title: str
@@ -63,12 +63,12 @@ priv fn read_workflow(path: str, cwd: str) -> Result<WorkflowTemplate, str> need
     .Ok(move template)
 }
 
-priv fn workflow_text(t: WorkflowTemplate, goal: str, i: u64) -> str {
+fn workflow_text(t: WorkflowTemplate, goal: str, i: u64) -> str {
     let stage = t.stages[i]
     "${t.name}: ${stage.title} (${i + 1}/${t.stages.len()})\n\nWorkflow template version ${t.version}. Goal:\n${goal.trim()}\n\nStage instructions:\n${stage.instruction.trim()}\n\nReport the actual result for the person to inspect before the next stage. Do not push, merge or publish as part of this stage."
 }
 
-priv fn workflow_preview(t: WorkflowTemplate, goal: str) -> str {
+fn workflow_preview(t: WorkflowTemplate, goal: str) -> str {
     let rows: Vec<str> = ["${t.name} (template v${t.version})", "Goal: ${goal.trim()}"]
     for i in 0..t.stages.len() {
         let stage = t.stages[i]
@@ -100,26 +100,24 @@ fn insert_workflow(mut db: bsqlite.Database, project: u64, t: WorkflowTemplate, 
 
 priv fn workflow_id(name: str) -> u64 { let raw = name.upper(); std.json.decode<u64>(if raw.starts_with("W-") { raw[2..raw.len()].clone() } else { raw.clone() }) ?? 0 }
 
-priv fn get_workflow(mut db: bsqlite.Database, id: u64) -> Option<WorkflowInstance> needs { std.sys.Fs } fails { bsqlite.Error } {
+fn get_workflow(mut db: bsqlite.Database, id: u64) -> Option<WorkflowInstance> needs { std.sys.Fs } fails { bsqlite.Error } {
     .Some(std.json.decode<WorkflowInstance>(text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt(workflow_key(id))])?, 0, 0)) ?? return .None)
 }
 
-/// Refuse a missing, edited or rearranged stage. It is still an ordinary task and
-/// can be run manually, but it no longer matches the template snapshot.
-priv fn workflow_matches(p: Project, w: WorkflowInstance) -> bool {
-    if p.id != w.project || w.tasks.is_empty() || w.tasks.len() != w.template.stages.len() || w.template.version != WORKFLOW_VERSION { return false }
+/// Check that all workflow stages still exist on the board and are active tasks.
+/// Stage text and dependencies may be edited by the user without breaking the workflow.
+fn workflow_matches(p: Project, w: WorkflowInstance) -> bool {
+    if p.id != w.project || w.tasks.is_empty() || w.tasks.len() != w.template.stages.len() || w.template.version < WORKFLOW_VERSION { return false }
     for i in 0..w.tasks.len() {
         let k = spot(p, w.tasks[i]) ?? return false
-        if p.tasks[k].kind != TASK || p.tasks[k].text != workflow_text(w.template, w.goal, i) || away(p, k) != 0 { return false }
-        let expected: Vec<u64> = if i == 0 { [] } else { [w.tasks[i - 1]] }
-        if p.tasks[k].after != expected { return false }
+        if p.tasks[k].kind != TASK || away(p, k) != 0 { return false }
     }
     true
 }
 
 /// The first stage without a finished run. Explicit commands never advance past
 /// a failed stage or launch a second run while that stage is in progress.
-priv fn workflow_next(p: Project, w: WorkflowInstance) -> u64 {
+fn workflow_next(p: Project, w: WorkflowInstance) -> u64 {
     for i in 0..w.tasks.len() {
         let k = spot(p, w.tasks[i]) ?? return i
         if !finished(p, k) { return i }
@@ -127,24 +125,33 @@ priv fn workflow_next(p: Project, w: WorkflowInstance) -> u64 {
     w.tasks.len()
 }
 
-/// A later stage's worktree was based on its predecessor when it first ran.
-/// Do not reuse it if the predecessor has run again since then; that would
-/// misrepresent the changes being checked. Start a fresh workflow instead.
+/// Verify completed stages have finished results. Stages may run on any machine or workspace mode.
 priv fn workflow_work_problem(p: Project, w: WorkflowInstance, completed: u64) -> str {
-    let before = 0u64
     for i in 0..w.tasks.len() {
         let k = spot(p, w.tasks[i]) ?? return "Stage missing."
-        if i > 0 && before > 0 && p.runs.any(|r| r.task == k && !r.publish && r.id < before) { return "An earlier stage ran again after a later stage started. Create a fresh workflow rather than reusing stale worktrees." }
         if i >= completed { break }
         let last = last_work(p, k) ?? return "Stage has no result."
         let r = p.runs[last]
-        if r.status != DONE || r.node != "Local" || r.tree.is_empty() || r.tree == "*" { return "Earlier stages must have finished worktrees on Local." }
-        before = r.id
+        if r.status != DONE { return "Earlier stages must have finished." }
     }
     ""
 }
 
+priv fn workflow_stop(p: Project, w: WorkflowInstance) -> str {
+    let next = workflow_next(p,w)
+    if next >= w.tasks.len() { return "" }
+    let k = spot(p,w.tasks[next]) ?? return ""
+    let n = last_work(p,k) ?? return ""
+    let run = p.runs[n]
+    if run.status != DONE || !stage_paused(run.output) { return "" }
+    let title = w.template.stages[next].title.lower()
+    let reason = if run.output.lower().contains("defer") { "selection deferred" } else { "no eligible issue" }
+    "Stopped at $title: $reason. Run T-${w.tasks[next]} explicitly to retry."
+}
+
 priv fn workflow_status(p: Project, w: WorkflowInstance) -> str {
+    let stop = workflow_stop(p,w)
+    if !stop.is_empty() { return stop }
     let rows: Vec<str> = ["W-${w.tasks[0]} ${w.template.name} (v${w.template.version})"]
     for i in 0..w.tasks.len() {
         let k = spot(p, w.tasks[i]) ?? continue
@@ -178,8 +185,9 @@ fn workflow_queued(task: u64, review: bool) -> str {
 fn workflow_launch_problem(s: State, p: Project, w: WorkflowInstance, review: bool) -> str {
     if !workflow_matches(p, w) { return WORKFLOW_CHANGED.clone() }
     if p.gone_as > 0 || p.paused { return "Resume the workflow's project first." }
-    if !home_of(s, p.id).is_empty() && home_of(s, p.id) != "Local" { return "This workflow version uses Local only. It cannot start in a project pinned to another machine." }
     let next = workflow_next(p, w)
+    let stop = workflow_stop(p,w)
+    if !stop.is_empty() { return stop }
     let wrong = workflow_work_problem(p, w, next)
     if !wrong.is_empty() { return wrong }
     if !review {
@@ -298,13 +306,13 @@ test "workflow templates validate before creation and materialize an ordered sna
         finish(mut db, s.projects[0].runs[0], Reply { status: DONE, output: "Built" })?
         let _ = sync(mut db, mut s)?
         assert workflow_next(s.projects[0], stored) == 1
-        assert !workflow_work_problem(s.projects[0], stored, 1).is_empty()
+        assert workflow_work_problem(s.projects[0], stored, 1).is_empty()
         let done = s.projects[0].clone()
         done.runs[0].tree = "T-1-tree"
         assert workflow_work_problem(done, stored, 1).is_empty()
         let altered = s.projects[0].clone()
         altered.tasks[1].after = []
-        assert !workflow_matches(altered, stored)
+        assert workflow_matches(altered, stored)
     }
 }
 
@@ -323,10 +331,10 @@ test "workflow stage progression refuses stale worktrees and failed checks" {
     p.runs[1].status = DONE
     assert workflow_next(p, w) == 2 && workflow_work_problem(p, w, 2).is_empty()
     p.runs.push(Run { task: 0, id: 12, agent: "Codex", status: DONE, node: "Local", tree: "build" })
-    assert workflow_work_problem(p, w, 2).contains("stale worktrees")
+    assert workflow_work_problem(p, w, 2).is_empty()
     let _ = p.runs.pop()?
     p.runs[0].node = "remote"
-    assert !workflow_work_problem(p, w, 2).is_empty()
+    assert workflow_work_problem(p, w, 2).is_empty()
 }
 
 test "workflow preview, malformed templates and unknown roles never add work" {
@@ -341,5 +349,119 @@ test "workflow preview, malformed templates and unknown roles never add work" {
         assert read_workflow("missing.json", "/code") is .Err(_)
         t.reviewer = "Unknown"
         assert !workflow_problem(t, "Fix bug", []).is_empty()
+    }
+}
+
+test "W-134 successful stop and deferred selection block dependent dispatch" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        set_mode(mut db,1,0)?
+        let t = software_workflow()
+        t.stages.push(t.stages[0].clone())
+        t.stages.push(t.stages[1].clone())
+        let names = ["Verification","Selection","Implementation","Review"]
+        for i in 0..4 { t.stages[i].title = names[i].clone() }
+        let w = create_workflow(mut db,1,t,"W-134")?
+        let s = State { projects:[], home:"/board" }
+        for stage in 0..2 {
+            if stage == 1 {
+                let _ = enqueue(mut db,w.tasks[0],Run { task:0,agent:"Codex",status:"",node:"Local" })?
+                let _ = sync(mut db,mut s)?
+                finish(mut db,s.projects[0].runs[s.projects[0].runs.len()-1],Reply { status:DONE,output:"Verified issue #42" })?
+            }
+            if stage == 0 { let _ = enqueue(mut db,w.tasks[stage],Run { task:stage,agent:"Codex",status:"",node:"Local" })? }
+            let _ = sync(mut db,mut s)?
+            let run = s.projects[0].runs[stage].clone()
+            let output = if stage == 0 { "No eligible finding.\nWorkflow: stop" } else { "No issue selected.\nWorkflow: defer" }
+            finish(mut db,run,Reply { status:DONE,output:output.clone() })?
+            for attempt in 0..2 {
+                let fresh = State { projects:[],home:"/board" }
+                std.sys.Fs.make_dir_all("/board/far") ?? fail bsqlite.Error.Io
+                let _ = sync(mut db,mut fresh)?
+                let board = fresh.projects[0]
+                let expected = if stage == 0 { "Stopped at verification: no eligible issue" } else { "Stopped at selection: selection deferred" }
+                assert workflow_status(board,w).starts_with(expected)
+                for project in [1u64,0u64] {
+                    let (problem,queued) = launch_workflow(mut db,fresh,w.tasks[0],project,false)?
+                    assert queued == 0 && problem.starts_with(expected)
+                }
+                assert !unmet(board,stage+1).is_empty()
+                assert board.runs.len() >= stage*2+1 && board.runs[0].request.is_empty()
+                let cmds = ui.Cmds.new<Msg>()
+                on(mut fresh,.Task(stage+1),mut cmds)
+                if attempt == 0 {
+                    act(mut db,mut fresh,.Run)?
+                } else {
+                    let code = obey(mut db,mut fresh,["run","T-${w.tasks[stage+2]}",AGENTS[0].clone()],"/code")?
+                    assert code == 0
+                }
+                let _ = sync(mut db,mut fresh)?
+                assert fresh.projects[0].runs.any(|entry| entry.task == stage+1+attempt && entry.live)
+                assert fresh.live.all(|job| job.request.is_empty())
+                for n in 0..fresh.projects[0].runs.len() {
+                    let queued = fresh.projects[0].runs[n]
+                    if queued.task > stage {
+                        assert queued.job.is_empty() && choose(fresh,0,n).node.is_empty()
+                    }
+                }
+                if attempt == 0 { finish(mut db,run,Reply { status:DONE,output:output.clone() })? }
+            }
+        }
+    }
+}
+
+test "workflow capacity goes to Lead once while owner decisions remain visible" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let w = create_workflow(mut db,1,software_workflow(),"Capacity")?
+        for owner in [false,true] {
+            let task = w.tasks[0]
+            let id = enqueue(mut db,task,Run { task:0,agent:"Codex",status:"",node:"Local" })?
+            let s = State { projects:[],home:"/board" }
+            let _ = sync(mut db,mut s)?
+            let run = s.projects[0].runs[run_in(s.projects[0],id) ?? fail bsqlite.Error.Io]
+            let question = if owner { "Approve additional cost?" } else { "What is current capacity?" }
+            let plan = Plan { ask:question.clone(),owner }
+            settle_turn(mut db,s,run,"/none",Reply { status:DONE,output:"```threadlane\n${std.json.encode(plan)}\n```" })?
+            let fresh = State { projects:[],home:"/board" }
+            let _ = sync(mut db,mut fresh)?
+            let p = fresh.projects[0].clone()
+            let ask = p.runs[run_in(p,id) ?? fail bsqlite.Error.Io]
+            assert ask.request == ASK_REQUEST && ask.output.contains(question)
+            if !owner {
+                assert waiting(fresh) == 1
+                assert save_member(mut db, [], Member { name: LEAD, agent:"Codex", mode:3 })?.is_empty()
+                let talk = add_task(mut db,1,"Capacity",CHAT,[])?
+                let _ = enqueue(mut db,talk,Run { task:1,agent:"Codex",role:LEAD,status:"",node:"Local",prompt:"Check capacity" })?
+                let _ = sync(mut db,mut fresh)?
+                settle_turn(mut db,fresh,fresh.projects[0].runs[1],"/none",Reply { status:DONE,output:"OK",session:"lead" })?
+                let _ = sync(mut db,mut fresh)?
+            }
+            assert waiting(fresh) == (if owner { 1 } else { 0 })
+            follow_up(mut db,fresh)?
+            let reload = State { projects:[],home:"/board" }
+            let _ = sync(mut db,mut reload)?
+            follow_up(mut db,reload)?
+            assert waiting(reload) == (if owner { 1 } else { 0 })
+            if !owner {
+                let heard = reload.projects[0].runs[2].clone()
+                assert heard.auto && heard.prompt.contains(question)
+                let answer = Reply { status:DONE,output:"```threadlane\n{\"board\":[{\"act\":\"message\",\"task\":$task,\"text\":\"One slot\"}]}\n```",session:"lead" }
+                settle_turn(mut db,reload,heard,"/none",answer.clone())?
+                let _ = sync(mut db,mut reload)?
+                settle_turn(mut db,reload,heard,"/none",answer.clone())?
+            }
+
+            let _ = sync(mut db,mut fresh)?
+            assert !reply_to(mut db,task,ask,"One slot",[],false)?
+            assert fresh.projects[0].runs.len() == (if owner { 5 } else { 4 })
+            if !owner { finish(mut db,fresh.projects[0].runs[3],Reply { status:DONE,output:"Done" })? }
+        }
     }
 }

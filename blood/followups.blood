@@ -1,0 +1,306 @@
+namespace threadlane
+
+// Not a live run. In particular, stop, wait and approval cards still target the original run.
+@derive(std.Eq) struct Followup { id: u64, task: u64, source: u64, message: str }
+
+fn load_followups(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT id, task, source, message FROM followups ORDER BY id")?
+    let found: Vec<Followup> = []
+    for i in 0..rows.len() {
+        found.push(Followup { id: num_at(rows, i, 0), task: num_at(rows, i, 1), source: num_at(rows, i, 2), message: text_at(rows, i, 3) })
+    }
+    if found == s.followups { return false }
+    s.followups = move found
+    true
+}
+
+fn pending_followup(s: State, task: u64) -> Option<Followup> {
+    for q in s.followups { if q.task == task { return .Some(q.clone()) } }
+    .None
+}
+
+fn accepts_followup(p: Project, r: Run) -> bool {
+    let kind = p.tasks[r.task].kind
+    (kind == TASK || kind == GOAL) && away(p, r.task) == 0 && p.gone_as == 0 &&
+        r.live && !r.stop && !r.publish && !advisory(r.delegated) && r.request.is_empty() &&
+        r.plan.is_empty() && !waits_only(r) && one_of([QUEUED, APPROVED, RUNNING], r.status)
+}
+
+const FOLLOW_WHEN: str = "Read in a separate turn after this run succeeds with a session. Normal approvals apply."
+
+fn follow_when(p: Project, q: Followup) -> str {
+    let held = "Held. The run stopped, has no usable session or was superseded. Withdraw to edit."
+    let j = run_in(p, q.source) ?? return held
+    let r = p.runs[j]
+    if r.stop || away(p, r.task) > 0 { return held }
+    for later in p.runs {
+        if later.task != r.task || later.id <= r.id { continue }
+        if later.live { return "Waiting for the current turn and any separate decisions." }
+        if later.status != DONE || later.stop || (!later.publish && (later.session != r.session || later.agent != r.agent ||
+            later.node != r.node || later.tree != r.tree || later.role != r.role || later.delegated != r.delegated || later.model != r.model)) { return held }
+    }
+    if r.live {
+        if !r.request.is_empty() { return "Waiting for a separate decision. This message answers nothing." }
+        return FOLLOW_WHEN
+    }
+    if p.paused { return "Waiting for the project to resume." }
+    if r.status == DONE && !r.session.is_empty() { "Waiting for the hub to queue the next turn." } else { held }
+}
+
+// Recheck the exact source while writing. Never clear a scheduled wait or answer a question.
+fn queue_followup(mut db: bsqlite.Database, s: State, source: u64, message: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let wrong = "Choose a running task or one waiting for capacity, without an open decision."
+    let p = s.projects[s.project]
+    let k = s.task ?? return wrong
+    let j = run_in(p, source) ?? return wrong
+    let r = p.runs[j]
+    if r.task != k || !accepts_followup(p, r) { return wrong }
+    if message.trim().is_empty() { return "Enter a follow-up first." }
+    let task = p.tasks[k].id
+    let made = db.transaction_immediate { mut tx =>
+        // The board may have drawn the composer before another window
+        // tightened launch permissions. Capture the stricter of both.
+        let rows = read_sql(mut tx,"SELECT mode FROM projects WHERE id=?",[num(p.id)])?
+        if rows.is_empty() { return 0u64 }
+        let policy = Project { mode:num_at(rows,0,0),ceiling:approval_setting(text_at(tx.query("SELECT value FROM options WHERE name='ceiling'")?,0,0)) }
+        let starts = mode_for(s.team,p,r.role)>0 && mode_for(load_team(mut tx)?,policy,r.role)>0
+        run_sql(mut tx, "INSERT INTO followups(task, source, message, starts)
+        SELECT t.id, r.id, ?, ? FROM runs r JOIN tasks t ON r.task = t.id JOIN projects p ON p.id = t.project
+        WHERE t.id = ? AND p.id = ? AND t.gone = 0 AND p.gone = 0 AND t.chat IN ($TASK,$GOAL)
+        AND r.id = ? AND r.live = 1 AND r.stop = 0 AND r.publish = 0 AND r.request = '' AND r.plan = ''
+        AND r.status IN ('$QUEUED','$APPROVED','$RUNNING') AND r.delegated = ? AND r.role = ?
+        AND NOT (r.auto = 1 AND r.job = '' AND r.due > 0 AND r.tries = 0)
+        AND NOT EXISTS(SELECT 1 FROM followups WHERE task = t.id)",
+        [txt(message.trim()), num(if starts { 1 } else { 0 }), num(task), num(p.id), num(source), txt(r.delegated), txt(r.role)])?
+    }?
+    if made == 1 { "" } else { "The run changed or a follow-up is already queued. Check T-$task." }
+}
+
+fn withdraw_followup(mut db: bsqlite.Database, task: u64, id: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    run_sql(mut db, "DELETE FROM followups WHERE task = ? AND id = ?", [num(task), num(id)])? == 1
+}
+
+// One commit transfers ownership of the message to one normal run. A stale hub, a withdrawal
+// or a crash can never leave both the message and its continuation available for dispatch.
+fn deliver_followups(mut db: bsqlite.Database, s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let changed = false
+    for q in s.followups {
+        let i = project_of(s, q.source) ?? continue
+        let p = s.projects[i]
+        let j = run_in(p, q.source) ?? continue
+        let r = p.runs[j]
+        if r.live || r.stop || r.status != DONE || r.session.is_empty() || r.publish || advisory(r.delegated) || p.runs.any(|x| x.task == r.task && x.live) { continue }
+        let sent = db.transaction_immediate { mut tx =>
+            let rows = read_sql(mut tx, "SELECT f.message, f.starts, p.mode FROM followups f
+                JOIN tasks t ON t.id = f.task JOIN projects p ON p.id = t.project
+                WHERE f.id = ? AND f.task = ? AND f.source = ? AND p.id = ? AND t.gone = 0 AND p.gone = 0 AND p.paused = 0",
+                [num(q.id), num(q.task), num(q.source), num(p.id)])?
+            if rows.is_empty() { return false }
+            // Read the final placement and session under the same lock. Never fall back to a previous run.
+            let source = read_sql(mut tx, "SELECT agent, model, role, node, tree, session, delegated, id, status, live, stop, publish, request
+                FROM runs WHERE task = ? AND id >= ? ORDER BY id", [num(q.task), num(q.source)])?
+            if num_at(source, 0, 7) != q.source || num_at(source, 0, 11) != 0 || text_at(source, 0, 5).is_empty() { return false }
+            // A decision can create another turn. Wait for it and require the original session throughout.
+            for n in 0..source.len() {
+                if text_at(source, n, 8) != DONE || num_at(source, n, 9) != 0 || num_at(source, n, 10) != 0 || !text_at(source, n, 12).is_empty() { return false }
+                if n == 0 || num_at(source, n, 11) == 1 { continue }
+                for col in 0..7u64 { if text_at(source, n, col) != text_at(source, 0, col) { return false } }
+            }
+            let delegated = text_at(source, 0, 6)
+            if advisory(delegated) { return false }
+            let role = text_at(source, 0, 2)
+            let policy = Project { mode: num_at(rows, 0, 2), ceiling: approval_setting(text_at(tx.query("SELECT value FROM options WHERE name = 'ceiling'")?, 0, 0)) }
+            let starts = delegated.is_empty() && num_at(rows, 0, 1) == 1 && mode_for(load_team(mut tx)?, policy, role) > 0
+            let next = Run { task: r.task, agent: text_at(source, 0, 0), model: text_at(source, 0, 1), role, node: text_at(source, 0, 3),
+                tree: text_at(source, 0, 4), session: text_at(source, 0, 5), delegated, status: QUEUED, prompt: text_at(rows, 0, 0), approved: starts }
+            if enqueue(mut tx, q.task, next)? == 0 { return false }
+            if !withdraw_followup(mut tx, q.task, q.id)? { fail bsqlite.Error.Corrupt }
+            true
+        }?
+        if sent { changed = true }
+    }
+    changed
+}
+
+test "operator followup survives restart and stale hubs transfer it exactly once" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let s = State { projects: [], home: "/board", task: .Some(0) }
+        {
+            let first = open_store("/board")?
+            defer bsqlite.Database.close(move first)
+            add_project(mut first, "/code")?
+            let task = add_task(mut first, 1, "Build", TASK,[])?
+            let source = enqueue(mut first, task, Run { task: 0, status: QUEUED, agent: "Claude", model: "opus", prompt: "Build", approved: true, tree: "*" })?
+            let _ = first.exec("UPDATE runs SET status = '$APPROVED', waiting = 'No free slot'")?
+            let _ = sync(mut first, mut s)?
+            assert queue_followup(mut first, s, source, "Test findings")?.is_empty()
+            assert !queue_followup(mut first, s, source, "Duplicate")?.is_empty()
+            let _ = sync(mut first, mut s)?
+            assert !deliver_followups(mut first, s)?
+            assert s.projects[0].runs.len() == 1 && s.projects[0].runs[0].waiting == "No free slot"
+        }
+        {
+            let db = open_store("/board")?
+            defer bsqlite.Database.close(move db)
+            let fresh = State { projects: [], home: "/board" }
+            let _ = sync(mut db, mut fresh)?
+            assert fresh.followups.len() == 1
+            let _ = db.exec("UPDATE runs SET status = '$RUNNING', node = 'Office', tree = 'branch'")?
+            let _ = sync(mut db, mut fresh)?
+            finish(mut db, fresh.projects[0].runs[0], Reply { status: DONE, session: "final-session", output: "Built" })?
+            let _ = sync(mut db, mut fresh)?
+            assert !queue_followup(mut db, s, s.projects[0].runs[0].id, "Late")?.is_empty()
+            // The operator tightened policy after the hub read the board.
+            set_mode(mut db, 1, 0)?
+            let other = open_store("/board")?
+            defer bsqlite.Database.close(move other)
+            assert deliver_followups(mut other, fresh)?
+            assert !deliver_followups(mut db, fresh)?
+            assert !withdraw_followup(mut db, fresh.followups[0].task, fresh.followups[0].id)?
+        }
+        let again = open_store("/board")?
+        defer bsqlite.Database.close(move again)
+        let after = State { projects: [], home: "/board" }
+        let _ = sync(mut again, mut after)?
+        assert after.followups.is_empty() && !deliver_followups(mut again, after)?
+        assert after.projects[0].runs.len() == 2 && after.live.len() == 1
+        let next = after.projects[0].runs[1]
+        assert next.prompt == "Test findings" && next.session == "final-session" && next.tree == "branch" && next.node == "Office"
+        assert next.agent == "Claude" && next.model == "opus" && next.status == QUEUED
+        assert !next.approved
+    }
+}
+
+test "operator followup withdrawal wins before promotion and never answers a decision" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Build", TASK,[])?
+        let source = enqueue(mut db, task, Run { task: 0, status: QUEUED, agent: "Codex", prompt: "Build" })?
+        let _ = db.exec("UPDATE runs SET status = '$RUNNING', job = '/job'")?
+        let s = State { projects: [], home: "/board", task: .Some(0) }
+        let _ = sync(mut db, mut s)?
+        assert queue_followup(mut db, s, source, "approve")?.is_empty()
+        let _ = db.exec("UPDATE runs SET status = '$WAITING', request = '/ask', question = 'Start?'")?
+        let _ = sync(mut db, mut s)?
+        assert !deliver_followups(mut db, s)? && db.query("SELECT * FROM decisions")?.is_empty()
+        let old = s.followups[0].id
+        assert withdraw_followup(mut db, task, old)?
+        assert !queue_followup(mut db, s, source, "yes")?.is_empty()
+        assert !deliver_followups(mut db, s)?
+        let _ = db.exec("UPDATE runs SET status = '$RUNNING', request = '', question = ''")?
+        let _ = sync(mut db, mut s)?
+        assert queue_followup(mut db, s, source, "Try again")?.is_empty()
+        assert !withdraw_followup(mut db, task, old)?
+        assert !withdraw_followup(mut db, task + 1, old + 1)?
+        finish(mut db, s.projects[0].runs[0], Reply { status: DONE, session: "new", output: "OK" })?
+        let _ = sync(mut db, mut s)?
+        assert withdraw_followup(mut db, task, s.followups[0].id)?
+        assert !deliver_followups(mut db, s)? && num_at(db.query("SELECT COUNT(*) FROM runs")?, 0, 0) == 1
+    }
+}
+
+test "operator followup does not supersede a scheduled wake or fall back to another session" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Build", TASK,[])?
+        let r = Run { task: 0, status: QUEUED, agent: "Codex", prompt: "Build" }
+        let _ = enqueue(mut db, task, r)?
+        let _ = db.exec("UPDATE runs SET live = 0, session = 'old', status = '$DONE'")?
+        let source = enqueue(mut db, task, r)?
+        let s = State { projects: [], home: "/board", task: .Some(0) }
+        let _ = sync(mut db, mut s)?
+        let _ = db.exec("UPDATE runs SET due = 9000, auto = 1 WHERE live = 1")?
+        assert !queue_followup(mut db, s, source, "stale")?.is_empty()
+        let _ = sync(mut db, mut s)?
+        assert waits_only(s.projects[0].runs[1]) && !accepts_followup(s.projects[0], s.projects[0].runs[1])
+        let _ = db.exec("UPDATE runs SET due = 0, status = '$RUNNING' WHERE live = 1")?
+        let _ = sync(mut db, mut s)?
+        assert queue_followup(mut db, s, source, "Again")?.is_empty()
+        finish(mut db, s.projects[0].runs[1], Reply { status: DONE, output: "No session" })?
+        let _ = sync(mut db, mut s)?
+        assert !deliver_followups(mut db, s)? && s.followups.len() == 1
+        assert follow_when(s.projects[0], s.followups[0]).starts_with("Held")
+    }
+}
+
+test "operator followup CLI queue show and withdraw use the exact task and message" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+            let db = open_store("/board")?
+            defer bsqlite.Database.close(move db)
+            assert save_projects("/board/far", "test")
+            add_project(mut db, "/code")?
+            let id = add_task(mut db, 1, "Build", TASK,[])?
+            let _ = enqueue(mut db, id, Run { task: 0, status: QUEUED, agent: "Codex", prompt: "Build" })?
+            let s = State { projects: [], home: "/board" }
+            let _ = sync(mut db, mut s)?
+            assert obey(mut db, mut s,["queue", "T-1", "Test again"], "/code")? == 0
+            let _ = sync(mut db, mut s)?
+            assert s.followups.len() == 1 && s.followups[0].message == "Test again"
+            assert obey(mut db, mut s,["show", "T-1"], "/code")? == 0
+            assert obey(mut db, mut s,["withdraw", "T-1", "1"], "/code")? == 0
+            let _ = sync(mut db, mut s)?
+            assert s.followups.is_empty() && s.live.len() == 1
+        }
+    }
+}
+
+test "operator followup waits for a separate decision and cannot cross sessions" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        for same in [true, false] {
+            let db = open_store(if same { "/same" } else { "/different" })?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db, "/code")?
+            let task = add_task(mut db, 1, "Task", TASK, [])?
+            let turn = Run { task: 0, status: QUEUED, agent: "Codex", node: "Local", session: "one", prompt: "Start" }
+            let id = enqueue(mut db, task, turn)?
+            let s = State { projects: [], home: if same { "/same" } else { "/different" }, task: .Some(0) }
+            let _ = sync(mut db, mut s)?
+            assert queue_followup(mut db, s, id, "Test it")?.is_empty()
+            finish(mut db, s.projects[0].runs[0], Reply { status: DONE, output: "Asked" })?
+            let _ = sync(mut db, mut s)?
+            // A continuation won the race after the hub read the completed source.
+            if !same { turn.session = "two" }
+            turn.prompt = "Explicit answer"
+            assert enqueue(mut db, task, turn)? > 0
+            assert !deliver_followups(mut db, s)?
+            let _ = sync(mut db, mut s)?
+            finish(mut db, s.projects[0].runs[1], Reply { status: DONE, output: "Answered" })?
+            let _ = sync(mut db, mut s)?
+            assert deliver_followups(mut db, s)? == same
+            let _ = sync(mut db, mut s)?
+            assert s.followups.is_empty() == same
+            if same {
+                let next = s.projects[0].runs[2]
+                assert next.approved && next.session == "one" && next.prompt == "Test it"
+            } else { assert follow_when(s.projects[0], s.followups[0]).starts_with("Held") }
+        }
+    }
+}
+
+
+test "operator followup captures stricter persisted launch mode at queue time" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        set_mode(mut db,1,1)?
+        let task = add_task(mut db,1,"Build",TASK,[])?
+        let source = enqueue(mut db,task,Run { task:0,status:QUEUED,agent:"Codex",node:"Local",session:"one" })?
+        let s = State { projects:[],home:"/board",task:.Some(0) }
+        let _ = sync(mut db,mut s)?
+        set_mode(mut db,1,0)?
+        assert queue_followup(mut db,s,source,"Review")?.is_empty()
+        assert num_at(db.query("SELECT starts FROM followups")?,0,0)==0
+        set_mode(mut db,1,1)?
+        finish(mut db,s.projects[0].runs[0],Reply { status:DONE,session:"one",output:"Done" })?
+        let _ = sync(mut db,mut s)?
+        assert deliver_followups(mut db,s)?
+        let _ = sync(mut db,mut s)?
+        assert !s.projects[0].runs[1].approved
+    }
+}

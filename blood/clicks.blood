@@ -122,6 +122,12 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     let _ = sync(mut db, mut h.s)?
     assert write(mut h, mut db, mut scene, mut sh, "Ask Claude for a change…", "Also test it") && tap(mut h, mut db, mut scene, mut sh, "Resume Claude")
     assert h.s.projects[0].runs[1].session == "s-1" && h.s.projects[0].runs[1].model == "opus#max"
+    assert write(mut h, mut db, mut scene, mut sh, "Follow up after this run…", "Check CSV")
+    assert tap(mut h, mut db, mut scene, mut sh, "Queue follow-up")
+    assert h.s.followups.len() == 1 && h.s.followups[0].message == "Check CSV" && h.s.projects[0].runs.len() == 2
+    assert tap(mut h, mut db, mut scene, mut sh, "Withdraw")
+    assert h.s.followups.is_empty() && h.s.view.follow == "Check CSV"
+    h.s.view.follow = ""
     // The Inbox shows what the hub asked. Both answers reach the run.
     run_sql(mut db, "UPDATE runs SET status = '$WAITING', request = '/ask', question = 'Start Claude?\nAlso test it' WHERE id = ?", [num(2)])?
     let _ = sync(mut db, mut h.s)?
@@ -160,10 +166,15 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "Inbox") && tap(mut h, mut db, mut scene, mut sh, "Always allow this command here")
     assert h.s.rules.len() == 1 && h.s.live[0].request.is_empty() && granted(h.s, h.s.projects[0], "", "Claude wants to run a command\nnpm test")
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Approvals") && tap(mut h, mut db, mut scene, mut sh, "Start")
+    assert decision_detail(h.s.view.decided[0]) == "Run 4 · Desktop · This exact command in this project"
     // The list is below the edge of the smallest window.
     look(h, mut scene, mut sh)
     send(mut h, mut scene, .Move { x: 600.0, y: 300.0 })
-    send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: 250.0 })
+    for _ in 0..24 {
+        if visible_copy(scene, "Remove npm test", w, high) { break }
+        send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: 120.0, precise: true })
+        look(h, mut scene, mut sh)
+    }
     assert h.s.projects[0].mode == 1 && tap(mut h, mut db, mut scene, mut sh, "Remove npm test") && h.s.rules.is_empty()
     // Notes: write one, remove it, bring it back.
     assert tap(mut h, mut db, mut scene, mut sh, "Notes") && write(mut h, mut db, mut scene, mut sh, "Tell every agent something about this project…", "Use tabs") && tap(mut h, mut db, mut scene, mut sh, "Add")
@@ -279,6 +290,8 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "Pull requests") && h.s.view.page == .Pulls
     assert tap(mut h, mut db, mut scene, mut sh, "Usage") && h.s.view.page == .Usage
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Run history") && h.s.view.page == .History
+    assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.view.page == .Machines
+    assert tap(mut h, mut db, mut scene, mut sh, "Team · code") && h.s.view.page == .Team
     assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.view.page == .Machines
     // Adding a computer: a wrong name says so, and a right one starts.
     assert tap(mut h, mut db, mut scene, mut sh, "Add machine") && h.s.view.join_open && h.s.view.join_project == 0 && tap(mut h, mut db, mut scene, mut sh, "Connect") && h.s.view.notice == "Type a computer first."
@@ -473,7 +486,7 @@ priv fn play(mut s: State, mut scene: ui.Scene<Msg>, mut sh: ui.Window, mut now:
 test "Chat opens at its newest message, follows new words, and leaves a reader alone" {
     provide { ui.WindowHost } {
         let s = State { projects: [Project { directory: "/code", tasks: [Task { id: 1, text: "Hi", kind: CHAT }] }] }
-        for n in 0..30u64 { s.projects[0].runs.push(Run { id: n + 1, task: 0, agent: "Codex", status: DONE, prompt: "Question $n", output: "Answer $n" }) }
+        for n in 0..30u64 { s.projects[0].runs.push(Run { id: n + 1, task: 0, agent: "Codex", status: DONE, prompt: "Question $n", output: if n == 28 { "GitHub tool output\n".repeat(100) } else { "Answer $n" } }) }
         let sh = ui.Window.open(860.0, 580.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 860.0, 580.0)
@@ -502,10 +515,102 @@ test "Chat opens at its newest message, follows new words, and leaves a reader a
         on(mut s, .Tick, mut ui.Cmds.new<Msg>())
         play(mut s, mut scene, mut sh, mut now, .Move { x: 500.0, y: 300.0 })
         assert scene.eph.scroll_of(at) == read
+        assert s.new_reply
         let button = find_label(scene, "Latest message", 580.0) ?? { assert false; (0.0, 0.0) }
         play(mut s, mut scene, mut sh, mut now, .Down { x: button.0, y: button.1 })
         play(mut s, mut scene, mut sh, mut now, .Up { x: button.0, y: button.1 })
-        assert !s.view.back && scene.eph.scroll_of(at) > longer + 20.0
+        assert !s.view.back && !s.new_reply && scene.eph.scroll_of(at) > longer + 20.0
+        for _ in 0..2u64 { play(mut s, mut scene, mut sh, mut now, .Wheel { x: 500.0, y: 300.0, dy: -60.0 }) }
+        assert s.view.back
+        play(mut s, mut scene, mut sh, mut now, .Wheel { x: 500.0, y: 300.0, dy: 500.0 })
+        assert !s.view.back
+        // A stationary first frame at the bottom is not a downward scroll.
+        let bottom = scene.scroll_of(at)
+        let .Some(range) = scene.scroll_range_of(at) else { assert false; return }
+        assert bottom > 0.0 && bottom == range.most
+        on(mut s, .ReadBack, mut ui.Cmds.new<Msg>())
+        keep_latest(mut s, mut scene)
+        assert s.history_y == bottom
+        keep_latest(mut s, mut scene)
+        assert s.view.back && scene.scroll_of(at) == bottom
+    }
+}
+
+test "a long conversation starts with its newest messages, and earlier ones come in above the words on screen" {
+    provide { ui.WindowHost } {
+        let s = State { projects: [Project { directory: "/code", tasks: [Task { id: 1, text: "Hi", kind: CHAT }] }] }
+        for n in 0..70u64 { s.projects[0].runs.push(Run { id: n + 1, task: 0, agent: "Codex", status: DONE, prompt: "Question $n", output: "Answer $n\n\n| File | Change |\n| --- | --- |\n| `a.ts` | Streams |\n\n```\nfor await (row) yield csv(row)\n```" }) }
+        let sh = ui.Window.open(860.0, 580.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 860.0, 580.0)
+        let thread = chat_column().child("talk").child("thread")
+        let now = 0u64
+        on(mut s, .Go(.Chat), mut ui.Cmds.new<Msg>())
+        play(mut s, mut scene, mut sh, mut now, .Move { x: 500.0, y: 300.0 })
+        assert scene.rect_of(thread.child("turn40")).is_some() && scene.rect_of(thread.child("turn39")).is_none()
+        let _ = scene.eph.scroll_by(thread, -10000000.0, 10000000.0, now)
+        play(mut s, mut scene, mut sh, mut now, .Move { x: 500.0, y: 301.0 })
+        assert scene.eph.scroll_of(thread) == 0.0
+        for left in [10u64, 0] {
+            let first = scene.rect_of(thread.child("turn${s.view.skip}")) ?? { assert false; ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+            let at = find_label(scene, "Show earlier messages", 580.0) ?? { assert false; (0.0, 0.0) }
+            play(mut s, mut scene, mut sh, mut now, .Down { x: at.0, y: at.1 })
+            play(mut s, mut scene, mut sh, mut now, .Up { x: at.0, y: at.1 })
+            assert s.view.skip == left && scene.eph.scroll_of(thread) > 100.0
+            let was = scene.rect_of(thread.child("turn${if left == 10 { 40u64 } else { 10u64 }}")) ?? { assert false; ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+            // The words below the button did not move.
+            assert was.y - first.y < 1.0 && first.y - was.y < 1.0
+            let _ = scene.eph.scroll_by(thread, -10000000.0, 10000000.0, now)
+        play(mut s, mut scene, mut sh, mut now, .Move { x: 500.0, y: 301.0 })
+        }
+        assert find_label(scene, "Show earlier messages", 580.0) is .None
+        // Back at the end, the start is left out again. Nothing waits for a message that is not drawn, which would redraw
+        // the window without end.
+        for go in [Msg.Latest, Msg.Go(.Tasks)] {
+            on(mut s, .Go(.Chat), mut ui.Cmds.new<Msg>())
+            on(mut s, .More, mut ui.Cmds.new<Msg>())
+            assert s.view.hold is .Some(_)
+            on(mut s, go.clone(), mut ui.Cmds.new<Msg>())
+            assert s.view.hold is .None && (s.view.page == .Tasks || s.view.skip == 40)
+        }
+    }
+}
+
+test "long lists end with a button for more, and leaving the page shortens them again" {
+    let s = State { projects: [Project { directory: "/code" }] }
+    for n in 0..260u64 {
+        s.projects[0].tasks.push(Task { id: n + 1, text: "Task $n" })
+        s.projects[0].runs.push(Run { id: n + 1, task: n, agent: "Codex", status: DONE, output: "Done" })
+    }
+    let w = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
+    let sh = ui.Window.headless(.Dark)
+    let page = ui.key("window").child("middle").child("project")
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Go(.Tasks), mut cmds)
+    for step in 0..3u64 {
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let lane = page.child("lanes").child(LANES[3]).child("cards")
+        let list = page.child("list")
+        if step == 0 { assert w.rect_of(lane.child("task210")).is_some() && w.rect_of(lane.child("task209")).is_none() && w.rect_of(lane.child("rest")).is_some(); on(mut s, .Layout(1), mut cmds) }
+        if step == 1 { assert w.rect_of(list.child("rest")).is_some(); on(mut s, .More, mut cmds); on(mut s, .More, mut cmds) }
+        if step == 2 { assert w.rect_of(list.child("rest")).is_none(); on(mut s, .Go(.History), mut cmds); assert s.view.more == 0 }
+    }
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(page.child("runs").child("run160")).is_some() && w.rect_of(page.child("runs").child("run159")).is_none() && w.rect_of(page.child("runs").child("rest")).is_some()
+}
+
+test "Copy puts an agent's whole answer on the clipboard" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let s = State { projects: [Project { directory: "/code", tasks: [Task { id: 1, text: "Hi", kind: CHAT }], runs: [Run { id: 7, task: 0, agent: "Codex", status: DONE, prompt: "Why?", output: " **Because** \n\n- it is \n" }] }] }
+        on(mut s, .Copy(9), mut ui.Cmds.new<Msg>())
+        assert s.view.copy.is_empty()
+        on(mut s, .Copy(7), mut ui.Cmds.new<Msg>())
+        assert s.view.copy == "**Because** \n\n- it is" && s.view.copied == 7
+        // The words on the button change back with the page.
+        on(mut s, .Go(.Tasks), mut ui.Cmds.new<Msg>())
+        assert s.view.copied == 0
     }
 }
 
@@ -585,7 +690,7 @@ test "visual workflow page creates staged work by clicking and preserves Ask mod
         assert find_label(scene, "Open Build", h.high).is_some()
         assert find_label(scene, "New workflow", h.high).is_none()
         assert find_label(scene, "Reuse template", h.high).is_none()
-        assert find_label(scene, "Start next stage", h.high).is_none()
+        assert find_label(scene, "Start once", h.high).is_none()
         for msg in [Msg.WorkflowCreate, Msg.WorkflowStart(h.s.projects[0].tasks[0].id), Msg.WorkflowReview(h.s.projects[0].tasks[0].id)] {
             act_far(mut db, mut h.s, Far { host: "test-peer" }, msg)?
             assert h.s.view.notice.contains("local-only") && h.s.projects[0].runs.is_empty() && h.s.projects[0].tasks.len() == 2
@@ -593,7 +698,7 @@ test "visual workflow page creates staged work by clicking and preserves Ask mod
         h.s.spaces = []
         h.s.space = ""
         h.s.view.notice = ""
-        assert tap(mut h, mut db, mut scene, mut sh, "Start next stage")
+        assert tap(mut h, mut db, mut scene, mut sh, "Start once")
         assert h.s.projects[0].runs.len() == 1 && !h.s.projects[0].runs[0].approved
         assert tap(mut h, mut db, mut scene, mut sh, "Reuse template") && h.s.view.workflow_draft.is_some()
         assert tap(mut h, mut db, mut scene, mut sh, "Cancel") && h.s.view.workflow_draft.is_none()
@@ -612,7 +717,8 @@ test "a reusable worker can attach a project and pin a team member without re-en
         assert (save_member(mut db, [], Member { name: "Engineer" })?).is_empty()
         let s = State { projects: [], home: "/board" }
         let _ = sync(mut db, mut s)?
-        let h = Hand { s, high: 1100.0 }
+        // The full machine form is taller on Linux; keep placement controls in the headless viewport.
+        let h = Hand { s, high: 1600.0 }
         let sh = ui.Window.open(1240.0, h.high, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 1240.0, h.high)
@@ -623,11 +729,66 @@ test "a reusable worker can attach a project and pin a team member without re-en
         assert tap(mut h, mut db, mut scene, mut sh, "Cancel")
         set_option(mut db, "place:OfficeLinux:1", "code-1")?
         let _ = load_options(mut db, mut h.s)?
-        assert tap(mut h, mut db, mut scene, mut sh, "Run here")
+        assert tap(mut h, mut db, mut scene, mut sh, "Prefer OfficeLinux (Linux), fall back to Local Mac")
+        let _ = load_options(mut db, mut h.s)?
+        assert option_of(h.s, fallback_key(1, "Engineer")) == "OfficeLinux" && route_for(h.s, 1, "Engineer").is_empty()
+        assert tap(mut h, mut db, mut scene, mut sh, "Disable preferred placement")
+        let _ = load_options(mut db, mut h.s)?
+        assert option_of(h.s, fallback_key(1, "Engineer")).is_empty()
+        assert tap(mut h, mut db, mut scene, mut sh, "Team · code")
+        assert tap(mut h, mut db, mut scene, mut sh, "Edit")
+        assert tap(mut h, mut db, mut scene, mut sh, "OfficeLinux")
+        assert tap(mut h, mut db, mut scene, mut sh, "Save")
         let _ = load_options(mut db, mut h.s)?
         assert role_home_of(h.s, 1, "Engineer") == "OfficeLinux"
+        assert tap(mut h, mut db, mut scene, mut sh, "Edit")
+        assert tap(mut h, mut db, mut scene, mut sh, "Project default")
+        assert tap(mut h, mut db, mut scene, mut sh, "Save")
+        let _ = load_options(mut db, mut h.s)?
+        assert role_home_of(h.s, 1, "Engineer").is_empty()
+        assert tap(mut h, mut db, mut scene, mut sh, "Edit")
+        assert tap(mut h, mut db, mut scene, mut sh, "OfficeLinux")
+        assert tap(mut h, mut db, mut scene, mut sh, "Save")
+        let _ = load_options(mut db, mut h.s)?
+        assert role_home_of(h.s, 1, "Engineer") == "OfficeLinux"
+        let restored = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut restored)?
+        assert route_for(restored, 1, "Engineer") == "OfficeLinux"
+        restored.view.role = "Engineer"
+        restored.view.route_default = true
+        assert chat_machine(restored) == "OfficeLinux"
+        let prior = add_task(mut db, 1, "Earlier", CHAT, [])?
+        let run = enqueue(mut db, prior, Run { task: 0, role: "Engineer", agent: "Codex", node: "Local", session: "fixture", status: DONE })?
+        let _ = run_sql(mut db, "UPDATE runs SET live=0, status=? WHERE id=?", [txt(DONE), num(run)])?
+        let resumed = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut resumed)?
+        resumed.view.role = "Engineer"
+        resumed.view.route_default = true
+        assert chat_machine(resumed) == "Local"
+        assert chat_placement(resumed).1 == "existing conversation"
+        assert route_for(resumed, 1, "Engineer") == "OfficeLinux"
+        set_option(mut db, "machine-name:OfficeLinux", "Linux lab")?
+        set_option(mut db, "machine:1", "OfficeLinux")?
+        set_option(mut db, role_key(1, "Engineer"), "")?
+        let restarted = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut restarted)?
+        restarted.view.role = "Engineer"
+        restarted.view.route_default = true
+        assert role_home_of(restarted, 1, "Engineer").is_empty()
+        assert chat_machine(restarted) == "Local"
+        let _ = run_sql(mut db, "UPDATE tasks SET gone=? WHERE id=?", [num(ARCHIVED), num(prior)])?
+        let _ = sync(mut db, mut restarted)?
+        assert chat_placement(restarted).1 == "project default"
+        assert worker_name(restarted, chat_machine(restarted)) == "Linux lab"
+        set_option(mut db, "machine-name:OfficeLinux", "")?
+        set_option(mut db, "machine:1", "")?
+        set_option(mut db, role_key(1, "Engineer"), "OfficeLinux")?
+        assert role_home_of(restored, 2, "Engineer").is_empty()
         set_option(mut db, "ssh-endpoint:OfficeLinux", "me@10.0.0.7:2222")?
         let _ = load_options(mut db, mut h.s)?
+        assert tap(mut h, mut db, mut scene, mut sh, "Machines")
+        assert h.s.view.page == .Machines
+        assert h.s.nodes[h.s.target] == "OfficeLinux"
         on(mut h.s, .WorkerLabel("Office Linux renamed"), mut ui.Cmds.new<Msg>())
         assert tap(mut h, mut db, mut scene, mut sh, "Rename")
         let _ = load_options(mut db, mut h.s)?
@@ -669,7 +830,7 @@ test "a phone has every page behind its tabs, and answers a question" {
         let .Some((x, y)) = find_label(scene, "Approve once", h.high) else { assert false; return }
         send(mut h, mut scene, .Down { x, y })
         send(mut h, mut scene, .Up { x, y })
-        assert h.sent.len() == 1 && h.sent[0] is .Answer(1, _, true)
+        assert h.sent.len() == 1 && h.sent[0] is .Answer(1, _, _, true)
         h.sent = []
         assert tap(mut h, mut db, mut scene, mut sh, "Tasks") && tap(mut h, mut db, mut scene, mut sh, "T-1") && h.s.task == .Some(0)
         assert tap(mut h, mut db, mut scene, mut sh, "Back to Tasks") && h.s.task is .None
@@ -731,6 +892,62 @@ test "lead management approval is actionable in the native window and not a task
     }
 }
 
+priv fn visible_copy(scene: ui.Scene<Msg>, words: str, width: f32, height: f32) -> bool {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let gone: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = scene.a11y.pack_full(mut nodes, mut gone, mut bytes)
+    for n in nodes {
+        let label = std.bytes.to_str(bytes.view_of()[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()]) ?? ""
+        if !label.contains(words) { continue }
+        let x=n.x
+        let y=n.y
+        let up=n.parent
+        for _ in 0..nodes.len() {
+            let next=0u64
+            for parent in nodes { if parent.id==up { x+=parent.x; y+=parent.y; next=parent.parent } }
+            if next==0 { break }
+            up=next
+        }
+        return x>=0.0 && y>=0.0 && n.w>0.0 && n.h>0.0 && x+n.w<=width && y+n.h<=height
+    }
+    false
+}
+
+test "PR workspace status and project filters fit the compact and wide desktop windows" {
+    let sizes: Vec<(f32,f32)>=[(1240.0,760.0),(860.0,580.0)]
+    for (w,high) in sizes {
+        provide { std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test,ui.WindowHost } {
+            std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+            let db=open_store("/board")?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db,"/alpha")?
+            add_project(mut db,"/beta")?
+            let now: i64=100 // A positive reading time keeps this fixture fresh under Clock.Test.
+            keep_open(mut db,OpenRepo {project:1,dir:"/alpha",repo:"a/b",seenAt:now,rows:[OpenPull {number:1,title:"Open PR",url:"https://github.com/a/b/pull/1",checks:"checks passed",state:"OPEN"},OpenPull {number:2,title:"Draft PR",url:"https://github.com/a/b/pull/2",checks:"checks passed",state:"OPEN",draft:true}]})?
+            keep_open(mut db,OpenRepo {project:2,dir:"/beta",repo:"a/c",seenAt:now,rows:[OpenPull {number:3,title:"Closed PR",url:"https://github.com/a/c/pull/3",checks:"checks passed",state:"MERGED"}]})?
+            let h=Hand {s:State {projects:[],home:"/board",now},high}
+            let _=sync(mut db,mut h.s)?
+            let sh=ui.Window.open(w,high,"Threadlane",.Dark,.Headless)
+            defer sh.close()
+            let scene=ui.Scene.open<Msg>(4096,w,high)
+            h.s.view.page=.Approvals
+            look(h,mut scene,mut sh)
+            assert visible_copy(scene,QUEUE_GUIDE,w,high)
+            h.s.view.page=.Pulls
+            look(h,mut scene,mut sh)
+            assert visible_copy(scene,QUEUE_GUIDE,w,high)
+            assert workspace_rows(h.s).len()==2
+            assert tap(mut h,mut db,mut scene,mut sh,"Draft") && workspace_rows(h.s).len()==1
+            look(h,mut scene,mut sh)
+            assert visible_copy(scene,"Mark ready on GitHub",w,high)
+            assert tap(mut h,mut db,mut scene,mut sh,"Closed") && workspace_rows(h.s).len()==1
+            assert tap(mut h,mut db,mut scene,mut sh,"All") && workspace_rows(h.s).len()==3
+            assert tap(mut h,mut db,mut scene,mut sh,"Project") && tap(mut h,mut db,mut scene,mut sh,"beta") && h.s.view.pr_project==2 && workspace_rows(h.s).len()==1
+        }
+    }
+}
+
 test "the iPhone settings sign in, show a code and shut a phone out" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
         let h = Hand { s: State { home: "/board", space: MAIN, relay: PhoneLink { helper: true, address: "relay.example.com" } }, high: 2400.0 }
@@ -752,5 +969,290 @@ test "the iPhone settings sign in, show a code and shut a phone out" {
             assert match h.sent[0] { .RelayIn => n == 0, .RelayStop => n == 1 || n == 4, .AddPhone => n == 2, .RemovePhone(name) => n == 3 && name == "iPhone-1a2b", _ => false }
             h.sent = []
         }
+    }
+}
+
+test "All spaces Inbox shows the exact card on desktop and narrow windows and stays off phones" {
+    provide { ui.WindowHost } {
+        let h = Hand { s: State { desktop: true, space: MAIN, now: 1000, projects: [Project { id: 1, directory: "/shop" }] }, high: 760.0 }
+        navigate(mut h.s, .Inbox)
+        let row = DecisionRow { key: "exact", source: "local", space: "Desk", name: "Shop", project: 1, task: 231, machine: "Build", since: 940,
+            number: 1298, head: std.text.repeat("a", 40), action: "Update draft" }
+        for wide in [1240.0f32, 402.0f32] {
+            let sh = ui.Window.open(wide, h.high, "Threadlane", .Dark, .Headless)
+            defer sh.close()
+            let scene = ui.Scene.open<Msg>(4096, wide, h.high)
+            h.s.decisions = DecisionQueue {}
+            look(h, mut scene, mut sh)
+            assert find_label(scene, "All spaces", h.high).is_some()
+            h.s.decisions = DecisionQueue { showing: true, rows: [row.clone()], query: "T231 #1298 aaaaaaaa" }
+            look(h, mut scene, mut sh)
+            assert visible_copy(scene, "T-231 · #1298 · aaaaaaaaaa", wide, h.high)
+            assert visible_copy(scene, "Desk · Shop · Build", wide, h.high)
+            let .Some((x, y)) = find_label(scene, "Open decision", h.high) else { assert false; return }
+            send(mut h, mut scene, .Down { x, y })
+            send(mut h, mut scene, .Up { x, y })
+            assert h.sent.len() == 1 && inbox_route(h.sent[0]) is .Some(.Jump("exact"))
+            h.sent = []
+            h.s.decisions.query = "#129"
+            look(h, mut scene, mut sh)
+            assert find_label(scene, "Open decision", h.high).is_none()
+            h.s.desktop = false
+            h.s.spaces = [Space { name: MAIN, host: "Mac" }]
+            look(h, mut scene, mut sh)
+            assert find_label(scene, "All spaces", h.high).is_none()
+            h.s.desktop = true
+            h.s.spaces = []
+        }
+    }
+}
+
+test "Inbox scoped continuation and decline keep their worker at compact and wide sizes" {
+    let sizes: Vec<(f32, f32)> = [(860.0, 580.0), (1240.0, 760.0)]
+    for (w, high) in sizes {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost, std.sys.Stdio.Null } {
+            std.sys.Fs.make_dir_all("/board/far") ?? fail bsqlite.Error.Io
+            let db = open_store("/board")?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db, "/code")?
+            let sh = ui.Window.open(w, high, "Threadlane", .Dark, .Headless)
+            defer sh.close()
+            for (answer, cli) in [(INTERACTIVE_YES.clone(), false), (INTERACTIVE_NO.clone(), false), (INTERACTIVE_YES.clone(), true), (INTERACTIVE_NO.clone(), true)] {
+                let task = add_task(mut db, 1, "Verify", TASK, [])?
+                let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "T-$task-copy", delegated: "work" })?
+                let s = State { home: "/board", projects: [] }
+                let _ = sync(mut db, mut s)?
+                let request = Reply { status: DONE, output: "Tests blocked.\n```threadlane\n{\"ask\":\"Need dependency access.\",\"owner\":true,\"interactive\":true}\n```", session: "restricted" }
+                settle_turn(mut db, s, s.projects[0].runs[run_in(s.projects[0], id) ?? 0], "/none", request.clone())?
+                let h = Hand { s: State { home: "/board", projects: [] }, high }
+                let _ = sync(mut db, mut h.s)?
+                h.s.view.page = .Inbox
+                let r = h.s.projects[0].runs[run_in(h.s.projects[0], id) ?? 0].clone()
+                let help = reply_guidance(h.s, Task { id: task }, r)
+                assert help.contains("Worker: Local") && help.contains("T-$task-copy") && help.contains("threadlane reply T-$task --decision ${decision_id(r)} '$answer'")
+                let cmd: Vec<str> = ["reply", "T-$task", "--decision", decision_id(r), answer.clone()]
+                if cli {
+                    assert obey(mut db, mut h.s, ["approve", "T-$task"], "/code")? != 0
+                    assert obey(mut db, mut h.s, cmd.clone(), "/code")? == 0
+                } else {
+                    let scene = ui.Scene.open<Msg>(4096, w, high)
+                    look(h, mut scene, mut sh)
+                    for label in [INTERACTIVE_YES, INTERACTIVE_NO] {
+                        let .Some((x, y)) = find_label(scene, label, high) else { assert false; return }
+                        assert x > 0.0 && x < w && y > 0.0
+                    }
+                    assert tap(mut h, mut db, mut scene, mut sh, answer)
+                }
+                let _ = sync(mut db, mut h.s)?
+                let next = h.s.projects[0].runs[h.s.projects[0].runs.len() - 1].clone()
+                assert next.id != id && next.tree == r.tree && next.node == "Local" && next.session.is_empty()
+                assert next.delegated == (if answer == INTERACTIVE_YES { "" } else { "work" })
+                assert !reply_to(mut db, task, r, answer)?
+                assert obey(mut db, mut h.s, cmd.clone(), "/code")? != 0
+                assert obey(mut db, mut h.s, ["reply", "T-$task", answer.clone()], "/code")? != 0
+                let failed = Reply { status: "Failed verification", output: "Tests still blocked.\n```threadlane\n{\"ask\":\"Move this task to another worker?\",\"owner\":true,\"options\":[\"Move to an eligible worker\"]}\n```", session: "new" }
+                settle_turn(mut db, h.s, next, "/none", if answer == INTERACTIVE_YES { move failed } else { move request })?
+                let restarted = State { home: "/board", projects: [] }
+                let _ = sync(mut db, mut restarted)?
+                let card = restarted.projects[0].runs[run_in(restarted.projects[0], next.id) ?? 0].clone()
+                assert owner_asks(card) && choices(card).is_empty() && decision_effect(restarted, card, false).contains("Text reply")
+                assert obey(mut db, mut restarted, cmd.clone(), "/code")? != 0
+                assert !reply_to(mut db, task, card, INTERACTIVE_YES)?
+                if cli {
+                    assert obey(mut db, mut restarted, ["reply", "T-$task", "--decision", decision_id(card), "Document the gap"], "/code")? == 0
+                } else {
+                    let follow = Hand { s: restarted.clone(), high }
+                    follow.s.view.page = .Inbox
+                    let scene = ui.Scene.open<Msg>(4096, w, high)
+                    assert tap(mut follow, mut db, mut scene, mut sh, "Write an answer")
+                    assert write(mut follow, mut db, mut scene, mut sh, "Answer Codex…", "Document the gap")
+                    assert tap(mut follow, mut db, mut scene, mut sh, "Answer")
+                }
+                assert num_at(read_sql(mut db, "SELECT count(*) FROM runs WHERE task = ?", [num(task)])?, 0, 0) == 3
+                let _ = run_sql(mut db, "UPDATE runs SET live = 0 WHERE task = ?", [num(task)])?
+            }
+        }
+    }
+}
+
+test "Machine and Usage quota rows render in the compact and wide desktop windows" {
+    let sizes: Vec<(f32,f32)>=[(1240.0,760.0),(860.0,580.0)]
+    for (w,high) in sizes {
+        provide { std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test,ui.WindowHost } {
+            std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+            let db=open_store("/board")?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db,"/alpha")?
+            let h=Hand {s:State {projects:[],home:"/board",now:unix_now()},high}
+            let _=sync(mut db,mut h.s)?
+            h.s.nodes=["Local","Office-Linux"]
+            h.s.machines=["Codex, Claude, OpenCode, Antigravity","Codex, Claude"]
+            show_usage(mut h.s)
+            let sh=ui.Window.open(w,high,"Threadlane",.Dark,.Headless)
+            defer sh.close()
+            let scene=ui.Scene.open<Msg>(4096,w,high)
+            let report=use_report(h.s,0)
+            for node in h.s.nodes {
+                for agent in AGENTS { assert report.contains("$node · $agent") }
+            }
+            for page in [Page.Machines,Page.Usage] {
+                h.s.view.page=page
+                look(h,mut scene,mut sh)
+            }
+        }
+    }
+}
+
+test "repository permission switches work in compact and wide Approvals without history" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-toggle-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let dir = "$home/code"
+        assert execute(std.sys.argv_command(["git", "init", "-q", dir.clone()])).status == DONE
+        assert git(dir, ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, dir)?
+        for (w, high) in [(860.0f32, 580.0f32), (1240.0f32, 760.0f32)] {
+            let h = Hand { s: State { home: home.clone(), projects: [] }, high }
+            let _ = sync(mut db, mut h.s)?
+            assert select_folder(mut h.s, dir)
+
+            let sh = ui.Window.open(w, high, "Threadlane", .Dark, .Headless)
+            defer sh.close()
+            let scene = ui.Scene.open<Msg>(4096, w, high)
+            assert num_at(db.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
+            assert tap(mut h, mut db, mut scene, mut sh, "Approvals")
+            assert num_at(db.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
+            for n in 0..GITHUB_SCOPES.len() {
+                for expected in ["Allow", "Ask"] {
+                    let label = "${GITHUB_NAMES[n]} · ${if expected == "Allow" { "Ask" } else { "Allow" }}"
+                    for _ in 0..36 {
+                        look(h, mut scene, mut sh)
+                        if find_label(scene, label, high).is_some() { break }
+                        send(mut h, mut scene, .Move { x: 600.0, y: 300.0 })
+                        send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: 140.0 })
+                    }
+                    assert tap(mut h, mut db, mut scene, mut sh, label)
+                    look(h, mut scene, mut sh)
+                    if n == 0 { assert visible_copy(scene, "acme/repo", w, high) }
+                    if n < 3 { assert visible_copy(scene, "${GITHUB_NAMES[n]} · $expected", w, high) }
+                    assert github_setting(h.s, 1, "acme/repo", GITHUB_SCOPES[n]) == expected
+                }
+            }
+            assert num_at(db.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
+        }
+    }
+}
+
+test "remote routine and standalone issue facts cross the worker ticket, Inbox and CLI without an owner decision" {
+    for routine in [true,false] {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost, std.sys.Stdio.Null } {
+            std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+            std.sys.Fs.make_dir_all("/pool") ?? fail bsqlite.Error.Io
+            let agents: Vec<str> = ["Codex"]
+            assert save_projects(stamp_path("/pool","remote"),std.json.encode(agents))
+            let db = open_store("/board")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO machines(node,pool) VALUES('remote','/pool')")?
+            add_project(mut db,"/mypi")?
+            add_project(mut db,"/foreign")?
+            let _ = db.exec("INSERT INTO tasks(id,project,title,rev) VALUES (218,1,'Fix #1278',0),(219,2,'Fix #1278',0),(220,1,'Fix #12780',0)")?
+            let _ = enqueue(mut db,218,Run {task:0,agent:"Codex",node:"Local",status:"",tree:"T-218-copy"})?
+            let h = Hand {s:State {home:"/board",projects:[]},high:760.0}
+            let _ = sync(mut db,mut h.s)?
+            finish(mut db,h.s.projects[0].runs[0],Reply { status:DONE, output:"Private text must stay out" })?
+            let task = if routine {
+                let _ = insert_routine(mut db,Routine {project:1,rule:"every 1h",agent:"Codex",node:"remote"},"Check issue inventory",9000000000)?
+                let _ = sync(mut db,mut h.s)?
+                assert wake(mut db,h.s,h.s.routines[0])?
+                h.s.routines[0].task
+            } else {
+                let id = add_task(mut db,1,"Inventory",TASK,[])?
+                let _ = enqueue(mut db,id,Run {task:0,agent:"Codex",node:"remote",status:"",prompt:"Check inventory"})?
+                id
+            }
+            hub_step(mut db,mut h.s)?
+            let dir = h.s.live[0].dir.clone()
+            let ticket = read_ticket(dir) ?? fail bsqlite.Error.Io
+            assert ticket.node == "remote" && ticket.prompt.contains(FACT_FORM)
+            let question = "Which mypi task owns #1278?"
+            let block = "```threadlane\n${std.json.encode(Plan {ask:question.clone(),owner:routine})}\n```"
+            let reply = Reply {status:DONE,output:"{\"type\":\"thread.started\",\"thread_id\":\"remote-session\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":${std.json.encode(block)}}}"}
+            unpack(mut reply,CODEX)
+            assert save_projects("$dir/result",std.json.encode(reply))
+            watch(mut db,h.s,h.s.projects[0].runs[1],routine)?
+            h.s = State {home:"/board",projects:[]}
+            let _ = sync(mut db,mut h.s)?
+            let held = h.s.projects[0].runs[1].clone()
+            assert waiting(h.s) == 0 && held.question == question && held.lead_wait
+            assert obey(mut db,mut h.s,["inbox"],"/mypi")? == 0
+            assert obey(mut db,mut h.s,["reply","T-$task","--decision",decision_id(held),"Override"],"/mypi")? != 0
+            h.s.view.page = .Inbox
+            let sh = ui.Window.open(1240.0,760.0,"Threadlane",.Dark,.Headless)
+            defer sh.close()
+            let scene = ui.Scene.open<Msg>(4096,1240.0,760.0)
+            look(h,mut scene,mut sh)
+            assert open_ask(h.s).is_none() && sidebar_live(h.s).asks[0] == 0 && !visible_copy(scene,question,1240.0,760.0)
+            let old = h.s.clone()
+            hub_step(mut db,mut h.s)?
+            resolve_facts(mut db,old)?
+            let _ = sync(mut db,mut h.s)?
+            assert h.s.projects[0].runs.len() == 3 && waiting(h.s) == 0
+            let next = h.s.projects[0].runs[2]
+            let resumed = read_ticket(next.job) ?? fail bsqlite.Error.Io
+            if routine { assert next.prompt.starts_with("Check issue inventory$INVENTORY_FORM") && next.prompt.ends_with(held.prompt.split(SCAN_MARK)[1]) }
+            assert resumed.node == "remote" && resumed.session == "remote-session" && next.routine == held.routine
+            let cmd = turn(resumed,"","/mypi")
+            assert cmd.args.contains("resume") && cmd.args.contains("remote-session") && cmd.args[cmd.args.len()-1] == resumed.prompt
+            assert resumed.prompt.contains("T-218 run") && resumed.prompt.contains("Done") && !resumed.prompt.contains("T-219 run") && !resumed.prompt.contains("T-220 run") && !resumed.prompt.contains("Private text must stay out")
+            assert db.query("SELECT id FROM decisions")?.is_empty() && !next.publish && !next.approved
+        }
+    }
+}
+
+test "GitHub approvals opt-in preset enables and revokes every scoped action for one repo" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-preset-ui-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let dir = "$home/code"
+        assert execute(std.sys.argv_command(["git", "init", "-q", dir.clone()])).status == DONE
+        assert git(dir, ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, dir)?
+        let (w, high) = (1240.0f32, 760.0f32)
+        let h = Hand { s: State { home: home.clone(), projects: [] }, high }
+        let _ = sync(mut db, mut h.s)?
+        assert select_folder(mut h.s, dir)
+        let sh = ui.Window.open(w, high, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, w, high)
+        assert tap(mut h, mut db, mut scene, mut sh, "Approvals")
+        assert num_at(db.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
+        let ask = "Allow all supported repo actions · Ask"
+        for _ in 0..30 {
+            look(h, mut scene, mut sh)
+            if find_label(scene, ask, high).is_some() { break }
+            send(mut h, mut scene, .Move { x: 600.0, y: 300.0 })
+            send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: 140.0 })
+        }
+        assert tap(mut h, mut db, mut scene, mut sh, ask)
+        assert github_preset_on(h.s, 1, "acme/repo")
+        assert num_at(db.query("SELECT COUNT(*) FROM rules WHERE project = 1 AND text LIKE 'github:acme/repo:%'")?, 0, 0) == GITHUB_SCOPES.len()
+        for scope in GITHUB_SCOPES { assert github_setting(h.s, 1, "acme/repo", scope) == "Allow" }
+        let allow = "Allow all supported repo actions · Allow"
+        for _ in 0..12 {
+            look(h, mut scene, mut sh)
+            if find_label(scene, allow, high).is_some() { break }
+            send(mut h, mut scene, .Move { x: 600.0, y: 300.0 })
+            send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: -80.0 })
+        }
+        assert tap(mut h, mut db, mut scene, mut sh, allow)
+        assert !github_preset_on(h.s, 1, "acme/repo")
+        assert num_at(db.query("SELECT COUNT(*) FROM rules WHERE project = 1 AND text LIKE 'github:acme/repo:%'")?, 0, 0) == 0
+        for scope in GITHUB_SCOPES { assert github_setting(h.s, 1, "acme/repo", scope) == "Ask" }
     }
 }

@@ -54,17 +54,27 @@ fn beside_words(parts: Vec<Part>, edit: bool) -> str {
     "\n\n---\nThis project covers more repositories than this folder. ${if edit { "Each path below is this task's own copy, on a branch of its own. Change them if the work needs it" } else { "You can read them at these paths, and every task gets a copy of each to change" }}:\n${std.text.join(rows, "\n")}\nA pull_request request opens one pull request for each repository that changed. Any other GitHub request is about this folder's repository, unless you add \"repo\" with a name from this list to it."
 }
 
-/// The whole repository at `folder`, for a project that has the folders `have`, its own first. Or why it cannot have it.
-fn other_repo(have: Vec<str>, folder: str) -> (str, str) needs { std.sys.Env, std.sys.Process } {
-    if have.len() > OTHERS_MOST { return ("", "A project can have $OTHERS_MOST other repositories.") }
+/// The repository or plain folder at `folder`, for a project that has the folders `have`, its own first. Or why it cannot have it.
+fn other_repo(have: Vec<str>, folder: str) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if have.len() > OTHERS_MOST { return ("", "A project can have $OTHERS_MOST other folders.") }
+    if !(std.sys.Fs.exists(folder) ?? false) { return ("", "$folder does not exist.") }
+    let home = real_path(std.os.env("HOME") ?? "/")
     let top = git(folder, ["rev-parse", "--show-toplevel"])
-    if top.status != DONE { return ("", "$folder is not a Git repository.") }
+    if top.status != DONE {
+        let resolved = real_path(folder)
+        if resolved == "/" || "$home/".starts_with("$resolved/") { return ("", "$folder holds your home folder, so agents cannot have it.") }
+        for dir in have { if real_path(dir) == resolved { return ("", "This project has that folder already.") } }
+        return (resolved, "")
+    }
     if top.output != real_path(folder) { return ("", "Add the whole repository, which is ${top.output}.") }
-    if "${real_path(std.os.env("HOME") ?? "/")}/".starts_with("${top.output}/") { return ("", "$folder holds your home folder, so agents cannot have it.") }
-    if git(top.output, ["rev-parse", "--verify", "--quiet", "HEAD"]).status != DONE { return ("", "$folder has no commit yet.") }
+    if "$home/".starts_with("${top.output}/") { return ("", "$folder holds your home folder, so agents cannot have it.") }
     let where = ["rev-parse", "--path-format=absolute", "--git-common-dir"]
     let own = git(top.output, where.to_vec()).output
-    for dir in have { if git(dir, where.to_vec()).output == own { return ("", "This project has that repository already.") } }
+    for dir in have {
+        let dir_top = git(dir, ["rev-parse", "--show-toplevel"])
+        if dir_top.status == DONE && git(dir, where.to_vec()).output == own { return ("", "This project has that repository already.") }
+        if real_path(dir) == top.output { return ("", "This project has that folder already.") }
+    }
     (top.output.clone(), "")
 }
 
@@ -120,7 +130,7 @@ test "a task works in every linked repository, and its changes are one review" {
         }
         let _ = load_rules(mut db, mut s)?
         let p = s.projects[0].clone()
-        assert link_folder(mut db, p, "$home/web")?.contains("already") && link_folder(mut db, p, "$home/api")?.contains("already") && link_folder(mut db, p, "$home/api/part")?.contains("whole") && link_folder(mut db, p, home)?.contains("not a Git")
+        assert link_folder(mut db, p, "$home/web")?.contains("already") && link_folder(mut db, p, "$home/api")?.contains("already") && link_folder(mut db, p, "$home/api/part")?.contains("whole") && link_folder(mut db, p, "/")?.contains("holds your home")
         let also = besides(s, p)
         assert also.len() == 2 && also[0].name == "api" && also[1].name == "api-2"
         let t = Ticket { node: "Local", agent: 0, prompt: "go", tree: "T-1-a", also: also.clone() }

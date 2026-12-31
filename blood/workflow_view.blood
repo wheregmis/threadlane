@@ -117,10 +117,7 @@ fn workflows_page(s: State, mut v: ui.View<Msg>) {
         if local && p.gone_as == 0 { button(mut v, "new", "plus", "New workflow", .Accent, .WorkflowNew(0)) }
     }
     if rows.is_empty() {
-        v.col("empty", ui.Box { w: .Fill, h: .Fill, gap: 10.0, justify: .Center, align: .Center }) { mut v =>
-            icon(mut v, "icon", "checklist", 24.0, BLOOD)
-            v.text("title", "Run work in repeatable stages", strong(mut v))
-            para(mut v, "about", "Build → Verify → Review → Your decision. Start with the software template and choose your own agents.", muted(mut v))
+        nothing(mut v, "checklist", "Run work in repeatable stages", "Agents build, verify and review, and you make the final decision. Start with the software template and choose your own agents.") { mut v =>
             if local && p.gone_as == 0 { button(mut v, "start", "plus", "Use software template", .Secondary, .WorkflowNew(0)) }
         }
         return
@@ -144,12 +141,34 @@ priv fn workflow_card(s: State, p: Project, w: WorkflowInstance, local: bool, mu
         }
         para(mut v, "goal", short_label(w.goal, 180), body(mut v))
         if local {
+            let saved = valid && !workflow_started(p,w)
+            if valid {
+                for line in s.intake {
+                    if line.name == "$id" { para(mut v,"intake",line.value,body(mut v)) }
+                }
+            }
+            if saved && p.gone_as == 0 && !pending_link(p,id) {
+                para(mut v,"saved","Saved template · zero runs · no queued stages",meta(mut v))
+                if s.link_review is .Some(link) && binding_target(link.request) == id {
+                    para(mut v,"preview","${link.repo} · ${link.preview}",body(mut v))
+                    v.row("confirm",ui.Box { gap:8.0 }) { mut v =>
+                        button(mut v,"approve","","Approve and enable R-${link.request.id}",.Accent,.WorkflowStep("enable-link:$id",link.request.id))
+                        button(mut v,"cancel","","Cancel",.Quiet,.WorkflowStep("cancel-link",0))
+                    }
+                } else {
+                    for r in s.routines {
+                        if r.project == p.id && !r.dream && !r.paused {
+                            button(mut v,"link${r.id}","","Review routine link · R-${r.id} · ${r.rule}",.Secondary,.WorkflowStep("review-link:$id",r.id))
+                        }
+                    }
+                }
+            }
             let review_next = next == w.tasks.len()
             let wrong = workflow_launch_problem(s, p, w, review_next)
             if wrong.is_empty() {
                 v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                    para(mut v, "gate", if review_next { "Inspect check results before requesting review." } else { "Inspect the previous result before continuing." }, meta(mut v))
-                    button(mut v, "advance", "play.fill", if review_next { if w.review > 0 { "Review again" } else { "Request review" } } else { "Start next stage" }, .Secondary, if review_next { .WorkflowReview(id) } else { .WorkflowStart(id) })
+                    para(mut v, "gate", if review_next { "Inspect check results before requesting review." } else { "Next · ${w.template.stages[next].title}" }, meta(mut v))
+                    button(mut v, "advance", "play.fill", if review_next { if w.review > 0 { "Review again" } else { "Request review" } } else if saved { "Start once" } else { "Start next stage" }, .Secondary, if review_next { .WorkflowReview(id) } else { .WorkflowStart(id) })
                 }
             } else { para(mut v, "reason", wrong, meta(mut v)) }
         }

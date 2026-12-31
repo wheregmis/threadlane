@@ -79,17 +79,18 @@ fn whole_line(mut buf: std.bytes.Bytes) -> Option<str> {
     .Some(move text)
 }
 
-/// Send one line. False when the other side does not take it in time.
+/// Send one line. False when the other side takes nothing of it for so many seconds. A whole board can take longer.
 fn tell(fd: std.os.Fd, line: str, seconds: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
     let out = std.bytes.Bytes.from_vec(std.bytes.of_str("$line\n"))
     let until = std.sys.Clock.now() + seconds * 1000000000
     let at = 0u64
     while at < out.len() {
-        at += std.sys.Net.send_from(fd, out, at) catch { e => {
+        let went = std.sys.Net.send_from(fd, out, at) catch { e => {
             if !(e.kind is .WouldBlock) || std.sys.Clock.now() > until { return false }
             std.sys.Clock.sleep(std.time.millis(5))
             0u64
         } }
+        if went > 0 { at += went; until = std.sys.Clock.now() + seconds * 1000000000 }
     }
     true
 }

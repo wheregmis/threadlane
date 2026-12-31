@@ -1,0 +1,468 @@
+namespace threadlane
+
+// A network worker may only clean copies from explicitly mapped projects.
+// The hub selects old, archived, non-resumable tasks; the worker independently
+// proves the checkout and branch are ours, idle, clean and merged at the origin.
+const CLEAN_AGE: i64 = 7 * 86400
+const CLEAN_BATCH: u64 = 4
+const CLEAN_EXPIRES: i64 = 30
+
+@derive(std.Json) struct CleanItem { tree: str, place: str, at: i64 }
+@derive(std.Json) struct CleanRequest { id: str, mode: str, at: i64, offset: u64 = 0, items: Vec<CleanItem> = [] }
+@derive(std.Json) struct CleanRow { tree: str, reason: str, kb: u64 = 0, removed: bool = false }
+@derive(std.Json) struct CleanReport { id: str = "", mode: str = "", free: u64 = 0, rows: Vec<CleanRow> = [], offset: u64 = 0, more: u64 = 0, omitted: u64 = 0, problem: str = "" }
+
+priv fn cleanup_tree(tree: str) -> bool { valid_label(tree) && tree.starts_with("T-") && tree != "T-" }
+
+priv fn cleanup_dir(path: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.lstat(path) ?? return false).kind is .Dir }
+
+/// Both local and remote workers hold this lock through all work on the tree.
+/// A cleaner does not have to trust an eventually-consistent job stamp.
+fn tree_guard(home: str, tree: str, wait: u64) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
+    if !valid_label(tree) || !home.starts_with("/") { return .None }
+    let locks = "$home/.threadlane-tree-locks"
+    if !(std.sys.Fs.exists(locks) ?? true) { std.sys.Fs.create_dir_mode(locks, 448u32) ?? {} }
+    if !cleanup_dir(locks) || (std.sys.Fs.lstat(locks) ?? return .None).mode & 0o077u16 != 0 { return .None }
+    if wait == 0 { std.sys.Fs.try_lock_path("$locks/$tree") ?? .None }
+    else { .Some(std.sys.Fs.lock_path_within("$locks/$tree", std.time.seconds(wait.to_i64())) ?? return .None) }
+}
+
+priv fn clean_allowed(s: State, node: str) -> bool {
+    node != "Local" && s.ssh.contains(node) && guest_of(s, node) == 0 && has_places(s, node)
+}
+
+priv fn cleanup_reason(s: State, p: Project, k: u64, tree: str, node: str) -> str {
+    let t = p.tasks[k]
+    if away(p, k) != ARCHIVED && p.gone_as != ARCHIVED { return "Not archived." }
+    for other in s.projects { for dep in other.tasks {
+        if dep.id != t.id && (dep.after.contains(t.id) || dep.goal == t.id) { return "Another task depends on it." }
+    } }
+    for r in p.runs {
+        if r.task != k { continue }
+        if r.live { return "A run is still queued, running or waiting." }
+        if r.node == node && r.tree == tree && !r.session.is_empty() { return "Agent session can be resumed." }
+    }
+    for pull in pulls_of(s, t.id) {
+        if pull.state != "MERGED" && pull.state != "CLOSED" { return "Pull request is still open or unknown." }
+    }
+    if place_on(s, node, p.id).is_empty() { return "Project mapping no longer exists." }
+    ""
+}
+
+fn cleanup_plan(mut db: bsqlite.Database, s: State, node: str, now: i64, mut report: CleanReport) -> Vec<CleanItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let candidates: Vec<CleanItem> = []
+    if !clean_allowed(s, node) { report.problem = "Choose an owned, managed network worker."; return move candidates }
+    let seen: Vec<str> = []
+    for p in s.projects { for k in 0..p.tasks.len() {
+        for r in p.runs {
+            if r.task != k || r.node != node || !cleanup_tree(r.tree) || seen.contains(r.tree) { continue }
+            seen.push(r.tree.clone())
+            let why = cleanup_reason(s, p, k, r.tree, node)
+            let at = 0i64
+            for run in p.runs {
+                if run.task != k || run.node != node || run.tree != r.tree { continue }
+                let last = num_at(read_sql(mut db, "SELECT COALESCE(MAX(at), 0) FROM steps WHERE run = ?", [num(run.id)])?, 0, 0).to_i64()
+                if last > at { at = last }
+                if run.at.to_i64() > at { at = run.at.to_i64() }
+            }
+            if why.is_empty() && (at <= 0 || now < at || now - at < CLEAN_AGE) { why = "Newer than the seven-day retention window." }
+            if !why.is_empty() { if report.rows.len() < 100 { report.rows.push(CleanRow { tree: r.tree.clone(), reason: move why }) } else { report.omitted += 1 }; continue }
+            candidates.push(CleanItem { tree: r.tree.clone(), place: place_on(s, node, p.id), at })
+        }
+    } }
+    candidates.sort_by(|a, b| a.at.cmp(b.at))
+    let start = if report.offset < candidates.len() { report.offset } else { candidates.len() }
+    let end = if candidates.len() - start > CLEAN_BATCH { start + CLEAN_BATCH } else { candidates.len() }
+    report.more = candidates.len() - end
+    candidates[start..end].to_vec()
+}
+
+priv fn clean_git(dir: str, args: Vec<str>, timeout: u64 = 3000000000) -> Reply needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["/usr/bin/env", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "git", "-C", dir.clone(), "-c", "core.fsmonitor=false"])
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, timeout)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let r = execute(cmd)
+    r.output = r.output.trim()
+    move r
+}
+
+priv fn hex_commit(value: str) -> bool {
+    if value.len() != 40 && value.len() != 64 { return false }
+    for c in value.chars() { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
+    true
+}
+
+priv fn no_pending_job(root: str, tree: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(root) ?? return false
+    for e in entries {
+        if !safe_component(e.name, ".job-") { continue }
+        let dir = "$root/${e.name}"
+        if !(std.sys.Fs.exists("$dir/result") ?? false) {
+            let ticket = read_ticket(dir) ?? return false
+            if ticket.tree == tree || ticket.bases.contains(tree) { return false }
+        }
+    }
+    true
+}
+
+priv fn github_id(origin: str) -> str {
+    match parse_forge_url(origin) {
+        .GitHub { repo, .. } => repo
+        _ => ""
+    }
+}
+
+priv fn cleanup_gh(path: str, args: Vec<str>) -> Reply needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["/usr/bin/env", "GH_PROMPT_DISABLED=1", "gh"])
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, path)
+    std.sys.timeout(mut cmd, 5000000000)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    execute(cmd)
+}
+
+priv fn check_open_pr(path: str, origin: str, tree: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    // A local bare repository has no hosted pull requests; other remotes must
+    // be verified through the service, not inferred from a cached Git ref.
+    if origin.starts_with("/") && cleanup_dir(origin) {
+        let bare = clean_git(origin, ["rev-parse", "--is-bare-repository"])
+        return bare.status == DONE && bare.output == "true"
+    }
+    let forge = parse_forge_url(origin)
+    if !(forge is .GitHub { .. }) {
+        // Non-GitHub remotes (GitLab, Bitbucket, generic) have no gh PR list; allow cleanup if merged into remote HEAD.
+        let head = remote_head(path)
+        if head.is_empty() { return false }
+        let tip = clean_git(path, ["rev-parse", "--verify", "--quiet", branch(tree)])
+        if tip.status != DONE || tip.output.is_empty() { return false }
+        return clean_git(path, ["merge-base", "--is-ancestor", tip.output, head]).status == DONE
+    }
+    let repo = github_id(origin)
+    if repo.is_empty() { return false }
+    let info = cleanup_gh(path, ["repo", "view", "--repo", repo.clone(), "--json", "nameWithOwner,isFork"])
+    if info.status != DONE { return false }
+    let raw = std.bytes.of_str(info.output)
+    let data = std.json.Cursor.new(raw.view_of())
+    // Never interpret a fork's apparently empty PR list as absence from its upstream.
+    if value(data, "nameWithOwner").lower() != repo.lower() || (data.bool_or("isFork", true) ?? true) { return false }
+    let result = cleanup_gh(path, ["pr", "list", "--repo", repo.clone(), "--head", branch(tree), "--state", "open", "--json", "number", "--limit", "1"])
+    result.status == DONE && result.output.trim() == "[]"
+}
+
+priv fn remote_head(path: str) -> str needs { std.sys.Process } {
+    let result = clean_git(path, ["ls-remote", "--symref", "origin", "HEAD"], 5000000000)
+    if result.status != DONE { return "" }
+    let ref = false
+    let head = ""
+    for line in result.output.lines() {
+        if line.starts_with("ref: refs/heads/") && line.ends_with("\tHEAD") { ref = true; continue }
+        let fields = line.split("\t")
+        if fields.len() == 2 && fields[1] == "HEAD" && hex_commit(fields[0]) { head = fields[0].clone() }
+    }
+    if ref { head.clone() } else { "" }
+}
+
+priv fn is_registered_copy(cwd: str, path: str, tree: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if path.contains("\n") || path.contains("\r") { return false }
+    let listed = clean_git(cwd, ["worktree", "list", "--porcelain"])
+    if listed.status != DONE { return false }
+    let at = false
+    let named = false
+    let blocked = false
+    for line in listed.output.lines() {
+        if line.starts_with("worktree ") {
+            if at && named && !blocked { return true }
+            at = (std.sys.Fs.resolve(line[9..line.len()].clone()) ?? "") == path
+            named = false
+            blocked = false
+        } else if at {
+            if line == "branch refs/heads/${branch(tree)}" { named = true }
+            if line.starts_with("locked") || line.starts_with("prunable") { blocked = true }
+        }
+    }
+    at && named && !blocked
+}
+
+/// Only returns an eligible row after checking the worker's actual filesystem/Git
+/// under the same tree lock used by every job. Never removes a branch or uses force.
+fn clean_worker_copy(home: str, root: str, cfg: Station, item: CleanItem, mode: str, now: i64) -> CleanRow needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let row = CleanRow { tree: item.tree.clone(), reason: "" }
+    if !cleanup_dir(root) || !cleanup_tree(item.tree) || item.place.is_empty() || item.at <= 0 || now < item.at || now - item.at < CLEAN_AGE { row.reason = "Invalid or too recent candidate."; return move row }
+    let cwd = place_dir(cfg, item.place)
+    if cwd.is_empty() || !cfg.projects.any(|p| p.name == item.place && p.dir == cwd) { row.reason = "No owned project mapping."; return move row }
+    let tree_root = "$home/.threadlane-worktrees"
+    let path = tree_path(home, item.tree)
+    if !(std.sys.Fs.exists(path) ?? true) { row.reason = "Copy already absent."; return move row }
+    let meta = std.sys.Fs.lstat("$path/.git") ?? return CleanRow { tree: item.tree.clone(), reason: "Missing Git worktree metadata." }
+    if !cleanup_dir(tree_root) || !cleanup_dir(path) || !(meta.kind is .File) {
+        row.reason = "Not a regular managed worktree."; return move row
+    }
+    let modified = (std.sys.Fs.lstat(path) ?? return row).modified.ns / 1000000000
+    if modified <= 0 || now < modified || now - modified < CLEAN_AGE { row.reason = "Worktree itself is newer than the retention window."; return move row }
+    let .Some(held) = tree_guard(home, item.tree, 0) else { row.reason = "Worktree is claimed or lock unavailable."; return move row }
+    defer held.release()
+    if !no_pending_job(root, item.tree) { row.reason = "Worker has a pending job or cannot verify claims."; return move row }
+    let full = std.sys.Fs.resolve(path) ?? ""
+    let full_root = std.sys.Fs.resolve(tree_root) ?? ""
+    if full_root.is_empty() || full != "$full_root/${item.tree}" { row.reason = "Worktree path is outside the managed root."; return move row }
+    for mapped in cfg.projects {
+        let owned = std.sys.Fs.resolve(mapped.dir) ?? { row.reason = "Cannot verify a project checkout."; return move row }
+        if owned == full || owned.starts_with("$full/") { row.reason = "This is a mapped project checkout."; return move row }
+    }
+    if !is_registered_copy(cwd, full, item.tree) { row.reason = "Git does not list an unlocked managed copy."; return move row }
+    let src = clean_git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    let copy = clean_git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    let top = clean_git(path, ["rev-parse", "--show-toplevel"])
+    let on = clean_git(path, ["symbolic-ref", "--short", "HEAD"])
+    // Older generated branches sometimes have only the review baseline.
+    // A plain legacy branch without either marker must be retained.
+    let owned = clean_git(cwd, ["config", "--get", "branch.${branch(item.tree)}.threadlane-owned"])
+    let base = if owned.status == DONE { owned } else { clean_git(cwd, ["config", "--get", "branch.${branch(item.tree)}.threadlane-base"]) }
+    if src.status != DONE || copy.status != DONE || top.status != DONE || on.status != DONE || base.status != DONE || !hex_commit(base.output) ||
+        (std.sys.Fs.resolve(src.output) ?? "") != (std.sys.Fs.resolve(copy.output) ?? "/") ||
+        (std.sys.Fs.resolve(top.output) ?? "") != full || on.output != branch(item.tree) {
+        row.reason = "Checkout, branch, or Threadlane ownership cannot be verified."; return move row
+    }
+    let status = clean_git(path, ["status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"])
+    if status.status != DONE || !status.output.is_empty() { row.reason = "Dirty, untracked or ignored files, or Git could not inspect them."; return move row }
+    let origin = clean_git(cwd, ["remote", "get-url", "origin"])
+    let copy_head = clean_git(path, ["rev-parse", "HEAD"])
+    let head = remote_head(cwd)
+    if origin.status != DONE || copy_head.status != DONE || !hex_commit(copy_head.output) || head.is_empty() || clean_git(cwd, ["cat-file", "-e", "$head^{commit}"]).status != DONE ||
+        clean_git(path, ["merge-base", "--is-ancestor", copy_head.output.clone(), head.clone()]).status != DONE {
+        row.reason = "Origin is unavailable, stale, or this branch is not merged into its current default."; return move row
+    }
+    if !check_open_pr(cwd, origin.output, item.tree) { row.reason = "Open pull requests cannot be ruled out."; return move row }
+    let cmd = std.sys.argv_command(["/usr/bin/du", "-sk", "--", path.clone()])
+    cmd.stdout = .Capture
+    std.sys.timeout(mut cmd, 3000000000)
+    let sized = execute(cmd)
+    if sized.status != DONE { row.reason = "Could not measure the copy."; return move row }
+    row.kb = std.json.decode<u64>(sized.output[0..sized.output.find("\t") ?? 0].trim()) ?? 0
+    if mode == "preview" { row.reason = "Eligible: clean and merged."; return move row }
+    // Recheck state immediately before Git's own non-force remove. Never clean
+    // ignored paths, prune entries, delete Git refs, or remove the project root.
+    let fresh = clean_git(path, ["status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"])
+    let current = clean_git(path, ["rev-parse", "HEAD"])
+    let current_branch = clean_git(path, ["symbolic-ref", "--short", "HEAD"])
+    if unix_now() - now > CLEAN_EXPIRES { row.reason = "Inspection deadline expired; kept the worktree."; return move row }
+    if !no_pending_job(root, item.tree) || fresh.status != DONE || !fresh.output.is_empty() || current.status != DONE || current.output != copy_head.output || current_branch.status != DONE || current_branch.output != branch(item.tree) { row.reason = "Worktree changed while checking."; return move row }
+    let removed = clean_git(cwd, ["worktree", "remove", "--", path.clone()])
+    row.removed = removed.status == DONE && !(std.sys.Fs.exists(path) ?? true)
+    row.reason = if row.removed { "Removed checkout; branch retained." } else { "Git refused to remove the worktree." }
+    move row
+}
+
+fn worker_cleanup(home: str, root: str, cfg: Station, q: CleanRequest, now: i64) -> CleanReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out = CleanReport { id: q.id.clone(), mode: q.mode.clone() }
+    if !home.starts_with("/") || !safe_component(q.id, "cleanup-") || q.items.len() > CLEAN_BATCH || !one_of(["preview", "apply", "pressure"], q.mode) || q.at <= 0 || now < q.at - 30 || now - q.at > CLEAN_EXPIRES + 30 {
+        out.problem = "Invalid or expired cleanup request."; return move out
+    }
+    out.free = free_kb(home)
+    if q.mode == "pressure" && (out.free == 0 || out.free >= DISK_STOP) { out.problem = "No verified low disk pressure; no copies removed."; return move out }
+    // Same directory lock the SSH updater uses. Holding it through cleanup
+    // prevents installs/reconfiguration from overlapping these Git operations.
+    let setup = "$home/.threadlane-worker-setup.lock"
+    std.sys.Fs.create_dir_mode(setup, 448u32) ?? { out.problem = "Worker setup or update is active; retained all copies."; return move out }
+    defer { std.sys.Fs.remove_tree(setup) ?? {} }
+    let station_home = std.path.parent(root) ?? ""
+    let fresh = read_station(station_home, cfg.node) ?? { out.problem = "Worker mapping changed or is unavailable."; return move out }
+    if std.json.encode(fresh) != std.json.encode(cfg) { out.problem = "Worker mapping changed; retained all copies."; return move out }
+    for item in q.items {
+        if unix_now() - now > CLEAN_EXPIRES { out.rows.push(CleanRow { tree: item.tree.clone(), reason: "Inspection deadline expired." }); continue }
+        if q.mode == "pressure" {
+            let free = free_kb(home)
+            if free == 0 || free >= DISK_STOP { out.rows.push(CleanRow { tree: item.tree.clone(), reason: "Disk pressure relieved or unknown; retained." }); continue }
+        }
+        out.rows.push(clean_worker_copy(home, root, cfg, item, q.mode, now))
+    }
+    move out
+}
+
+fn queue_cleanup(s: State, node: str, mode: str, now: i64, offset: u64 = 0) -> Result<CleanRequest, str> needs { std.sys.Fs, std.sys.Clock } {
+    if !clean_allowed(s, node) { return .Err("Choose an owned, managed network worker.") }
+    let pool = route(s, node)
+    let lock = std.sys.Fs.try_lock_path("$pool/cleanup.lock") ?? return .Err("Worker link is not ready.")
+    let .Some(held) = move lock else { return .Err("Another cleanup is running.") }
+    defer held.release()
+    let old = std.json.decode<CleanRequest>(std.sys.Fs.read_text("$pool/cleanup-request.json") ?? "") ?? CleanRequest { id: "", mode: "", at: 0 }
+    let result = std.json.decode<CleanReport>(std.sys.Fs.read_text("$pool/cleanup-report.json") ?? "") ?? CleanReport {}
+    if !old.id.is_empty() && old.id != result.id && now >= old.at && now - old.at <= CLEAN_EXPIRES { return .Err("Another cleanup request is pending.") }
+    let q = CleanRequest { id: "cleanup-${std.sys.Clock.wall().ns}", mode: mode.clone(), at: now, offset: if mode == "pressure" && result.mode == "pressure" && result.more > 0 { result.offset + CLEAN_BATCH } else { offset } }
+    if !save_projects("$pool/cleanup-request.json", std.json.encode(q)) { return .Err("Cannot queue cleanup for this machine.") }
+    .Ok(move q)
+}
+
+/// The link samples the current hub board, not a stale candidate list supplied
+/// by a CLI, immediately before asking its authenticated worker.
+fn link_cleanup(mut child: std.sys.IoChild, pool: str, node: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let lock = std.sys.Fs.try_lock_path("$pool/cleanup.lock") ?? return true
+    let .Some(held) = move lock else { return true }
+    defer held.release()
+    let q = std.json.decode<CleanRequest>(std.sys.Fs.read_text("$pool/cleanup-request.json") ?? "") ?? return true
+    let previous = std.json.decode<CleanReport>(std.sys.Fs.read_text("$pool/cleanup-report.json") ?? "") ?? CleanReport {}
+    if q.id == previous.id { return true }
+    let now = unix_now()
+    let out = CleanReport { id: q.id.clone(), mode: q.mode.clone(), offset: q.offset }
+    if q.at <= 0 || now < q.at || now - q.at > CLEAN_EXPIRES { out.problem = "Cleanup expired before the worker connected."; return save_projects("$pool/cleanup-report.json", std.json.encode(out)) }
+    for e in std.sys.Fs.list(pool) ?? [] {
+        if safe_component(e.name, ".job-") && !(std.sys.Fs.exists("$pool/${e.name}/result") ?? false) {
+            out.problem = "Worker has in-flight tasks; cleanup deferred."
+            return save_projects("$pool/cleanup-report.json", std.json.encode(out))
+        }
+    }
+    let home = base_dir()
+    let db = open_store(home) ?? return true
+    defer bsqlite.Database.close(move db)
+    let s = State { home: home.clone(), links: links_dir() }
+    let _ = sync(mut db, mut s) ?? return true
+    q.items = cleanup_plan(mut db, s, node, now, mut out) ?? return true
+    if !out.problem.is_empty() || q.items.is_empty() { return save_projects("$pool/cleanup-report.json", std.json.encode(out)) }
+    let response = rpc(mut child, Exchange { node: node.clone(), cleanup: std.json.encode(q) }) ?? return false
+    let report = std.json.decode<CleanReport>(response.cleanup) ?? return false
+    if report.id != q.id || report.mode != q.mode || report.rows.len() > q.items.len() || report.rows.any(|r| !q.items.any(|i| i.tree == r.tree)) { return false }
+    out.free = report.free
+    out.problem = report.problem.clone()
+    for row in report.rows { out.rows.push(row.clone()) }
+    save_projects("$pool/cleanup-report.json", std.json.encode(out))
+}
+
+fn show_cleanup(report: CleanReport) -> u8 needs { std.sys.Stdio } {
+    say("Worker disk: ${if report.free == 0 { "unknown" } else { size_words(report.free) }} free.")
+    if !report.problem.is_empty() { say(report.problem) }
+    let removed = 0u64
+    let kb = 0u64
+    for row in report.rows {
+        say("${row.tree}: ${row.reason}${if row.kb > 0 { " (${size_words(row.kb)})" } else { "" }}")
+        if row.removed { removed += 1; kb += row.kb }
+    }
+    if report.omitted > 0 { say("${report.omitted} additional copies retained by the hub policy.") }
+    if report.more > 0 { say("${report.more} more candidates; use --offset ${report.offset + CLEAN_BATCH} for the next batch.") }
+    if report.mode == "preview" { say("Preview only; nothing removed. Use --apply to remove eligible copies.") }
+    else { say("Removed $removed copies (${size_words(kb)} estimated). Git branches stay.") }
+    if report.problem.is_empty() { 0u8 } else { 1u8 }
+}
+
+fn cleanup_command(s: State, node: str, apply: bool, offset: u64, status: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if !clean_allowed(s, node) { return problem("Choose an owned, managed network worker.") }
+    if status {
+        let old = std.json.decode<CleanReport>(std.sys.Fs.read_text("${route(s, node)}/cleanup-report.json") ?? "") ?? return problem("No cleanup report yet.")
+        return show_cleanup(old)
+    }
+    if roster(route(s, node), node).is_none() { return problem("The worker must be online and using this Threadlane version.") }
+    let q = match queue_cleanup(s, node, if apply { "apply" } else { "preview" }, unix_now(), offset) { .Ok(x) => move x, .Err(e) => return problem(e) }
+    for _ in 0..240u64 {
+        let out = std.json.decode<CleanReport>(std.sys.Fs.read_text("${route(s, node)}/cleanup-report.json") ?? "") ?? CleanReport {}
+        if out.id == q.id { return show_cleanup(out) }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    problem("The worker did not return a cleanup report. No new cleanup is queued after this request expires; inspect its state before retrying.")
+}
+
+test "remote cleanup protects unmerged, dirty, ignored, active and non-owned worktrees" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-remote-clean-")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let repo = "$home/project"
+        let origin = "$home/origin.git"
+        let root = "$home/.threadlane-jobs"
+        for path in [repo.clone(), origin.clone(), root.clone()] { std.sys.Fs.make_dir_all(path)? }
+        assert git(origin, ["init", "--bare", "--quiet", "--initial-branch=main"]).status == DONE
+        assert git(repo, ["init", "--quiet", "--initial-branch=main"]).status == DONE
+        assert save_projects("$repo/tracked", "original\n") && save_projects("$repo/.gitignore", "ignored\n")
+        assert git(repo, ["add", "."]).status == DONE && git(repo, ["commit", "--quiet", "-m", "base"]).status == DONE
+        assert git(repo, ["remote", "add", "origin", origin.clone()]).status == DONE && git(repo, ["push", "--quiet", "-u", "origin", "main"]).status == DONE
+        let cfg = Station { node: "worker", workspace: "", projects: [Checkout { name: "mapped", dir: repo.clone() }] }
+        assert save_projects("$home/.threadlane-worker.json", std.json.encode(cfg))
+        let now = unix_now()
+        let before = now - CLEAN_AGE - 100
+        let old = std.sys.FileTime.At { value: std.time.Timestamp { ns: before * 1000000000 } }
+        let items: Vec<CleanItem> = []
+        for n in 1..8u64 {
+            let tree = "T-$n-test"
+            let made = prepare(home, repo, tree, [], "current")
+            assert made.status == DONE
+            if n == 2 { assert save_projects("${made.output}/tracked", "edited") }
+            if n == 3 { assert save_projects("${made.output}/untracked", "user data") }
+            if n == 4 { assert save_projects("${made.output}/ignored", "user data") }
+            if n == 5 { assert git(made.output, ["commit", "--quiet", "--allow-empty", "-m", "unpublished"]).status == DONE }
+            std.sys.Fs.set_times(made.output, .Omit, old)?
+            items.push(CleanItem { tree, place: "mapped", at: before })
+        }
+        let sampled = unix_now()
+        let preview = CleanRequest { id: "cleanup-preview", mode: "preview", at: sampled, items: [items[0].clone()] }
+        {
+            let turns = "$home/admission"
+            std.sys.Fs.make_dir_all(turns)?
+            let .Some(lease) = (std.sys.Fs.try_lock_path("$turns/measurement.lock") ?? .None) else { assert false; return }
+            defer lease.release()
+            let request = CleanRequest { id: "cleanup-held", mode: "apply", at: sampled, items: preview.items.clone() }
+            let .Some(response) = worker_sync(Exchange { node: "worker", cleanup: std.json.encode(request) }, cfg, root, [], home, sampled, SleepWatch {}, turns) else { assert false; return }
+            let held = std.json.decode<CleanReport>(response.cleanup) ?? fail bsqlite.Error.Corrupt
+            assert held.problem.contains("Benchmark measurement lease") && std.sys.Fs.exists(tree_path(home, items[0].tree))?
+        }
+        let .Some(response) = worker_sync(Exchange { node: "worker", cleanup: std.json.encode(preview) }, cfg, root, [], home, sampled) else { assert false; return }
+        let report = std.json.decode<CleanReport>(response.cleanup) ?? fail bsqlite.Error.Corrupt
+        assert report.rows.len() == 1 && report.rows[0].reason.starts_with("Eligible") && !report.rows[0].removed && std.sys.Fs.exists(tree_path(home, items[0].tree))?
+        for n in 1..5u64 {
+            let row = clean_worker_copy(home, root, cfg, items[n], "apply", now)
+            assert !row.removed && std.sys.Fs.exists(tree_path(home, items[n].tree))?
+            if n < 4 { assert row.reason.contains("Dirty") } else { assert row.reason.contains("not merged") }
+        }
+        {
+            let .Some(held) = tree_guard(home, items[5].tree, 0) else { assert false; return }
+            defer held.release()
+            assert clean_worker_copy(home, root, cfg, items[5], "apply", now).reason.contains("claimed")
+        }
+        // A pending ticket can be a future copy user even before it takes a lock.
+        let pending = "$root/.job-pending"
+        std.sys.Fs.make_dir_all(pending)?
+        assert save_projects("$pending/ticket", std.json.encode(Ticket { node: "worker", agent: 0, prompt: "", review: true, tree: items[5].tree.clone(), place: "mapped" }))
+        assert clean_worker_copy(home, root, cfg, items[5], "apply", now).reason.contains("pending")
+        std.sys.Fs.remove_tree(pending)?
+        // Legacy plain HEAD branches never received a marker; keep those copies.
+        assert git(repo, ["config", "--unset", "branch.${branch(items[5].tree)}.threadlane-owned"]).status == DONE
+        let unknown = clean_worker_copy(home, root, cfg, items[5], "apply", now)
+        assert !unknown.removed && unknown.reason.contains("ownership")
+        let alien = "$home/.threadlane-worktrees/T-99-test"
+        assert execute(std.sys.argv_command(["/bin/ln", "-s", repo.clone(), alien.clone()])).status == DONE
+        assert !clean_worker_copy(home, root, cfg, CleanItem { tree: "T-99-test", place: "mapped", at: before }, "apply", now).removed
+        assert !clean_worker_copy(home, root, cfg, CleanItem { tree: "../project", place: "mapped", at: before }, "apply", now).removed
+        let applying = unix_now()
+        let apply = CleanRequest { id: "cleanup-apply", mode: "apply", at: applying, items: [items[0].clone()] }
+        let .Some(done) = worker_sync(Exchange { node: "worker", cleanup: std.json.encode(apply) }, cfg, root, [], home, applying, SleepWatch {}, "$home/admission") else { assert false; return }
+        let final = std.json.decode<CleanReport>(done.cleanup) ?? fail bsqlite.Error.Corrupt
+        assert final.rows[0].removed && !(std.sys.Fs.exists(tree_path(home, items[0].tree)) ?? true)
+        assert git(repo, ["rev-parse", "--verify", "refs/heads/${branch(items[0].tree)}"]).status == DONE
+        let other = "$home/other"
+        assert git(home, ["clone", "--quiet", origin.clone(), other.clone()]).status == DONE
+        assert git(other, ["commit", "--quiet", "--allow-empty", "-m", "new remote head"]).status == DONE && git(other, ["push", "--quiet", "origin", "main"]).status == DONE
+        let stale = clean_worker_copy(home, root, cfg, items[6], "apply", now)
+        assert !stale.removed && stale.reason.contains("stale")
+        assert std.sys.Fs.exists(repo)? && std.sys.Fs.exists(tree_path(home, items[6].tree))?
+    }
+}
+
+test "cleanup hub excludes active, resumable, dependency-linked and open PR tasks" {
+    let p = Project { id: 1, tasks: [Task { id: 1, gone: ARCHIVED }, Task { id: 2, after: [1] }], runs: [Run { task: 0, node: "worker", tree: "T-1-test", agent: "Codex", status: DONE }] }
+    let s = State { projects: [p.clone()], ssh: ["worker"], nodes: ["Local", "worker"], options: [Choose { name: "managed:worker", value: "1" }, Choose { name: "place:worker:1", value: "mapped" }] }
+    assert clean_allowed(s, "worker") && cleanup_reason(s, p, 0, "T-1-test", "worker").contains("depends")
+    p.tasks[1].after = []
+    s.projects = [p.clone()]
+    assert cleanup_reason(s, p, 0, "T-1-test", "worker").is_empty()
+    p.runs[0].live = true
+    assert cleanup_reason(s, p, 0, "T-1-test", "worker").contains("run is still")
+    p.runs[0].live = false
+    p.runs[0].session = "session"
+    assert cleanup_reason(s, p, 0, "T-1-test", "worker").contains("resumed")
+    p.runs[0].session = ""
+    s.pulls = [Pull { task: 1, state: "OPEN" }]
+    assert cleanup_reason(s, p, 0, "T-1-test", "worker").contains("Pull request")
+    s.pulls = []
+    s.options.push(Choose { name: "guest:worker", value: "1" })
+    assert !clean_allowed(s, "worker")
+}

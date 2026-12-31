@@ -171,10 +171,12 @@ priv fn act_row(mut v: ui.View<Msg>, key: str, a: Act, lit: bool) {
 }
 
 /// Names a question, so that a key never answers another one that took its place.
-fn ask_id(s: State, job: Live) -> str { "${s.projects[job.project].runs[job.index].id}-${job.request}" }
+fn ask_id(s: State, job: Live) -> str { decision_id(s.projects[job.project].runs[job.index]) }
 
 /// The question that is open in Inbox: the chosen one, or the first while that is gone.
 fn open_ask(s: State) -> Option<u64> {
+    if s.decisions.showing { return .None }
+    if s.decisions.focus is .Some(row) { return focused_ask(s, row) }
     let first: Option<u64> = .None
     for n in 0..s.live.len() {
         if s.live[n].request.is_empty() { continue }
@@ -214,10 +216,10 @@ fn cleared_of(s: State, job: Live) -> Vec<u64> { if s.view.cleared_for == ask_id
 fn approval(s: State, job: Live) -> Option<Msg> {
     let r = s.projects[job.project].runs[job.index]
     let cleared = cleared_of(s, job)
-    if job.request != PLAN_REQUEST || cleared.is_empty() || (std.json.decode<Plan>(r.plan) ?? Plan {}).manage.is_some() { return .Some(.Answer(r.id, job.request.clone(), true)) }
+    if job.request != PLAN_REQUEST || cleared.is_empty() || (std.json.decode<Plan>(r.plan) ?? Plan {}).manage.is_some() { return .Some(.Answer(r.id, r.rev, job.request.clone(), true)) }
     let only: Vec<u64> = []
     for n in 1..(std.json.decode<Plan>(r.plan) ?? Plan {}).tasks.len() + 1 { if !cleared.contains(n) { only.push(n) } }
-    if only.is_empty() { .None } else { .Some(.StartOnly(r.id, only)) }
+    if only.is_empty() { .None } else { .Some(.StartOnly(r.id, r.rev, only)) }
 }
 
 /// The keys that move between questions and answer the open one.
@@ -225,18 +227,20 @@ fn ask_keys(s: State, mut v: ui.View<Msg>) {
     let .Some(n) = open_ask(s) else { return }
     // Someone writing why they decline must not approve by a slip.
     if s.view.why_for == ask_id(s, s.live[n]) { return }
-    v.key(.Down, ui.Mods {}, .AskStep(1))
-    v.key(.Up, ui.Mods {}, .AskStep(-1))
+    if s.decisions.focus is .None {
+        v.key(.Down, ui.Mods {}, .AskStep(1))
+        v.key(.Up, ui.Mods {}, .AskStep(-1))
+    }
     let job = s.live[n]
     if !s.view.ask_ready || ask_id(s, job) != s.view.ask { return }
     let r = s.projects[job.project].runs[job.index]
     if job.request == ASK_REQUEST {
         let offered = choices(r)
-        for c in 0..offered.len() { if c < 9 { v.key(.Char { ch: 49 + c.to_u32() }, ui.Mods {}, .Reply(r.id, offered[c].clone())) } }
+        for c in 0..offered.len() { if c < 9 { v.key(.Char { ch: 49 + c.to_u32() }, ui.Mods {}, .Reply(r.id, r.rev, offered[c].clone())) } }
         return
     }
     if approval(s, job) is .Some(yes) { v.key(.Enter, CMD, yes.clone()) }
-    v.key(.Backspace, CMD, .Answer(r.id, job.request.clone(), false))
+    v.key(.Backspace, CMD, .Answer(r.id, r.rev, job.request.clone(), false))
 }
 
 test "Palette caps task rows but finds older matching tasks when filtered" {

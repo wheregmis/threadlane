@@ -35,7 +35,7 @@ fn take_typed(mut s: State) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Pro
 }
 
 /// Make another folder in the dialog the main one. The one before it must then be a whole repository.
-fn lead_with(mut s: State, n: u64) needs { std.sys.Env, std.sys.Process } {
+fn lead_with(mut s: State, n: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if n == 0 || n >= s.view.folders.len() { return }
     let to = s.view.folders[n].clone()
     let (top, wrong) = other_repo([to.clone()], s.view.folders[0])
@@ -91,8 +91,9 @@ fn put_project(mut db: bsqlite.Database, p: Project, gone: u64) -> str needs { s
         // branch, and the project its folder, until the copies are cleaned up.
         for sql in ["DELETE FROM guesses WHERE run IN (SELECT id FROM runs WHERE task IN (SELECT id FROM tasks WHERE project = ?))", "DELETE FROM decisions WHERE run IN (SELECT id FROM runs WHERE task IN (SELECT id FROM tasks WHERE project = ?))", "DELETE FROM pulls WHERE task IN (SELECT id FROM tasks WHERE project = ?)", "DELETE FROM images WHERE run IN (SELECT id FROM runs WHERE task IN (SELECT id FROM tasks WHERE project = ?))"
             "UPDATE runs SET prompt = '', output = '', changes = '', session = '', plan = '' WHERE task IN (SELECT id FROM tasks WHERE project = ?)"
-            "UPDATE tasks SET title = '', gone = $DELETED WHERE project = ?", "DELETE FROM routines WHERE project = ?", "DELETE FROM flags WHERE project = ?", "DELETE FROM open_pulls WHERE project = ?", "DELETE FROM note_log WHERE note IN (SELECT id FROM notes WHERE project = ?)", "DELETE FROM notes WHERE project = ?", "DELETE FROM rules WHERE project = ?"
+            "UPDATE tasks SET title = '', gone = $DELETED WHERE project = ?", "DELETE FROM routines WHERE project = ?", "DELETE FROM flags WHERE project = ?", "DELETE FROM open_pulls WHERE project = ?", "DELETE FROM note_log WHERE note IN (SELECT id FROM notes WHERE project = ?)", "DELETE FROM notes WHERE project = ?", "DELETE FROM rules WHERE project = ?", "DELETE FROM limitation_grants WHERE project = ?", "DELETE FROM limitation_events WHERE project = ?", "DELETE FROM limitations WHERE project = ?"
             "UPDATE projects SET name = '', draft = '', task_draft = '', messages = '[]', decision = '' WHERE id = ?"] { let _ = run_sql(mut tx, sql, [num(id)])? }
+        let _ = run_sql(mut tx, "DELETE FROM options WHERE name LIKE ?", [txt("rust-schedule:$id:%")])?
         let _ = run_sql(mut tx, "DELETE FROM options WHERE name = ?", [txt("machine:$id")])?
         true
     }?
@@ -117,7 +118,7 @@ fn tidy(mut db: bsqlite.Database, s: State) -> u64 needs { std.sys.Fs, std.sys.C
         let p = s.projects[i]
         if p.gone_as > 0 { continue }
         for k in 0..p.tasks.len() {
-            if away(p, k) > 0 || p.tasks[k].kind == CHAT || !finished(p, k) { continue }
+            if away(p, k) > 0 || p.tasks[k].kind == CHAT || p.tasks[k].kind == RECOVERY_TASK || !finished(p, k) { continue }
             let .Some(j) = last_run(p, k) else { continue }
             // Runs from before Threadlane kept the time have none.
             if p.runs[j].at == 0 || p.runs[j].at.to_i64() > before { continue }
@@ -151,6 +152,7 @@ fn search_work(s: State, text: str) -> Vec<Found> {
         if out.len() == FOUND_MOST { break }
         if r.task >= p.tasks.len() || away(p, r.task) == DELETED || out.any(|f| f.project == i && f.task == r.task) { continue }
         for part in 0..2u64 {
+            if part == 1 && p.tasks[r.task].kind == RECOVERY_TASK { continue }
             let low = if part == 0 { r.output.lower() } else { r.prompt.lower() }
             if !words.all(|w| low.contains(w)) { continue }
             let body = if part == 0 { r.output.clone() } else { r.prompt.clone() }
@@ -349,13 +351,13 @@ test "a new project takes a name and several repositories, and its settings chan
         let _ = sync(mut db, mut s)?
         act(mut db, mut s, .MakeProject)?
         assert s.view.notice.starts_with("Add a repository") && s.projects.len() == 1
-        // A folder that is no repository can only be the main one, and one that cannot be added leaves out nothing else.
+        // Plain folders and Git repositories can both be added and promoted; duplicates are still rejected.
         act(mut db, mut s, .AddRepos(["$home/plain", "$home/web"]))?
         act(mut db, mut s, .MainRepo(1))?
-        assert s.view.folders == ["$home/plain", "$home/web"] && s.view.notice.contains("not a Git")
-        on(mut s, .DropRepo(0), mut ui.Cmds.new<Msg>())
-        act(mut db, mut s, .AddRepos(["$home/web", "$home/plain", "$home/api"]))?
-        assert s.view.folders == ["$home/web", "$home/api"] && s.view.notice.contains("not a Git")
+        assert s.view.folders == ["$home/web", "$home/plain"] && s.view.notice.is_empty()
+        on(mut s, .DropRepo(1), mut ui.Cmds.new<Msg>())
+        act(mut db, mut s, .AddRepos(["$home/web", "$home/api"]))?
+        assert s.view.folders == ["$home/web", "$home/api"] && s.view.notice.contains("already")
         act(mut db, mut s, .MainRepo(1))?
         assert s.view.folders == ["$home/api", "$home/web"] && s.view.notice.is_empty()
         // A path still in the field is added too.

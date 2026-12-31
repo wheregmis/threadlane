@@ -48,7 +48,8 @@ git -C "$root/My app" -c user.name=t -c user.email=t@localhost commit --quiet --
 mkdir "$root/plain"
 
 echo 'PATH=/usr/bin:/bin:/usr/sbin:/sbin' > "$here/.bash_profile"
-threadlane() { (cd "$1" && shift && env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin SHELL=/bin/bash HOME="$here" THREADLANE_BLOOD_HOME="$here/board" THREADLANE_SSH_CONFIG="$here/config" "$program" "$@" 2>&1) || true; }
+threadlane_status() { (cd "$1" && shift && env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin SHELL=/bin/bash HOME="$here" THREADLANE_BLOOD_HOME="$here/board" THREADLANE_SSH_CONFIG="$here/config" "$program" "$@" 2>&1); }
+threadlane() { threadlane_status "$@" || true; }
 says() { if ! grep -qF -- "$1" <<<"$out"; then echo "Expected '$1' in: $out" >&2; exit 1; fi; echo "ok: $1"; }
 endpoint="$(id -un)@127.0.0.1:$port"
 label='Office Linux'
@@ -82,6 +83,10 @@ mkdir "$there/tools"
 cat > "$there/tools/codex" <<'EOF'
 #!/bin/sh
 if [ "$1" = login ]; then [ -e "$HOME/signed" ]; exit; fi
+# A non-Git mapped folder must never receive a writable provider mode.
+if [ "$(pwd -P)" = "$HOME/plain" ]; then
+  case " $* " in *" --sandbox read-only "*) ;; *) echo 'Unsafe writable mapped folder' >&2; exit 1;; esac
+fi
 echo '{"type":"thread.started","thread_id":"s-1"}'
 printf '{"type":"item.completed","item":{"type":"agent_message","text":"I am in %s"}}\n' "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || pwd -P)"
 EOF
@@ -177,6 +182,58 @@ for _ in {1..60}; do
 done
 says "I am in $there/threadlane/second/.git"
 says "I am in $there/threadlane/My-app/.git"
+# The live authenticated SSH transport runs cleanup only after the hub and the
+# worker independently prove an old archived copy is safe. The fake agent's
+# session is initially resumable, so it must be retained.
+threadlane "$root/My app" wait T-1 >/dev/null
+threadlane "$root/My app" archive T-1 >/dev/null
+out=$(threadlane "$root/My app" machines cleanup "$label"); says "Agent session can be resumed"
+threadlane "$root/My app" hub stop >/dev/null
+# The disposable fixture simulates a retired, non-resumable task and ages its
+# existing worktree. Use a local bare origin whose branch already includes it.
+git init --bare --quiet --initial-branch=main "$root/cleanup-origin"
+git -C "$root/My app" push --quiet "$root/cleanup-origin" main
+old_origin=$(git -C "$there/threadlane/My-app" remote get-url origin 2>/dev/null || true)
+if [[ -n $old_origin ]]; then
+  git -C "$there/threadlane/My-app" remote set-url origin "$root/cleanup-origin"
+else
+  git -C "$there/threadlane/My-app" remote add origin "$root/cleanup-origin"
+fi
+tree=$(python3 - "$here" "$there" "$node" <<'PY2'
+import os, pathlib, sqlite3, sys, time
+here, there, node = sys.argv[1:]
+before = int(time.time()) - 8*86400
+with sqlite3.connect(pathlib.Path(here)/"board/threadlane.db") as db:
+    task, = db.execute("SELECT id FROM tasks WHERE title='Try it'").fetchone()
+    assert db.execute("SELECT gone FROM tasks WHERE id=?", (task,)).fetchone() == (1,)
+    tree, = db.execute("SELECT tree FROM runs WHERE task=? AND node=? AND session!='' AND live=0 ORDER BY id DESC LIMIT 1", (task,node)).fetchone()
+    assert tree.startswith("T-")
+    db.execute("UPDATE runs SET session='', at=? WHERE task=?", (before,task))
+    db.execute("UPDATE steps SET at=? WHERE run IN (SELECT id FROM runs WHERE task=?)", (before,task))
+path = pathlib.Path(there)/".threadlane-worktrees"/tree
+assert path.is_dir()
+os.utime(path, (before,before))
+print(tree)
+PY2
+)
+threadlane "$root/My app" hub start >/dev/null
+for _ in {1..60}; do out=$(threadlane "$root/My app" machines); [[ $out == *"$label  Codex"* ]] && break; sleep .5; done
+for _ in {1..60}; do
+  out=$(threadlane "$root/My app" machines cleanup "$label")
+  [[ $out != *"Another cleanup"* && $out != *"must be online"* ]] && break
+  sleep .5
+done
+says "Eligible: clean and merged"
+[[ -d "$there/.threadlane-worktrees/$tree" ]]
+out=$(threadlane "$root/My app" machines cleanup "$label" --apply); says "Removed checkout; branch retained."
+[[ ! -e "$there/.threadlane-worktrees/$tree" ]]
+git -C "$there/threadlane/My-app" rev-parse --verify "refs/heads/threadlane-blood/$tree" >/dev/null
+if [[ -n $old_origin ]]; then
+  git -C "$there/threadlane/My-app" remote set-url origin "$old_origin"
+else
+  git -C "$there/threadlane/My-app" remote remove origin
+fi
+threadlane "$root/My app" restore T-1 >/dev/null
 # Simulate an installed old development worker after successful work. Use the same
 # version string, different protocol. The hub must not replace while work is unresolved.
 cp "$there/.threadlane-worker.json" "$root/station-before-update"
@@ -184,11 +241,15 @@ cp "$root/old-worker" "$there/.local/bin/stale-new"
 mv "$there/.local/bin/stale-new" "$there/.local/bin/threadlane-blood"
 mkdir -p "$there/.threadlane-jobs/.job-test-updating"
 touch "$there/.threadlane-jobs/.job-test-updating/ticket"
-out=$(threadlane "$root/My app" machines update "$label"); says "unfinished work"
+if out=$(threadlane_status "$root/My app" machines update "$label"); then
+    echo "Busy worker update unexpectedly succeeded" >&2
+    exit 1
+fi
+says "unfinished work"
 cmp "$root/old-worker" "$there/.local/bin/threadlane-blood"
 cmp "$root/station-before-update" "$there/.threadlane-worker.json"
 rm -rf "$there/.threadlane-jobs/.job-test-updating"
-out=$(threadlane "$root/My app" machines update "$label"); says "Worker is compatible with this Threadlane build"
+out=$(threadlane_status "$root/My app" machines update "$label"); says "Verified installation"
 cmp "$program" "$there/.local/bin/threadlane-blood"
 cmp "$root/station-before-update" "$there/.threadlane-worker.json"
 for _ in {1..60}; do
@@ -202,8 +263,12 @@ out=$(threadlane "$root/My app" show T-1); says "I am in $there/threadlane/My-ap
 git clone --quiet "$root/My app" "$root/third"
 threadlane "$root/third" add "Elsewhere" >/dev/null
 threadlane "$root/third" run T-4 codex --on "$label" >/dev/null
-sleep 1
-out=$(threadlane "$root/third" show T-4); says "third is not set up on"
+for _ in {1..60}; do
+  out=$(threadlane "$root/third" show T-4)
+  [[ $out == *"third is not set up on"* ]] && break
+  sleep .5
+done
+says "third is not set up on"
 # Explicit non-Git mapping runs read-only in the chosen path, not in another repo.
 threadlane "$root/plain" run T-3 codex --on "$label" >/dev/null
 for _ in {1..60}; do out=$(threadlane "$root/plain" show T-3); [[ $out == *"I am in"* ]] && break; sleep .5; done

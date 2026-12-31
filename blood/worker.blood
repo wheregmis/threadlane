@@ -5,7 +5,7 @@ namespace threadlane
     agent: u64
     prompt: str
     session: str = ""
-    // The task in one line, for its commits. A prompt can be only an answer, such as "CSV".
+    // Retained for older workers. Never use a legacy ticket title as publication text.
     @std.Json(omit_empty) title: str = ""
     // What the person sees when a run asks to start. The prompt also holds notes and forms for the agent.
     @std.Json(omit_empty) asked: str = ""
@@ -15,7 +15,13 @@ namespace threadlane
     // A handoff must reuse the original copy, never create or substitute a checkout.
     existing: bool = false
     publish: bool = false
+    @std.Json(omit_empty) drafts: Vec<PriorDraft> = []
+    // Legacy local owner grant. Zero follows the ordinary approval path.
+    grant_run: u64 = 0
+    // Scoped, expiring repo/project authority issued by the hub for this exact request.
+    @std.Json(omit_empty) github_receipt: Option<GithubReceipt> = .None
     // What an agent asked for on GitHub. A publish ticket without any opens a draft pull request.
+    @std.Json(omit_empty) github_login: str = ""
     @std.Json(omit_empty) deeds: Vec<Deed> = []
     @std.Json(omit_empty) model: str = ""
     // Worktrees of the tasks this one builds on.
@@ -37,11 +43,42 @@ namespace threadlane
     budget_off: bool = false
     // Long notes and skills. The prompt says where they are.
     @std.Json(omit_empty) shelf: Vec<Paper> = []
+    // Original owner-created run timestamp; zero for automation or retries.
+    owner_at: u64 = 0
+    @std.Json(omit_empty) access: Vec<ClaudeAccess> = []
+    verified_until: i64 = 0
+    @std.Json(omit_empty) revision: str = ""
+    sandbox: SandboxPolicy = SandboxPolicy {}
+    @std.Json(omit_empty) agent_id: str = ""
+    agent_spec: Option<AgentSpec> = .None
+    @std.Json(omit_empty) workspace_mode: str = ""
 }
 
-/// A ticket with a worktree may edit it and `also`, its copies of other repositories. Every other run only reads.
+// Remote mappings outside Git are explicitly offered as read-only by enrollment.
+// A project-wide workspace preference must not silently broaden that mapping.
+priv fn remote_non_git(t: Ticket, vcs: VcsKind) -> bool {
+    t.node != "Local" && vcs is .None
+}
+
+priv fn worker_workspace(t: Ticket, vcs: VcsKind) -> WorkspaceMode {
+    if remote_non_git(t, vcs) || (t.tree.is_empty() && t.workspace_mode.is_empty()) { return .ReadOnly }
+    // Materialize the exact PR checkout even for advisory work. The agent
+    // sandbox and checkpoint rules still use the read-only delegation.
+    if t.delegated == "review" && review_pin(t.base).is_some() { return .Worktree }
+    resolve_workspace_mode(t.workspace_mode, TASK, t.delegated, t.base, vcs)
+}
+
+priv fn readonly_ticket(mut t: Ticket) {
+    t.tree = ""
+    t.workspace_mode = "readonly"
+}
+
+/// A ticket with a worktree or in-place/copy workspace may edit it and `also`. Every other run only reads.
 fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> = []) -> std.sys.Command {
-    let edit = !t.tree.is_empty() && !advisory(t.delegated)
+    if t.agent_spec is .Some(spec) && !spec.builtin {
+        return build_custom_command(spec, t, cwd, also)
+    }
+    let edit = (!t.tree.is_empty() || t.workspace_mode == "inplace" || t.workspace_mode == "copy") && !advisory(t.delegated)
     let sandbox = if edit { "workspace-write" } else { "read-only" }
     let resume = !t.session.is_empty()
     let seen = open.clone()
@@ -56,13 +93,20 @@ fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> 
         _ => std.sys.argv_command(["agy", "--disable-slash-commands", "--output-format", "stream-json"])
     }
     if !t.delegated.is_empty() && t.agent == CODEX {
-        for a in ["--ignore-user-config", "--ignore-rules", "-c", "sandbox_workspace_write.network_access=false", "-c", "approval_policy=\"never\""] { std.sys.arg(mut cmd, a) }
+        if !(t.sandbox.mode is .Off) {
+            for a in ["--ignore-user-config", "--ignore-rules", "-c", "sandbox_workspace_write.network_access=false", "-c", "approval_policy=\"never\""] { std.sys.arg(mut cmd, a) }
+        } else {
+            for a in ["--ignore-user-config", "-c", "approval_policy=\"never\""] { std.sys.arg(mut cmd, a) }
+        }
     }
     if edit && t.agent == CLAUDE {
-        for a in ["--permission-mode", "acceptEdits", "--disallowedTools", denied("Bash(", ":*)")] { std.sys.arg(mut cmd, a) }
+        let disallowed = denied_with(t.sandbox.commands, "Bash(", ":*)")
+        std.sys.arg(mut cmd, "--permission-mode")
+        std.sys.arg(mut cmd, "acceptEdits")
+        if !disallowed.is_empty() { std.sys.arg(mut cmd, "--disallowedTools"); std.sys.arg(mut cmd, disallowed) }
     }
     if edit && t.agent == ANTIGRAVITY {
-        let deny = denied("\"command(", ")\"")
+        let deny = denied_with(t.sandbox.commands, "\"command(", ")\"")
         for a in ["--sandbox", "--settings", "{\"toolPermission\":\"proceed-in-sandbox\",\"permissions\":{\"deny\":[$deny]}}"] { std.sys.arg(mut cmd, a) }
     }
     // Codex offers its checklist only when asked to, since 0.152.
@@ -138,6 +182,13 @@ fn unpack(mut reply: Reply, a: u64) {
             let error = row.field("error") ?? continue
             reply.error = value(error, "message")
         }
+        if a == CLAUDE && kind == "assistant" && !value(row, "error").is_empty() {
+            let message = row.field("message") ?? continue
+            let parts = message.field("content") ?? continue
+            while (parts.next_elem() ?? .None) is .Some(part) {
+                if value(part, "type") == "text" && claude_refusal(value(part, "text")) { reply.error = value(part, "text") }
+            }
+        }
         if a == CLAUDE && kind == "rate_limit_event" {
             let info = row.field("rate_limit_info") ?? continue
             reply.limit = value(info, "status") == "rejected"
@@ -170,6 +221,9 @@ fn unpack(mut reply: Reply, a: u64) {
     }
     // A CLI also reports errors it recovered from. Only the last one of a failed run matters.
     if reply.status == DONE { reply.error = "" }
+    if a == CLAUDE && reply.status.starts_with("Failed") && reply.error.is_empty() && claude_refusal(reply.output) {
+        reply.error = reply.output.clone()
+    }
     if !reply.error.is_empty() {
         if !body.is_empty() { body.push("\n\n") }
         body.push(reply.error)
@@ -181,10 +235,18 @@ fn unpack(mut reply: Reply, a: u64) {
 fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text("$dir/ticket") ?? return .None
     let t = std.json.decode<Ticket>(raw) ?? return .None
-    if t.agent >= AGENTS.len() || t.session.starts_with("-") || !valid_model(t.model) || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
+    let custom_ok = if t.agent_spec is .Some(spec) { !spec.builtin && valid_agent_spec(spec) } else { false }
+    if (!custom_ok && t.agent >= AGENTS.len()) || t.owner_at > 253402300799 || t.session.starts_with("-") || !valid_model(t.model) || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
+    if t.github_receipt is .Some(rc) {
+        if !valid_receipt_shape(rc) || !t.publish || t.grant_run != 0 || rc.node != t.node || rc.tree != t.tree || t.agent >= AGENTS.len() || rc.agent != AGENTS[t.agent] { return .None }
+    }
     if !t.delegated.is_empty() && (!advisory(t.delegated) && t.delegated != "work" || !t.review || (advisory(t.delegated) && t.agent == ANTIGRAVITY) || t.node.is_empty() || t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.session.is_empty()) { return .None }
     if t.existing && (t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.delegated.is_empty() || !t.review) { return .None }
-    if !t.base.is_empty() && !valid_ref(t.base) { return .None }
+    if !t.revision.is_empty() && (!t.existing || !valid_merge_oid(t.revision) || t.verified_until <= 0 || !t.session.is_empty() || !t.also.is_empty() || t.node != "Local") { return .None }
+    if t.verified_until != 0 && (t.agent != CODEX || !t.session.is_empty() || t.publish || !t.delegated.is_empty() || !t.review) { return .None }
+    if t.base.starts_with(REPAIR_BASE) {
+        if !t.existing || t.session.is_empty() || review_pin(t.base[REPAIR_BASE.len()..t.base.len()].clone()).is_none() { return .None }
+    } else if !t.base.is_empty() && !valid_ref(t.base) && review_pin(t.base).is_none() { return .None }
     for base in t.bases { if !valid_label(base) { return .None } }
     // Another machine takes no folders from a hub, only its own workspace.
     if t.node != "Local" { t.also = [] }
@@ -200,13 +262,33 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let lock = std.sys.Fs.try_lock_path("$dir/lock") ?? return 2u8
     let .Some(guard) = move lock else { return 2u8 }
     defer guard.release()
+    // A pre-launch terminal result and a claim are serialized by this same lock.
+    if std.sys.Fs.exists("$dir/result") ?? return 2u8 { return 0u8 }
     // Only one worker may claim a ticket, even if multiple hosts poll the same mount.
     if !claim(dir) { return 2u8 }
+    if std.sys.Fs.exists("$dir/stop") ?? false {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: STOPPED, output: "Stopped before launch." })) { 0u8 } else { 2u8 }
+    }
     let mode = if t.session.is_empty() { "Start" } else { "Resume session ${t.session} with" }
     let home = std.os.env("HOME") ?? return 2u8
+    let tree_lock: Option<std.sys.Fs.Lock> = if !t.tree.is_empty() && t.tree != "*" {
+        let .Some(held) = tree_guard(home, t.tree, 15) else {
+            return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "This task worktree is busy or its lock cannot be acquired." })) { 0u8 } else { 2u8 }
+        }
+        .Some(move held)
+    } else { .None }
+    defer { if move tree_lock is .Some(held) { held.release() } }
     // The copy of a finished task may have been cleaned up. Its branch has the work.
-    if t.publish && !t.tree.is_empty() && git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE { let _ = prepare(home, cwd, t.tree, [], "") }
-    for b in t.also { if t.publish && !t.tree.is_empty() && git(b.dir, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE { let _ = prepare(annex(home, b), b.dir, t.tree, [], "") } }
+    if t.publish && !t.tree.is_empty() && git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE {
+        let prepared = prepare(home, cwd, t.tree, [], "", "", "$dir/stop")
+        if prepared.status != DONE { return if save_projects("$dir/result", std.json.encode(prepared)) { 0u8 } else { 2u8 } }
+    }
+    for b in t.also {
+        if t.publish && !t.tree.is_empty() && git(b.dir, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE {
+            let prepared = prepare(annex(home, b), b.dir, t.tree, [], "", "", "$dir/stop")
+            if prepared.status != DONE { return if save_projects("$dir/result", std.json.encode(prepared)) { 0u8 } else { 2u8 } }
+        }
+    }
     let kept = tree_path(home, t.tree)
     let at = if !t.tree.is_empty() && (std.sys.Fs.exists("$kept/.git") ?? false) { kept } else { cwd.clone() }
     let copies = parts_of(home, t, cwd, at)
@@ -214,11 +296,40 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if !wanted.problem.is_empty() {
         return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "${wanted.problem} Nothing was done." })) { 0u8 } else { 2u8 }
     }
+    if t.drafts.is_empty() && t.deeds.any(|d| d.replace > 0) {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "No original draft is known for this replacement." })) { 0u8 } else { 2u8 }
+    }
+    // Older manual tickets have no public wording. Updates keep the existing PR metadata.
+    let making_draft = t.deeds.is_empty() && t.publish
+    let fresh = t.drafts.is_empty() || t.deeds.any(|d| d.replace > 0)
+    if fresh && (making_draft || t.deeds.any(|d| d.act == "pull_request" && !draft_wording(d.title, d.text))) {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: if making_draft { PUBLISH_FAILED } else { DEED_FAILED }, output: "Supply a descriptive title and public summary before publishing a new draft." })) { 0u8 } else { 2u8 }
+    }
+    let requested_base = ""
+    for d in t.deeds {
+        if d.act != "pull_request" { continue }
+        making_draft = true
+        requested_base = d.base.clone()
+    }
+    if making_draft {
+        if t.drafts.is_empty() { wanted.draft = prepare_draft(home, t, copies, requested_base) }
+        else { wanted.update = check_update(home, t, copies) }
+        let problem = if t.drafts.is_empty() { wanted.draft.problem.clone() } else { wanted.update.problem.clone() }
+        if !problem.is_empty() {
+            let status = if t.deeds.is_empty() { PUBLISH_FAILED } else { DEED_FAILED }
+            return if save_projects("$dir/result", std.json.encode(Reply { status, output: problem })) { 0u8 } else { 2u8 }
+        }
+    }
     // Pushing always needs an answer, whoever wrote the ticket.
     let place = if t.tree.is_empty() { cwd.clone() } else { "a worktree of $cwd" }
-    let question = if !t.deeds.is_empty() { "${wanted.question}${if t.deeds.any(|d| d.act == "pull_request") { push_note(copies) } else { "" }}" } else if t.publish { "Push ${branch(t.tree)} from $node to origin and open a draft pull request, or update the one it has?\n${t.prompt}${push_note(copies)}" }
+    let draft = task_subject(t.tree)
+    if t.publish && t.deeds.is_empty() && (t.drafts.is_empty() || wanted.update.fresh) && !title_fits(t.titles, draft) {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "Request a draft with an explicit title that fits this project." })) { 0u8 } else { 2u8 }
+    }
+    let question = if !wanted.update.url.is_empty() { "${wanted.update.note}${if t.deeds.is_empty() { "" } else { "\n${wanted.question}" }}${push_note(copies)}" }
+        else if !t.deeds.is_empty() { "${wanted.question}${wanted.draft.note}" } else if t.publish { "Publish the draft pull request from $node?\nDraft title: $draft${wanted.draft.note}" }
         else { "$mode ${agent_words(AGENTS[t.agent], t.model)} on $node in $place?\n${if t.asked.is_empty() { t.prompt } else { t.asked }}" }
-    let said = if t.review || t.publish || !t.deeds.is_empty() { ask(dir, question, 86400) } else { "allow" }
+    let said = if t.review || t.publish || !t.deeds.is_empty() { ask(dir, question, 86400, "", .Some(t.owner_at)) } else { "allow" }
     if said != "allow" {
         let halted = std.sys.Fs.exists("$dir/stop") ?? false
         let denied = Reply { status: if halted { STOPPED } else { DECLINED }, output: if halted { "Stopped before launch." } else { if refusal(said).is_empty() { "Denied or expired before launch." } else { "$REFUSED${refusal(said)}" } } }
@@ -226,83 +337,248 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         return 2u8
     }
     if t.publish || !t.deeds.is_empty() {
-        let done = if t.deeds.is_empty() { publish(home, t, t.prompt, t.prompt, copies) } else { perform(home, t, wanted, copies) }
+        let done = if !t.deeds.is_empty() { perform_with_gh(home, t, wanted, copies, "gh", dir) }
+            else if !t.drafts.is_empty() { send_update(home, t, draft, "", copies, wanted.update) }
+            else { publish(home, t, draft, "", copies, "", wanted.draft) }
         return if save_projects("$dir/result", std.json.encode(done)) { 0u8 } else { 2u8 }
     }
-    let slot: Option<std.sys.Fs.Lock> = take_slot(dir, node, t.build_slots)
+    if t.verified_until != 0 && !default_available(base_dir(), t.verified_until) {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: ACCOUNT_BLOCKED, output: "Provider confirmation expired or named accounts configured. No launch." })) { 0u8 } else { 2u8 }
+    }
+    let account = if t.verified_until != 0 { AccountPick {} } else { account_choice(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64(), t.access) }
+    if !account.reason.is_empty() {
+        return if save_projects("$dir/result", std.json.encode(account_stop(account))) { 0u8 } else { 2u8 }
+    }
+    let slot: Option<std.sys.Fs.Lock> = take_slot(dir, node, t.build_slots, t.owner_at)
     defer { if move slot is .Some(held) { held.release() } }
-    if slot is .None { return if save_projects("$dir/result", std.json.encode(Reply { status: STOPPED, output: "Stopped while waiting for worker capacity." })) { 0u8 } else { 2u8 } }
+    if slot is .None {
+        let stopped = std.sys.Fs.exists("$dir/stop") ?? false
+        return if save_projects("$dir/result", std.json.encode(Reply { status: if stopped { STOPPED } else { NO_START }, output: if stopped { "Stopped while waiting for worker capacity." } else { "Could not establish worker slot admission. Check worker access and retry." } })) { 0u8 } else { 2u8 }
+    }
+    // Selection is worker-local. Re-check after waiting for a slot; another run may have reported a limit or the owner disabled a profile.
+    if t.verified_until != 0 && !default_available(base_dir(), t.verified_until) {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: ACCOUNT_BLOCKED, output: "Provider confirmation changed while waiting for capacity." })) { 0u8 } else { 2u8 }
+    }
+    let selected = if t.verified_until != 0 { AccountPick {} } else { verified_account(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64(), t.access) }
+    if !selected.reason.is_empty() {
+        return if save_projects("$dir/result", std.json.encode(account_stop(selected))) { 0u8 } else { 2u8 }
+    }
+    // Explicit per-child environment: never mutate the shared worker's process environment.
     let note = ""
     let root = ""
     let place = cwd.clone()
-    if !t.tree.is_empty() {
-        let prefix = git(cwd, ["rev-parse", "--show-prefix"])
-        if prefix.status == DONE {
-            let made = if t.existing { existing_copy(home, cwd, t.tree) } else { prepare(home, cwd, t.tree, t.bases, t.base) }
+    let vcs = detect_vcs(cwd)
+    let ws_mode = worker_workspace(t, vcs)
+    if review_pin(t.base).is_some() && !current_review_pin(cwd,t.base) {
+        return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"Refresh the pull request. Its current commits could not be verified."})) { 0u8 } else { 2u8 }
+    }
+    if t.base.starts_with(REPAIR_BASE) && (!(ws_mode is .Worktree) || !repair_checkout(home,cwd,t)) {
+        return if save_projects("$dir/result", std.json.encode(Reply {status:NO_START,output:"Author checkout or reviewed pull request changed. Refresh the feedback before repair."})) { 0u8 } else { 2u8 }
+    }
+    if ws_mode is .ReadOnly {
+        if remote_non_git(t, vcs) {
+            if !t.delegated.is_empty() || t.existing || t.base.starts_with("pull/") {
+                return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Delegation, handoff or pull-request review requires a Git worktree." })) { 0u8 } else { 2u8 }
+            }
+            note = "Not a Git checkout, so the agent ran read-only.\n"
+        }
+        readonly_ticket(mut t)
+    } else {
+        if ws_mode is .InPlace {
+            if t.existing && t.workspace_mode != "inplace" {
+                return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Handoff requires the original Git worktree." })) { 0u8 } else { 2u8 }
+            }
+            root = cwd.clone()
+            place = cwd.clone()
+            t.workspace_mode = "inplace"
+        } else if ws_mode is .Copy {
+            let copied = prepare_copy(home, cwd, t.tree)
+            if copied.status != DONE {
+                return if save_projects("$dir/result", std.json.encode(copied)) { 0u8 } else { 2u8 }
+            }
+            root = copied.output.clone()
+            place = root.clone()
+            t.workspace_mode = "copy"
+        } else {
+            let prefix = git(cwd, ["rev-parse", "--show-prefix"])
+            let made = worker_checkout(home, cwd, t, prefix, "$dir/stop")
             if made.status != DONE {
                 return if save_projects("$dir/result", std.json.encode(made)) { 0u8 } else { 2u8 }
             }
-            root = made.output.clone()
-            place = std.path.normalize("$root/${prefix.output}")
-            for b in t.also {
-                let more = if t.existing { existing_copy(annex(home, b), b.dir, t.tree) } else { prepare(annex(home, b), b.dir, t.tree, t.bases, b.base) }
-                if more.status == DONE { continue }
-                more.output = "${b.name}: ${more.output}"
-                return if save_projects("$dir/result", std.json.encode(more)) { 0u8 } else { 2u8 }
+            if !made.output.is_empty() {
+                if !t.revision.is_empty() && clean_revision(home, cwd, t.tree) != t.revision {
+                    return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Reviewed worktree missing, changed or dirty. No continuation." })) { 0u8 } else { 2u8 }
+                }
+                root = made.output.clone()
+                place = std.path.normalize("$root/${prefix.output}")
+                for b in t.also {
+                    let more = if t.existing { existing_copy(annex(home, b), b.dir, t.tree) } else { prepare(annex(home, b), b.dir, t.tree, t.bases, b.base, "", "$dir/stop") }
+                    if more.status == DONE { continue }
+                    more.output = "${b.name}: ${more.output}"
+                    return if save_projects("$dir/result", std.json.encode(more)) { 0u8 } else { 2u8 }
+                }
+            } else {
+                if !t.delegated.is_empty() || t.existing {
+                    return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Delegation or its handoff requires the original Git worktree." })) { 0u8 } else { 2u8 }
+                }
+                t.tree = ""
+                note = "Not a Git checkout, so the agent ran read-only.\n"
             }
-        } else {
-            if !t.delegated.is_empty() || t.existing {
-                return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Delegation or its handoff requires the original Git worktree." })) { 0u8 } else { 2u8 }
-            }
-            t.tree = ""
-            note = "Not a Git checkout, so the agent ran read-only.\n"
         }
     }
-    let parts = if root.is_empty() { only(cwd, cwd) } else { parts_of(home, t, cwd, root) }
-    // A run without a copy reads the folders themselves.
-    if root.is_empty() { for b in t.also { parts.push(Part { name: b.name.clone(), cwd: b.dir.clone(), path: b.dir.clone() }) } }
-    t.prompt = "${t.prompt}${beside_words(parts, !root.is_empty())}"
+    let parts = if root.is_empty() || (ws_mode is .InPlace) || (ws_mode is .Copy) { only(cwd, place) } else { parts_of(home, t, cwd, root) }
+    // A run without a worktree copy reads/uses the linked folders directly.
+    if root.is_empty() || (ws_mode is .InPlace) || (ws_mode is .Copy) { for b in t.also { parts.push(Part { name: b.name.clone(), cwd: b.dir.clone(), path: b.dir.clone() }) } }
+    t.prompt = "${t.prompt}${beside_words(parts, (ws_mode is .Worktree) && !root.is_empty())}"
     let also: Vec<str> = []
     for p in parts { if !p.name.is_empty() { also.push(p.path.clone()) } }
     if !lay_out(dir, mut t) { return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Cannot write the notes and skills for this run." })) { 0u8 } else { 2u8 } }
-    let open: Vec<str> = [memory_dir()]
+    let open: Vec<str> = []
+    let notes = project_memory(cwd)
+    if std.sys.Fs.exists(notes) ?? false {
+        t.sandbox.paths.allow_read.push(notes.clone())
+    }
     if !t.shelf.is_empty() { open.push("${real_path(dir)}/shelf") }
+    for path in t.sandbox.paths.allow_read {
+        if valid_sandbox_path(path) { open.push(expand_sandbox_path(path, home)) }
+    }
+    let write_also = also.clone()
+    for path in t.sandbox.paths.allow_write {
+        if valid_sandbox_path(path) { write_also.push(expand_sandbox_path(path, home)) }
+    }
     let edit = !root.is_empty() && !advisory(t.delegated)
     let settings = if t.agent == CLAUDE && t.review {
         let exe = own_path()
-        hook_settings(exe, dir, edit, open, also)
+        hook_settings(exe, dir, edit, open, write_also)
     } else { "" }
-    let cmd = turn(t, settings, place, open, also)
+    let cmd = turn(t, settings, place, open, write_also)
     if !t.budget_off {
         let budget = build_budget(read_resources(place), BuildPolicy { seats: t.build_slots, unattended: t.unattended, heavy: t.heavy })
         cmd = budget_command(cmd, budget)
     }
-    if t.agent == CLAUDE || t.agent == OPENCODE {
+    let effective_sandbox = t.sandbox.clone()
+    let is_custom = if t.agent_spec is .Some(spec) { !spec.builtin } else { false }
+    let agent_label = if t.agent < AGENTS.len() { AGENTS[t.agent].clone() } else if t.agent_spec is .Some(spec) { spec.name.clone() } else { t.agent_id.clone() }
+    if t.agent < AGENTS.len() && (t.agent == CLAUDE || t.agent == OPENCODE) {
         let problem = guard_problem()
-        if !problem.is_empty() { return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: move problem })) { 0u8 } else { 2u8 } }
+        if !problem.is_empty() {
+            if effective_sandbox.mode is .Strict {
+                return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: move problem })) { 0u8 } else { 2u8 }
+            }
+            effective_sandbox.mode = .Off
+            note = "${note}OS sandbox unavailable; running in permissive/unconfined mode.\n"
+        }
+    }
+    let quota_before = if is_custom { AccountPick {} } else if selected.name.is_empty() { default_quota_account(t.agent) } else { selected.clone() }
+    if std.sys.Fs.exists("$dir/stop") ?? false { return if save_projects("$dir/result", std.json.encode(Reply { status: STOPPED, output: "Stopped before agent launch." })) { 0u8 } else { 2u8 } }
+    if t.verified_until != 0 && (quota_before.identity.is_empty() || !default_available(base_dir(), t.verified_until)) {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: ACCOUNT_BLOCKED, output: "Default subscription identity or confirmation could not be verified. No launch." })) { 0u8 } else { 2u8 }
     }
     let kept_to = if root.is_empty() { place.clone() } else { root.clone() }
     let limit = (if t.hours >= 1 && t.hours <= 24 { t.hours } else { 2 }) * 3600000000000
-    let bare = t.agent != CLAUDE && t.agent != OPENCODE
-    let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, edit, limit, also, t.delegated) } else {
-        if !t.delegated.is_empty() {
-            let args = filtered_env(t.agent, true)
-            args.push(cmd.program.clone())
-            for a in cmd.args { args.push(a.clone()) }
-            cmd = std.sys.argv_command(args)
+    let started_at = unix_now()
+    let bare = is_custom || (t.agent != CLAUDE && t.agent != OPENCODE) || ((effective_sandbox.mode is .Off) && !(effective_sandbox.network.mode is .Proxy))
+    let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, edit, limit, also, t.delegated, selected.folder, effective_sandbox) } else {
+        if is_custom && t.agent_spec is .Some(spec) {
+            let env_pol = effective_sandbox.env.clone()
+            for p in spec.pass_env { if !env_pol.allow.contains(p) { env_pol.allow.push(p.clone()) } }
+            let args = filtered_env_with(t.agent, !t.delegated.is_empty(), !selected.name.is_empty(), env_pol)
+            let custom_dir = if spec.workdir.is_empty() { place.clone() } else { spec.workdir.replace("{{cwd}}", place) }
+            let ok_env = true
+            spec.env.for_each(|k, v| { args.push("$k=${v.replace("{{cwd}}", custom_dir)}") })
+            if ok_env {
+                args.push(cmd.program.clone())
+                for a in cmd.args { args.push(a.clone()) }
+                cmd = std.sys.argv_command(args)
+            }
+            std.sys.in_dir(mut cmd, custom_dir)
+            supervise(cmd, dir, t.agent, limit)
+        } else {
+            if !t.delegated.is_empty() || !selected.name.is_empty() || !effective_sandbox.env.allow.is_empty() || !effective_sandbox.env.deny.is_empty() || !effective_sandbox.env.filter_secrets {
+                let args = filtered_env_with(t.agent, !t.delegated.is_empty(), !selected.name.is_empty(), effective_sandbox.env)
+                if !selected.name.is_empty() { args.push("${FOLDER_VARS[t.agent]}=${selected.folder}") }
+                args.push(cmd.program.clone())
+                for a in cmd.args { args.push(a.clone()) }
+                cmd = std.sys.argv_command(args)
+            }
+            std.sys.in_dir(mut cmd, place)
+            supervise(cmd, dir, t.agent, limit)
         }
-        std.sys.in_dir(mut cmd, place)
-        supervise(cmd, dir, t.agent, limit)
     }
-    unpack(mut reply, t.agent)
+    if t.agent_spec is .Some(spec) && !spec.builtin { unpack_custom(mut reply, spec) }
+    else { unpack(mut reply, t.agent) }
+    if !is_custom { record_refusal(base_dir(), t, selected, mut reply) }
+    if !is_custom && (!reply.windows.is_empty() || (t.agent == CODEX && selected.name.is_empty() && (workspace_empty(reply) || successful_turn(reply)))) {
+        if !reply.windows.is_empty() { reply.quota_at = unix_now() }
+        let quota_after = if selected.name.is_empty() { default_quota_account(t.agent) } else { selected.clone() }
+        if !quota_before.folder.is_empty() && !quota_before.identity.is_empty() && quota_before.folder == quota_after.folder && quota_before.identity == quota_after.identity && init_accounts(base_dir()) {
+            reply.quota_profile = quota_alias(base_dir(), quota_before.folder, quota_before.identity)
+        }
+    }
     judge(mut reply)
+    if !is_custom { account_failed(base_dir(), t.agent, selected, reply, unix_now().to_u64()) }
+    let _ = agent_label
+    if !selected.name.is_empty() && !reply.session.is_empty() && !bind_account(base_dir(), t.agent, reply.session, selected) {
+        reply.status = "Account binding failed"
+        reply.output = "Could not safely save the account association. Do not resume this run until the original profile is restored.\n${reply.output}"
+        reply.session = ""
+        reply.wait = 0
+        reply.limit = false
+    }
+    if !selected.name.is_empty() && reply.limit && reply.wait > 0 {
+        // No silent handoff to another account or provider for an already-started native session.
+        if !reply.session.is_empty() || !t.session.is_empty() {
+            reply.status = ACCOUNT_WAIT
+            reply.output = "The original account reached its usage limit. Its session will stay with that account.\n${reply.output}"
+        } else {
+            reply.status = ACCOUNT_BLOCKED
+            reply.output = "The account reached its usage limit before a native session ID was available. Start a fresh run only after reviewing the partial work.\n${reply.output}"
+            reply.wait = 0
+            reply.limit = false
+        }
+    }
     if !t.session.is_empty() && !reply.session.is_empty() && t.session != reply.session {
         reply.status = "Session changed"
+        reply.wait = 0
+        reply.limit = false
+        if !selected.name.is_empty() { reply.session = "" }
         reply.output = "The CLI created a different session.\n${reply.output}"
     }
-    if !root.is_empty() && !advisory(t.delegated) { checkpoint(mut reply, parts, if t.title.is_empty() { t.prompt } else { t.title }) }
+    if !root.is_empty() && !advisory(t.delegated) {
+        if ws_mode is .Worktree {
+            checkpoint(mut reply, parts, checkpoint_subject(t.tree, reply.output))
+        } else if (ws_mode is .InPlace) && (vcs is .Git { has_head: true, .. }) {
+            let diff = git(place, ["diff", "HEAD"])
+            if diff.status == DONE && !diff.output.is_empty() { reply.changes = short_label(diff.output, CHANGES_LIMIT) }
+        }
+    }
+    if reply.status == DONE && review_pin(t.base) is .Some(pin) && ws_mode is .Worktree && !root.is_empty() {
+        reply.revision = clean_revision(home,cwd,t.tree)
+        if reply.revision != pin.2 { reply.status = "Review checkout changed" }
+    }
+    // Review evidence names only a verified, clean single-worktree commit.
+    if reply.status == DONE && !reply.changes.trim().is_empty() && !t.tree.is_empty() && t.also.is_empty() && !advisory(t.delegated) && ws_mode is .Worktree {
+        reply.revision = clean_revision(home,cwd,t.tree)
+    }
+    if workspace_empty(reply) && t.agent == CODEX && !root.is_empty() && t.also.is_empty() && selected.name.is_empty() && t.delegated.is_empty() && reply.status.starts_with("Failed") {
+        reply.revision = clean_revision(home, cwd, t.tree)
+    }
+    if t.agent == CODEX && selected.name.is_empty() && reply.quota_profile > 0 && (workspace_empty(reply) || successful_turn(reply)) {
+        reply.default_at = if workspace_empty(reply) { unix_now() } else { started_at }
+    }
     if !note.is_empty() { reply.output = "$note${reply.output}" }
     if save_projects("$dir/result", std.json.encode(reply)) { 0u8 } else { 2u8 }
+}
+
+// Mounted serving is serial. A joined observation ticker keeps the worker's wake
+// samples and roster fresh while that one job blocks; it never claims another ticket.
+fn mounted_heartbeat(mut wake: SleepWatch, awake_file: str, stamp: str, roster_text: str, last: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    worker_beat(mut wake, awake_file)
+    let now = std.sys.Clock.now()
+    if last == 0 || now < last || now - last >= 5000000000 {
+        return if save_projects(stamp, roster_text) { now } else { 0 }
+    }
+    last
 }
 
 fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -310,12 +586,16 @@ fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.ta
     let cwd = std.os.env("THREADLANE_WORKSPACE") ?? return 2u8
     if !cwd.starts_with("/") || !pool.starts_with("/") || !valid_label(node) { return 2u8 }
     let installed = installed_agents()
+    let roster_text = std.json.encode(installed)
     let stamp = stamp_path(pool, node)
-    let last = 0i64
+    let last = 0u64
+    let awake_file = "$pool/awake-$node"
+    let wake = worker_wake(awake_file)
     loop {
-        let now = std.sys.Clock.wall().ns
-        if now - last >= 5000000000 {
-            if !save_projects(stamp, std.json.encode(installed)) { return 2u8 }
+        worker_beat(mut wake, awake_file)
+        let now = std.sys.Clock.now()
+        if last == 0 || now < last || now - last >= 5000000000 {
+            if !save_projects(stamp, roster_text) { return 2u8 }
             save_capacity(pool, node, read_resources(cwd), unix_now())
             save_capabilities(pool, node, detect_capabilities())
             let _ = save_projects(measurement_path(pool, node), measurement_words(physical_slots()))
@@ -325,10 +605,33 @@ fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.ta
         for entry in entries {
             if !entry.name.starts_with(".job-") { continue }
             let dir = "$pool/${entry.name}"
-            if std.sys.Fs.exists("$dir/claimed") ?? true { continue }
+            if (std.sys.Fs.exists("$dir/claimed") ?? true) || (std.sys.Fs.exists("$dir/result") ?? true) { continue }
             let .Some(t) = read_ticket(dir) else { continue }
             if t.node == node && t.review && installed.contains(AGENTS[t.agent]) {
-                let _ = work(dir, node, cwd)
+                if std.sys.Fs.exists("$dir/stop") ?? false {
+                    let _ = finish_unclaimed(dir, Reply { status: STOPPED, output: "Stopped before mounted worker launch." })
+                    continue
+                }
+                // The host may have suspended while scanning this directory.
+                worker_beat(mut wake, awake_file)
+                if !ticket_awake(wake, t) { continue }
+                let before = wake.clone()
+                let over = std.sync.Atomic.new(false)
+                wake = scope {
+                    let ticker = fork {
+                        let observed = before.clone()
+                        let roster_at = 0u64
+                        while !over.load(.Acquire) {
+                            roster_at = mounted_heartbeat(mut observed, awake_file, stamp, roster_text, roster_at)
+                            std.sys.Clock.sleep(std.time.millis(500))
+                        }
+                        let _ = mounted_heartbeat(mut observed, awake_file, stamp, roster_text, roster_at)
+                        move observed
+                    }
+                    let _ = work(dir, node, cwd)
+                    over.store(true, .Release)
+                    std.tasks.Task.join_ok(move ticker)
+                }
                 last = 0
             }
         }
@@ -339,36 +642,135 @@ fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.ta
 // How many agents run at once on this machine, unless the person chose another number.
 const LOCAL_SLOTS: u64 = 2
 
+// Callers hold the admission gate while probing slot locks. Only live locks count.
+fn occupied_slots(turns: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let occupied = 0u64
+    for i in 0..MAX_WORKER_SLOTS {
+        let free = std.sys.Fs.try_lock_path("$turns/slot-$i")?
+        if move free is .Some(held) { held.release() } else { occupied += 1 }
+    }
+    occupied
+}
+
+// A routing hint only. Workers still acquire the gate and a slot before starting.
+fn local_slots_full(limit: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let turns = physical_slots()
+    if turns.is_empty() || !(std.sys.Fs.exists(turns) ?? false) { return false }
+    let .Some(gate) = (std.sys.Fs.try_lock_path("$turns/admission") ?? return false) else { return false }
+    defer gate.release()
+    (occupied_slots(turns) ?? return false) >= limit
+}
+
+fn try_admit_slot(turns: str, pool: str, node: str, seats: u64) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // Caller holds the physical admission gate. Recheck capacity and active locks before taking a slot.
+    let max = if node == "Local" { told_slots(pool) } else { if seats > MAX_WORKER_SLOTS { MAX_WORKER_SLOTS } else { if seats == 0 { 1 } else { seats } } }
+    let limit = if node == "Local" { fresh_capacity(pool, "Local", unix_now()).slots } else { max }
+    let occupied = occupied_slots(turns)?
+    if measurement_waiting(turns) || occupied >= limit || occupied >= max { return .None }
+    for i in 0..MAX_WORKER_SLOTS {
+        let free = std.sys.Fs.try_lock_path("$turns/slot-$i")?
+        if move free is .Some(held) { return .Some(move held) }
+    }
+    .None
+}
+
 /// Wait for a turn to use this machine. Questions come first, so the queue never hides one.
-fn take_slot(dir: str, node: str = "Local", seats: u64 = 1) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn take_slot(dir: str, node: str = "Local", seats: u64 = 1, owner_at: u64 = 0) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let pool = std.path.parent(dir) ?? return .None
     // The spaces of this computer share its turns.
     let turns = physical_slots()
     if turns.is_empty() { return .None }
-    std.sys.Fs.make_dir_all(turns) ?? {}
-    let _ = save_projects("$dir/holding", "")
-    while !(std.sys.Fs.exists("$dir/stop") ?? false) {
-        let admission = std.sys.Fs.try_lock_path("$turns/admission") ?? return .None
-        if move admission is .Some(gate) {
+    let queue = "$turns/waiters"
+    std.sys.Fs.make_dir_all(queue) ?? return .None
+    let entry = std.test.TempDir.new_in(queue, "turn-") ?? return .None
+    defer entry.close_quiet()
+    let .Some(lease) = (std.sys.Fs.try_lock_path("${entry.path()}/live") ?? .None) else { return .None }
+    defer lease.release()
+    let request = SlotRequest { dir: dir.clone(), pool: pool.clone(), node: node.clone(), seats: seats }
+    let wake = SleepWatch {}
+    while !(std.sys.Fs.exists("$dir/stop") ?? true) {
+        sleep_beat(mut wake, std.sys.Clock.now(), std.sys.Clock.wall().ns)
+        if !awake_to_start(wake, "Local", owner_at > 0, owner_at.to_i64()) {
+            std.sys.Fs.remove("${entry.path()}/turn") ?? {}
+            holding(dir, WAKE_WAIT)
+        } else {
+            // A busy admission gate is normal contention; a failed probe is not.
+            let .Some(gate) = (std.sys.Fs.try_lock_path("$turns/admission") ?? return .None) else {
+                holding(dir, "Waiting to check slot availability")
+                std.sys.Clock.sleep(std.time.millis(500))
+                continue
+            }
             defer gate.release()
-            let max = if node == "Local" { told_slots(pool) } else { if seats > MAX_WORKER_SLOTS { MAX_WORKER_SLOTS } else { if seats == 0 { 1 } else { seats } } }
-            let limit = if node == "Local" { fresh_capacity(pool, "Local", unix_now()).slots } else { max }
-            let occupied = 0u64
-            for i in 0..MAX_WORKER_SLOTS {
-                let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
-                if move free is .Some(held) { held.release() } else { occupied += 1 }
-            }
-            if !measurement_waiting(turns) && occupied < limit && occupied < max {
-                for i in 0..MAX_WORKER_SLOTS {
-                    let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
-                    if move free is .Some(held) {
-                        std.sys.Fs.remove("$dir/holding") ?? {}
-                        return .Some(move held)
-                    }
-                }
-            }
+            let slot = poll_slot(turns, entry.path(), request) ?? return .None
+            if move slot is .Some(held) { return .Some(move held) }
         }
         std.sys.Clock.sleep(std.time.millis(500))
+    }
+    .None
+}
+
+priv fn holding(dir: str, why: str) needs { std.sys.Fs } {
+    if (std.sys.Fs.read_text("$dir/holding") ?? "") != why { let _ = save_projects("$dir/holding", why) }
+}
+
+// Registered only after approval and account checks. The lease survives hub restarts.
+// Record the worker's own ceiling: a paused or lower-capacity space must not
+// reserve a slot it cannot take. A stalled poller loses its reservation after 5s.
+@derive(Copy, std.Json) priv struct SlotTurn { number: u64, ceiling: u64, beat: u64 }
+
+priv struct SlotRequest { dir: str, pool: str, node: str = "Local", seats: u64 = 1 }
+
+/// One poll under the physical admission lock. Rank by registration, never directory order.
+priv fn poll_slot(turns: str, entry: str, request: SlotRequest) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("${request.dir}/stop")? { return .None }
+    let max = if request.node == "Local" { told_slots(request.pool) } else { if request.seats > MAX_WORKER_SLOTS { MAX_WORKER_SLOTS } else { if request.seats == 0 { 1 } else { request.seats } } }
+    let cap = if request.node == "Local" { fresh_capacity(request.pool, "Local", unix_now()) } else { Capacity { slots: max } }
+    let limit = if cap.slots < max { cap.slots } else { max }
+    let occupied = 0u64
+    for i in 0..MAX_WORKER_SLOTS {
+        let free = std.sys.Fs.try_lock_path("$turns/slot-$i")?
+        if move free is .Some(held) { held.release() } else { occupied += 1 }
+    }
+    let now = std.sys.Clock.now()
+    let mine = std.json.decode<SlotTurn>(std.sys.Fs.read_text("$entry/turn") ?? "") ?? SlotTurn { number: 0, ceiling: 0, beat: 0 }
+    let last = 0u64
+    let ahead = 0u64
+    let queue = "$turns/waiters"
+    for item in std.sys.Fs.list(queue)? {
+        if !item.name.starts_with(".turn-") { continue }
+        let path = "$queue/${item.name}"
+        if path == entry { continue }
+        let other = std.json.decode<SlotTurn>(std.sys.Fs.read_text("$path/turn") ?? "") ?? continue
+        let probe = std.sys.Fs.try_lock_path("$path/live") catch { e => { if !(std.sys.Fs.exists(path) ?? true) { continue }; fail e } }
+        if move probe is .Some(dead) {
+            dead.release()
+            std.sys.Fs.remove_tree(path) ?? {}
+            continue
+        }
+        if other.number > last { last = other.number }
+        if mine.number != 0 && other.number >= mine.number { continue }
+        if other.ceiling > occupied && other.beat > 0 && now >= other.beat && now - other.beat <= 5000000000 { ahead += 1 }
+    }
+    if mine.number == 0 { mine.number = last + 1 }
+    mine.ceiling = limit
+    mine.beat = now
+    let measurement = measurement_words(turns)
+    let why = if !measurement.is_empty() { measurement.clone() }
+        else if cap.slots == 0 { "Resource hold · ${cap.reason}" }
+        else if max == 0 { "No slots enabled · paused or limited by resources" }
+        else if occupied >= limit { "Eligible · waiting for running leases to fall below $limit ($occupied across Spaces)" }
+        else if ahead > 0 { "Eligible · $ahead earlier ${if ahead == 1 { "request has" } else { "requests have" }} priority for the next slot" }
+        else { "" }
+    if !why.is_empty() {
+        std.sys.Fs.write_atomic("$entry/turn", std.bytes.of_str(std.json.encode(mine)).view_of())?
+        holding(request.dir, why)
+        return .None
+    }
+    let admitted = try_admit_slot(turns, request.pool, request.node, request.seats)?
+    if move admitted is .Some(held) {
+        std.sys.Fs.remove("$entry/turn") ?? {}
+        std.sys.Fs.remove("${request.dir}/holding") ?? {}
+        return .Some(move held)
     }
     .None
 }
@@ -406,6 +808,8 @@ test "a process tree is found in any order and leaves others out" {
 fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, opts) ?? return Reply { status: NO_START, output: NO_LAUNCH.clone() }
+    // Only now is an agent at work. The hub learns it from here, also over the relay.
+    let _ = save_projects("$dir/progress", AGENT_BEGAN)
     let out = std.bytes.Bytes.new()
     let err = std.bytes.Bytes.new()
     let until = std.sys.Clock.now() + limit
@@ -458,7 +862,9 @@ fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply ne
     kept.push_bytes(out.view_of())
     let text = std.text.from_utf8_lossy(kept.view_of())
     if status == DONE && !text.is_empty() { return Reply { status, output: text.clone(), todo } }
-    Reply { status, todo, output: "$text\n${std.text.from_utf8_lossy(err.view_of())}" }
+    let diagnostic = std.text.from_utf8_lossy(err.view_of())
+    let error = if agent == CLAUDE && status.starts_with("Failed") && claude_refusal(diagnostic) { diagnostic.clone() } else { "" }
+    Reply { status, todo, error, output: "$text\n$diagnostic" }
 }
 
 test "ending an agent also ends a command in its own process group" {
@@ -487,10 +893,15 @@ fn valid_label(name: str) -> bool {
 /// Where a worker says that it is there. The version keeps a hub away from a mounted worker of another build.
 fn stamp_path(pool: str, node: str) -> str { "$pool/worker$RELAY_VERSION-$node" }
 
+// Mounted workers may write an mtime using a slightly different clock. Reject large
+// future stamps (for example after wall-clock rollback) without flapping on small skew.
+fn heartbeat_fresh(age: i64) -> bool { age >= -CLOCK_SKEW && age <= 20000000000 }
+
 fn roster(pool: str, node: str) -> Option<Vec<str>> needs { std.sys.Clock, std.sys.Fs } {
     let path = stamp_path(pool, node)
     let meta = std.sys.Fs.stat(path) ?? return .None
-    if std.sys.Clock.wall().ns - meta.modified.ns > 20000000000 { return .None }
+    let age = std.sys.Clock.wall().ns - meta.modified.ns
+    if !heartbeat_fresh(age) { return .None }
     let raw = std.sys.Fs.read_text(path) ?? return .None
     .Some(std.json.decode<Vec<str>>(raw) ?? return .None)
 }
@@ -550,9 +961,34 @@ test "a shared ticket can only be claimed once" {
     }
 }
 
+// A hub/transport may discover a cancellation or launch failure before a child
+// claims its ticket. Serialize the terminal write with that child's claim lock.
+// If a child already owns the ticket, let it report its real outcome instead.
+fn finish_unclaimed(dir: str, reply: Reply) -> bool needs { std.sys.Fs } {
+    let lock = std.sys.Fs.try_lock_path("$dir/lock") ?? return false
+    let .Some(guard) = move lock else { return false }
+    defer guard.release()
+    if std.sys.Fs.exists("$dir/result") ?? true { return true }
+    if std.sys.Fs.exists("$dir/claimed") ?? true { return false }
+    save_projects("$dir/result", std.json.encode(reply))
+}
+
 fn claim(dir: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.create_dir("$dir/claimed") ?? return false
     true
+}
+
+test "remote non-Git mappings remain read-only despite project workspace preferences" {
+    for mode in ["", "inplace", "copy", "worktree", "readonly"] {
+        let t = Ticket { node: "worker-1", agent: CODEX, prompt: "inspect", tree: "T-1-fixture", workspace_mode: mode.clone() }
+        assert worker_workspace(t, .None) is .ReadOnly
+        readonly_ticket(mut t)
+        let cmd = turn(t, "", "/plain")
+        assert cmd.args.contains("read-only") && !cmd.args.contains("workspace-write")
+    }
+    let t = Ticket { node: "Local", agent: CODEX, prompt: "inspect", tree: "T-1-fixture", workspace_mode: "inplace" }
+    assert worker_workspace(t, .None) is .InPlace
+    assert worker_workspace(Ticket { node: "worker-1", agent: CODEX, prompt: "inspect", tree: "T-1-fixture" }, .Git { root: "/repo", prefix: "", has_head: true }) is .Worktree
 }
 
 test "only a ticket with a worktree can edit, and never pushes by itself" {
@@ -580,4 +1016,191 @@ test "a run that was stopped shows what the agent did, not its raw stream" {
     let quiet = Reply { status: "Stopped", output: "{\"type\":\"system\"}\n" }
     unpack(mut quiet, 1)
     assert quiet.output == "It ended before it said anything."
+}
+
+test "heartbeats tolerate small mount clock skew but reject stale or far future stamps" {
+    assert heartbeat_fresh(-1000000000)
+    assert heartbeat_fresh(0)
+    assert heartbeat_fresh(20000000000)
+    assert !heartbeat_fresh(-6000000000)
+    assert !heartbeat_fresh(20000000001)
+}
+
+test "mounted worker heartbeat remains fresh through long awake work and observes a subsequent suspend" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/pool") ?? fail bsqlite.Error.Io
+        let w = SleepWatch {}
+        let path = "/pool/awake-mac"
+        let stamp = stamp_path("/pool", "mac")
+        let agents = std.json.encode(["Codex"].to_vec())
+        let last = mounted_heartbeat(mut w, path, stamp, agents, 0)
+        // A normal job that lasts more than the ambiguous gap threshold continues
+        // to sample its host and renew the same mounted worker heartbeat.
+        for _ in 0..180u64 {
+            std.sys.Clock.sleep(std.time.seconds(1))
+            last = mounted_heartbeat(mut w, path, stamp, agents, last)
+        }
+        let ticket = Ticket { node: "mac", agent: CODEX, prompt: "next job" }
+        assert ticket_awake(w, ticket)
+        // Fake filesystem metadata does not share the virtual wall clock. Verify
+        // the heartbeat's actual monotonic renewal cadence and persisted roster.
+        assert w.last >= last && w.last - last < 5000000000
+        assert (std.sys.Fs.read_text(stamp) ?? "") == agents
+        std.sys.Clock.sleep(std.time.seconds(28800))
+        let renewed = mounted_heartbeat(mut w, path, stamp, agents, last)
+        assert !ticket_awake(w, ticket)
+        assert renewed == w.last
+        assert (std.sys.Fs.read_text(stamp) ?? "") == agents
+    }
+}
+
+priv fn fixture_poll_slot(turns: str, entry: str, request: SlotRequest) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
+    poll_slot(turns, entry, request) ?? { assert false; .None }
+}
+
+test "slot probe filesystem failure is not capacity contention" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.test.TempDir.new_in("/tmp", "slot-io-") ?? { assert false; return }
+        defer temp.close_quiet()
+        let root = temp.path()
+        let entry = "$root/request"
+        std.sys.Fs.make_dir_all(entry) ?? { assert false; return }
+        // No queue directory: its listing is an admission IO error.
+        let failed = false
+        let slot = poll_slot(root, entry, SlotRequest { dir: entry.clone(), pool: root.clone() }) ?? { failed = true; .None }
+        if move slot is .Some(held) { held.release(); assert false }
+        assert failed
+        // An explicit Stop still wins before probing.
+        assert save_projects("$entry/stop", "")
+        let stopped = fixture_poll_slot(root, entry, SlotRequest { dir: entry.clone(), pool: root.clone() })
+        if move stopped is .Some(held) { held.release(); assert false }
+    }
+}
+
+test "1198 sustained late polls cannot take the fourth slot before an eligible waiter" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.test.TempDir.new_in("/tmp", "fair-") ?? { assert false; return }
+        defer temp.close_quiet()
+        let root = temp.path()
+        let queue = "$root/waiters"
+        let old = "$queue/.turn-old"
+        let first = SlotRequest { dir: old.clone(), pool: root.clone() }
+        std.sys.Fs.make_dir_all(old) ?? fail bsqlite.Error.Io
+        let .Some(lease) = (std.sys.Fs.try_lock_path("$old/live") ?? .None) else { assert false; return }
+        defer lease.release()
+        assert save_projects("$root/slots", "4")
+        save_capacity(root, "Local", Resources { cpu: 5, cores: 8, memory: 18000000, disk: 80000000 }, unix_now())
+        let .Some(a) = (std.sys.Fs.try_lock_path("$root/slot-0") ?? .None) else { assert false; return }
+        defer a.release()
+        let .Some(b) = (std.sys.Fs.try_lock_path("$root/slot-1") ?? .None) else { assert false; return }
+        defer b.release()
+        let .Some(c) = (std.sys.Fs.try_lock_path("$root/slot-2") ?? .None) else { assert false; return }
+        defer c.release()
+        let .Some(d) = (std.sys.Fs.try_lock_path("$root/slot-3") ?? .None) else { assert false; return }
+        if move fixture_poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
+        assert (std.sys.Fs.read_text("$old/holding") ?? "").contains("4 across Spaces")
+        d.release()
+        for i in 0..16u64 {
+            let newer = std.test.TempDir.new_in(queue, "turn-") ?? fail bsqlite.Error.Io
+            defer newer.close_quiet()
+            if move fixture_poll_slot(root, newer.path(), SlotRequest { dir: newer.path().clone(), pool: root.clone() }) is .Some(won) { won.release(); assert false }
+            assert (std.sys.Fs.read_text("${newer.path()}/holding") ?? "").contains("1 earlier")
+        }
+        let .Some(slot) = fixture_poll_slot(root, old, first) else { assert false; return }
+        slot.release()
+        assert !(std.sys.Fs.exists("$old/holding") ?? true)
+    }
+}
+
+test "1198 a paused space, pressure, measurement, stop and abandoned turns" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.test.TempDir.new_in("/tmp", "holds-") ?? { assert false; return }
+        defer temp.close_quiet()
+        let root = temp.path()
+        let old = "$root/waiters/.turn-1"
+        let next = "$root/waiters/.turn-2"
+        let first = SlotRequest { dir: old.clone(), pool: old.clone() }
+        let second = SlotRequest { dir: next.clone(), pool: next.clone() }
+        std.sys.Fs.make_dir_all(old) ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all(next) ?? fail bsqlite.Error.Io
+        {
+            let .Some(lease) = (std.sys.Fs.try_lock_path("$old/live") ?? .None) else { assert false; return }
+            defer lease.release()
+            assert save_projects("$old/slots", "0")
+            if move fixture_poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
+            assert (std.sys.Fs.read_text("$old/holding") ?? "").contains("paused")
+            let .Some(slot) = fixture_poll_slot(root, next, second) else { assert false; return }
+            slot.release()
+            assert save_projects("$old/slots", "1")
+            save_capacity(old, "Local", Resources { disk: 1 }, unix_now())
+            if move fixture_poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
+            assert (std.sys.Fs.read_text("$old/holding") ?? "").contains("Low disk")
+            std.sys.Fs.remove(capacity_path(old, "Local")) ?? fail bsqlite.Error.Io
+            let .Some(meter) = (std.sys.Fs.try_lock_path("$root/measurement.lock") ?? .None) else { assert false; return }
+            if move fixture_poll_slot(root, old, first) is .Some(won) { won.release(); assert false }
+            assert (std.sys.Fs.read_text("$old/holding") ?? "").contains("Benchmark")
+            meter.release()
+            // A live but stalled worker cannot keep a slot reserved indefinitely.
+            let stale = SlotTurn { number: 1, ceiling: 1, beat: 0 }
+            assert save_projects("$old/turn", std.json.encode(stale))
+            let .Some(open) = fixture_poll_slot(root, next, second) else { assert false; return }
+            open.release()
+        }
+        let .Some(free) = fixture_poll_slot(root, next, second) else { assert false; return }
+        free.release()
+        assert !(std.sys.Fs.exists(old) ?? true)
+        assert save_projects("$next/stop", "")
+        if move fixture_poll_slot(root, next, second) is .Some(won) { won.release(); assert false }
+    }
+}
+
+fn alias_record(path: str, fresh: u64) -> u64 needs { std.sys.Fs } {
+    let old = std.json.decode<u64>(std.sys.Fs.read_text(path) ?? "") ?? 0
+    if old > 0 { return old }
+    if fresh == 0 || !save_projects(path, "$fresh") { return 0 }
+    fresh
+}
+
+fn quota_alias(home: str, folder: str, identity: str) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    if folder.is_empty() || identity.is_empty() { return 0 }
+    let root = account_root(home)
+    let .Some(lock) = std.sys.Fs.try_lock_path("$root/quota.lock") ?? return 0 else { return 0 }
+    defer lock.release()
+    let path = "$root/quota-${identity_hash(folder)}-${identity_hash(identity)}.json"
+    let old = alias_record(path, 0)
+    if old > 0 { return old }
+    let cmd = std.sys.argv_command(["/usr/bin/uuidgen"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 1000000000)
+    let result = execute(cmd)
+    if result.status != DONE || result.output.trim().len() != 36 { return 0 }
+    alias_record(path, identity_hash(result.output))
+}
+
+test "opaque quota alias survives restart and corrupt records never use a guessed identity" {
+    provide { std.sys.MemFs } {
+        assert alias_record("/alias", 0) == 0
+        assert alias_record("/alias", 71) == 71
+        assert alias_record("/alias", 99) == 71
+        assert save_projects("/alias", "broken")
+        assert alias_record("/alias", 0) == 0
+        assert alias_record("/alias", 93) == 93
+    }
+}
+
+test "quota alias releases on reuse and failure and respects contention" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let root = account_root("/fixture")
+        std.sys.Fs.make_dir_all(root) ?? fail bsqlite.Error.Io
+        let folder = "private-a"
+        let identity = "fixture"
+        assert alias_record("$root/quota-${identity_hash(folder)}-${identity_hash(identity)}.json", 71) == 71
+        for i in 0..2u64 { assert quota_alias("/fixture", folder, identity) == 71 }
+        let .Some(held) = std.sys.Fs.try_lock_path("$root/quota.lock")? else { fail bsqlite.Error.Io }
+        assert quota_alias("/fixture", folder, identity) == 0
+        held.release()
+        assert quota_alias("/fixture", "private-b", identity) == 0
+        assert quota_alias("/fixture", folder, identity) == 71
+    }
 }

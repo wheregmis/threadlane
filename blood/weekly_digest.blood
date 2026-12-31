@@ -1,0 +1,294 @@
+namespace threadlane
+
+// Completed Monday–Sunday in the board owner's local calendar, and the week before it. A calendar
+// week can be 167 or 169 hours; subtracting 604800 seconds would shift the boundary at DST.
+@derive(std.Json) struct DigestBounds { before: u64 = 0, start: u64 = 0, end: u64 = 0 }
+priv fn local_midnight(day: i64) -> i64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let wall = day * 86400
+    let before = wall - offset(wall - 86400)?
+    let after = wall - offset(wall + 86400)?
+    if offset(before)? == wall - before || offset(after)? != wall - after { before } else { after }
+}
+fn digest_bounds(now: i64) -> DigestBounds needs { std.sys.Clock } {
+    if now < 15 * 86400 { return DigestBounds {} }
+    let day = (now + (offset(now) ?? return DigestBounds {})) / 86400
+    let monday = day - (day + 3) % 7
+    DigestBounds { before: (local_midnight(monday - 14) ?? return DigestBounds {}).to_u64(), start: (local_midnight(monday - 7) ?? return DigestBounds {}).to_u64(), end: (local_midnight(monday) ?? return DigestBounds {}).to_u64() }
+}
+
+@derive(std.Json) struct DigestCause { name: str, count: u64 = 0 }
+@derive(std.Json) struct DigestRef { project: u64, task: u64, name: str }
+@derive(std.Json) struct DigestWeek {
+    delivered: u64 = 0
+    reviews: u64 = 0
+    rework: u64 = 0
+    ended: u64 = 0
+    failed: u64 = 0
+    retries: u64 = 0
+    unchanged: u64 = 0
+    blockers: u64 = 0
+    queue: u64 = 0
+    decision: u64 = 0
+    measured: u64 = 0
+    used: Used = Used {}
+    usage_runs: u64 = 0
+    token_runs: u64 = 0
+    cost_runs: u64 = 0
+    causes: Vec<DigestCause> = []
+    records: Vec<DigestRef> = []
+}
+@derive(std.Json) struct WeeklyDigest { bounds: DigestBounds = DigestBounds {}, current: DigestWeek = DigestWeek {}, prior: DigestWeek = DigestWeek {}, dates: str = "" }
+
+priv fn in_week(at: u64, bounds: DigestBounds) -> u64 { if at >= bounds.start && at < bounds.end { 2 } else if at >= bounds.before && at < bounds.start { 1 } else { 0 } }
+priv fn cause(mut w: DigestWeek, name: str) {
+    for row in mut w.causes { if row.name == name { row.count += 1; return } }
+    w.causes.push(DigestCause { name: name.clone(), count: 1 })
+}
+priv fn record(mut w: DigestWeek, project: u64, task: u64, name: str, gone: u64) {
+    if gone == DELETED || name.is_empty() || w.records.len() >= 8 || w.records.any(|x| x.task == task) { return }
+    w.records.push(DigestRef { project, task, name: "T-$task ${headline(name, 72)}" })
+}
+priv fn date_word(at: u64) -> str needs { std.sys.Clock } {
+    let t = std.time.local(std.time.Timestamp { ns: at.to_i64() * 1000000000 }) ?? return ""
+    std.time.format_civil(t, "%b %d")
+}
+
+// Usage is attributed to the same last recorded turn timestamp as Usage, not guessed from model/session
+// totals. Retried/resumed turns are already accumulated into Spent.sum. No extra inference or provider call.
+fn weekly_digest(mut db: bsqlite.Database, bounds: DigestBounds, project: u64 = 0) -> WeeklyDigest needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if bounds.before == 0 || bounds.start <= bounds.before || bounds.end <= bounds.start { return WeeklyDigest {} }
+    let weeks = [DigestWeek {}, DigestWeek {}, DigestWeek {}]
+    let seen = Set.new<u64>()
+    let completed = Map.new<u64, u64>()
+    let rows = read_sql(mut db, "SELECT r.id, r.task, t.project, t.title, t.gone, t.chat, r.status, r.live, r.publish, r.prompt, r.delegated, r.routine, r.routine_result, r.used, r.at, r.tries, r.failure, COALESCE(NULLIF((SELECT MAX(at) FROM steps WHERE run = r.id AND live = 0), 0), r.at), EXISTS(SELECT 1 FROM decisions WHERE run = r.id AND request IN ('ask','plan')), EXISTS(SELECT 1 FROM decisions WHERE run = r.id AND request IN ('ask','plan') AND auto = 0) FROM runs r JOIN tasks t ON t.id = r.task WHERE (? = 0 OR t.project = ?) ORDER BY COALESCE(NULLIF((SELECT MAX(at) FROM steps WHERE run = r.id AND live = 0), 0), r.at), r.id", [num(project), num(project)])?
+    for i in 0..rows.len() {
+        let (id, task, owner) = (num_at(rows, i, 0), num_at(rows, i, 1), num_at(rows, i, 2))
+        let (name, gone, kind) = (text_at(rows, i, 3), num_at(rows, i, 4), num_at(rows, i, 5))
+        let (status, live, publish) = (text_at(rows, i, 6), num_at(rows, i, 7) != 0, num_at(rows, i, 8) != 0)
+        let (prompt, delegated, routine, outcome) = (text_at(rows, i, 9), text_at(rows, i, 10), num_at(rows, i, 11), text_at(rows, i, 12))
+        let report = text_at(rows, i, 13)
+        let use_week = in_week(num_at(rows, i, 14), bounds)
+        if use_week > 0 && !report.is_empty() && (try std.json.decode<Spent>(report)) is .Ok(spent) {
+            weeks[use_week].used = both(weeks[use_week].used, spent.sum)
+            weeks[use_week].usage_runs += 1
+            if spent.sum.input + spent.sum.output > 0 { weeks[use_week].token_runs += 1 }
+            if spent.sum.cost > 0 { weeks[use_week].cost_runs += 1 }
+        }
+        if live { continue }
+        let ended_week = in_week(num_at(rows, i, 17), bounds)
+        let decision = num_at(rows, i, 18) != 0
+        let owner_decision = num_at(rows, i, 19) != 0
+        let review = delegated == "review" || prompt.ends_with(REVIEW_FORM)
+        // A resolved question is not a delivery. Deleted rows keep usage/timing, but their erased
+        // prompt and decisions make historical task/review classification no longer verifiable.
+        let delivery = status == DONE && !decision && !publish && kind == TASK && gone != DELETED && routine == 0 && delegated != "news"
+        let first = delivery && !seen.contains(task)
+        if delivery { let _ = seen.insert(task) }
+        if ended_week == 0 { continue }
+        completed.insert(id, ended_week)
+        let w = weeks[ended_week].clone()
+        w.ended += 1
+        w.retries += num_at(rows, i, 15)
+        if outcome == "unchanged" { w.unchanged += 1 }
+        if first { if review { w.reviews += 1 } else { w.delivered += 1 }; record(mut w, owner, task, name, gone) }
+        if status == DONE && prompt.starts_with(REVIEW_BACK) && !decision { w.rework += 1 }
+        if !one_of([STOPPED, DECLINED, CANCELLED], status) && (outcome == "failure" || status != DONE) {
+            w.failed += 1
+            let failure = text_at(rows, i, 16)
+            cause(mut w, if failure.is_empty() { "Unclassified failure" } else { failure })
+            record(mut w, owner, task, name, gone)
+        }
+        if outcome == "blocker" || owner_decision { w.blockers += 1; cause(mut w, "Decision or blocker"); record(mut w, owner, task, name, gone) }
+        weeks[ended_week] = move w
+    }
+    // Complete timing histories only. Retries share one run and therefore contribute their intervals exactly once.
+    let steps = read_sql(mut db, "SELECT s.run, s.at, s.what, s.live FROM steps s JOIN runs r ON r.id = s.run JOIN tasks t ON t.id = r.task WHERE r.live = 0 AND (? = 0 OR t.project = ?) ORDER BY s.run, s.id", [num(project), num(project)])?
+    let run = 0u64
+    let since = 0u64
+    let status = ""
+    let queue = 0u64
+    let decision = 0u64
+    let valid = false
+    let began = false
+    for i in 0..steps.len() {
+        let id = num_at(steps, i, 0)
+        let at = num_at(steps, i, 1)
+        let next = text_at(steps, i, 2)
+        let live = num_at(steps, i, 3) != 0
+        if id != run {
+            run = id; since = at; status = next.clone(); queue = 0; decision = 0
+            valid = at > 0 && live && (next == QUEUED || next == NEXT)
+            began = false
+        } else {
+            if at < since || since == 0 { valid = false }
+            if valid { if (!began && before_start(status)) || status == NEXT || status == QUEUED { queue += at - since }; if status == WAITING || status == DONE { decision += at - since } }
+            // A retry queued from a running attempt starts a new launch interval. Tool approval does not.
+            if next == QUEUED || next == NEXT { began = false }
+            if next == RUNNING { began = true }
+            since = at; status = next.clone()
+        }
+        if !live && valid {
+            let idx = completed.lookup(id) ?? 0
+            if idx > 0 { weeks[idx].queue += queue; weeks[idx].decision += decision; weeks[idx].measured += 1 }
+            valid = false
+        }
+    }
+    WeeklyDigest { bounds: bounds.clone(), current: weeks[2].clone(), prior: weeks[1].clone(), dates: "${date_word(bounds.start)}–${date_word(bounds.end - 1)} vs ${date_word(bounds.before)}–${date_word(bounds.start - 1)}" }
+}
+
+fn digest_empty(w: DigestWeek) -> bool { w.ended == 0 && w.usage_runs == 0 }
+
+fn digest_lines(d: WeeklyDigest) -> Vec<Figure> {
+    let a = d.current
+    let b = d.prior
+    let rows: Vec<Figure> = [
+        Figure { name: "First completed tasks", value: "${a.delivered} / ${b.delivered}" },
+        Figure { name: "Completed reviews / rework", value: "${a.reviews} / ${a.rework} vs ${b.reviews} / ${b.rework}" },
+        Figure { name: "Runs ended (failed)", value: "${a.ended} (${a.failed}) / ${b.ended} (${b.failed})" },
+        Figure { name: "Retries / unchanged checks", value: "${a.retries} / ${a.unchanged} vs ${b.retries} / ${b.unchanged}" },
+        Figure { name: "Blockers or decisions", value: "${a.blockers} / ${b.blockers}" },
+        Figure { name: "Queue wait, total", value: "${if a.measured > 0 { time_words(a.queue.to_i64()) } else { "Unavailable" }} / ${if b.measured > 0 { time_words(b.queue.to_i64()) } else { "Unavailable" }}" },
+        Figure { name: "Decision wait, total", value: "${if a.measured > 0 { time_words(a.decision.to_i64()) } else { "Unavailable" }} / ${if b.measured > 0 { time_words(b.decision.to_i64()) } else { "Unavailable" }}" },
+        Figure { name: "Timing coverage", value: "${a.measured}/${a.ended} vs ${b.measured}/${b.ended}" },
+        Figure { name: "Reported tokens (input + output)", value: "${if a.token_runs > 0 { "${a.used.input + a.used.output}" } else { "Unavailable" }} / ${if b.token_runs > 0 { "${b.used.input + b.used.output}" } else { "Unavailable" }}" },
+        Figure { name: "Reported API-equivalent estimate (not billed)", value: "${if a.cost_runs > 0 { money_words(a.used.cost) } else { "Unavailable" }} / ${if b.cost_runs > 0 { money_words(b.used.cost) } else { "Unavailable" }}" },
+        Figure { name: "Actual subscription/API charges", value: "Unavailable (not recorded)" },
+        Figure { name: "Token / cost-report coverage", value: "${a.token_runs} / ${a.cost_runs} vs ${b.token_runs} / ${b.cost_runs}" }]
+    for c in a.causes {
+        let prior = 0u64
+        for other in b.causes { if other.name == c.name { prior = other.count } }
+        rows.push(Figure { name: "Cause: ${c.name}", value: "${c.count} / $prior" })
+    }
+    for c in b.causes { if !a.causes.any(|x| x.name == c.name) { rows.push(Figure { name: "Cause: ${c.name}", value: "0 / ${c.count}" }) } }
+    move rows
+}
+
+// Persist the completed calendar-week boundary with other local notification state before dispatching.
+// An empty week is evaluated once and does not generate a stale/repeated reminder.
+fn digest_notice(mut s: State, d: WeeklyDigest) -> Option<Alert> {
+    if option_of(s, "weekly-digest") != "1" || d.bounds.end == 0 || d.bounds.end <= s.digest_week { return .None }
+    s.digest_week = d.bounds.end
+    if digest_empty(d.current) { return .None }
+    let a = d.current
+    .Some(Alert { id: "digest-${d.bounds.end}", title: "Weekly agent activity", body: "${a.delivered} completed tasks · ${a.reviews} reviews · ${a.failed} failed runs · ${a.blockers} blockers. See Usage for the comparison." })
+}
+
+fn digest_card(s: State, mut v: ui.View<Msg>) {
+    let d = s.view.digest
+    section(mut v, "digest", "Weekly activity", 0) { mut v =>
+        para(mut v, "scope", "This space · ${if d.dates.is_empty() { "Previous completed calendar weeks" } else { d.dates.clone() }}", meta(mut v))
+        if linked(s).is_none() {
+            let enabled = option_of(s, "weekly-digest") == "1"
+            row_button(mut v, "digest-notify", if enabled { "Weekly notification on" } else { "Weekly notification off" }, "Toggle weekly digest notification", .Option("weekly-digest", if enabled { "" } else { "1" }))
+        }
+        if d.bounds.end == 0 { para(mut v, "missing", "Weekly metrics unavailable; reopen Usage to refresh.", muted(mut v)); return }
+        if digest_empty(d.current) { para(mut v, "empty", "No completed activity or usage in the most recent week.", muted(mut v)) }
+        let lines = digest_lines(d)
+        for n in 0..lines.len() {
+            v.col("metric$n", ui.Box { gap: 3.0, pad: ui.Insets.xy(10.0, 5.0) }) { mut v =>
+                para(mut v, "name", lines[n].name, muted(mut v))
+                para(mut v, "value", lines[n].value, body(mut v))
+            }
+        }
+        para(mut v, "note", "Current / prior week. Usage is attributed to the last reported turn; costs are estimates, not subscription bills. Successful retry causes are unavailable. Deleted task details are excluded from delivery and review counts; usage and timing remain.", meta(mut v))
+        for ref in d.current.records {
+            for i in 0..s.projects.len() {
+                if s.projects[i].id != ref.project || s.projects[i].gone_as == DELETED { continue }
+                let .Some(k) = spot(s.projects[i], ref.task) else { continue }
+                if s.projects[i].tasks[k].gone == DELETED { continue }
+                row_button(mut v, "task-${ref.task}", "${project_name(s.projects[i])}: ${ref.name}", "Open ${ref.name}", .Open(i, k))
+            }
+        }
+    }
+}
+
+priv fn fixture_digest_run(mut db: bsqlite.Database, task: u64, at: u64, r: Run, used: Used, timed: bool) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = enqueue(mut db, task, r)?
+    assert id > 0
+    let _ = run_sql(mut db, "UPDATE runs SET status = ?, live = 0, at = ?, used = ?, tries = ?, routine_result = ?, failure = ? WHERE id = ?", [txt(r.status), num(at), txt(if used.input + used.output + used.cost > 0 { std.json.encode(Spent { sum: used }) } else { "" }), num(r.tries), txt(r.routine_result), txt(if r.status != DONE { "capacity" } else { "" }), num(id)])?
+    let _ = run_sql(mut db, "DELETE FROM steps WHERE run = ?", [num(id)])?
+    if timed { for (time, what, live) in [(at - 100, QUEUED, 1u64), (at - 80, WAITING, 1u64), (at - 50, RUNNING, 1u64), (at, r.status.clone(), 0u64)] { let _ = run_sql(mut db, "INSERT INTO steps(run, at, what, live) VALUES(?, ?, ?, ?)", [num(id), num(time), txt(what), num(live)])? } }
+    id
+}
+
+test "weekly calendar boundaries handle DST in both directions" {
+    provide { Berlin2026 } {
+        let spring = digest_bounds(1774857600)
+        assert spring.before == 1773615600 && spring.start == 1774220400 && spring.end == 1774821600
+        assert spring.end - spring.start == 167 * 3600 && spring.start - spring.before == 168 * 3600
+        let autumn = digest_bounds(1793001600)
+        assert autumn.before == 1791756000 && autumn.start == 1792360800 && autumn.end == 1792969200
+        assert autumn.end - autumn.start == 169 * 3600
+        assert in_week(spring.start, spring) == 2 && in_week(spring.start - 1, spring) == 1 && in_week(spring.end, spring) == 0
+    }
+}
+
+test "weekly metrics reconcile usage, unique deliveries, retries, decisions, deleted tasks and empty-notification policy" {
+    provide { std.sys.MemFs, Berlin2026 } {
+        std.sys.Fs.make_dir_all("/digest-test") ?? fail bsqlite.Error.Io
+        let db = open_store("/digest-test")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/first")?
+        add_project(mut db, "/other")?
+        let b = digest_bounds(1774857600)
+        let base = Run { task: 0, agent: "Codex", status: DONE }
+        let old = add_task(mut db, 1, "Prior and resumed", TASK, [])?
+        let _ = fixture_digest_run(mut db, old, b.start - 100, base, Used { input: 10, output: 5 }, true)?
+        let _ = fixture_digest_run(mut db, old, b.start + 100, Run { tries: 2, ..base.clone() }, Used { input: 20, output: 10 }, true)?
+        let fresh = add_task(mut db, 1, "Archived completed work", TASK, [])?
+        let _ = fixture_digest_run(mut db, fresh, b.start + 200, base, Used { input: 100, output: 20, cost: 3000 }, true)?
+        let _ = run_sql(mut db, "UPDATE tasks SET gone = 1 WHERE id = ?", [num(fresh)])?
+        let routine = insert_routine(mut db, Routine { project: 1, rule: "every 1h", agent: "Codex", node: "Local" }, "Routine", 1)?
+        let routine_task = num_at(read_sql(mut db, "SELECT task FROM routines WHERE id = ?", [num(routine)])?, 0, 0)
+        let _ = fixture_digest_run(mut db, routine_task, b.start + 300, Run { routine, routine_result: "unchanged", ..base.clone() }, Used { input: 5, output: 1 }, true)?
+        let reviewed = add_task(mut db, 1, "Review", TASK, [])?
+        let _ = fixture_digest_run(mut db, reviewed, b.start + 400, Run { delegated: "review", ..base.clone() }, Used { input: 8, output: 2 }, true)?
+        let deleted = add_task(mut db, 1, "Erase details", TASK, [])?
+        let _ = fixture_digest_run(mut db, deleted, b.start + 500, base, Used { input: 50 }, false)?
+        let _ = run_sql(mut db, "UPDATE tasks SET gone = 2, title = '' WHERE id = ?", [num(deleted)])?
+        let failed = add_task(mut db, 1, "Failed", TASK, [])?
+        let _ = fixture_digest_run(mut db, failed, b.start + 600, Run { status: "Failed", tries: 1, ..base.clone() }, Used {}, true)?
+        let asks = add_task(mut db, 1, "Needs decision", TASK, [])?
+        let ask = fixture_digest_run(mut db, asks, b.start + 700, base, Used {}, true)?
+        let _ = run_sql(mut db, "INSERT INTO decisions(run, request, question, answer, at, auto, delivered) VALUES(?, 'ask', 'Choice?', 'Yes', ?, 0, 1)", [num(ask), num(b.start + 690)])?
+        let other = add_task(mut db, 2, "Other project", TASK, [])?
+        let _ = fixture_digest_run(mut db, other, b.start + 800, base, Used { input: 9, output: 1 }, false)?
+        let boundary = add_task(mut db, 1, "Next week", TASK, [])?
+        let _ = fixture_digest_run(mut db, boundary, b.end, base, Used {}, true)?
+        let d = weekly_digest(mut db, b)?
+        assert d.current.delivered == 2 && d.prior.delivered == 1 && d.current.reviews == 1
+        assert d.current.ended == 8 && d.current.failed == 1 && d.current.retries == 3 && d.current.unchanged == 1 && d.current.blockers == 1
+        assert d.current.measured == 6 && d.current.queue == 120 && d.current.decision == 180
+        assert d.current.used.input == 192 && d.current.used.output == 34 && d.current.used.cost == 3000 && d.current.token_runs == 6 && d.current.cost_runs == 1
+        assert d.current.records.any(|r| r.task == fresh) && !d.current.records.any(|r| r.task == deleted)
+        let s = State { projects: [] }
+        let _ = sync(mut db, mut s)?
+        assert std.json.encode(total_use(group_use(s, 0, b.start.to_i64()))) == std.json.encode(d.current.used)
+        let project = weekly_digest(mut db, b, 1)?
+        assert project.current.delivered == 1 && project.current.used.input == 183 && project.current.used.output == 33
+        assert !project.current.records.any(|r| r.project == 2)
+        assert digest_notice(mut s, d).is_none() && s.digest_week == 0
+        s.options.push(Choose { name: "weekly-digest", value: "1" })
+        let notice = digest_notice(mut s, d) ?? fail bsqlite.Error.Io
+        assert notice.id == "digest-${b.end}" && open_alert(s, notice.id) is .Go(.Usage) && digest_notice(mut s, d).is_none()
+        let empty = WeeklyDigest { bounds: DigestBounds { before: b.start, start: b.end, end: b.end + 604800 } }
+        assert digest_notice(mut s, empty).is_none() && s.digest_week == empty.bounds.end
+    }
+}
+
+test "weekly launch queue excludes approvals after an agent has begun" {
+    provide { std.sys.MemFs, Berlin2026 } {
+        std.sys.Fs.make_dir_all("/digest-approval") ?? fail bsqlite.Error.Io
+        let db = open_store("/digest-approval")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/test")?
+        let b = digest_bounds(1774857600)
+        let task = add_task(mut db, 1, "Run with approval", TASK, [])?
+        let r = fixture_digest_run(mut db, task, b.start + 100, Run { task: 0, agent: "Codex", status: DONE }, Used {}, false)?
+        for (at, what, live) in [(b.start, QUEUED, 1u64), (b.start + 10, APPROVED, 1u64), (b.start + 20, RUNNING, 1u64), (b.start + 30, WAITING, 1u64), (b.start + 40, APPROVED, 1u64), (b.start + 60, RUNNING, 1u64), (b.start + 100, DONE, 0u64)] {
+            let _ = run_sql(mut db, "INSERT INTO steps(run, at, what, live) VALUES(?, ?, ?, ?)", [num(r), num(at), txt(what), num(live)])?
+        }
+        let d = weekly_digest(mut db, b)?
+        assert d.current.measured == 1 && d.current.queue == 20 && d.current.decision == 10
+    }
+}

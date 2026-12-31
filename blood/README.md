@@ -1,6 +1,6 @@
 # Threadlane in Blood
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.26. From this folder on Apple Silicon with Xcode Command Line Tools installed, run
+Install [Blood](https://github.com/anomalyco/blood) 0.0.27. From this folder on Apple Silicon with Xcode Command Line Tools installed, run
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -57,6 +57,18 @@ together after it, and can be taken back until then.
    calls wait up to one hour. A missing answer expires closed.
 4. Reopen the task for the result. Enter a follow-up and choose **Resume**
    on a specific run. Starting a new task run creates a fresh session.
+
+While a task is running or waiting for capacity, choose **Queue follow-up** or use
+`threadlane queue T-1 "Also test CSV export"`. One text message can wait per task.
+Check it with `threadlane show T-1`. Choose **Withdraw** or use
+`threadlane withdraw T-1 ID` with the number shown. Withdrawal restores the
+text to the desktop editor. Once it becomes a run, the usual **Take back**
+and **Stop** controls apply.
+
+The message goes to the same session in a separate turn after a successful run.
+It never answers a question or approves an action. The usual launch rules apply.
+A stopped, failed, superseded or sessionless run leaves the message held for
+withdrawal. Scheduled waits still use the usual reply and Inbox controls.
 
 Threadlane saves the provider's native session ID and routes follow-ups to
 the original CLI and machine. Keep the same login, checkout and worker name.
@@ -230,6 +242,40 @@ looked at last. An export holds your prompts, results and rules, so keep it priv
 import only a file that you exported yourself. Routines in it start paused, machines are
 linked anew, and each project's folder has to be at the same place as before.
 
+### Local recovery snapshots
+
+While a local space's hub is running, Threadlane attempts a consistent SQLite recovery
+snapshot daily and keeps the seven newest completed copies, in that space's private
+`recovery/` folder. It retries failures hourly without discarding the previous copies.
+The host `/usr/bin/sqlite3` CLI performs a read-only `VACUUM INTO` (including committed
+WAL state); Linux users need their distribution's `sqlite3` package. Missing SQLite,
+low disk space or verification failure leaves the earlier snapshots in place.
+`threadlane check` shows the latest completed backup and any failed attempt.
+
+```sh
+threadlane space backup Main                # make one now
+threadlane space snapshots Main             # choose a completed snapshot ID
+threadlane space recover Main SNAPSHOT-ID Recovered
+# Review the displayed counts, then run the printed --confirm CHECKSUM command.
+```
+
+Recovery always creates a new space, never replaces the source board or deletes the
+snapshot. It verifies the stored SHA-256, schema and database integrity before
+publishing the isolated copy. Only the matching current database schema is accepted;
+older backups remain available for recovery with the matching app build. Restored
+projects and routines are paused, in-flight runs stopped, previously approved
+questions retained as history only, and automatic approvals/worker mappings reset.
+Queued and waiting merges need fresh approval. If a merge was being sent when the
+snapshot was taken, check GitHub for its outcome. Recovery never retries it.
+Old agent sessions and worktree references are cleared from the recovered board to
+prevent replay or accidentally operating on the original checkout. Re-enroll workers
+and review the recovered board before explicitly resuming projects and routines.
+
+Snapshots contain the database (which may include sensitive prompts, notes, results
+and diffs), not agent sign-ins, relay pairing keys, working directories, Git branches
+or external files. They stay on this computer; keep the folder private and make a
+separate backup if you need protection from loss of the computer.
+
 ## Open the board of another computer
 
 If you can sign in to your other computer with SSH, its board can show up here as a space:
@@ -304,6 +350,26 @@ threadlane clis model claude opus#high
 threadlane clis folder codex ~/.codex-work
 ```
 
+### Named account profiles (Codex and Claude)
+
+On a machine where agents run, use a separate authorized local profile for each account:
+```sh
+threadlane clis accounts codex add work 100
+threadlane clis accounts codex add personal 50
+threadlane clis accounts codex check work
+threadlane clis accounts codex
+threadlane clis accounts codex disable personal
+```
+The add command prints the CLI's own sign-in command for its private directory. Sign in separately and run check before it is eligible. Named Codex profiles require a file-backed ChatGPT sign-in exposing a stable account and user IDs (or a per-login owner ID); Claude profiles require a CLI status exposing account identity. The app hashes that identifier locally, checks it before each launch, and rejects a resume if the account has been replaced. The account pool is configured locally in each space (on an SSH / relay worker, configure it on that worker). Use only independently authorized accounts and respect provider plan limits. Higher priority is preferred; quota cooldowns are local and persistent. A named pool replaces implicit default selection for new sessions of that CLI. A native session remains tied to its original profile; disabling or changing eligibility does not switch that session to another account. Legacy sessions with no binding are not resumed through a named pool. If all eligible accounts are cooling down, an unstarted run waits without holding a worker slot. Profiles with missing sign-in require owner action. No account credentials or bindings are copied to the hub, a space export or the relay. Settings shows local profile summaries. Hub and workers must use matching builds: older hubs cannot interpret the new account-wait result safely.
+
+### Claude subscription access
+
+When Claude Code refuses subscription access, Threadlane keeps the failed turn and its worktree for review. The message does not establish a billing cause. There is no timed retry or automatic handoff. A native session still requires the original machine and account.
+
+Workers compare an opaque identifier derived from the verified login, so different profile names for that login share the hold. Unmanaged defaults have unknown identity and share one separate hold. A fresh task can still use another enabled, verified profile. The worker checks again after waiting for capacity. Already running turns are left alone.
+
+Use `threadlane clis access Claude` on the hub to list holds without contacting Claude. Match the hold ID in the failed turn. Verify access independently with the account owner before using `threadlane clis access Claude restored HOLD` with that ID. This clears only the matching hold. It does not restart failed work. Inspect partial edits before resuming or explicitly assigning a new task. Never paste credentials or payment details into a task.
+
 ## When an agent hits a limit or an outage
 
 A run that reaches a usage limit keeps its place and continues when the limit
@@ -335,6 +401,14 @@ In the terminal: `threadlane usage`, `threadlane usage 30` or `threadlane usage 
 `threadlane feed` follows everything as it happens, in every project of the space.
 `threadlane history T-1` lists when each run of one task waited, asked, worked and ended.
 
+**Approvals → Past decisions** and `threadlane decisions` show the latest 40 answers in
+a project. Use the run number to match an answer to **Run history** or
+`threadlane history T-1`. The source identifies the channel or automatic rule,
+never a person. Scope describes the request or project rule at the time. Later
+settings changes leave that record intact. Older entries show unknown source
+and scope when the board did not record them. Update linked clients and the
+hub together for board schema 39 and linked protocol 41.
+
 ## Give agents a role
 
 **Team** holds agents with a role: a name, instructions, a CLI, a model and an effort.
@@ -342,6 +416,9 @@ In the terminal: `threadlane usage`, `threadlane usage 30` or `threadlane usage 
 wherever you pick a CLI: for a task, a goal, Chat or a routine. Threadlane puts the
 instructions before the first message of each session. A lead sees your team and
 can give each task to the member that fits. The plan you approve names them.
+It also sees each member's CLI, the machine its work runs on and whether that machine is
+busy, paused or offline, and why a member cannot take work. A plan for a member with another
+machine than the lead's always waits for your approval.
 
 A member can have a backup CLI. When a new run reaches a usage limit, the backup takes
 over at once in the same worktree, with the same instructions and its own default
@@ -418,8 +495,8 @@ to change one of them.
 - `threadlane approvals plans off` sends goal plans to Inbox for approval.
 - `threadlane approvals reviews off` stops automatic change reviews.
 - `threadlane approvals workers on` allows Claude, OpenCode, Antigravity and
-  an SSH worker pinned to this project in Machines. Turning this off limits
-  delegation to local Codex. Guest machines and
+  an SSH worker pinned to this project or one of its roles in Machines. Turning
+  this off limits delegation to local Codex. Guest machines and
   shared-folder workers are excluded. Codex needs `--ignore-user-config` and
   `--ignore-rules`. Delegated Claude and OpenCode use the OS guard and a
   proxy limited to listed model endpoints over HTTPS. This can block package
@@ -446,9 +523,25 @@ To keep an agent out of one project, switch it off under **Approvals**, or with
 `threadlane project off codex`. It gets no new work there, a lead does not plan with it,
 and it does not step in for another agent. What it is doing goes on.
 
-GitHub changes always wait for you. Agent questions also wait, except those the
-lead can answer in Auto. The automatic review on GitHub requests is a rules-based warning about the proposed actions.
-It cannot approve them.
+GitHub changes ask by default. In Approvals → GitHub, the owner can explicitly allow
+each supported action per attached repository: `comment`, `title`, `labels`, `issue`,
+`open` (draft pull request), `update` (push to an existing agent-owned branch), `ready`
+(mark ready and request reviewers), `merge`, and `release` (semantic version tag at a
+checked commit). The opt-in **Allow all supported repo actions** preset turns on all nine
+for one repository; nothing is granted by default and revoking one scope or the preset
+takes effect before the next external effect. Run `threadlane approvals github` to list
+settings, or `threadlane approvals github owner/repo merge allow`. Use `all` for the
+preset and `ask` to revoke. Every grant is scoped to that repository and project only: it
+is not unrestricted shell or network access and does not allow raw `gh`, deletes,
+credential or security changes, force-push, or edits outside the listed action shapes.
+Only Local or remote runs above Ask with fresh policy and worker evidence can use a grant;
+a scoped expiring receipt is rechecked against current policy, worker, branch and head
+before each external effect, and revocation stops subsequent automatic writes. Merge also
+requires current exact-head CI, an independent exact-head approval and protected branch
+rules. Release tags require a semantic version and checked commit and never auto-run raw
+`gh release` commands. Existing manual requests keep their original approval path. Agent
+questions also wait, except those the lead can answer in Auto. The automatic review on
+GitHub requests is a rules-based warning about the proposed actions. It cannot approve them.
 
 Agents cannot approve or start work in your name. The system lets Claude and
 OpenCode, and everything they start, write only to their copy of the project, temporary
@@ -496,14 +589,22 @@ When Claude asks to run a command, **Always allow this command here** also answe
 requests for exactly the same command in this project. For Read, Grep and Glob it covers
 the tool, on any file the agent can read. The Approvals tab lists what you
 allowed and can remove it. In the terminal, use `threadlane approvals` and
-`threadlane approve T-1 --always`.
+`threadlane approve T-1 --decision 42-r87 --always`.
 
 ## Questions and suggestions from agents
 
 An agent that needs a decision stops and asks. Inbox shows its question with the
 choices it offers, or choose **Write an answer** to use your own words. In the terminal,
-use `threadlane reply T-1 "CSV"`. The agent continues in the same session and worktree,
-without another approval. While it waits, it does not hold a machine.
+use the command from `threadlane inbox`, for example `threadlane reply T-1 --decision 42-r87 "CSV"`.
+Copy the current ID for each approval, decline or answer. If the run changes or stops,
+the command expires. Check Inbox again before answering. A reply without an ID
+is for a session follow-up when no question is open.
+Ordinary choices send text. They cannot
+move a session or grant access. Delegated work starts a fresh session on
+the same worker and worktree. Only the explicit normal-approvals choice
+changes its scope. The other choice continues with existing restrictions.
+Use `approve` and `decline` for approval requests. While a question waits,
+it does not hold a machine.
 
 An agent can also suggest separate tasks at the end of a run or a chat. Its own task
 is done, and Inbox asks once whether to start the suggestions. Tasks suggested by a
@@ -531,6 +632,35 @@ rule counts only after you choose **Keep**.
 
 Instructions that belong in the repository still work: each CLI reads its own file, such
 as `AGENTS.md` or `CLAUDE.md`. In the terminal, use `threadlane notes`.
+
+### Report a Threadlane limitation
+
+Agents, leads and nightly review can add a single optional field to a final
+Threadlane block, even alongside a question or a note. Eligible sessions receive
+the instructions once. A resumed session can still report a defect. Independent
+reviewers, guests, news agents, recovery jobs and publication jobs receive no
+reporting instructions or report history, and their reports are ignored.
+
+```json
+{"report_threadlane_limitation":"lost-note"}
+```
+
+The hub records the observation privately before processing the rest of the reply.
+Notes shows the latest run and repeat count. Only the codes `lost-reply`,
+`duplicate-launch`, `lost-note` and `stale-inbox` have fixed public wording.
+Other descriptions stay private for owner triage. Keep identifying details out
+of observations. The next session sees only known codes in `previous_reports`.
+
+On the local desktop, verify the defect and review the generated text in Notes.
+Each project has two independent switches, both off initially. Lookup checks
+open and closed issues and pull requests in `wheregmis/threadlane`. Automatic
+filing also needs lookup and can only create issues there. Neither switch grants
+an agent GitHub access. Pausing the project stops new attempts.
+
+The outbox retries failed lookups after 15 minutes. When delivery is uncertain,
+it checks for a receipt without repeating the write. Notes shows pending results
+and links to filed issues or duplicates. Imported and restored boards require
+fresh grants.
 
 ## Give agents skills
 
@@ -581,6 +711,13 @@ agents or team roles, and add, remove or reorder stages. A vertical timeline
 shows the tasks, independent review and your final decision. **Reuse template**
 copies an existing workflow's pinned definition without changing it; enter a
 new goal. Create makes ordinary dependent tasks but starts no agents.
+A saved workflow reserves no work. **Start once** runs its first stage under
+normal approvals. To enable automatic copies, choose **Review routine link**
+on an unstarted workflow, inspect the routine, repository and stages, then
+approve explicitly. Auto mode and text references never create a link.
+The card shows intake status and blockers. Each verified issue is keyed by
+project, GitHub repository and issue number.
+
 Use **Start next stage** and **Request review** after checking the actual
 results, or use the terminal with the same workflow records.
 
@@ -655,6 +792,13 @@ to do, which days and what time, and who does it, and shows when it runs next. O
   time zone, including summer time, or one you add, such as `daily 09:00 Europe/Berlin`.
 - If the project is on GitHub, each run gets the open pull requests, with their checks and
   reviews, and the open issues.
+- For a goal such as “Propose missing labels for every open issue”, the hub reads
+  all pages of open issues and repository labels. The lead gives a reason for
+  each proposed addition or explains why an unlabelled issue needs triage.
+  Incomplete inventories block proposals. Inbox shows at most ten issues per
+  approval. A decline or failure stops the sequence. The next survey can pick
+  up outstanding issues, excluding pending requests. Before editing, the worker
+  checks that each label still exists and skips closed or already labelled issues.
 - When the project's files, Git history, tasks, pull requests and issues are the same as
   at its last run, the routine skips that time and says so. It runs anyway once 12 hours
   have passed, and always with **Run now**.
@@ -688,6 +832,19 @@ the diff still has only the task's own changes.
 and opens a draft with `gh`, or updates the pull request the branch already
 has. `gh` must be signed in on the machine that ran the task.
 
+When a task moves to another worker, the original draft stays attached to
+its first publishing branch. Check the PR address, branch, old and new commits
+and base in the Inbox. The worker verifies the checkout, GitHub access and
+remote revisions again after approval. Recover any unpublished work on the
+previous worker first. If several drafts could match, publication stops.
+
+If the branches have diverged, merge the original head into the new copy
+and request an update again. To propose a separate draft instead, the agent
+can include `"replace": 7` in a standalone `pull_request` request, using
+the original PR number. The Inbox identifies the draft that will stay open.
+This requires a fresh destination branch and separate approval. Upgrade the
+hub and workers together to a compatible build.
+
 | Agent | In a worktree |
 |---|---|
 | Codex | `workspace-write` sandbox |
@@ -695,12 +852,49 @@ has. `gh` must be signed in on the machine that ran the task.
 | OpenCode | Edits and runs commands. Paths outside the worktree are refused |
 | Antigravity | Edits and runs commands in its terminal sandbox |
 
+### Owner-approved merge queue
+
+From **Pull requests**, choose **Merge** and confirm the exact repository,
+head and base commits, branch, and merge method. The queue survives a hub
+restart and retries for up to six hours. It requires the approved checks to
+remain reported and pass, required reviews to be approved, all review threads
+resolved, and GitHub's merge state to be clean. Changed head or base commits,
+conflicts and changed stack targets need a new approval. No agent can create
+an intent by calling the queue poller; agent-requested GitHub changes still
+ask in the Inbox.
+
+Cancel an intent before its merge is sent. If a request was already sent,
+Threadlane checks GitHub to verify the actual merged state before declaring
+success. GitHub's merge API atomically protects the head SHA, but does not
+provide an expected-base-SHA parameter; Threadlane rechecks the exact base
+immediately before sending and never uses a branch-protection override.
+Imported spaces do not inherit queued merge approvals.
+
+**Merge policy** is configurable in Pull requests, with a space ceiling and
+a per-project choice (or Inherit). Existing spaces retain explicit
+owner-approved queueing until configured. Manual disables the queue; use
+the Open on GitHub action to merge yourself. Approved queue always needs an
+explicit owner card, pinned revisions and at least one named successful
+check. Skipped or neutral checks can be nonblocking only alongside a success
+and GitHub's clean merge state; failed, pending, cancelled or unknown checks
+still prevent a send.
+
+Reviewed low risk is an **evidence-only foundation**. It checks an explicit
+trusted GitHub user ID, exact base and head, a bounded low-risk file list and
+an exact review statement, and records evidence. Even a valid review does not
+authorize a merge: GitHub cannot atomically enforce both the inspected base
+and review identity. The candidate is blocked from sending; an explicit
+owner-approved queue card remains necessary. No agent can edit these
+policies or invoke the merge policy CLI. Changing policy or reviewer retires
+prior queued consent; restored spaces inherit neither policy authority nor
+reviewer trust.
+
 ### Changes on GitHub that agents ask for
 
 An agent can ask to open its draft pull request, comment, open an issue, change labels,
 mark a pull request ready, merge or close it, or create a tag. Inbox shows the repository,
 the full text and the targets' titles, and one approval covers the whole list. In the
-terminal, use `threadlane approve T-1` or `threadlane decline T-1`.
+terminal, use `threadlane approve T-1 --decision ID` or `threadlane decline T-1 --decision ID` with the ID from `threadlane inbox`.
 
 - The machine that ran the agent does it, with the `gh` login there. The agent gets no
   access itself, and hears the result only if you tell it.
@@ -721,8 +915,12 @@ commands. They are not a sandbox.
 
 Chat and a folder that is not a Git checkout run in place and read
 only. Antigravity has no read-only switch there and follows its own settings.
-Claude's tool calls in Chat each wait for you, in Chat and in the Inbox. Worktrees are not removed
-for you. Use `git worktree remove` in the checkout.
+Claude's tool calls in Chat each wait for you, in Chat and in the Inbox. Copies of
+finished tasks stay until you remove them on Machines under **Tasks' copies of projects**
+with **Remove unused** (`threadlane copies clean`), when the task is archived, or when disk
+space is low. The hub then reclaims idle copies automatically at most once an hour, keeping
+copies with uncommitted changes and leaving branches intact. You can also use
+`git worktree remove` in the checkout.
 
 ### News from GitHub
 
@@ -730,7 +928,8 @@ While its pull request is open, the hub reads it with your `gh` login every two 
 The task shows whether it is a draft and how its checks stand. These things also appear in
 the Inbox, once each:
 
-- checks that failed, after all of them have ended
+- checks that failed, after all of them have ended. A cancelled check has no result, so it counts neither as
+  passed nor as failed, and the line names it
 - a conflict with the base branch
 - reviews and comments from people with write access to the repository. Others, and most
   bots, are left out, because their words would reach your agent.
@@ -762,11 +961,19 @@ you before it comments on GitHub. In a terminal: `threadlane review T-1` or
 
 A machine's **display name** can contain spaces and mixed case. The **SSH endpoint** is an existing SSH alias, hostname, or `user@address:port`; it is not the display name. Threadlane stores a stable worker ID for new endpoints and preserves previously enrolled IDs. Renaming on Machines or `threadlane machines rename "Old name" "New name"` leaves its checkout mappings, role pins, task history, and native sessions unchanged. CLI `--on` accepts the current display name or stable ID. Endpoint re-binding is deliberately not automatic.
 
-Enrollment and **Update Threadlane there** use the hub's build, not merely the latest GitHub release or a matching version string. The hub checks platform, version, worker protocol and embedded build fingerprint, verifies a signed release or exact trusted successful CI artifact, then transfers the candidate through the pinned SSH connection and checks it can start before atomically replacing the worker. Existing station configuration and in-flight work are preserved; an unfinished remote job blocks replacement. An already-compatible worker is not reinstalled. When both computers use the same platform, the hub can transfer its own stamped executable. A missing or incompatible artifact leaves the previous installation untouched.
+### Sleep and reconnect
+
+The hub compares monotonic and wall-clock observations. After a likely suspend, clock adjustment, or interrupted observation, it waits for ten continuous minutes before admitting background work. A task newly requested by the owner after that wake may start, subject to the usual worker, worktree and approval checks. An offline worker's running ticket remains owned by that worker; a fresh heartbeat on reconnect starts a new observation window. Neither elapsed sleep nor a disconnected worker counts as an agent's silence. This is deliberately conservative on ambiguous long ticks.
+
+The hub, relay and mounted workers also preserve clock observations across process/link restarts and defer unclaimed background tickets until their host remains awake. The ticket carries the original owner-created timestamp only to distinguish new owner work from retries or automation; it grants no tool permissions. Launch approval and local slot waits observe sleep themselves before starting the agent.
+
+An existing relay ticket is reconciled by its original ID. A claimed worker whose process lock is still held is not restarted. A genuinely abandoned claim gets a terminal failure with its existing edits left in the original worktree; it is not automatically replayed. See [Noop's sleep watchdog](https://github.com/huacnlee/noop/blob/03047dcd19ac0cd029234380064183be8319faa1/backend/src/stall.ts) for the motivating maintenance-wake failure mode.
+
+Enrollment and **Update Threadlane there** use the hub's build, not merely the latest GitHub release or a matching version string. The hub checks platform, version, worker protocol and embedded build fingerprint, verifies a signed release or exact trusted successful CI artifact, then transfers the candidate through the pinned SSH connection and checks it can start before atomically replacing the worker. Existing station configuration and in-flight work are preserved; an unfinished remote job blocks replacement. A worker that proves the exact same build is not reinstalled; a different build can be updated even if its protocol is compatible. The SSH transport and observed build are shown separately in Machines and the CLI; prior update results retain the hub target and are historical rather than evidence of current compatibility. When both computers use the same platform, the hub can transfer its own stamped executable. A missing or incompatible artifact leaves the previous installation untouched.
 
 For clean development builds, `make build` stamps the exact commit. The normal Ubuntu CI job saves a Linux x86_64 worker for seven days, and a validation-only Blood dispatch can select a different platform (`publish=false`, `worker_target=linux-arm64` or `macos-arm64`); no additional CI runners are added to ordinary checks. The signed stable release still requires all three platform jobs. A dirty development build requires a matching source-tree build on the target platform: run `make build` there (or in your trusted build environment), then `scripts/worker-artifact.sh /absolute/output/dir`, and copy the generated binary and `.sha256` into the hub's selected **Worker updates** folder (or set `THREADLANE_WORKER_ARTIFACTS` for CLI use). Do not select an untrusted folder. Bare `blood build` is unstamped; use `make build` for managed worker installation.
 
-Schema 32 and linked protocol 24 prevent older apps from treating stable worker IDs as SSH aliases. Update linked boards together. The current worker ticket protocol is 22. The Cloudflare relay transport remains separate and does not yet remotely install worker binaries.
+Schema 32 and linked protocol 24 introduced the separation between stable worker IDs and SSH aliases. The current board schema is 39, and the linked-board and worker ticket protocols are 41. Update linked boards and workers together. The Cloudflare relay transport remains separate and does not yet remotely install worker binaries.
 
 Open **Machines** and choose **Add machine**. Pick a computer from your SSH settings or type an address such as
 `you@192.168.1.50`, and choose the project. Threadlane then signs in there and
@@ -793,6 +1000,36 @@ approval questions, decisions, results and session IDs over that channel.
 Each side keeps its own private files. The checkout, agent credentials and
 native sessions stay on the worker. Prepare the checkout at the revision
 you want before dispatching. The desktop does not copy uncommitted files.
+
+### Recover disk on an owned worker
+
+The hub can inspect old, archived worktree copies on a managed SSH or relay worker.
+The worker independently verifies that the project is still mapped, the copy is
+registered and belongs to that project, no job holds its worktree lock, the branch
+and checkout belong to Threadlane, and Git has no dirty, untracked **or ignored**
+files. It checks the current origin's default head and retains work not proven
+merged into it. For GitHub repositories, an authenticated open-PR check is also
+required. Forks, unknown remote services, stale remote state and unverifiable
+pull requests are retained instead of guessed. Plain legacy branches without a
+Threadlane ownership marker or recorded review baseline are also retained.
+A worker performing or waiting for a benchmark lease defers cleanup.
+
+```sh
+threadlane machines cleanup OfficeLinux          # preview only
+threadlane machines cleanup OfficeLinux --apply  # check again and remove eligible copies
+threadlane machines cleanup OfficeLinux --status # last report, including automatic work
+```
+
+Only copies older than seven days belonging to archived tasks or projects are
+considered. Live/waiting tasks, resumable sessions and task dependencies are kept.
+Reports include retained reasons and estimated space; use `--offset N` for the next
+bounded batch if shown. Worktree removal uses Git without force, and leaves the
+branch in place. The project checkout is never removed. The hub also checks owned
+online workers once an hour, and automatically removes only verified eligible
+copies when the worker's own free-disk sample is below the existing 2 GB admission
+threshold; it stops when the pressure is relieved. Guests are never cleaned.
+A busy, disconnected or outdated worker defers/refuses the request. Update both
+ends together before using the new cleanup protocol.
 
 ### On the worker
 
@@ -835,11 +1072,29 @@ No project is copied merely by connecting a machine. Detach removes only the loc
 machines detach HOST`); it leaves the machine and remote files intact, and refuses while that project's runs are live.
 
 In Machines, select the project and a worker, then pin all work for the project there or choose any eligible machine.
-Under **Team placement** assign particular roles to workers for that project; `threadlane machines role MEMBER HOST`
+In **Team → Edit → Machine** assign particular roles to workers for that project; `threadlane machines role MEMBER HOST`
 sets it, and `any` restores the project's default. A new task defaults to the role/project route; selecting a machine
 in its run options explicitly overrides it. New conversations use the route, existing sessions stay on their original
 worker. Cross-worker dependency worktrees must be merged first; automatic delegation retains its existing approval
-and pinned-project-worker gates and will not override a different role pin. The visual workflow remains local-only.
+gates and accepts an owned SSH worker pinned to the project or that role with the project mapped, while never
+overriding a different role pin. The visual workflow remains local-only.
+
+**Prefer Linux with Local Mac fallback** is an opt-in setting for a project's Codex role under **Team placement**.
+Choose project routing for a new single-repository task without dependencies. A strict project, role or run selection
+takes precedence. Verify the same default account, workspace and available quota on both machines before recording
+availability in Machines. Owner confirmations expire after five minutes. A fresh roster missing Codex or a confirmed
+machine-only CLI outage can select Local Mac. Missing evidence, a busy destination, shared limits and named account
+pools hold the run. No provider query or account change is made to find capacity.
+
+After a workspace credit failure, verify restoration with the workspace owner on the reporting machine.
+Confirmation alone leaves the shared hold in place. Within five minutes, the owner can explicitly assign
+one new task to that same worker under manual approval. No probe runs. Only a later successful Codex turn
+on the same worker's default account clears that worker's report. Unknown account scope stays held for review.
+The interrupted task stays held. For an eligible original run, the reply box accepts a separate approval bound to
+its run ID and commit, followed by new instructions. Use it only after independently checking the handoff and
+confirming there were no external actions. The matching clean task branch must already exist in the project's
+Local worktree. Threadlane checks it at review and again under the worker lock. A prior publication, missing
+checkpoint, uncertain effects or a changed checkout requires manual review. The Linux session stays on Linux.
 
 ### On the desktop
 
@@ -986,7 +1241,16 @@ keeps going when the window closes, and there is one per account.
 - Runs queue instead of being refused. This computer runs two agents at a time, and a
   machine over SSH one. Choose 1 to 8 in **Machines**, or up to 16 with
   `threadlane machines slots Local 3`. Every question shows in the Inbox at once, and
-  approved runs take turns. A machine that shares a folder always runs one.
+  approved runs take turns. One that waits for its turn stays **Approved**, counts as queued
+  and says why it waits. It turns **Running** when its agent starts. A machine over SSH does
+  not say that it is full, only that the agent has not started. A machine that shares a
+  folder always runs one.
+  After approval and the account check, workers register for a slot on the computer.
+  The earliest eligible request goes first, even across spaces and hub restarts.
+  Local waits show the occupied slots and effective limit, a hold such as a benchmark,
+  or how many eligible requests are ahead. A paused worker or one that cannot
+  use the available slot lets other work through. A worker that stops checking
+  for five seconds no longer holds up others. Running agents keep their slots.
 - **Pause** a machine in **Machines**, or with `threadlane machines pause NAME`. What
   runs there goes on, and nothing new starts until you resume it.
 - With more than one machine, **Always run here** keeps a project's work on one of them.
@@ -1010,7 +1274,7 @@ keeps going when the window closes, and there is one per account.
 ./blood/threadlane add "Test the export" --after T-1
 ./blood/threadlane run T-1 codex
 ./blood/threadlane inbox
-./blood/threadlane approve T-1
+./blood/threadlane approve T-1 --decision 42-r87  # use the ID from inbox
 ./blood/threadlane wait T-1
 ```
 
@@ -1036,7 +1300,15 @@ It brings over:
   one before `threadlane routine resume R-1`: its text can name tools that only
   the Rust app has. Each keeps its time zone.
 - Project and space instructions, as your notes. Notes that agents kept become
-  files in `~/.threadlane-blood/memory`, which every agent on this computer may read.
+  files under the destination space’s `memory` directory. Sandboxed runs get
+  read access to the project folder for imported notes. Shared source notes
+  are copied into that project too. Reimport to populate the scoped location.
+  Review previous copies separately before removing them.
+- Open the reported `memory-history` archive locally. Each JSON array contains
+  the source path, content and deletion flag in that order. Sort by numeric ID
+  before the first dash. To recover a revision with flag "0", save its decoded
+  content to a fresh local file, review the diff and back up the current file
+  before replacing it. Treat paths in the archive as labels only.
 
 A team member you already have stays as it is. The import names the ones whose
 instructions differ in the Rust app.
@@ -1066,12 +1338,20 @@ Run `make test`, `make check` and `make build` from the repository root.
 
 ## CI and releases
 
-Regular PRs and main pushes run the full lint, test, package/install and SSH checks on Ubuntu x86-64.
+Every PR receives the same Ubuntu x86-64 check, with validation matched to the changed files.
+Documentation-only and static-website checks avoid starting the Blood toolchain; selected
+rendering changes run full-project check/lint and all-reaching tests, while relay test-only
+changes exercise the native relay fixture. Unknown or shared changes, consolidated merge
+candidates, merge-queue events and main pushes run the full test, package/install and SSH
+checks. See [change-aware pull request checks](RELEASE.md#change-aware-pull-request-checks)
+for the exact scope, fallback behavior and opt-in full validation.
+
 Manual runs also cover Linux ARM64 and macOS ARM64. To validate all three without publishing, use `gh workflow run blood.yml --ref main -f publish=false` (or select a branch in the
-Actions UI). Every actual release still checks all platforms before signing. PR checks restore
-only compatible Blood dependency and native-object caches; successful main builds warm them.
-The compiler is always downloaded and checksum-verified, dependencies are verified, tests are
-always executed, and no release binaries, test verdicts or signing material are cached.
+Actions UI). Every actual release still checks all platforms before signing. Blood checks restore
+only compatible dependency and native-object caches; successful main builds warm them.
+Whenever the compiler is needed it is downloaded and checksum-verified, dependencies are
+verified, selected tests execute without verdict caching, and no release binaries or signing
+material are cached.
 
 ## Releases
 
@@ -1087,7 +1367,46 @@ The Rust app looks at the latest release too. Each release therefore carries the
 v0.1.84, its last version, so that it stays there and shows no error.
 
 Each release needs a new version. Change it in both `package.blood` and `updates.blood`, and
-merge that first. The workflow fails if that version is already published.
+update `RELEASE.md` with merged fixes, then get review and merge first. Check tags, drafts,
+stable releases and the archives on `blood`. Treat 0.2.2 as spent. Its signed beta update
+and three archives were exposed by [run 52557101019](https://github.com/wheregmis/threadlane/actions/runs/52557101019).
+Never replace them with a rebuild or rerun that job.
+
+### Publication and recovery
+
+Validate the exact reviewed main commit with publishing disabled on all three platforms.
+Check upgrade from an existing installation, preservation of hub tasks and saved decisions,
+and enrollment, reconnect and task execution on both Linux worker architectures.
+Obtain separate release approval. Keep main still through publication. A stale target with
+different workflow files can trigger a [GitHub authorization failure](https://docs.github.com/en/rest/releases/releases#create-a-release)
+even with contents write. If main moves, stop and validate the new head. Never retarget a
+build, change credentials or relax a rule to retry.
+
+The job checks for conflicts and saves the old beta pair before creating stable. It checks
+the published tag SHA, latest release and all twelve asset digests before mirroring to
+`blood`. Only the two unversioned beta pointers may be replaced. GitHub cannot update
+them atomically. Clients reject mismatches. The job attempts to restore the saved pair
+on an upload error, but interruption or a second failure may require repair.
+
+After any failure, stop other dispatches and inspect the run, tags, drafts, latest and
+`blood` before requesting an approved recovery.
+
+- No tag, draft or exposure on either channel? Resolve the failure and revalidate main.
+  For a 403 compare the target and default branch workflows, then check rules and audit
+  evidence with the owner if still unexplained.
+- A tag or draft exists without a complete stable release? Stop for owner review of the SHA and exact uploaded bytes.
+  Do not delete, move, clobber or assume that a failed command made no changes.
+- Stable succeeded but the mirror failed? Verify latest and its tag against the approved
+  SHA. Verify both manifest signatures against the pinned update key, all six archive
+  hashes and the unchanged v0.1.84 Rust pair. After approval, retry the release job
+  at the same main SHA. When latest already matches the version and tag SHA, the job
+  downloads all twelve stable files and verifies their digests. It skips identical beta
+  archives and uploads missing ones individually from stable, ignoring rebuilt bytes.
+  A conflicting or incomplete archive stops recovery before any uploads. After checking
+  all three remote digests it updates the signature and manifest last. A complete mirror
+  needs no writes. If either pointer is missing, stop for owner-assisted repair. Verify both channels by downloading again. If an
+  archive conflicts, provenance is uncertain or latest has moved, stop for review and
+  use a fresh patch for changed content. Never rebuild to repair an exposed version.
 
 
 ### Decisions when an agent is blocked
@@ -1105,8 +1424,7 @@ approvals. Threadlane presents its own fixed choices and verifies the same
 machine/worktree before applying an explicit answer. It never reuses the
 delegated session, changes the project, or grants a blanket exemption from
 action gates. If the original worktree or one of its linked copies is missing,
-the worker fails without creating a replacement. This requires worker protocol
-22 and linked board protocol 26; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
+the worker fails without creating a replacement. The current worker ticket and linked-board protocols are both 41; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
 
 This follows [Noop's decision workflow](https://github.com/huacnlee/noop/blob/03047dc/backend/src/runner.ts)
 (preparation first; pause and resume by decision) without copying its
@@ -1127,3 +1445,124 @@ Interactive machines reserve half their logical CPUs for foreground work; unatte
 ### Benchmark measurement windows
 
 Prepare and build using regular task slots. On an owned worker, run `threadlane benchmark 60 -- ./target/release/my-benchmark` to reserve a short measurement window. It stops new Threadlane agent admission across this account's local spaces and worker transports, lets active agents finish (up to five minutes), then runs the literal command with a maximum measurement duration of 120 seconds. The measured elapsed time excludes the drain wait. Machines reports the drain and measurement states, and ordinary admission resumes on completion, timeout or release of the OS lock; stale state text never blocks work. No processes are suspended or signalled by a guessed PID. This is isolation from other Threadlane agent launches, not OS-wide isolation from unrelated apps, external builds or owner-approved GitHub operations. The owner executes the benchmark directly on the worker: Lead, guest and linked-board arbitrary command dispatch are deliberately unsupported.
+
+### Stalled-task decisions
+
+The hub periodically classifies the queue without a model call. Already answered questions and completed dependencies continue through the existing answer-delivery and dispatch paths. Unavailable worker, failed dependency, provider login/failure, and observed running silence are grouped by cause *within a single project*. Routine timers, unresolved owner questions, capacity waits and fresh reconnects are not stalls. A card lists the exact affected attempts and original worktrees. Acknowledging keeps existing scheduler behavior; the optional cancellation choice acts only on the exact still-queued attempts. A changed attempt withdraws the previous card, so old replies cannot affect new work. Sessions stay on their original worker and uncertain terminal effects are never automatically replayed. See [Noop's supervisor](https://github.com/huacnlee/noop/blob/03047dcd19ac0cd029234380064183be8319faa1/backend/src/supervisor.ts).
+
+### Scheduled routine results
+
+Scheduled checks can report an exact unchanged result without adding a new-result badge or a completion toast. The first check and recovery after a failure or blocker remain visible; text merely saying "no change" is not suppressed. A blocked or failed run and any owner question still surface. Exact repeated non-action blockers coalesce their completion notifications but remain in history. Open the routine's task or run `threadlane routine history R-1` to inspect every completed result, including silent checks and recorded usage. The routine card's notification control or `threadlane routine notify R-1 all` switches back to every scheduled result. Manual tasks and **Run now** retain their ordinary behavior.
+
+The Usage page also shows the last two completed local Monday–Sunday weeks. The weekly digest counts first completed ordinary tasks and reviews, rework, retries, failures and blocker/decision outcomes without another model call. Waits use complete transition histories only; provider-reported API-equivalent estimates are not bills; actual subscription charges and paid API bills are not recorded. Missing data is labeled. Usage is attributed to the last recorded turn, as in Usage. Deleted tasks no longer have enough detail to count as a delivery or review; their recorded usage and timings remain. `threadlane usage digest` reports the current space; add `project` to restrict it to the current folder's project. Enable the optional once-weekly notification with the Usage control or `threadlane usage digest notify on`; it observes quiet hours, does not alert for an empty completed week and opens Usage. The app computes each calendar boundary in local time, including daylight-saving changes.
+
+### Paired reviewer evidence
+
+When an independent reviewer reports environment-dependent failures, use two
+clean worktrees with the exact base and candidate commits, the same pinned
+compiler and the same existing reviewer permissions. For example:
+
+```
+python3 scripts/reviewer-evidence.py --base /work/base --head /work/head \
+  --blood /tools/blood --out /work/reviewer-evidence
+```
+
+Add `-k 'exact test name'` to reproduce a specific failure on both commits.
+The evidence records revisions, compiler version, exact command, capability
+probes and separate unmodified stdout/stderr and exit codes. Preserve those
+files securely, not in the release artifacts. Compare named diagnostics, not
+just counts. Identical failures may indicate an environment constraint, but
+are not passes; a candidate-only failure needs investigation. A timeout or
+interrupted run is incomplete. Do not grant a reviewer wider permissions or
+waive required native checks to get a green result. Compare with exact-head
+executed CI steps and obtain all missing release validation before publishing.
+
+#### Retrying a hosted runner that did not start
+
+When a workflow reports that a job ended before any steps ran, the agent can ask
+for `retry_job` with the workflow run ID (`number`), full `at` commit SHA, and
+`args` containing the numeric job ID and run attempt as strings. The owner sees
+this exact identity. Threadlane verifies explicitly empty steps and a failed or
+cancelled completed job before asking and again before sending GitHub's single-job
+rerun request. The run must still point at its current branch head in the same repository; fork retries require owner-managed handling. A new attempt needs a new approval; uncertain delivery is reserved and must
+be reconciled on GitHub, not blindly retried. GitHub may also run dependent jobs,
+including publication, so approve only with that intent. This is not permission
+to mark checks passed or a release gate satisfied. A retry request is not a result.
+
+### Explicit report format preferences (practice judge)
+
+This pilot starts in shadow mode. The agent may ask one owner question with
+`preference: "report-format"`, a stable `report` identifier, the full source
+`evidence` SHA (40 or 64 lowercase hex digits), and at least two distinct
+formats from CSV, JSON, Markdown, PDF, Plain text. Changed evidence, choices,
+project, worker, agent, role, model or routing policy mean no citation match.
+Only ordinary local work qualifies; permissions and other actions never do.
+The owner sees the question once and answers it normally. `threadlane judge`
+lists eligible decision IDs; `threadlane judge remember ID` explicitly saves
+that answer for evaluation and `threadlane judge revoke ID` retires it. A
+conflicting subsequent answer retires the old citation even if it is not
+saved; old superseded decisions cannot be remembered again. A restored board
+has no active preferences or shadow records. Hidden predictions are evaluated
+only after the person answers; the same scope and citation count once.
+
+After five exact cited agreements on different evidence revisions and zero
+incorrect matches in the same report family with unchanged routing and choices,
+`threadlane judge suggest ID` opts in to a **display-only** report-format hint
+on the owner question card. `threadlane judge shadow ID` switches it off without
+forgetting the preference. Revocation, correction, a stale citation, changed
+scope or an incorrect match immediately hides the suggestion. The person still
+chooses a reply in suggestion mode. A prediction must never act as approval;
+explicit automatic format-only execution is described below.
+The judge never reuses a one-time decision or bypasses a gated action.
+
+#### Explicit automatic report-format execution
+
+`threadlane judge automatic ID` is separate from remembering a citation or
+showing a hint. It requires the same five distinct evidence agreements and zero
+incorrect matches, an active direct-owner citation, and an independently
+permitted launch policy. It never changes the project's approval mode.
+Only an ordinary owned local task that already began and is waiting on one
+canonical format-only owner question ("Which report format?", "What report
+format should I use?", or "Choose the report format for REPORT.") qualifies.
+Exact evidence, choices, role, worker, project and policy scope must still
+match; a competing question, altered revision, stale receipt, pause, revoked
+citation or changed ceiling leaves the question with the owner. A valid
+response records an automatic decision with citation and revision and queues a
+fresh same-worktree continuation, **without preapproving it**. The exact launch
+request is independently checked against existing launch policy and the receipt
+again before it is delivered. It grants no tool, GitHub write, publication,
+credential, security, or irreversible-action permission. A changed authority
+before launch prevents automatic execution. `judge shadow ID` or `judge revoke
+ID` retires the opt-in; a contradictory owner answer also retires it. Restored
+boards do not inherit grants or unconsumed automatic execution receipts.
+
+### Bounded verification pilot
+
+The test-only `verify` dependency is pinned to the same Blood v0.0.27 release
+as the compiler, and has no runtime capability grant. Run the pure pilot with:
+
+```sh
+cd blood
+BLOOD_NO_VERDICT_CACHE=1 blood test --tag verification --slowest 10
+```
+
+The budget property uses campaign seed 494 and 200 trials over valid configured
+limits and host/resource inputs. It checks cap, pressure, minimum-one fallback,
+resource and monotonicity invariants against the actual budget function. The
+retry proof explores all 2,048 combinations (11,264 edges) of a fixed deed's
+independent identity/status/step guards; the job-report proof explores 128
+status/conclusion/step-presence combinations (127 edges). Both require
+`Proof.Proved` with exact state/edge counts and catch a deliberate test-side
+mutant; `Bounded`, `Sampled` or `Unknown` cannot satisfy the finite proof.
+This is a proof of these **bounded input domains through the production
+functions**, not of GitHub delivery, SQLite transactions, worker execution or
+the entire application. A failed property emits an in-process replay token: add
+it as `replay:` or `regress:` to the `verify.property` options to reproduce it.
+The finite proofs are deterministic, without a randomized seed.
+
+The retry proof replaces overlapping individual stale/failed-guard permutations
+in the old fixture. Keep the positive and malformed JSON checks, exact rendered
+message regressions, budget examples, and all real host, fake-gh, SSH, SQLite,
+FFI, installer and safety checks. Do not use a model verdict to waive those.
+The regular full merge/main/release test suite still runs all these tests with
+verdict caching disabled.

@@ -2,8 +2,25 @@ namespace threadlane
 
 // v1 reports detected platform and tools. Owner tags have a separate namespace;
 // a tag can never impersonate a detected OS or a tool installed on a worker.
-@derive(std.Json) struct Capabilities { version: u64 = 0, detected: Vec<str> = [], sampled: i64 = 0 }
+@derive(std.Json) struct Capabilities { version: u64 = 0, detected: Vec<str> = [], sampled: i64 = 0, heads: Vec<str> = [] }
 const TOOL_CAPS: [str; 8] = ["git", "cargo", "make", "cmake", "go", "xcodebuild", "adb", "nvidia-smi"]
+// Probe the Blood compiler on PATH and emit a normalized capability tag (`blood:<major>_<minor>_<patch>`).
+fn blood_probe(status: str, output: str) -> str {
+    if status != DONE { return "blood-unverified" }
+    let version = output.trim()
+    if !version.starts_with("blood ") { return "blood-unverified" }
+    let rest = version[6..version.len()].clone()
+    let ver = rest.split(" ")[0]
+    let parts = ver.split(".")
+    if parts.len() != 3 { return "blood-unverified" }
+    let maj = std.text.parse_u64(parts[0]) ?? return "blood-unverified"
+    let min = std.text.parse_u64(parts[1]) ?? return "blood-unverified"
+    let pat = std.text.parse_u64(parts[2]) ?? return "blood-unverified"
+    "blood:${maj}_${min}_${pat}"
+}
+fn blood_detected(c: Capabilities) -> bool {
+    c.detected.any(|t| t == "blood" || (t.starts_with("blood:") && t != "blood-unverified"))
+}
 fn detect_capabilities() -> Capabilities needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let c = Capabilities { version: 1 }
     let cmd = std.sys.argv_command(["/usr/bin/uname", "-m"])
@@ -14,6 +31,13 @@ fn detect_capabilities() -> Capabilities needs { std.sys.Fs, std.sys.Env, std.sy
     c.detected.push(os.clone())
     if arch.status == DONE && one_of(["arm64", "aarch64", "x86_64"], name) { c.detected.push(if name == "aarch64" { "arm64" } else { name.clone() }) }
     for tool in TOOL_CAPS { if std.sys.which(tool, .AllowScripts).is_some() { c.detected.push(tool.clone()) } }
+    if std.sys.which("blood", .AllowScripts) is .Some(path) {
+        let probe = std.sys.argv_command([path, "--version"])
+        probe.stdout = .Capture
+        std.sys.timeout(mut probe, 2000000000)
+        let result = execute(probe)
+        c.detected.push(blood_probe(result.status, result.output))
+    } else { c.detected.push("blood-missing") }
     if os == "macos" && c.detected.contains("xcodebuild") {
         // The Xcode shim alone is present even on systems without the iOS SDK.
         let cmd = std.sys.argv_command(["/usr/bin/xcrun", "--sdk", "iphoneos", "--show-sdk-path"])
@@ -35,7 +59,7 @@ fn capabilities_at(pool: str, node: str) -> Capabilities needs { std.sys.Fs, std
     let c = std.json.decode<Capabilities>(std.sys.Fs.read_text(path) ?? "") ?? Capabilities {}
     let now = unix_now()
     if c.sampled <= 0 || now < c.sampled || now - c.sampled > PRESSURE_AGE { return Capabilities {} }
-    if c.version != 1 || c.detected.len() > 32 || !c.detected.all(|tag| valid_capability(tag)) { return Capabilities {} }
+    if c.version < 1 || c.detected.len() > 256 || !c.detected.all(|tag| valid_capability(tag)) { return Capabilities {} }
     move c
 }
 fn valid_capability(tag: str) -> bool {
@@ -56,9 +80,8 @@ fn capability_list(raw: str, tags: bool = false) -> Vec<str> {
 fn has_capabilities(s: State, node: str, required: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if required.is_empty() { return true }
     let seen = capabilities_at(resource_pool(s, node), node)
-    if seen.version != 1 { return false }
     let tags = capability_list(option_of(s, "tags:$node"), true)
-    required.all(|tag| valid_capability(tag) && if tag.starts_with("tag:") { guest_of(s, node) == 0 && tags.contains(tag) } else { seen.detected.contains(tag) })
+    required.all(|tag| valid_capability(tag) && if tag.starts_with("tag:") { guest_of(s, node) == 0 && tags.contains(tag) } else { seen.version >= 1 && seen.detected.contains(tag) })
 }
 fn task_requires(s: State, id: u64) -> Vec<str> { capability_list(option_of(s, "requires:$id")) }
 fn task_prefer(s: State, id: u64) -> str { option_of(s, "prefer:$id") }
@@ -80,7 +103,71 @@ fn worker_score(s: State, node: str, preferred: str, heavy: bool) -> u64 needs {
 }
 fn capability_words(s: State, node: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     let c = capabilities_at(resource_pool(s, node), node)
-    if c.version == 0 { "Capabilities unavailable or stale" } else { std.text.join(c.detected, ", ") }
+    if s.projects.is_empty() || s.project >= s.projects.len() { return blood_status(c) }
+    checkout_status(c, place_on(s, node, s.projects[s.project].id))
+}
+fn checkout_status(c: Capabilities, label: str) -> str {
+    if c.version == 1 && !label.is_empty() && c.heads.len() <= 32 {
+        for row in c.heads {
+            let prefix = "$label="
+            if row.starts_with(prefix) {
+                let oid = row[prefix.len()..]
+                if valid_merge_oid(oid) {
+                    return "${blood_status(c)}\nMapped HEAD: $oid"
+                }
+            }
+        }
+    }
+    "${blood_status(c)} · revision unchecked"
+}
+test "mapped HEAD belongs only to the sampled project" {
+    let oid = "352f81bd60370c4e6b0d236f3ea5b3516e898176"
+    let c = Capabilities { version: 1, heads: ["web=$oid", "api=bad"] }
+    assert checkout_status(c, "web").contains(oid)
+    assert checkout_status(c, "api").contains("unchecked")
+    assert checkout_status(c, "other").contains("unchecked")
+    assert !checkout_status(Capabilities { heads: ["web=$oid"] }, "web").contains(oid)
+}
+fn blood_status(c: Capabilities) -> str {
+    if c.version == 0 { return "Capabilities unavailable or stale" }
+    let status = if c.detected.contains("blood:0_0_27") { "0.0.27 detected" }
+        else if c.detected.contains("blood:0_0_26") { "0.0.26 detected (older)" }
+        else if c.detected.contains("blood-missing") { "missing" }
+        else if c.detected.contains("blood-unverified") { "incompatible or probe failed" }
+        else { "unknown" }
+    let tools: Vec<str> = []
+    for tool in c.detected {
+        if !tool.starts_with("blood:") && tool != "blood-missing" && tool != "blood-unverified" { tools.push(tool.clone()) }
+    }
+    "Blood: $status · recent sample${if tools.is_empty() { "" } else { "\nDetected: ${std.text.join(tools, ", ")}" }}"
+}
+test "Blood compiler readiness is independent of agent availability" {
+    assert blood_status(Capabilities {}).contains("stale")
+    assert blood_status(Capabilities { version: 1, detected: ["blood-missing"] }).contains("missing")
+    assert blood_status(Capabilities { version: 1, detected: ["blood-unverified"] }).contains("incompatible")
+    assert blood_status(Capabilities { version: 1, detected: ["blood:0_0_26"] }).contains("0.0.26 detected")
+    let both = blood_status(Capabilities { version: 1, detected: ["blood:0_0_27", "macos", "cargo"] })
+    assert both.contains("0.0.27 detected") && both.contains("macos, cargo")
+}
+
+test "Blood probe and routing keep compiler versions exact" {
+    assert blood_probe(DONE, "blood 0.0.27 (#fcb6d629)") == "blood:0_0_27"
+    assert blood_probe(DONE, "blood 0.0.26 (#26b18274)") == "blood:0_0_26"
+    assert blood_probe(DONE, "blood 0.0.270 (supported)") == "blood:0_0_270"
+    assert blood_probe(DONE, "blood invalid") == "blood-unverified"
+    assert blood_probe(STOPPED, "blood 0.0.27 (failed)") == "blood-unverified"
+    assert blood_detected(Capabilities { version: 1, detected: ["blood:0_0_26"] })
+    assert blood_detected(Capabilities { version: 1, detected: ["blood:0_0_27"] })
+    assert !blood_detected(Capabilities { version: 1, detected: ["blood-unverified"] })
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.sleep(std.time.seconds(1))
+        std.sys.Fs.make_dir_all("/spool/mac") ?? { assert false; return }
+        let s = State { nodes: ["mac"], ssh: ["mac"], links: "/spool" }
+        save_capabilities("/spool/mac", "mac", Capabilities { version: 1, detected: ["blood:0_0_27"] })
+        assert has_capabilities(s, "mac", ["blood:0_0_27"]) && !has_capabilities(s, "mac", ["blood:0_0_26"])
+        save_capabilities("/spool/mac", "mac", Capabilities { version: 1, detected: ["blood:0_0_26"] })
+        assert has_capabilities(s, "mac", ["blood:0_0_26"]) && !has_capabilities(s, "mac", ["blood:0_0_27"])
+    }
 }
 
 fn task_routing_options(s: State, id: u64, mut v: ui.View<Msg>) {
@@ -88,7 +175,13 @@ fn task_routing_options(s: State, id: u64, mut v: ui.View<Msg>) {
     let key = "requires:$id"
     // The stored value is kept as typed; invalid/unknown required tokens hold the task instead of relaxing it.
     let box = inset(mut v)
-    v.row("require", ui.Box { style: box }) { mut v => entry(mut v, "caps", "e.g. macos, ios, cargo, tag:gpu", option_of(s, key)) { move value => .Option(key.clone(), move value) } }
+    v.row("require", ui.Box { style: box }) { mut v => entry(mut v, "caps", "e.g. blood:0_0_27, macos, cargo", option_of(s, key)) { move value => .Option(key.clone(), move value) } }
+    para(mut v, "build", "Require the project’s exact compiler (e.g. blood:0_0_27). Leave empty for review. A pinned machine must meet requirements. Confirm the commit separately.", muted(mut v))
+    for i in 0..s.nodes.len() {
+        if i < s.capacities.len() && guest_of(s, s.nodes[i]) == 0 {
+            para(mut v, "sample$i", "${worker_name(s, s.nodes[i])} · ${s.capacities[i]}", meta(mut v))
+        }
+    }
     para(mut v, "preference", "Preferred machine (optional)", muted(mut v))
     pill(mut v, "Any", task_prefer(s, id).is_empty(), .Option("prefer:$id", ""))
     for node in s.nodes { if guest_of(s, node) == 0 { pill(mut v, worker_name(s, node), task_prefer(s, id) == node, .Option("prefer:$id", node.clone())) } }
@@ -107,7 +200,7 @@ test "capability routing requires fresh detected facts and cannot spoof platform
         assert has_capabilities(s, "mac", ["ios", "tag:gpu"])
         assert !has_capabilities(s, "mac", ["linux"]) && !has_capabilities(s, "linux", ["ios"])
         std.sys.Clock.sleep(std.time.seconds(31))
-        assert !has_capabilities(s, "mac", ["ios"]) && !has_capabilities(s, "mac", ["tag:gpu"])
+        assert !has_capabilities(s, "mac", ["ios"]) && has_capabilities(s, "mac", ["tag:gpu"])
     }
 }
 
@@ -120,10 +213,12 @@ test "queued task routing honors iOS, Linux, machine pins and full preferred wor
             std.sys.Fs.make_dir_all(pool) ?? { assert false; return }
             assert save_projects(stamp_path(pool, node), std.json.encode(["Codex"].to_vec()))
             save_capacity(pool,node,Resources { cpu: 5, cores: 8, memory: 8000000, disk: 80000000 },unix_now())
-            save_capabilities(pool,node,Capabilities { version: 1, detected: if node == "mac" { ["macos", "ios"] } else { ["linux"] } })
+            save_capabilities(pool,node,Capabilities { version: 1, detected: if node == "mac" { ["macos", "ios"] } else { ["linux", "blood:0_0_26"] } })
         }
         assert choose(s, 0, 0).node == "mac"
         s.options[2].value = "linux"
+        assert choose(s, 0, 0).node == "linux"
+        s.options[2].value = "blood:0_0_26"
         assert choose(s, 0, 0).node == "linux"
         s.projects[0].runs[0].node = "mac"
         assert choose(s, 0, 0).reason.contains("required capabilities")

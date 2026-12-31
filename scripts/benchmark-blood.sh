@@ -63,4 +63,6 @@ grep -i 'timed out' "$root/timeout"
 ./threadlane benchmark 2 -- /bin/echo 'literal ; $HOME' | grep -F 'literal ; $HOME'
 # Stale state after a process exit is ignored; the OS lock is authoritative.
 printf measuring > "$THREADLANE_BLOOD_HOME/jobs/measurement-state"
-./threadlane benchmark 2 -- /bin/true | grep 'Done'
+# The benchmark needs an executable, not Bash's built-in true.
+true_path=$(type -P true)
+./threadlane benchmark 2 -- "$true_path" | grep 'Done'

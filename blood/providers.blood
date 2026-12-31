@@ -1,0 +1,292 @@
+namespace threadlane
+
+@derive(std.Json, Copy)
+pub enum OutputFormat {
+    CodexJson
+    ClaudeStream
+    OpenCodeJson
+    AntigravityJson
+    PlainText
+    JsonLines
+}
+
+@derive(std.Json)
+pub struct JsonExtract {
+    @std.Json(omit_empty) pub kind_field: str = "type"
+    @std.Json(omit_empty) pub text_kind: str = "result"
+    @std.Json(omit_empty) pub text_field: str = "text"
+    @std.Json(omit_empty) pub session_field: str = "session_id"
+    @std.Json(omit_empty) pub error_field: str = "error"
+}
+
+@derive(std.Json, Copy)
+pub enum ModelStyle {
+    FlagOnly
+    CodexEffort
+    EffortFlag
+    CombinedFlag
+}
+
+@derive(std.Json, Copy)
+pub enum AgentIsolation {
+    Native
+    WorkerGuarded
+    Direct
+}
+
+@derive(Copy, std.Json)
+pub struct AgentCaps {
+    pub supports_accounts: bool = false
+    pub supports_quota: bool = false
+    pub supports_hooks: bool = false
+    pub supports_advisory: bool = true
+    pub auto_approve_chat: bool = true
+    pub lead_eligible: bool = true
+    pub claude_access_hold: bool = false
+    pub codex_credit_hold: bool = false
+}
+
+@derive(std.Json)
+pub struct AgentSpec {
+    pub id: str = ""
+    pub name: str = ""
+    pub bin: str = ""
+    pub builtin: bool = false
+    @std.Json(omit_empty) pub args: Vec<str> = []
+    @std.Json(omit_empty) pub edit_args: Vec<str> = []
+    @std.Json(omit_empty) pub readonly_args: Vec<str> = []
+    @std.Json(omit_empty) pub resume_flag: str = ""
+    @std.Json(omit_empty) pub prompt_flag: str = "--"
+    @std.Json(omit_empty) pub model_flag: str = "--model"
+    pub model_style: ModelStyle = .FlagOnly
+    @std.Json(omit_empty) pub add_dir_flag: str = ""
+    @std.Json(omit_empty) pub workdir: str = ""
+    @std.Json(omit_empty) pub env: Map<str, str> = Map.new()
+    @std.Json(omit_empty) pub pass_env: Vec<str> = []
+    pub output_format: OutputFormat = .PlainText
+    pub extract: JsonExtract = JsonExtract {}
+    @std.Json(omit_empty) pub models_cmd: Vec<str> = []
+    @std.Json(omit_empty) pub default_models: Vec<Model> = []
+    pub isolation: AgentIsolation = .Direct
+    @std.Json(omit_empty) pub npm_package: str = ""
+    @std.Json(omit_empty) pub update_arg: str = ""
+    @std.Json(omit_empty) pub folder_env: str = ""
+    @std.Json(omit_empty) pub allowed_hosts: Vec<str> = []
+    pub caps: AgentCaps = AgentCaps {}
+}
+
+pub struct ProviderRegistry {
+    pub specs: Vec<AgentSpec>
+}
+
+pub fn builtin_presets() -> Vec<AgentSpec> {
+    [
+        AgentSpec {
+            id: "codex"
+            name: "Codex"
+            bin: "codex"
+            builtin: true
+            model_style: .CodexEffort
+            output_format: .CodexJson
+            models_cmd: ["codex", "debug", "models"]
+            isolation: .Native
+            npm_package: "@openai/codex"
+            update_arg: "update"
+            folder_env: "CODEX_HOME"
+            caps: AgentCaps { supports_accounts: true, supports_quota: true, codex_credit_hold: true }
+        },
+        AgentSpec {
+            id: "claude"
+            name: "Claude"
+            bin: "claude"
+            builtin: true
+            resume_flag: "--resume"
+            add_dir_flag: "--add-dir"
+            model_style: .EffortFlag
+            output_format: .ClaudeStream
+            isolation: .WorkerGuarded
+            npm_package: "@anthropic-ai/claude-code"
+            update_arg: "update"
+            folder_env: "CLAUDE_CONFIG_DIR"
+            allowed_hosts: ["api.anthropic.com", "platform.claude.com", "claude.ai"]
+            caps: AgentCaps { supports_accounts: true, supports_quota: true, supports_hooks: true, claude_access_hold: true }
+        },
+        AgentSpec {
+            id: "opencode"
+            name: "OpenCode"
+            bin: "opencode2"
+            builtin: true
+            resume_flag: "--session"
+            model_style: .CombinedFlag
+            output_format: .OpenCodeJson
+            models_cmd: ["opencode2", "models"]
+            isolation: .WorkerGuarded
+            npm_package: "@opencode/cli"
+            update_arg: "upgrade"
+            allowed_hosts: ["opencode.ai", "models.dev"]
+            caps: AgentCaps {}
+        },
+        AgentSpec {
+            id: "antigravity"
+            name: "Antigravity"
+            bin: "agy"
+            builtin: true
+            resume_flag: "--conversation"
+            prompt_flag: "--print"
+            add_dir_flag: "--add-dir"
+            model_style: .EffortFlag
+            output_format: .AntigravityJson
+            models_cmd: ["agy", "models"]
+            isolation: .Native
+            update_arg: "update"
+            caps: AgentCaps { supports_advisory: true, auto_approve_chat: true, lead_eligible: true }
+        }
+    ]
+}
+
+pub fn valid_agent_spec(spec: AgentSpec) -> bool {
+    let id = spec.id.trim().lower()
+    if id.is_empty() || !valid_label(id) { return false }
+    if spec.name.trim().is_empty() || spec.name.contains("\n") { return false }
+    let bin = spec.bin.trim()
+    if bin.is_empty() || bin.contains("\n") || bin.contains("\0") || bin.starts_with("-") { return false }
+    if !spec.workdir.is_empty() {
+        for part in spec.workdir.split("/") { if part == ".." { return false } }
+    }
+    true
+}
+
+pub fn load_registry(s: State) -> ProviderRegistry {
+    let specs = builtin_presets()
+    let raw = option_of(s, "custom-agents")
+    if !raw.is_empty() {
+        let custom = std.json.decode<Vec<AgentSpec>>(raw) ?? []
+        for item in custom {
+            let clean = item.clone()
+            clean.id = clean.id.trim().lower()
+            clean.name = clean.name.trim()
+            clean.builtin = false
+            if !valid_agent_spec(clean) { continue }
+            let dup = for existing in specs {
+                if existing.id == clean.id || existing.name.lower() == clean.name.lower() { break true }
+            } else { false }
+            if !dup { specs.push(move clean) }
+        }
+    }
+    ProviderRegistry { specs }
+}
+
+pub fn resolve_agent(reg: ProviderRegistry, name_or_id: str) -> Option<AgentSpec> {
+    let key = name_or_id.trim().lower()
+    if key.is_empty() { return .None }
+    for spec in reg.specs {
+        if spec.id == key || spec.name.lower() == key { return .Some(spec.clone()) }
+    }
+    .None
+}
+
+pub fn custom_model_args(spec: AgentSpec, model: str) -> Vec<str> {
+    if model.is_empty() || spec.model_flag.is_empty() { return [] }
+    let parts = model.split("#")
+    let id = parts[0].clone()
+    let effort = if parts.len() > 1 { parts[1].clone() } else { "" }
+    if id.is_empty() { return [] }
+    match spec.model_style {
+        .CombinedFlag => [spec.model_flag.clone(), if effort.is_empty() { id } else { "$id#$effort" }]
+        .EffortFlag => if effort.is_empty() { [spec.model_flag.clone(), id] } else { [spec.model_flag.clone(), id, "--effort", effort] }
+        .CodexEffort => if effort.is_empty() { [spec.model_flag.clone(), id] } else { [spec.model_flag.clone(), id, "-c", "model_reasoning_effort=\"$effort\""] }
+        .FlagOnly => [spec.model_flag.clone(), id]
+    }
+}
+
+priv fn subst_arg(raw: str, t: Ticket, cwd: str, mut used_prompt: bool, mut used_model: bool, mut used_session: bool) -> str {
+    let out = raw.replace("{{cwd}}", cwd)
+    if out.contains("{{prompt}}") { used_prompt = true; out = out.replace("{{prompt}}", t.prompt) }
+    if out.contains("{{model}}") { used_model = true; out = out.replace("{{model}}", t.model) }
+    if out.contains("{{session}}") { used_session = true; out = out.replace("{{session}}", t.session) }
+    move out
+}
+
+pub fn build_custom_command(spec: AgentSpec, t: Ticket, cwd: str, also: Vec<str> = []) -> std.sys.Command {
+    let edit = (!t.tree.is_empty() || t.workspace_mode == "inplace" || t.workspace_mode == "copy") && !advisory(t.delegated)
+    let cmd = std.sys.argv_command([spec.bin.clone()])
+    let used_prompt = false
+    let used_model = false
+    let used_session = false
+    for a in spec.args {
+        std.sys.arg(mut cmd, subst_arg(a, t, cwd, mut used_prompt, mut used_model, mut used_session))
+    }
+    let mode_args = if edit { spec.edit_args.clone() } else { spec.readonly_args.clone() }
+    for a in mode_args {
+        std.sys.arg(mut cmd, subst_arg(a, t, cwd, mut used_prompt, mut used_model, mut used_session))
+    }
+    if !spec.add_dir_flag.is_empty() {
+        for path in also { std.sys.arg(mut cmd, spec.add_dir_flag); std.sys.arg(mut cmd, path) }
+    }
+    if !used_model {
+        for a in custom_model_args(spec, t.model) { std.sys.arg(mut cmd, a) }
+    }
+    if !used_session && !t.session.is_empty() && !spec.resume_flag.is_empty() {
+        std.sys.arg(mut cmd, spec.resume_flag)
+        std.sys.arg(mut cmd, t.session)
+    }
+    if !used_prompt {
+        if !spec.prompt_flag.is_empty() { std.sys.arg(mut cmd, spec.prompt_flag) }
+        std.sys.arg(mut cmd, t.prompt)
+    }
+    move cmd
+}
+
+pub fn unpack_custom(mut reply: Reply, spec: AgentSpec) {
+    if spec.output_format is .PlainText {
+        reply.output = short_label(reply.output.trim(), 65536)
+        return
+    }
+    let body = ""
+    for line in std.text.lines(reply.output) {
+        if !line.starts_with("{\"") { continue }
+        let row = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let sid = value(row, spec.extract.session_field)
+        if !sid.is_empty() && !sid.starts_with("-") { reply.session = sid }
+        let kind = value(row, spec.extract.kind_field)
+        if kind == spec.extract.text_kind || spec.extract.text_kind.is_empty() {
+            let chunk = value(row, spec.extract.text_field)
+            if !chunk.is_empty() {
+                if !body.is_empty() { body.push("\n") }
+                body.push(chunk)
+            }
+        }
+        let err = value(row, spec.extract.error_field)
+        if !err.is_empty() { reply.error = err }
+    }
+    if reply.status == DONE { reply.error = "" }
+    if !reply.error.is_empty() {
+        if !body.is_empty() { body.push("\n\n") }
+        body.push(reply.error)
+    }
+    if !body.is_empty() { reply.output = short_label(body, 65536) }
+    else { reply.output = short_label(reply.output.trim(), 65536) }
+}
+
+test "provider registry loads built-ins, custom agents, command templates and parsers" {
+    let s = State {
+        options: [Choose {
+            name: "custom-agents"
+            value: "[{\"id\":\"aider\",\"name\":\"Aider\",\"bin\":\"aider\",\"args\":[\"--yes\"],\"edit_args\":[],\"readonly_args\":[\"--chat-mode\",\"ask\"],\"prompt_flag\":\"--message\",\"output_format\":\"PlainText\",\"default_models\":[{\"id\":\"sonnet\"}]}]"
+        }]
+    }
+    let reg = load_registry(s)
+    assert reg.specs.len() == 5
+    let .Some(aider) = resolve_agent(reg, "Aider") else { assert false; return }
+    assert aider.id == "aider" && !aider.builtin && aider.default_models.len() == 1
+
+    let ticket = Ticket { node: "Local", agent: 4, agent_id: "aider", prompt: "Fix bug", tree: "T-1", model: "sonnet" }
+    let cmd = build_custom_command(aider, ticket, "/repo")
+    assert cmd.program == "aider"
+    assert cmd.args == ["--yes", "--model", "sonnet", "--message", "Fix bug"]
+
+    let jl = AgentSpec { id: "custom", name: "Custom", bin: "custom-cli", output_format: .JsonLines }
+    let r = Reply { status: DONE, output: "{\"type\":\"result\",\"session_id\":\"s-42\",\"text\":\"All good\"}\n" }
+    unpack_custom(mut r, jl)
+    assert r.session == "s-42" && r.output == "All good"
+}

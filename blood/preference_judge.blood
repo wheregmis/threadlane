@@ -1,0 +1,387 @@
+namespace threadlane
+
+// Report-format preferences are deliberately recommendations in shadow mode.
+// No path here replies to an agent, starts a task or grants permission.
+const REPORT_FORMAT: str = "report-format"
+const REPORT_CHOICES: [str; 5] = ["CSV", "JSON", "Markdown", "PDF", "Plain text"]
+
+@derive(std.Json) struct FormatScope {
+    project: u64
+    report: str
+    evidence: str
+    options: Vec<str>
+    worker: str
+    agent: str
+    role: str
+    model: str
+    mode: u64
+    policy: Vec<str> = []
+}
+
+@derive(std.Json) struct FormatCase {
+    decision: u64
+    revision: u64
+    run: u64
+    scope: FormatScope
+    answer: str
+    // Recorded before the answer; never use it as a permission.
+    prediction: str = ""
+    cited: u64 = 0
+    cited_revision: u64 = 0
+    evaluated: bool = false
+}
+
+@derive(std.Json) struct FormatShadow {
+    scope: FormatScope
+    choice: str = ""
+    cited: u64 = 0
+    revision: u64 = 0
+}
+
+priv fn has_preference(p: Plan) -> bool { !p.preference.is_empty() || !p.report.is_empty() || !p.evidence.is_empty() }
+priv fn evidence_id(s: str) -> bool {
+    if s.len() != 40 && s.len() != 64 { return false }
+    for c in s.chars() { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
+    true
+}
+
+fn preference_problem(p: Plan) -> str {
+    if !has_preference(p) { return "" }
+    if p.preference != REPORT_FORMAT { return "Reusable preferences support only preference: report-format." }
+    if p.report.is_empty() || p.report.len() > 80 || !valid_label(p.report) { return "A report-format question needs a stable report identifier in report." }
+    if !evidence_id(p.evidence) { return "A report-format question needs a full lowercase 40- or 64-digit hex evidence identity." }
+    if !p.owner || p.interactive || !just_asks(p) { return "Report-format preferences require one owner question, without another action or permission." }
+    if p.options.len() < 2 || p.options.len() > REPORT_CHOICES.len() { return "Offer two or more distinct report formats: CSV, JSON, Markdown, PDF, Plain text." }
+    let seen: Vec<str> = []
+    for x in p.options { if !one_of(REPORT_CHOICES,x) || seen.contains(x) { return "Use only distinct report format choices: CSV, JSON, Markdown, PDF, Plain text." }; seen.push(x.clone()) }
+    ""
+}
+
+fn typed_preference(r: Run) -> bool {
+    if r.request != ASK_REQUEST || !r.live || r.stop || r.publish { return false }
+    let p = std.json.decode<Plan>(r.plan) ?? return false
+    p.preference == REPORT_FORMAT && preference_problem(p).is_empty()
+}
+
+priv fn same_format(a: FormatScope, b: FormatScope) -> bool { std.json.encode(a) == std.json.encode(b) }
+priv fn format_key(s: FormatScope) -> str { "judge-pref:${hash_of(std.json.encode(s))}" }
+
+priv fn policy_option(name: str) -> bool { ["guest:","paused:","machine:","role-machine:","fallback:","place:","policy:","placement-policy","limit:"].any(|prefix| name.starts_with(prefix)) }
+
+priv fn scoped_format(project: u64, mode: u64, paused: bool, off: Vec<str>, r: Run, p: Plan, options: Vec<Choose>) -> Option<FormatScope> {
+    if project == 0 || paused || off.contains(r.agent) || (!r.role.is_empty() && off.contains(r.role)) || r.node != "Local" || !r.delegated.is_empty() || r.auto || !typed_preference(r) { return .None }
+    let policy: Vec<str> = []
+    for o in options {
+        if !policy_option(o.name) { continue }
+        if o.name == "paused:Local" && o.value == "1" || o.name == "guest:Local" && !o.value.is_empty() && o.value != "0" { return .None }
+        policy.push(std.json.encode(o))
+    }
+    .Some(FormatScope {project,report:p.report.clone(),evidence:p.evidence.clone(),options:p.options.clone(),worker:r.node.clone(),agent:r.agent.clone(),role:r.role.clone(),model:r.model.clone(),mode,policy})
+}
+
+priv fn format_scope(mut db: bsqlite.Database, project: u64, r: Run, p: Plan) -> Option<FormatScope> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let info = read_sql(mut db,"SELECT mode, paused, off FROM projects WHERE id = ? AND gone = 0",[num(project)])?
+    if info.is_empty() { return .None }
+    let rows = db.query("SELECT name, value FROM options WHERE name LIKE 'guest:%' OR name LIKE 'paused:%' OR name LIKE 'machine:%' OR name LIKE 'role-machine:%' OR name LIKE 'fallback:%' OR name LIKE 'place:%' OR name LIKE 'policy:%' OR name LIKE 'placement-policy%' OR name LIKE 'limit:%' ORDER BY name")?
+    let policy: Vec<Choose> = []
+    for i in 0..rows.len() { policy.push(Choose {name:text_at(rows,i,0),value:text_at(rows,i,1)}) }
+    scoped_format(project,num_at(info,0,0),num_at(info,0,1)!=0,std.json.decode<Vec<str>>(text_at(info,0,2)) ?? [],r,p,policy)
+}
+
+priv fn shadow_prefix(r: Run) -> str { "judge-shadow:${r.id}:" }
+priv fn shadow_key(r: Run, scope: FormatScope, citation: str) -> str { "${shadow_prefix(r)}${hash_of(std.json.encode(scope))}:$citation" }
+priv fn state_scope(s: State,p: Project,r: Run) -> Option<FormatScope> {
+    let plan=std.json.decode<Plan>(r.plan) ?? return .None
+    scoped_format(p.id,p.mode,p.paused,p.off,r,plan,s.options)
+}
+fn shadow_pending(s: State,p: Project,r: Run) -> bool {
+    let .Some(scope)=state_scope(s,p,r) else { return option_of(s,"${shadow_prefix(r)}ineligible").is_empty() }
+    option_of(s,shadow_key(r,scope,option_of(s,format_key(scope)))).is_empty()
+}
+
+priv fn saved_format(mut db: bsqlite.Database, name: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } { text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(name)])?,0,0) }
+priv fn source_case(mut db: bsqlite.Database, id: u64) -> Option<FormatCase> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let c = std.json.decode<FormatCase>(saved_format(mut db,"judge-case:$id")?) ?? return .None
+    if c.decision != id || c.revision == 0 || !c.scope.options.contains(c.answer) { return .None }
+    let rows = read_sql(mut db,"SELECT d.answer FROM decisions d JOIN runs r ON r.id=d.run JOIN tasks t ON t.id=r.task JOIN projects p ON p.id=t.project WHERE d.id=? AND d.run=? AND d.request='$ASK_REQUEST' AND d.auto=0 AND d.delivered=1 AND p.gone=0 AND p.id=?",[num(c.decision),num(c.run),num(c.scope.project)])?
+    if rows.is_empty() || text_at(rows,0,0) != c.answer { return .None }
+    .Some(move c)
+}
+
+priv fn active_format(mut db: bsqlite.Database, scope: FormatScope) -> Option<FormatCase> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = std.text.parse_u64(saved_format(mut db,format_key(scope))?) ?? 0
+    if id == 0 { return .None }
+    let .Some(c) = source_case(mut db,id)? else { return .None }
+    if !same_format(c.scope,scope) { return .None }
+    .Some(move c)
+}
+
+fn shadow_preference(mut db: bsqlite.Database, project: u64, r: Run, p: Plan) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(scope) = format_scope(mut db,project,r,p)? else { set_option(mut db,"${shadow_prefix(r)}ineligible","abstain")?; return }
+    let key=shadow_key(r,scope,saved_format(mut db,format_key(scope))?)
+    if !saved_format(mut db,key)?.is_empty() { return }
+    let shadow = FormatShadow {scope:scope.clone()}
+    if active_format(mut db,scope)? is .Some(c) { shadow.choice=c.answer.clone(); shadow.cited=c.decision; shadow.revision=c.revision }
+    set_option(mut db,key,std.json.encode(shadow))?
+}
+
+// Called inside the direct-owner answer transaction, after the decision row is stored and before its plan clears.
+fn record_preference_answer(mut db: bsqlite.Database, task: u64, r: Run, p: Plan, answer: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let project = num_at(read_sql(mut db,"SELECT project FROM tasks WHERE id=?",[num(task)])?,0,0)
+    let .Some(scope) = format_scope(mut db,project,r,p)? else { return }
+    let id = num_at(read_sql(mut db,"SELECT id FROM decisions WHERE run=? AND request='$ASK_REQUEST' AND auto=0 AND delivered=1 ORDER BY id DESC LIMIT 1",[num(r.id)])?,0,0)
+    if id == 0 { return }
+    let c = FormatCase { decision:id, revision:r.rev, run:r.id, scope:scope.clone(), answer:if scope.options.contains(answer) { answer.clone() } else { "" } }
+    let raw = saved_format(mut db,shadow_key(r,scope,saved_format(mut db,format_key(scope))?))?
+    // A changed citation or scope may not have a new prediction yet. Old records
+    // still prove the judge considered this run; count only an abstention.
+    c.evaluated = !read_sql(mut db,"SELECT 1 FROM options WHERE name LIKE ? LIMIT 1",[txt("${shadow_prefix(r)}%")])?.is_empty()
+    let parsed = try std.json.decode<FormatShadow>(raw)
+    if move parsed is .Ok(shadow) {
+        if same_format(scope,shadow.scope) {
+            c.evaluated=true
+            if active_format(mut db,scope)? is .Some(source) {
+                if source.decision == shadow.cited && source.revision == shadow.revision && source.answer == shadow.choice { c.prediction=shadow.choice.clone(); c.cited=source.decision; c.cited_revision=source.revision }
+            }
+        }
+    }
+    // A contradictory direct answer supersedes the earlier preference; it cannot become reusable without a new explicit save.
+    if active_format(mut db,scope)? is .Some(prior) { if prior.answer != answer { set_option(mut db,format_key(scope),"")?; set_option(mut db,suggest_key(scope),"")?; forget_auto_format(mut db,scope)? } }
+    set_option(mut db,"judge-case:$id",std.json.encode(c))?
+    let _=run_sql(mut db,"DELETE FROM options WHERE name LIKE ?",[txt("${shadow_prefix(r)}%")])?
+}
+
+fn remember_preference(mut db: bsqlite.Database, id: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let .Some(c) = source_case(mut tx,id)? else { return "No eligible direct owner report-format decision with that ID." }
+        let rows = tx.query("SELECT value FROM options WHERE name LIKE 'judge-case:%'")?
+        for i in 0..rows.len() {
+            let old = std.json.decode<FormatCase>(text_at(rows,i,0)) ?? continue
+            if old.decision > c.decision && same_format(old.scope,c.scope) { return "A newer answer supersedes this decision. Choose the latest eligible citation." }
+        }
+        if saved_format(mut tx,format_key(c.scope))? != "$id" { set_option(mut tx,suggest_key(c.scope),"")?; forget_auto_format(mut tx,c.scope)? }
+        set_option(mut tx,format_key(c.scope),"$id")?
+        ""
+    }?
+}
+
+fn revoke_preference(mut db: bsqlite.Database,id: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let .Some(c)=source_case(mut tx,id)? else { return "No valid report-format citation by that ID." }
+        if saved_format(mut tx,format_key(c.scope))? != "$id" { return "That citation is not active." }
+        set_option(mut tx,format_key(c.scope),"")?
+        set_option(mut tx,suggest_key(c.scope),"")?
+        forget_auto_format(mut tx,c.scope)?
+        ""
+    }?
+}
+
+const FORMAT_SUGGEST_MIN: u64 = 5
+priv fn suggest_key(scope: FormatScope) -> str { "judge-suggest:${hash_of(std.json.encode(scope))}" }
+priv fn same_family(a: FormatScope,b: FormatScope) -> bool { same_format(FormatScope {evidence:"",..a.clone()},FormatScope {evidence:"",..b.clone()}) }
+
+// A distinct evidence revision counts once; any incorrect cited outcome blocks opt-in.
+priv fn suggestion_threshold(cases: Vec<FormatCase>,scope: FormatScope) -> bool {
+    let seen: Vec<str> = []
+    for c in cases {
+        if !c.evaluated || c.cited==0 || c.prediction.is_empty() || !same_family(c.scope,scope) { continue }
+        if c.prediction != c.answer { return false }
+        if !seen.contains(c.scope.evidence) { seen.push(c.scope.evidence.clone()) }
+    }
+    seen.len() >= FORMAT_SUGGEST_MIN
+}
+
+fn suggest_preference(mut db: bsqlite.Database,id: u64,enabled: bool) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let .Some(c)=source_case(mut tx,id)? else { return "No valid report-format citation by that ID." }
+        if saved_format(mut tx,format_key(c.scope))? != "$id" { return "That citation is not active." }
+        if enabled {
+            let .Some(current)=active_format(mut tx,c.scope)? else { return "The source decision no longer exists." }
+            if current.decision!=id { return "The citation changed." }
+            let rows=tx.query("SELECT value FROM options WHERE name LIKE 'judge-case:%'")?
+            let cases: Vec<FormatCase> = []
+            for i in 0..rows.len() { let x=std.json.decode<FormatCase>(text_at(rows,i,0)) ?? continue; cases.push(move x) }
+            if !suggestion_threshold(cases,c.scope) { return "Need five different evidence revisions with exact cited agreements and zero incorrect matches in this report family. Stay in shadow evaluation." }
+        }
+        set_option(mut tx,suggest_key(c.scope),if enabled { "$id" } else { "" })?
+        if !enabled { forget_auto_format(mut tx,c.scope)? }
+        ""
+    }?
+}
+
+// Display-only: no new action or reply. Require a fresh, exact shadow and the current opt-in.
+fn format_suggestion(s: State,p: Project,r: Run) -> str {
+    if judge_of(s).is_none() { return "" }
+    let .Some(scope)=state_scope(s,p,r) else { return "" }
+    let id=option_of(s,format_key(scope))
+    if id.is_empty() || option_of(s,suggest_key(scope))!=id { return "" }
+    let c=std.json.decode<FormatCase>(option_of(s,"judge-case:$id")) ?? return ""
+    if "${c.decision}"!=id || !same_format(c.scope,scope) || !scope.options.contains(c.answer) || !p.runs.any(|x| x.id==c.run) || !suggestion_threshold(preference_history(s),scope) { return "" }
+    let shadow=std.json.decode<FormatShadow>(option_of(s,shadow_key(r,scope,id))) ?? return ""
+    if !same_format(shadow.scope,scope) || shadow.cited!=c.decision || shadow.revision!=c.revision || shadow.choice!=c.answer { return "" }
+    "Saved report format: ${c.answer} (decision $id, revision ${c.revision}). Choose an answer yourself; nothing is sent automatically."
+}
+
+priv fn preference_history(s: State) -> Vec<FormatCase> {
+    let out: Vec<FormatCase> = []
+    for o in s.options { if o.name.starts_with("judge-case:") { let c = std.json.decode<FormatCase>(o.value) ?? continue; out.push(move c) } }
+    move out
+}
+
+fn preference_citations(s: State) -> Vec<str> {
+    let lines: Vec<str> = []
+    for c in preference_history(s) {
+        if !c.scope.options.contains(c.answer) { continue }
+        let status = if option_of(s,format_key(c.scope)) == "${c.decision}" { if option_of(s,suggest_key(c.scope)) == "${c.decision}" { "suggestion opted in" } else { "active (shadow)" } } else { "not saved" }
+        lines.push("Decision ${c.decision} · run ${c.run}-r${c.revision} · ${c.scope.report} · ${c.answer} · $status")
+    }
+    move lines
+}
+
+// Evaluation is grouped by report family and confidence: an exact cited case or abstention.
+priv struct FormatScore { family: str, hits: u64 = 0, misses: u64 = 0, abstained: u64 = 0 }
+priv fn format_family(scope: FormatScope) -> str { "Project ${scope.project} / ${scope.report} · ${scope.worker}/${scope.agent}/${scope.role}/${scope.model}" }
+fn preference_scores(s: State) -> Vec<str> {
+    let cases=preference_history(s)
+    let groups: Vec<FormatScore> = []
+    let counted: Vec<str> = []
+    for c in cases {
+        if !c.evaluated { continue }
+        let key = "${std.json.encode(c.scope)}:${c.cited}:${c.cited_revision}"
+        if counted.contains(key) { continue }
+        counted.push(key.clone())
+        // The earliest evaluated distinct scope and citation counts once.
+        let first=c.clone()
+        for other in cases { if other.evaluated && other.decision < first.decision && same_format(other.scope,c.scope) && other.cited == c.cited && other.cited_revision == c.cited_revision { first=other.clone() } }
+        let family=format_family(c.scope)
+        let at=groups.len()
+        for i in 0..groups.len() { if groups[i].family==family { at=i; break } }
+        if at==groups.len() { groups.push(FormatScore {family}) }
+        if first.prediction.is_empty() { groups[at].abstained+=1 }
+        else if first.prediction==first.answer { groups[at].hits+=1 }
+        else { groups[at].misses+=1 }
+    }
+    let lines: Vec<str> = []
+    for g in groups { lines.push("${g.family} · exact cited: ${g.hits+g.misses} cases, ${g.hits} agreements, ${g.misses} incorrect matches · no valid citation: ${g.abstained} abstentions") }
+    if lines.is_empty() { lines.push("Report format shadow: no distinct evaluated cases yet.") }
+    move lines
+}
+
+priv fn observed_shadow(mut db: bsqlite.Database,r: Run) -> str needs { std.sys.Fs } fails { bsqlite.Error } { text_at(read_sql(mut db,"SELECT value FROM options WHERE name LIKE ? ORDER BY name DESC LIMIT 1",[txt("${shadow_prefix(r)}%")])?,0,0) }
+priv fn preference_fixture(mut db: bsqlite.Database,p: Plan, node: str = "Local") -> (u64,Run) needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let t=add_task(mut db,1,"Prepare the weekly report",TASK,[])?
+    let id=enqueue(mut db,t,Run {task:0,agent:"Codex",status:"",node:node.clone(),model:"model",prompt:"x"})?
+    let _=run_sql(mut db,"UPDATE runs SET status='$WAITING', session='test', request='$ASK_REQUEST', question=?, plan=? WHERE id=?",[txt(ask_text(p)),txt(std.json.encode(p)),num(id)])?
+    let rev=num_at(read_sql(mut db,"SELECT rev FROM runs WHERE id=?",[num(id)])?,0,0)
+    (t,Run { id,rev,task:0,agent:"Codex",status:WAITING.clone(),node:node.clone(),model:"model",session:"test",request:ASK_REQUEST.clone(),question:ask_text(p),plan:std.json.encode(p),live:true })
+}
+
+test "explicit cited report preference predicts paraphrases only in shadow and revokes on correction" {
+    provide { std.sys.MemFs,std.sys.Clock.Test,std.sys.Env.Test,std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let p=Plan { ask:"Which report format?",owner:true,preference:REPORT_FORMAT.clone(),report:"weekly-status",evidence:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",options:["CSV","Markdown"] }
+        assert preference_problem(p).is_empty()
+        let (t,r)=preference_fixture(mut db,p)?
+        shadow_preference(mut db,1,r,p)?
+        assert reply_to(mut db,t,r,"CSV")?
+        let id=num_at(db.query("SELECT MAX(id) FROM decisions")?,0,0)
+        let .Some(c)=source_case(mut db,id)? else { assert false; return }
+        assert c.revision==r.rev && c.prediction.is_empty() && c.evaluated
+        assert active_format(mut db,c.scope)?.is_none()
+        assert remember_preference(mut db,id)?.is_empty()
+        // Reopen the same database to prove durable citation and scope.
+        let again=open_store("/board")?
+        defer bsqlite.Database.close(move again)
+        assert active_format(mut again,c.scope)?.is_some()
+        let second=Plan {ask:"In what format would you like this weekly report?",..p.clone()}
+        let (t2,r2)=preference_fixture(mut db,second)?
+        shadow_preference(mut db,1,r2,second)?
+        let shadow=std.json.decode<FormatShadow>(observed_shadow(mut db,r2)?) ?? fail bsqlite.Error.Corrupt
+        assert shadow.choice=="CSV" && shadow.cited==id && shadow.revision==r.rev
+        assert num_at(read_sql(mut db,"SELECT live FROM runs WHERE id=?",[num(r2.id)])?,0,0)==1
+        assert num_at(db.query("SELECT COUNT(*) FROM decisions")?,0,0)==1
+        assert reply_to(mut db,t2,r2,"Markdown")?
+        let corrected=num_at(db.query("SELECT MAX(id) FROM decisions")?,0,0)
+        assert active_format(mut again,c.scope)?.is_none()
+        assert !remember_preference(mut db,id)?.is_empty()
+        assert remember_preference(mut db,corrected)?.is_empty()
+        let (t3,r3)=preference_fixture(mut db,p)?
+        shadow_preference(mut db,1,r3,p)?
+        let shadow2=std.json.decode<FormatShadow>(observed_shadow(mut db,r3)?) ?? fail bsqlite.Error.Corrupt
+        assert shadow2.choice=="Markdown" && shadow2.cited==corrected
+        assert revoke_preference(mut db,corrected)?.is_empty()
+        assert reply_to(mut db,t3,r3,"Markdown")?
+        let third=num_at(db.query("SELECT MAX(id) FROM decisions")?,0,0)
+        let .Some(c3)=source_case(mut db,third)? else { assert false;return }
+        assert c3.prediction.is_empty() && c3.cited==0
+        let s=State {projects:[],home:"/board"}
+        let _=sync(mut db,mut s)?
+        assert preference_scores(s).any(|line| line.contains("1 incorrect matches"))
+        assert read_sql(mut db,"SELECT id FROM decisions WHERE auto=1",[])?.is_empty()
+    }
+}
+
+test "report preferences refuse missing evidence mixed actions and changed worker or evidence" {
+    provide { std.sys.MemFs,std.sys.Clock.Test,std.sys.Env.Test,std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let p=Plan { ask:"Which report format?",owner:true,preference:REPORT_FORMAT.clone(),report:"weekly",evidence:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",options:["CSV","JSON"] }
+        assert !preference_problem(Plan {evidence:"",..p.clone()}).is_empty()
+        assert !preference_problem(Plan {github:[Deed {act:"merge",number:42}],..p.clone()}).is_empty()
+        assert !preference_problem(Plan {options:["Approve","Decline"],..p.clone()}).is_empty()
+        assert !preference_problem(Plan {owner:false,..p.clone()}).is_empty()
+        let (t,r)=preference_fixture(mut db,p)?
+        assert reply_to(mut db,t,r,"CSV")?
+        let id=num_at(db.query("SELECT MAX(id) FROM decisions")?,0,0)
+        assert remember_preference(mut db,id)?.is_empty()
+        for changed in [Plan {evidence:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",..p.clone()},Plan {options:["CSV","PDF"],..p.clone()},Plan {report:"monthly",..p.clone()}] {
+            let (_,other)=preference_fixture(mut db,changed)?
+            shadow_preference(mut db,1,other,changed)?
+            let guess=std.json.decode<FormatShadow>(observed_shadow(mut db,other)?) ?? fail bsqlite.Error.Corrupt
+            assert guess.choice.is_empty() && guess.cited==0
+        }
+        let (_,remote)=preference_fixture(mut db,p,"Remote")?
+        shadow_preference(mut db,1,remote,p)?
+        assert observed_shadow(mut db,remote)?=="abstain"
+    }
+}
+
+test "format suggestion is explicit display only after independent evidence agreements" {
+    let scope=FormatScope {project:1,report:"weekly",evidence:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",options:["CSV","JSON"],worker:"Local",agent:"Codex",role:"",model:"model",mode:0}
+    let owner=FormatCase {decision:60,revision:30,run:10,scope:scope.clone(),answer:"CSV"}
+    let cases: Vec<FormatCase> = []
+    for i in 1..6u64 {
+        let evidence=["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","cccccccccccccccccccccccccccccccccccccccc","dddddddddddddddddddddddddddddddddddddddd","eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"][i-1]
+        cases.push(FormatCase { decision:i,revision:1,run:i,scope:FormatScope {evidence:evidence.clone(),..scope.clone()},answer:"CSV",prediction:"CSV",cited:i+10,cited_revision:1,evaluated:true })
+    }
+    assert suggestion_threshold(cases,scope)
+    let duplicates: Vec<FormatCase> = []
+    for i in 1..6u64 { duplicates.push(FormatCase {decision:i,..cases[0].clone()}) }
+    assert !suggestion_threshold(duplicates,scope)
+    let bad=cases.clone()
+    bad[4].answer="JSON"
+    assert !suggestion_threshold(bad,scope)
+    let plan=Plan {ask:"What format?",owner:true,preference:REPORT_FORMAT.clone(),report:"weekly",evidence:scope.evidence.clone(),options:scope.options.clone()}
+    let run=Run {id:15,rev:50,task:0,agent:"Codex",node:"Local",model:"model",status:WAITING.clone(),request:ASK_REQUEST.clone(),live:true,plan:std.json.encode(plan)}
+    let p=Project {id:1,runs:[Run {id:10,task:0,agent:"Codex",status:DONE.clone()}]}
+    let s=State {projects:[p.clone()],options:[Choose {name:JUDGE.clone(),value:"Codex"},Choose {name:format_key(scope),value:"60"},Choose {name:"judge-case:60",value:std.json.encode(owner)},Choose {name:shadow_key(run,scope,"60"),value:std.json.encode(FormatShadow {scope:scope.clone(),choice:"CSV",cited:60,revision:30})}]}
+    for c in cases { s.options.push(Choose {name:"judge-case:${c.decision}",value:std.json.encode(c)}) }
+    assert format_suggestion(s,p,run).is_empty()
+    s.options.push(Choose {name:suggest_key(scope),value:"60"})
+    assert format_suggestion(s,p,run).contains("Saved report format: CSV")
+    assert run.request==ASK_REQUEST && run.live
+    let revised=Run {plan:std.json.encode(Plan {evidence:"ffffffffffffffffffffffffffffffffffffffff",..plan.clone()}),..run.clone()}
+    assert shadow_pending(s,p,revised) && format_suggestion(s,p,revised).is_empty()
+    assert !shadow_pending(s,p,run)
+    s.options.push(Choose {name:"placement-policy:1",value:"changed"})
+    assert shadow_pending(s,p,run) && format_suggestion(s,p,run).is_empty()
+    let disabled=Project {off:["Codex"],..p.clone()}
+    assert shadow_pending(s,disabled,run) && format_suggestion(s,disabled,run).is_empty()
+    s.options.push(Choose {name:"paused:Local",value:"1"})
+    assert shadow_pending(s,p,run) && format_suggestion(s,p,run).is_empty()
+}
