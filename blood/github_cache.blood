@@ -614,6 +614,67 @@ test "workspace paginates all open PRs and bounded recent history once per mappe
     }
 }
 
+test "linked workspace refresh isolates a failed repository and retains its prior reading" {
+    provide { std.sys.Host, Setenv } {
+        let tmp=std.test.TempDir.with_prefix("threadlane-workspace-isolation-")?
+        defer tmp.close_quiet()
+        let home=tmp.path()
+        let old=std.os.env("PATH") ?? ""
+        defer set_env("PATH",old)
+        let primary="$home/code"
+        let linked="$home/library"
+        for (dir,repo) in [(primary.clone(),"repo"),(linked.clone(),"library")] {
+            std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+            assert git(dir,["init","--quiet"]).status==DONE
+            assert git(dir,["remote","add","origin","https://github.com/acme/$repo.git"]).status==DONE
+        }
+        let fake="$home/gh"
+        assert save_projects(fake,"#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$*\" >> '$home/calls'\nrepo=repo\ncase \"$$*\" in *'name=library'*|*'repo view acme/library '*) repo=library;; esac\nif [ \"$$repo\" = library ] && [ -f '$home/offline' ]; then echo 'repository offline' >&2; exit 1; fi\ncase \"$$*\" in\n*'repo view acme/'*) printf '{\\\"nameWithOwner\\\":\\\"acme/%s\\\",\\\"viewerPermission\\\":\\\"READ\\\"}\\n' \"$$repo\";;\n*'repo view'*) exit 2;;\n*'states:[OPEN]'*) cat '$home/open-'\"$$repo\";;\n*'states:[CLOSED,MERGED]'*) cat '$home/closed';;\n*'reviewThreads(first:100)'*) cat '$home/detail-'\"$$repo\";;\n*) exit 3;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status==DONE
+        set_env("PATH","$home:/usr/bin:/bin")
+        for (repo,number,head) in [("repo",7u64,"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),("library",8u64,"dddddddddddddddddddddddddddddddddddddddd")] {
+            assert save_projects("$home/open-$repo",fixture_list_page(number,1,"OPEN",false,"").replace("acme/repo","acme/$repo").replace("\"head\"","\"$head\"").replace("base1","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+            assert save_projects("$home/detail-$repo",fixture_graph([fixture_detail(number,head,0)]))
+        }
+        assert save_projects("$home/closed",fixture_list_page(100,0,"CLOSED",false,""))
+        let db=open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,primary.clone())?
+        let s=State {projects:[],home:home.clone(),now:unix_now()}
+        let _=sync(mut db,mut s)?
+        assert link_folder(mut db,s.projects[0],linked.clone())?.is_empty()
+        let _=sync(mut db,mut s)?
+        list_opens(mut db,s)?
+        let _=sync(mut db,mut s)?
+        assert s.opens.len()==2
+        let primary_first=s.opens.filter(|x| x.repo=="acme/repo")[0]
+        let linked_first=s.opens.filter(|x| x.repo=="acme/library")[0]
+        assert primary_first.problem.is_empty() && linked_first.problem.is_empty()
+        assert primary_first.rows.len()==1 && linked_first.rows.len()==1
+        assert primary_first.rows[0].number==7 && linked_first.rows[0].number==8
+        assert primary_first.rows[0].head=="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" && linked_first.rows[0].head=="dddddddddddddddddddddddddddddddddddddddd"
+        assert primary_first.rows[0].detailKnown && linked_first.rows[0].detailKnown
+        assert primary_first.rows[0].checks.contains("passed") && linked_first.rows[0].checks.contains("passed")
+        // Force genuine fresh reads of both mapped repos; the linked one now fails.
+        assert save_projects(cache_path(home,"acme/repo"),std.json.encode(GithubCache { repo:"acme/repo" }))
+        assert save_projects(cache_path(home,"acme/library"),std.json.encode(GithubCache { repo:"acme/library" }))
+        let advanced="cccccccccccccccccccccccccccccccccccccccc"
+        assert save_projects("$home/open-repo",fixture_list_page(7,1,"OPEN",false,"").replace("\"head\"","\"$advanced\"").replace("base1","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+        assert save_projects("$home/detail-repo",fixture_graph([fixture_detail(7,advanced,0)]))
+        assert save_projects("$home/offline","1")
+        list_opens(mut db,s)?
+        let _=sync(mut db,mut s)?
+        let primary_second=s.opens.filter(|x| x.repo=="acme/repo")[0]
+        let linked_second=s.opens.filter(|x| x.repo=="acme/library")[0]
+        assert primary_second.problem.is_empty() && primary_second.rows[0].head==advanced && primary_second.rows[0].detailKnown && primary_second.rows[0].checks.contains("passed")
+        assert !linked_second.problem.is_empty() && linked_second.ways.is_empty() && linked_second.rows[0].head==linked_first.rows[0].head
+        s.now=unix_now()
+        assert !workspace_stale(s,primary_second) && workspace_stale(s,linked_second)
+        let calls=std.sys.Fs.read_text("$home/calls") ?? ""
+        assert calls.contains("repo view acme/repo --json") && calls.contains("repo view acme/library --json") && !calls.contains("repo view --repo")
+    }
+}
+
 test "CodeRabbit edits replace a draft skip and inform other agents until expiry" {
     provide { std.sys.MemFs, std.sys.Process.Test } {
         let p = GithubPull { number: 7, state: "OPEN", headRefOid: "head", updatedAt: "2026-12-29T12:00:00Z", comment_count: 1, review_count: 1 }
