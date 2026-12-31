@@ -404,15 +404,19 @@ test "label proposals isolate pending approval references across repository chan
 
 test "resumed inventory correction uses persisted pages and waits for one owner approval" {
     provide { std.sys.Host } {
-        for outcome in ["read","read-implicit","read-missing","read-drift","read-duplicate","read-repeat","read-repeat-implicit","correct","drift","omit","stale","stale-complete","absent","changed-labels","changed-time","retry-stale"] {
+        for outcome in ["read","read-implicit","read-missing","read-drift","read-duplicate","read-repeat","read-repeat-implicit","correct","drift","omit","stale","stale-complete","absent","changed-labels","changed-time","retry-stale","refresh-unavailable","refresh-mismatch","refresh-omit","refresh-drift"] {
             let tmp = std.test.TempDir.with_prefix("inventory-session-")?
             defer tmp.close_quiet()
             let dir = tmp.path().clone()
             let fake = "$dir/fixture"
-            assert save_projects(fake,"#!/bin/sh\ncase \"$$1\" in\nrepo) printf a/b;;\napi) case \"$$2\" in\nrepos/a/b/labels*) cat names;;\nrepos/a/b/issues\\?*) cat pages;;\n*) exit 1;; esac;;\n*) touch mutation; exit 1;; esac\n")
+            assert save_projects(fake,"#!/bin/sh\ncase \"$$1\" in\nrepo) printf a/b;;\nissue) cat scan;;\napi) case \"$$2\" in\nrepos/a/b/labels*) cat names;;\nrepos/a/b/issues\\?*) cat pages;;\n*) exit 1;; esac;;\n*) touch mutation; exit 1;; esac\n")
             assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status == DONE
             assert save_projects("$dir/names","[\"bug\",\"feature\"]")
             assert save_projects("$dir/pages","[{\"number\":42,\"title\":\"Bug\",\"labels\":[]}]\n[{\"number\":8,\"title\":\"Export\",\"labels\":[]}]")
+            if outcome != "refresh-unavailable" {
+                let scan_raw = if outcome == "refresh-mismatch" { "[{\"number\":99,\"labels\":[]}]" } else { "[{\"number\":42,\"labels\":[]},{\"number\":8,\"labels\":[]}]" }
+                assert save_projects("$dir/scan",scan_raw)
+            }
             let db = open_store(dir)?
             defer bsqlite.Database.close(move db)
             add_project(mut db,dir)?
@@ -420,7 +424,7 @@ test "resumed inventory correction uses persisted pages and waits for one owner 
             let s = State { projects:[],home:dir.clone(),reads:Reads { known:true } }
             let _ = sync(mut db,mut s)?
             let scan = InventoryScan { pages:[[42u64].to_vec(),[8u64].to_vec()],unlabelled:[42,8],complete:true }
-            if outcome.starts_with("stale") { scan.pages[0][0] = 99 }
+            if outcome.starts_with("stale") || outcome.starts_with("refresh-") { scan.pages[0][0] = 99 }
             if outcome == "changed-labels" { scan.unlabelled = [42] }
             if outcome == "changed-time" { scan.updated = ["old","old"] }
             assert wake(mut db,s,s.routines[0],scan)?
@@ -472,12 +476,35 @@ test "resumed inventory correction uses persisted pages and waits for one owner 
                 assert jobs.len() == 4 && jobs[3].publish && !jobs[3].approved && deeds_of(jobs[3]).len() == 2
                 continue
             }
-            settle_lead(mut db,s,original,"$dir/job",Reply { status:DONE,session:"session-1",output:first },fake)?
+            settle_lead(mut db,s,original,"$dir/job",Reply { status:DONE,session:"session-1",output:first.clone() },fake)?
             let _ = sync(mut db,mut s)?
-            if outcome.starts_with("stale") || outcome.starts_with("changed-") || outcome == "absent" {
+            if outcome.starts_with("stale") || outcome.starts_with("changed-") || outcome == "absent" || outcome.starts_with("refresh-") {
                 let runs = s.projects[0].runs
-                assert runs.len() == 1 && !runs[0].live && !runs[0].publish && runs[0].question.is_empty()
-                assert runs[0].output.starts_with("Unfinished:") && runs[0].output.contains("Refresh both")
+                assert !runs[0].live && !runs[0].publish && runs[0].question.is_empty()
+                if outcome == "refresh-unavailable" || outcome == "refresh-mismatch" {
+                    assert runs.len() == 1 && runs[0].output.starts_with("Unfinished:") && runs[0].output.contains("Refresh both")
+                    assert !(std.sys.Fs.exists("$dir/mutation") ?? true)
+                    continue
+                }
+                assert runs.len() == 2 && runs[1].live && runs[1].routine == original.routine && runs[1].session == "session-1"
+                let retry = runs[1].clone()
+                assert retry.prompt.starts_with(SENT_BACK) && matches_scan(retry.prompt,s.routines[0].github)
+                assert retry.prompt.contains("Both were refreshed") && !retry.prompt.contains("[99]")
+                assert read_sql(mut db,"SELECT id FROM runs WHERE publish=1 OR question!=''",[])?.is_empty()
+                // A repeated delivery of the first result must not enqueue another correction.
+                settle_lead(mut db,s,original,"$dir/duplicate",Reply { status:DONE,session:"session-1",output:first },fake)?
+                let _ = sync(mut db,mut s)?
+                assert s.projects[0].runs.len() == 2
+                if outcome != "refresh-omit" && outcome != "stale-complete" { input.labelProposals.push(LabelProposal { number:8,labels:["feature"],reason:"export" }) }
+                if outcome == "refresh-drift" { assert save_projects("$dir/names","[\"bug\"]") }
+                settle_lead(mut db,s,retry,"$dir/retry",Reply { status:DONE,session:"session-1",output:"${std.json.encode(report)}\n```threadlane\n${std.json.encode(input)}\n```" },fake)?
+                let _ = sync(mut db,mut s)?
+                let after = s.projects[0].runs
+                if outcome == "refresh-omit" || outcome == "refresh-drift" {
+                    assert after.len() == 2 && after.all(|run| !run.live && !run.publish && run.question.is_empty()) && after[1].routine_result == "partial"
+                } else {
+                    assert after.len() == 3 && after[2].publish && !after[2].approved && deeds_of(after[2]).len() == 2
+                }
                 assert !(std.sys.Fs.exists("$dir/mutation") ?? true)
                 continue
             }
