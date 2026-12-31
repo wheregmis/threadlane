@@ -1293,6 +1293,13 @@ is ambiguous. Choose `task-8=create` for a separate copy or `task-8=skip` to
 remember a skip. Local edits stay in place. Use `task-8=restore` to bring back
 a skipped or deleted item. The same choices work for `routine-4`.
 
+Re-importing memory also preserves your local edits: the preview lists each
+changed memory file and leaves the local copy in place. To replace one from
+Rust after reviewing the preview, pass its exact choice shown there, for
+example `memory-notes/INDEX.md=replace`. The previous local copy is saved in
+the reported `memory-history` folder under `replaced` before the file is
+written. Files that already match are not rewritten.
+
 It brings over:
 
 - The team, with each agent's instructions, model and first other CLI as backup.

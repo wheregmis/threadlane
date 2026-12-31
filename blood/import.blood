@@ -160,10 +160,9 @@ fn compare_rules(mut old: bsqlite.Database, from: u64) -> Vec<str> needs { std.s
 
 fn bring(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64, memory: str, space: str = "space", choices: ImportChoices = ImportChoices { apply: true }) -> Vec<str>
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    if !choices.apply { return preview_import(mut db, mut old, from, to, space, choices)? }
+    if !choices.apply { return preview_import(mut db, mut old, from, to, space, choices, memory)? }
     let said = apply_import(mut db, mut old, from, to, space, choices)?
 
-    let files = read_sql(mut old, "SELECT path, content FROM memory_files WHERE deleted = 0 AND (path LIKE ? OR path LIKE 'space/%') ORDER BY path", [txt("projects/$from/%")])?
     let tables = read_sql(mut old, "SELECT name FROM sqlite_master WHERE type='table' AND name='memory_versions'", [])?
     if tables.len() > 0 {
         let versions = read_sql(mut old, "SELECT id, path, content, deleted FROM memory_versions WHERE path GLOB ? OR path GLOB 'space/*' ORDER BY id", [txt("projects/$from/*")])?
@@ -178,44 +177,7 @@ fn bring(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64
         said.push("Revision archive: $archive")
     }
     // More than one Rust project can come into the same folder.
-    let dir = "$memory/$to/$space-$from"
-    let start = "projects/$from/"
-    let removed = read_sql(mut old, "SELECT path FROM memory_files WHERE deleted = 1 AND (path GLOB ? OR path GLOB 'space/*')", [txt("projects/$from/*")])?
-    for i in 0..removed.len() {
-        let path = text_at(removed, i, 0)
-        let short = if path.starts_with(start) { path[start.len()..path.len()].clone() } else { path.clone() }
-        if short.contains("..") || short.starts_with("/") || short.is_empty() { continue }
-        let stale = "$dir/$short"
-        if std.sys.Fs.exists(stale) ?? false {
-            let prior = std.sys.Fs.read_text(stale) ?? fail bsqlite.Error.Io
-            let backup = "$memory-history/$to/$space-$from/replaced"
-            std.sys.Fs.make_dir_all(backup) ?? fail bsqlite.Error.Io
-            if !save_projects("$backup/${memory_key(short)}-${memory_key(prior)}", prior) { fail bsqlite.Error.Io }
-            std.sys.Fs.remove(stale) ?? fail bsqlite.Error.Io
-        }
-    }
-    let count = 0u64
-    let kept = 0u64
-    let shared = false
-    for i in 0..files.len() {
-        let path = text_at(files, i, 0)
-        let short = if path.starts_with(start) { path[start.len()..path.len()].clone() } else { path.clone() }
-        if short == "instructions.md" || short == "space/instructions.md" {
-            for note in split_notes(text_at(files, i, 1)) { if add_note(mut db, to, 0, note, 4000)? { count += 1 } }
-            continue
-        }
-        if short.contains("..") || short.starts_with("/") { continue }
-        let file = "$dir/$short"
-        std.sys.Fs.make_dir_all(std.path.parent(file) ?? dir) ?? {}
-        if !save_projects(file, text_at(files, i, 1)) { said.push("Cannot write imported memory."); continue }
-        kept += 1
-        if short == "space/notes/INDEX.md" { shared = true }
-    }
-    if kept > 0 {
-        let also = if shared { " and $dir/space/notes/INDEX.md" } else { "" }
-        let _ = add_note(mut db, to, 0, "Agents kept notes about this project in $dir. Before work that may depend on its history or on my preferences, read $dir/notes/INDEX.md$also, then only the notes that matter.", 4000)?
-    }
-    said.push("Notes: $count instructions added, $kept files copied.")
+    for line in import_memory(mut db, mut old, from, to, memory, space, choices, true)? { said.push(line.clone()) }
     move said
 }
 
@@ -326,5 +288,53 @@ test "a project comes over from the Rust app once, with nothing started" {
             assert (std.sys.Fs.list("$destination/1") ?? []).len() == 2
         }
 
+    }
+}
+
+test "Rust re-import preserves edited memory files unless replacement is explicit" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.SystemProcess } {
+        for dir in ["/board", ZONES] { std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io }
+        std.sys.write_text("$ZONES/UTC", "") ?? fail bsqlite.Error.Io
+        let old = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move old)
+        for sql in [
+            "CREATE TABLE agents(id INTEGER PRIMARY KEY,name TEXT,instructions TEXT,backends TEXT,models TEXT,deleted_at INTEGER)",
+            "CREATE TABLE tasks(id INTEGER PRIMARY KEY,project_id INTEGER,agent_id INTEGER,title TEXT,goal TEXT,status TEXT,result TEXT,archived_at INTEGER)",
+            "CREATE TABLE task_dependencies(task_id INTEGER,depends_on INTEGER)",
+            "CREATE TABLE timers(id INTEGER PRIMARY KEY,project_id INTEGER,agent_id INTEGER,category TEXT,recurrence TEXT,instruction TEXT,status TEXT)",
+            "CREATE TABLE memory_files(path TEXT PRIMARY KEY,content TEXT,deleted INTEGER)",
+            "INSERT INTO memory_files VALUES('projects/2/notes/INDEX.md','from rust',0),('projects/2/notes/keep.md','same',0),('projects/2/notes/deleted.md','gone',1)"
+        ] { let _ = old.exec(sql)? }
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/shop")?
+        let first = std.text.join(bring(mut db, mut old, 2, 1, "/board/memory")?, "\n")
+        assert first.contains("Notes: 0 instructions added, 2 files copied.")
+        assert (std.sys.Fs.read_text("/board/memory/1/space-2/notes/INDEX.md") ?? "") == "from rust"
+        assert (std.sys.Fs.read_text("/board/memory/1/space-2/notes/keep.md") ?? "") == "same"
+        assert save_projects("/board/memory/1/space-2/notes/INDEX.md", "local edit")
+        let preview = std.text.join(bring(mut db, mut old, 2, 1, "/board/memory", "space", ImportChoices {})?, "\n")
+        assert preview.contains("Memory local edit notes/INDEX.md will be kept") && preview.contains("memory-notes/INDEX.md=replace")
+        assert preview.contains("Memory unchanged: notes/keep.md") && !preview.contains("Memory replace:")
+        assert (std.sys.Fs.read_text("/board/memory/1/space-2/notes/INDEX.md") ?? "") == "local edit"
+        let again = std.text.join(bring(mut db, mut old, 2, 1, "/board/memory")?, "\n")
+        assert again.contains("Memory local edit notes/INDEX.md kept") && again.contains("Notes: 0 instructions added, 0 files copied. 1 unchanged, 1 local edits kept.")
+        assert (std.sys.Fs.read_text("/board/memory/1/space-2/notes/INDEX.md") ?? "") == "local edit"
+        assert !(std.sys.Fs.exists("/board/memory-history/1/space-2/replaced/${memory_key("notes/INDEX.md")}-${memory_key("local edit")}") ?? true)
+        let replace_choices = ImportChoices { apply: false, actions: [Choose { name: "memory-notes/INDEX.md", value: "replace" }] }
+        let replace_preview = std.text.join(bring(mut db, mut old, 2, 1, "/board/memory", "space", replace_choices)?, "\n")
+        assert replace_preview.contains("Memory replace: notes/INDEX.md")
+        assert (std.sys.Fs.read_text("/board/memory/1/space-2/notes/INDEX.md") ?? "") == "local edit"
+        let replace = ImportChoices { apply: true, actions: [Choose { name: "memory-notes/INDEX.md", value: "replace" }] }
+        let replaced = std.text.join(bring(mut db, mut old, 2, 1, "/board/memory", "space", replace)?, "\n")
+        assert replaced.contains("Memory replaced: notes/INDEX.md") && replaced.contains("Notes: 0 instructions added, 1 files copied. 1 unchanged.")
+        assert (std.sys.Fs.read_text("/board/memory/1/space-2/notes/INDEX.md") ?? "") == "from rust"
+        let backup = "/board/memory-history/1/space-2/replaced/${memory_key("notes/INDEX.md")}-${memory_key("local edit")}"
+        assert (std.sys.Fs.read_text(backup) ?? "") == "local edit"
+        let repeated_replace = std.text.join(bring(mut db, mut old, 2, 1, "/board/memory", "space", replace)?, "\n")
+        assert repeated_replace.contains("Notes: 0 instructions added, 0 files copied. 2 unchanged.")
+        assert (std.sys.Fs.read_text(backup) ?? "") == "local edit"
+        assert import_choices(["import","a","shop","--apply","memory-notes/INDEX.md=replace"]) is .Some(_)
+        assert import_choices(["import","a","shop","--apply","memory-notes/INDEX.md=keep"]) is .None
     }
 }

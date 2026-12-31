@@ -13,15 +13,21 @@ fn import_choices(args: Vec<str>) -> Option<ImportChoices> {
     for i in 4..args.len() {
         let pair = args[i].split("=")
         if pair.len() != 2 || !import_action(choices, pair[0]).is_empty() { return .None }
-        let key = pair[0].split("-")
+        let name = pair[0].clone()
+        let action = pair[1].clone()
+        if name.starts_with("memory-") {
+            if name.len() <= "memory-".len() || action != "replace" { return .None }
+            choices.actions.push(Choose { name: name, value: action })
+            continue
+        }
+        let key = name.split("-")
         if key.len() != 2 || (std.num.parse_u64(key[1]) ?? 0) == 0 { return .None }
-        let action = pair[1]
         if key[0] == "role" {
             let parts = action.split(":")
             if action != "keep" && action != "skip" && action != "restore" &&
                 (parts.len() != 2 || (parts[0] != "map" && parts[0] != "rename") || parts[1].trim().is_empty()) { return .None }
         } else if (key[0] != "task" && key[0] != "routine") || (action != "skip" && action != "restore" && action != "create") { return .None }
-        choices.actions.push(Choose { name: pair[0].clone(), value: action.clone() })
+        choices.actions.push(Choose { name: name, value: action.clone() })
     }
     .Some(move choices)
 }
@@ -357,11 +363,118 @@ priv fn import_work(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u
     move said
 }
 
-fn preview_import(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64, space: str, choices: ImportChoices) -> Vec<str>
+/// Copy active memory files without overwriting local edits. The same plan
+/// runs in preview and apply, and an explicit replace keeps a durable backup.
+fn import_memory(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64, memory: str, space: str, choices: ImportChoices, apply: bool) -> Vec<str>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let said: Vec<str> = []
+    let dir = "$memory/$to/$space-$from"
+    let start = "projects/$from/"
+    let removed = read_sql(mut old, "SELECT path FROM memory_files WHERE deleted = 1 AND (path GLOB ? OR path GLOB 'space/*')", [txt("projects/$from/*")])?
+    for i in 0..removed.len() {
+        let path = text_at(removed, i, 0)
+        let short = if path.starts_with(start) { path[start.len()..path.len()].clone() } else { path.clone() }
+        if short.contains("..") || short.starts_with("/") || short.is_empty() { continue }
+        let stale = "$dir/$short"
+        if std.sys.Fs.exists(stale) ?? false {
+            if !apply {
+                said.push("Memory removed: $short (local copy will be backed up in memory-history).")
+                continue
+            }
+            let prior = std.sys.Fs.read_text(stale) ?? fail bsqlite.Error.Io
+            let backup = "$memory-history/$to/$space-$from/replaced"
+            std.sys.Fs.make_dir_all(backup) ?? fail bsqlite.Error.Io
+            if !save_projects("$backup/${memory_key(short)}-${memory_key(prior)}", prior) { fail bsqlite.Error.Io }
+            std.sys.Fs.remove(stale) ?? fail bsqlite.Error.Io
+            said.push("Memory removed: $short (local copy backed up).")
+        }
+    }
+    let files = read_sql(mut old, "SELECT path, content FROM memory_files WHERE deleted = 0 AND (path LIKE ? OR path LIKE 'space/%') ORDER BY path", [txt("projects/$from/%")])?
+    let count = 0u64
+    let copied = 0u64
+    let unchanged = 0u64
+    let kept = 0u64
+    let seen = 0u64
+    let shared = false
+    for i in 0..files.len() {
+        let path = text_at(files, i, 0)
+        let short = if path.starts_with(start) { path[start.len()..path.len()].clone() } else { path.clone() }
+        if short == "instructions.md" || short == "space/instructions.md" {
+            if apply {
+                for note in split_notes(text_at(files, i, 1)) { if add_note(mut db, to, 0, note, 4000)? { count += 1 } }
+            }
+            continue
+        }
+        if short.contains("..") || short.starts_with("/") { continue }
+        seen += 1
+        if short == "space/notes/INDEX.md" { shared = true }
+        let content = text_at(files, i, 1)
+        let file = "$dir/$short"
+        let key = "memory-$short"
+        let action = import_action(choices, key)
+        if std.sys.Fs.exists(file) ?? false {
+            let prior = std.sys.Fs.read_text(file) ?? fail bsqlite.Error.Io
+            if prior == content {
+                unchanged += 1
+                if !apply { said.push("Memory unchanged: $short.") }
+                continue
+            }
+            if action == "replace" {
+                if !apply {
+                    said.push("Memory replace: $short (your local copy will be backed up in memory-history first).")
+                    continue
+                }
+                let backup = "$memory-history/$to/$space-$from/replaced"
+                std.sys.Fs.make_dir_all(backup) ?? fail bsqlite.Error.Io
+                if !save_projects("$backup/${memory_key(short)}-${memory_key(prior)}", prior) {
+                    said.push("Cannot back up local memory $short. Kept your local edit.")
+                    kept += 1
+                    continue
+                }
+                std.sys.Fs.make_dir_all(std.path.parent(file) ?? dir) ?? {}
+                if !save_projects(file, content) {
+                    said.push("Cannot write imported memory $short. Your local copy remains backed up.")
+                    continue
+                }
+                copied += 1
+                said.push("Memory replaced: $short (local copy backed up in memory-history).")
+                continue
+            }
+            kept += 1
+            said.push("Memory local edit $short ${if apply { "kept" } else { "will be kept" }}. Use $key=replace to replace it from Rust (your copy is backed up first).")
+            continue
+        }
+        if !apply {
+            said.push("Memory new: $short.")
+            continue
+        }
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? dir) ?? {}
+        if !save_projects(file, content) { said.push("Cannot write imported memory $short."); continue }
+        copied += 1
+    }
+    if apply {
+        if seen > 0 {
+            let also = if shared { " and $dir/space/notes/INDEX.md" } else { "" }
+            let _ = add_note(mut db, to, 0, "Agents kept notes about this project in $dir. Before work that may depend on its history or on my preferences, read $dir/notes/INDEX.md$also, then only the notes that matter.", 4000)?
+        }
+        let extra: Vec<str> = []
+        if unchanged > 0 { extra.push("$unchanged unchanged") }
+        if kept > 0 { extra.push("$kept local edits kept") }
+        let summary = "Notes: $count instructions added, $copied files copied."
+        if extra.is_empty() { said.push(summary) } else { said.push("$summary ${std.text.join(extra, ", ")}.") }
+    }
+    move said
+}
+
+fn preview_import(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64, space: str, choices: ImportChoices, memory: str = "") -> Vec<str>
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let preview = choices.clone()
     preview.apply = false
-    import_work(mut db, mut old, from, to, space, preview)?
+    let said = import_work(mut db, mut old, from, to, space, preview)?
+    if !memory.is_empty() {
+        for line in import_memory(mut db, mut old, from, to, memory, space, choices, false)? { said.push(line.clone()) }
+    }
+    move said
 }
 
 fn apply_import(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64, space: str, choices: ImportChoices) -> Vec<str>
