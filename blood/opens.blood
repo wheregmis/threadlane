@@ -6,6 +6,8 @@ namespace threadlane
 @derive(std.Json) struct OpenPull {
     number: u64 = 0
     title: str = ""
+    wording_hash: str = ""
+    body_empty: bool = false
     url: str = ""
     author: str = ""
     draft: bool = false
@@ -129,6 +131,8 @@ priv struct ListedRepo { repo: str, cache: GithubCache, ways: Vec<str> = [], pro
 
 priv fn workspace_row(p: GithubPull,old: OpenRepo) -> OpenPull {
     let o=read_opens(std.json.encode([p.clone()].to_vec()))[0].clone()
+    o.wording_hash=p.wording_hash.clone()
+    o.body_empty=p.body_empty
     o.baseOid=p.baseRefOid.clone()
     o.headBranch=p.headRefName.clone()
     o.headRepository=p.headRepository.clone()

@@ -94,7 +94,7 @@ priv fn plain_github_text(text: str) -> bool {
 fn github_action(d: Deed, repo: str, updating: bool = false) -> GithubAction {
     if d.repo != repo || !deeds_problem([d.clone()]).is_empty() { return GithubAction.Ask }
     // A conflicting WIP draft always needs its own explicit owner decision, never a routine repo scope.
-    if d.act == "pull_request" && d.wip { return GithubAction.Ask }
+    if d.act == "pull_request" && d.wip || d.method == PLACEHOLDER_EDIT { return GithubAction.Ask }
     if (d.act == "comment" || d.act == "resolve") && !plain_github_text(d.text) { return GithubAction.Ask }
     if d.act == "label" {
         for group in [d.labels.clone(), d.remove.clone()] {
@@ -244,6 +244,7 @@ fn deeds_problem(deeds: Vec<Deed>) -> str {
         if d.replace > 0 && (d.act != "pull_request" || deeds.len() != 1 || !d.repo.is_empty()) { return "Request a replacement draft by itself." }
         if d.act == "pull_request" {
             if opens || !d.repo.is_empty() { return "Use one pull_request request for the task and its linked repositories." }
+            if !draft_wording(d.title,d.text) { return "Provide a descriptive public draft title and summary, without private data." }
             opens = true
         }
         if d.wip && d.act != "pull_request" { return "Only a pull_request request can ask for an intentionally conflicting WIP draft." }
@@ -259,6 +260,7 @@ fn deeds_problem(deeds: Vec<Deed>) -> str {
         if d.act == "label_unlabelled" && (!outside_repo(d.at) || !d.repo.is_empty() || d.text.trim().is_empty() || d.labels.is_empty() || !d.remove.is_empty()) { return "Issue proposals need a repository, additions and a reason." }
         if d.act == "label" && d.labels.is_empty() && d.remove.is_empty() { return "A label request names no labels." }
         for names in [d.labels.clone(), d.remove.clone()] { for x in names { if x.trim().is_empty() || x.contains(",") || x.contains("\n") || x.contains("\"") { return "A label request has a name that cannot be used." } } }
+        if d.method == PLACEHOLDER_EDIT && (deeds.len() != 1 || !placeholder_deed_ok(d)) { return "Invalid placeholder draft repair." }
         if d.act == "edit" && (d.title.contains("\n") || (d.title.trim().is_empty() && d.text.trim().is_empty() && d.base.is_empty())) { return "An edit request needs a title of one line, a text or a base." }
         if !d.base.is_empty() && !valid_ref(d.base) { return "A request names a base branch that cannot be used." }
         if d.act == "review" && d.people.is_empty() || d.act == "assign" && d.people.is_empty() && d.remove.is_empty() { return "A ${d.act} request names no people." }
@@ -426,7 +428,7 @@ fn deed_words(d: Deed, about: str = "") -> str {
             if !d.base.is_empty() { parts.push("merge into ${d.base}") }
             if !d.title.trim().is_empty() { parts.push("new title: ${d.title.trim()}") }
             if !d.text.trim().is_empty() { parts.push("new text:") }
-            "Change $on: ${std.text.join(parts, "; ")}"
+            if d.method == PLACEHOLDER_EDIT { "Repair only missing draft wording on $on at ${d.at}: ${std.text.join(parts, "; ")}" } else { "Change $on: ${std.text.join(parts, "; ")}" }
         }
         "assign" => {
             let parts: Vec<str> = []
@@ -587,6 +589,7 @@ test "agent GitHub attribution freezes execution details and preserves commands"
 // Agent input cannot supply our signature. Already approved plans bypass this parser.
 fn fresh_deeds_problem(deeds: Vec<Deed>) -> str {
     for d in deeds {
+        if d.method == PLACEHOLDER_EDIT { return "Only a person can choose the explicit placeholder repair." }
         if conversational_write(d) && (d.text.contains("🤖 [Threadlane]") || d.text.contains("🤖 Threadlane") || d.args.any(|arg| arg.contains("🤖 [Threadlane]") || arg.contains("🤖 Threadlane"))) {
             return "Remove the supplied Threadlane footer. The hub adds attribution before approval."
         }
@@ -650,6 +653,18 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
         login = verified_publisher(dir, "gh")
     }
     a.plan.github_login = login.clone()
+    // Normalize partial-work disclosure before building the exact approval receipt.
+    for i in 0..a.plan.github.len() {
+        if a.plan.github[i].act != "pull_request" { continue }
+        let partial=unfinished(r) || !left_out(reply.changes).is_empty()
+        if partial { a.plan.github[i].text = draft_effective_text(DraftWording { partial:true,text:a.plan.github[i].text.clone() }) }
+        if !draft_wording(a.plan.github[i].title,a.plan.github[i].text) {
+            reply.status=DEED_FAILED
+            reply.output="Provide a descriptive public draft title and summary without private data. No GitHub actions were queued."
+            settle(mut db,r,dir,reply)?
+            return
+        }
+    }
     attribute_deeds(mut a.plan.github, executed_author(r, read_ticket(dir)), login)
     let words = deeds_text(a.plan.github)
     reply.output = if a.message.trim().is_empty() { "Asked for on GitHub:\n$words" } else { a.message.clone() }
@@ -708,7 +723,7 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
         let current = read_sql(mut tx, "SELECT stop, task FROM runs WHERE id = ? AND live = 1 AND publish = 1", [num(r.id)])?
         if current.is_empty() { return }
         finish(mut tx, r, reply)?
-        if num_at(current, 0, 0) > 0 || is_verdict(plan.github) { return }
+        if num_at(current, 0, 0) > 0 || is_verdict(plan.github) || plan.github.any(|d| d.method == PLACEHOLDER_EDIT) { return }
         if proposal_batch(plan.github) {
             if reply.status == DONE && plan.github.len() > DEED_LIMIT {
                 let note = queue_labels(mut tx, num_at(current,0,1), r, plan.github[DEED_LIMIT..plan.github.len()].to_vec())?
@@ -985,6 +1000,22 @@ priv fn release_commit_problem(dir: str, repo: str, sha: str, granted: bool, pro
 
 priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = [], granted: bool = false, program: str = "gh") -> Seen needs { std.sys.Process } {
     if d.act == "pull_request" { return Seen { problem: if title_fits(titles, d.title) { "" } else { wrong_title(d.title, titles) } } }
+    if d.method == PLACEHOLDER_EDIT {
+        let stale = Seen {problem:"The draft or its wording changed. Refresh it and review the current metadata; nothing was edited."}
+        if granted || !placeholder_deed_ok(d) || repo.lower() != d.to.lower() { return stale }
+        let got = grant_api(dir,["api","repos/$repo/pulls/${d.number}"],false,program)
+        if got.status != DONE { return stale }
+        let bytes = std.bytes.of_str(got.output)
+        let row = std.json.Cursor.new(bytes.view_of())
+        let head = row.field("head") ?? return stale
+        let origin = head.field("repo") ?? return stale
+        let title = (row.field("title") ?? return stale).as_str() ?? return stale
+        let _ = row.field("body") ?? return stale
+        let body = value(row,"body")
+        if value(row,"state") != "open" || !(row.bool_or("draft",false) ?? false) || value(head,"sha") != d.at || value(head,"ref") != d.file || value(origin,"full_name").lower() != repo.lower() || draft_metadata_hash(title,body) != d.tag { return stale }
+        if !d.title.is_empty() && (!draft_placeholder_title(title) || !title_fits(titles,d.title)) || !d.text.is_empty() && !body.trim().is_empty() { return stale }
+        return Seen {pull:true,sha:d.at.clone(),branch:d.file.clone(),subject:d.tag.clone(),about:"${d.to} #${d.number}, exact draft head ${d.at}"}
+    }
     if d.act == "issue" || d.act == "report" || d.act == "gh" || (d.act == "image" && d.number == 0) { return Seen {} }
     if d.act == "retry_job" { return see_retry(dir, repo, d, "gh") }
     if d.act == "tag" {
@@ -1443,6 +1474,10 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
         "close" => gh(dir, ["api", "-X", "PATCH", "$at/issues/${d.number}", "-f", "state=closed", "--jq", ".state"])
         "reopen" => gh(dir, ["api", "-X", "PATCH", "$at/issues/${d.number}", "-f", "state=open", "--jq", ".state"])
         "edit" => {
+            if d.method == PLACEHOLDER_EDIT {
+                let current = see(dir,q.seen[i].repo,d,t.titles,granted,program)
+                if !current.problem.is_empty() || current.sha != q.seen[i].sha || current.subject != q.seen[i].subject || current.branch != q.seen[i].branch { return Reply {status:DEED_FAILED,output:"Draft metadata changed after approval; no edit was made."} }
+            }
             let args: Vec<str> = ["api", "-X", "PATCH", "$at/${if q.seen[i].pull { "pulls" } else { "issues" }}/${d.number}", "--jq", ".html_url"]
             if !d.title.trim().is_empty() { args.push("-f"); args.push("title=${d.title.trim()}") }
             if !d.text.trim().is_empty() { args.push("-f"); args.push("body=${d.text}") }
@@ -2115,5 +2150,48 @@ test "owner settings admit an exact local batch and revocation stops effects" {
         assert approvals_command(mut db, mut s, ["approvals", "github", "ACME/Repo", "labels", "allow"], dir)? == 0
         let _ = sync(mut db, mut s)?
         assert !s.projects[0].runs[3].approved
+    }
+}
+
+test "placeholder draft repair rejects changed head or owner wording after approval" {
+    provide { std.sys.Host } {
+        let temp=std.test.TempDir.with_prefix("threadlane-placeholder-")?
+        defer temp.close_quiet()
+        let dir=temp.path().clone()
+        let fake="$dir/gh"
+        assert save_projects(fake,"#!/bin/sh\ncase \"$$*\" in\n*PATCH*) printf '%s\\n' \"$$*\" >> writes; printf 'https://github.com/acme/app/pull/7';;\n*) cat row;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status==DONE
+        let head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let title="T-12"
+        let body=""
+        let row="{\"title\":\"$title\",\"body\":\"\",\"state\":\"open\",\"draft\":true,\"head\":{\"sha\":\"$head\",\"ref\":\"threadlane/T-12-copy\",\"repo\":{\"full_name\":\"acme/app\"}}}"
+        assert save_projects("$dir/row",row)
+        let d=Deed {act:"edit",method:PLACEHOLDER_EDIT,number:7,title:"Improve export",text:"Explain the export change.",at:head.clone(),tag:draft_metadata_hash(title,body),to:"acme/app",file:"threadlane/T-12-copy"}
+        assert placeholder_deed_ok(d) && github_action(d,"") is .Ask && !fresh_deeds_problem([d.clone()]).is_empty()
+        let seen=see(dir,"acme/app",d,[],false,fake)
+        assert seen.problem.is_empty() && seen.sha==head
+        seen.dir=dir.clone(); seen.repo="acme/app"
+        let q=Request {seen:[seen]}
+        let ticket=Ticket {node:"Local",agent:0,prompt:"Repair draft wording",publish:true,deeds:[d.clone()]}
+        for changed in [row.replace("\"title\":\"$title\"","\"title\":\"Owner title\""),row.replace("\"body\":\"\"","\"body\":\"Owner body\""),row.replace(head,"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),row.replace("\"draft\":true","\"draft\":false")] {
+            assert save_projects("$dir/row",changed)
+            let r=do_deed(dir,ticket,q,0,only(dir,dir),0,fake,"")
+            assert r.status==DEED_FAILED && !(std.sys.Fs.exists("$dir/writes") ?? true)
+        }
+        assert save_projects("$dir/row",row)
+        assert do_deed(dir,ticket,q,0,only(dir,dir),0,fake,"").status==DONE
+        let writes=std.sys.Fs.read_text("$dir/writes") ?? ""
+        assert writes.contains("title=Improve export") && writes.contains("body=Explain the export change.")
+        // If only the body is missing, the real title is never included in the edit.
+        let owner=row.replace("\"title\":\"$title\"","\"title\":\"Owner title\"")
+        assert save_projects("$dir/row",owner)
+        let body_only=Deed {title:"",tag:draft_metadata_hash("Owner title",""),..d.clone()}
+        let s=see(dir,"acme/app",body_only,[],false,fake)
+        assert s.problem.is_empty()
+        s.dir=dir.clone();s.repo="acme/app"
+        let t=Ticket {deeds:[body_only],..ticket.clone()}
+        assert do_deed(dir,t,Request {seen:[s]},0,only(dir,dir),0,fake,"").status==DONE
+        let log=std.sys.Fs.read_text("$dir/writes") ?? ""
+        assert !log.lines()[1].contains("title=") && log.lines()[1].contains("body=")
     }
 }

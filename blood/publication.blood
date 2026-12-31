@@ -242,7 +242,7 @@ priv fn same_draft(a: DraftTarget, b: DraftTarget) -> bool needs { std.sys.Proce
 
 fn draft_wording(title: str, body: str) -> bool {
     let name = title.trim().lower()
-    !name.is_empty() && !name.contains("\n") && !name.contains("\r") && name != "threadlane task" && !name.starts_with("threadlane task t-") && !name.starts_with("t-") && !body.trim().is_empty()
+    draft_public_safe(title,body) && body.trim() != PARTIAL_WORK_NOTE && name != "threadlane task" && !name.starts_with("threadlane task t-") && !name.starts_with("t-")
 }
 
 test "manual public wording is explicit" {
@@ -256,6 +256,9 @@ test "manual public wording is explicit" {
     assert !draft_wording("t-219", d.text)
     assert !draft_wording("threadlane task t-219", d.text)
     assert !draft_wording(d.title, " ")
+    assert !draft_wording("Clean title","Private test path /Users/alice/foo")
+    assert github_action(Deed {act:"pull_request",title:"Clean title",text:"ghp_example"},"") is .Ask
+    assert !fresh_deeds_problem([Deed {act:"pull_request",title:"Clean title",text:"ghp_example"}]).is_empty()
 }
 
 fn publish(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, requested: str, approved: DraftPlan, wip: bool = false) -> Reply needs { std.sys.Process, std.sys.Fs } {

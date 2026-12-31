@@ -865,7 +865,17 @@ the diff still has only the task's own changes.
 
 **Open draft pull request** asks in the Inbox, then pushes the branch to `origin`
 and opens a draft with `gh`, or updates the pull request the branch already
-has. `gh` must be signed in on the machine that ran the task.
+has. For a new draft, edit its public title and summary in the Inbox card;
+Threadlane offers safe wording from the author's typed public draft request or
+from the exact changed file list, and shows a preview. Unfinished changes are
+marked as partial, and nothing is pushed until you approve the exact commit,
+branch and target. `gh` must be signed in on the machine that ran the task.
+
+A task-owned draft with a placeholder title or empty body offers **Complete missing draft wording**.
+Edit only the missing fields and choose **Review draft repair**. Existing substantive wording is
+not included in the write. The worker checks the attached repository, draft state, exact head and
+metadata again immediately before editing; if they changed, review the fresh card. This uses an
+explicit one-time owner decision, not a standing title grant, and neither pushes nor merges.
 
 When a task moves to another worker, the original draft stays attached to
 its first publishing branch. Check the PR address, branch, old and new commits
@@ -974,7 +984,7 @@ the Inbox, once each:
 **Ask the agent to fix this** continues the agent's session with the news. Look at the
 result, then choose **Update pull request** to push it. Until then the task, Home and the Inbox say that
 the latest changes are not on GitHub yet, and a conflict stays in the pull request's line until GitHub sees none.
-Finished work that never had a pull request waits in Home and the Inbox, too, with **Open draft pull request**.
+Finished work that never had a pull request waits in Home and the Inbox, too, with **Open draft pull request** and editable title and summary fields. Old `PR T-1` text and `threadlane publish T-1 "TITLE" "SUMMARY"` remain supported for existing scripts.
 Nothing is pushed before you approve it, also in Auto. Work that a later task goes on with is that task's to push. A pull
 request that someone else opened for a task's branch, such as another task, is tied to it within a few minutes.
 **Dismiss** sets the news aside. In a terminal: `threadlane fix T-1` or `threadlane dismiss T-1`.

@@ -78,21 +78,67 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64, source: str = "Des
     if queue(mut db, mut s, i, r.task, run)? { s.view.follow = ""; s.view.review = Review {}; drop_pictures(mut s) }
 }
 
-fn publish_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let r = s.projects[i].runs[j].clone()
-    if r.tree.is_empty() || r.changes.is_empty() { return }
-    let run = Run { task: r.task, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), tree: r.tree.clone(), publish: true }
-    let words=manual_draft(s.view.follow,s.projects[i].tasks[r.task].id)
-    let lines=std.text.lines(s.view.follow.trim())
-    let explicit=if lines.is_empty() { "" } else { lines[0].clone() }
-    if wording_needed(s,s.projects[i],run) || explicit=="PR T-${s.projects[i].tasks[r.task].id}" {
-        if !draft_wording(words.title,words.text) {
-            s.view.notice="In the follow-up box enter PR T-${s.projects[i].tasks[r.task].id} on its own line, then your title, then a public summary on the next line. Mark unfinished work clearly. Click the draft publication button again."
-            return
+fn publish_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let expected=s.projects[i].runs[j].clone()
+    let project=s.projects[i].id
+    let _=db.transaction_immediate { mut tx =>
+        let _=sync(mut tx,mut s,true)?
+        for n in 0..s.projects.len() {
+            if s.projects[n].id!=project { continue }
+            let current=run_in(s.projects[n],expected.id) ?? break
+            let r=s.projects[n].runs[current]
+            if r.tree!=expected.tree || r.node!=expected.node || r.changes!=expected.changes || !publish_current(s,s.projects[n],r) { break }
+            publish_current_run(mut tx,mut s,n,current)?
+            return true
         }
-        run.plan=std.json.encode(Plan {github:[words]})
+        s.view.notice="This work changed. Review the latest unpublished changes before publishing."
+        false
+    }?
+}
+
+priv fn publish_current(s: State,p: Project,r: Run) -> bool {
+    if r.task>=p.tasks.len() || r.live || r.publish || r.status!=DONE || advisory(r.delegated) || r.tree.is_empty() || r.changes.is_empty() { return false }
+    let task=p.tasks[r.task].id
+    if p.runs.any(|x| x.task==r.task && x.live) { return false }
+    if p.runs.any(|x| x.task==r.task && x.id>r.id && !x.publish && !advisory(x.delegated) && x.tree==r.tree && x.node==r.node) { return false }
+    // A linked PR card can target a specific older copy whose work is still
+    // unpublished; otherwise only the last actual author run is eligible.
+    if s.pulls.any(|x| x.task==task && !x.follow && x.behind==r.id) { return true }
+    !p.runs.any(|x| x.task==r.task && x.id>r.id && !x.publish && !advisory(x.delegated) && !x.tree.is_empty())
+}
+
+priv fn publish_current_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r = s.projects[i].runs[j].clone()
+    let k = r.task
+    let task = s.projects[i].tasks[k].id
+    let run = Run { task: k, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), tree: r.tree.clone(), publish: true }
+    let lines = std.text.lines(s.view.follow.trim())
+    let explicit = if lines.is_empty() { "" } else { lines[0].clone() }
+    let legacy = explicit == "PR T-$task"
+    let wording = if legacy { manual_draft(s.view.follow, task) } else { Deed {} }
+    let draft = draft_wording_for_run(s, s.projects[i], k, r.id)
+    let unsent = s.pulls.any(|x| x.task == task && x.url.is_empty() && x.behind == r.id)
+    if wording_needed(s, s.projects[i], run) || legacy || unsent {
+        if legacy {
+            wording.text = draft_effective_text(DraftWording { text:wording.text.clone(),partial:draft.partial })
+            wording.base=draft.base.clone();wording.replace=draft.replace;wording.wip=draft.wip
+            if !draft_wording(wording.title, wording.text) {
+                s.view.notice = draft_wording_notice(task)
+                return
+            }
+            run.plan = std.json.encode(Plan { github: [wording] })
+        } else {
+            let title = draft_effective_title(draft)
+            let text = draft_effective_text(draft)
+            if !draft_wording(title, text) {
+                s.view.notice = draft_wording_notice(task)
+                return
+            }
+            let words = Deed { act: "pull_request", title: title.trim(), text: text.trim(), base: draft.base.clone(), replace: draft.replace, wip:draft.wip }
+            run.plan = std.json.encode(Plan { github: [words] })
+        }
     }
-    if queue(mut db, mut s, i, r.task, run)? && !run.plan.is_empty() { s.view.follow = "" }
+    if queue_in_tx(mut db, mut s, i, k, run)? && !run.plan.is_empty() { s.view.follow = "" }
 }
 
 // Cached state only decides whether to prompt now; the worker rechecks GitHub and the exact commit.
@@ -251,6 +297,10 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             if s.projects[i].tasks[r.task].kind == CHAT && s.task is .None { s.projects[i].draft = joined(r.prompt, s.projects[i].draft) } else { s.view.follow = joined(r.prompt, s.view.follow) }
         }
         .Publish(id) => { for n in 0..s.projects.len() { if run_in(s.projects[n], id) is .Some(j) { publish_run(mut db, mut s, n, j)?; break } } }
+        .DraftTitle(task, identity, value) => update_draft_wording(mut db, mut s, task, identity, true, value)?
+        .DraftText(task, identity, value) => update_draft_wording(mut db, mut s, task, identity, false, value)?
+        .DraftRepairField(task,url,identity,title,value) => update_draft_repair(mut db,mut s,task,url,identity,title,value)?
+        .RepairDraft(task,url,identity) => request_draft_repair(mut db,mut s,task,url,identity)?
         .Stop(id) => { let _ = stop_run(mut db, id)? }
         .StopAll(id) => stop_all(mut db, s, id)?
         .Plan => {
@@ -1217,7 +1267,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 else if state.view.notice.is_empty() { state.view.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
             }
             if msg is .Tick { show_badge(mut state); alert(mut db, mut state, state.space, unix_now(), true) }
-            let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) | .FollowLink | .ReviewNews(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .ContinueTask(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_, _) | .QueueFollowup(_) | .WithdrawFollowup(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(false) | .HoldAll(false) | .ChatReply(_, _) | .Submit => true, _ => false }
+            let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) | .FollowLink | .ReviewNews(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .ContinueTask(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_, _) | .QueueFollowup(_) | .WithdrawFollowup(_) | .TakeBack(_) | .Publish(_) | .RepairDraft(_, _, _) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .StartOnly(_, _, _) | .Hold(false) | .HoldAll(false) | .ChatReply(_, _) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             // A window can stay open for weeks, and a CLI's new models should not wait for the next start: every six hours.
@@ -1410,10 +1460,10 @@ test "the window queues work, keeps one chat session and orders tasks" {
         settle(mut db, Run { id: 1, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "ok", session: "s-1", changes: "diff --git a/x b/x\n@@ -0,0 +1 @@\n+x" })?
         let _ = sync(mut db, mut s)?
         act(mut db, mut s, .Publish(1))?
-        assert s.projects[0].runs.len() == 1 && s.view.notice.contains("PR T-")
-        s.view.follow = "PR T-${s.projects[0].tasks[s.projects[0].runs[0].task].id}\nKeep chat sessions together\nPartial session support."
-        act(mut db, mut s, .Publish(1))?
-        assert s.projects[0].runs[1].publish && s.projects[0].runs[1].live
+        assert s.projects[0].runs.len() == 2 && s.projects[0].runs[1].publish && s.projects[0].runs[1].live
+        let planned = deeds_of(s.projects[0].runs[1])
+        assert planned.len() == 1 && planned[0].act == "pull_request" && planned[0].title.contains("x")
+        assert planned[0].text.contains("1 added, 0 removed") && !planned[0].text.contains("Keep chat")
         // Chat: the second message waits for the first answer, then resumes that session.
         on(mut s, .Go(.Chat), mut cmds)
         on(mut s, .Edit("Explain"), mut cmds)
