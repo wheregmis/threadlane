@@ -269,6 +269,8 @@ struct State {
     // This space, every one on this computer, and the name being typed for a new one.
     space: str = ""
     spaces: Vec<Space> = []
+    // Desktop only. Neither phone snapshots nor linked wishes carry other boards.
+    decisions: DecisionQueue = DecisionQueue {}
     space_name: str = ""
     // The computer whose board gets linked, as typed, and the space and computer while that runs.
     space_host: str = ""
@@ -312,6 +314,7 @@ struct State {
 }
 
 fn navigate(mut s: State, page: Page) {
+    s.decisions = DecisionQueue {}
     if s.view.page == .Chat && page != .Chat { leave_chat(mut s) }
     if !s.view.prior_agent.is_empty() {
         pick_agent(mut s, s.view.prior_agent.clone())
@@ -552,7 +555,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.view.menu = if again { Menu {} } else { Menu { kind: PALETTE } }
             if !again { cmds.focus(ui.key("window").child("palette").child("back").child("panel").child("search")) }
         }
-        .AskOpen(id) => { if s.view.page != .Inbox { navigate(mut s, .Inbox) }; s.view.ask = move id; s.view.ask_ready = false }
+        .AskOpen(id) => { s.decisions = DecisionQueue {}; if s.view.page != .Inbox { navigate(mut s, .Inbox) }; s.view.ask = move id; s.view.ask_ready = false }
         .AskStep(by) => step_ask(mut s, by)
         .SyncModels => {}
         .Menu(kind, from) => open_menu(mut s, kind, from, mut cmds)

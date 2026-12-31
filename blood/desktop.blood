@@ -1006,6 +1006,29 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                     msg = q.msg.clone()
                 } else if !(msg is .Tick || msg is .Scan) { return }
             }
+            if inbox_route(msg) is .Some(route) {
+                let root = root_dir()
+                match route {
+                    .AllSpaces => show_decisions(mut state, root)
+                    .Find(query) => if state.decisions.showing { state.decisions.query = query.clone() }
+                    .Jump(key) => {
+                        let before = state.space.clone()
+                        jump_decision(mut db, mut state, root, key) catch { e => {
+                            state.view.notice = if e == .Usage { STALE_DECISION.clone() } else { "Space unavailable. Refresh All spaces and try again." }
+                            return
+                        } }
+                        if before != state.space {
+                            enter_space(root, state.space)
+                            state.links = links_dir()
+                        }
+                    }
+                }
+                return
+            }
+            if !answered && !decision_allowed(state, msg, root_dir()) {
+                state.view.notice = STALE_DECISION.clone()
+                return
+            }
             if msg is .Tick { check_models(mut state); read_review_batch_preview(mut state) }
             let waited = state.asked is .Some(_)
             if msg is .Scan { state.view.scanning = false }
