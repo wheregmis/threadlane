@@ -282,7 +282,11 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
                                 settle(mut db,r,dir,reply)?
                                 return
                             }
-                            if run_sql(mut db,"UPDATE routines SET github = ? WHERE id = ? AND task = ? AND github = ?",[txt(snapshot),num(routine.id),num(routine.task),txt(routine.github)])? == 0 {
+                            let saved = db.transaction_immediate { mut tx =>
+                                if !claim_current(mut tx,r)? || read_sql(mut tx,"SELECT id FROM runs WHERE id=? AND stop=0",[num(r.id)])?.is_empty() { return false }
+                                run_sql(mut tx,"UPDATE routines SET github = ? WHERE id = ? AND task = ? AND project = ? AND github = ?",[txt(snapshot),num(routine.id),num(routine.task),num(project.id),txt(routine.github)])? == 1
+                            }?
+                            if !saved {
                                 if correcting {
                                     reply.output = interrupted_inventory(a.message,"Another survey changed the inventory. Retry on the next survey.")
                                     settle(mut db,r,dir,reply)?
@@ -296,6 +300,19 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
                             current.routines[slot].github = snapshot
                         }
                         if r.routine != 0 && r.prompt.contains(INVENTORY_FORM) && !matches_scan(r.prompt,current.routines[slot].github) {
+                            // A stale initial snapshot is a technical recovery, not an owner decision.
+                            // Read both sources independently once; a correction must never recurse.
+                            if routine.id == r.routine && !r.stop && !correcting && !resumed && !r.prompt.starts_with(SENT_BACK) {
+                                let fresh = survey_labels(project.directory,survey_program)
+                                let args: Vec<str> = ["issue","list","--repo",fresh.repo.clone(),"--state","open","--limit","10001","--json","number,title,author,updatedAt,labels"]
+                                let issues = if !fresh.problem.is_empty() || !outside_repo(fresh.repo) { Reply {status:DEED_FAILED,output:"Repository unavailable."} } else if survey_program.is_empty() { gh(project.directory,args) } else { execute(gh_command(project.directory,args,.None,survey_program)) }
+                                if fresh.problem.is_empty() && issues.status == DONE {
+                                    let snapshot = "$LABEL_HEADER${std.json.encode(fresh)}"
+                                    let scan = std.json.encode(inventory_scan(issues.output,10001))
+                                    let why = Answer { message:a.message.clone(),plan:Plan {},problem:"The issue scan and label inventory were inconsistent. Both were refreshed; use the new evidence, recheck every open ID and include exactly one proposal or justified exception for every unlabelled issue." }
+                                    if send_back(mut db,current,r,reply,why,snapshot,scan)? { discard(dir); return }
+                                }
+                            }
                             reply.output = interrupted_inventory(a.message,"The issue scan and label inventory are missing or inconsistent. No labels requested. Refresh both on the next survey.")
                             settle(mut db,r,dir,reply)?
                             return

@@ -188,22 +188,28 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
 const SENT_BACK: str = "Threadlane could not use the block at the end of your last message, and did nothing it asked for. "
 
 /// Tell the agent why its block could not be used, so that it corrects it in the same session. Once: an agent that fails twice in a row needs the person.
-fn send_back(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, a: Answer) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+fn send_back(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, a: Answer, refreshed: str = "", fresh_scan: str = "") -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let i = project_of(s, r.id) ?? return false
     let p = s.projects[i]
     let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
-    if !r.delegated.is_empty() || session.is_empty() || r.prompt.starts_with(SENT_BACK) { return false }
+    if r.stop || !r.delegated.is_empty() || session.is_empty() || r.prompt.starts_with(SENT_BACK) { return false }
     let done = reply.clone()
     done.output = "${a.message}\n\nIts request could not be used, so it was asked to correct it. ${a.problem}".trim()
     let inventory = r.routine != 0 && r.prompt.contains(INVENTORY_FORM) && wants_labels(p.tasks[r.task].text)
     let form = ""
+    let prior = ""
     if inventory {
         let parts = r.prompt.split(SCAN_MARK)
         for routine in s.routines {
-            if routine.id == r.routine && routine.task == p.tasks[r.task].id && routine.github.starts_with(LABEL_HEADER) && parts.len() > 1 {
+            if routine.id != r.routine || routine.task != p.tasks[r.task].id { continue }
+            if !refreshed.is_empty() {
+                prior = routine.github.clone()
+                form = "$INVENTORY_FORM${label_note(refreshed)}$SCAN_MARK$fresh_scan"
+                if !matches_scan(form,refreshed) { return false }
+            } else if routine.github.starts_with(LABEL_HEADER) && parts.len() > 1 {
                 form = "$INVENTORY_FORM${label_note(routine.github.lines()[0])}$SCAN_MARK${parts[parts.len()-1]}"
-                break
             }
+            break
         }
         if form.is_empty() { return false }
         done.output = std.json.encode(InventoryReport { blocked: "Correction requested. ${a.problem}" })
@@ -212,6 +218,19 @@ fn send_back(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, a: Answer
     db.transaction_immediate { mut tx =>
         if !may_go_on(mut tx, p.tasks[r.task].id)? { return false }
         if !claim_current(mut tx, r)? { return false }
+        // A scheduled inventory already authorized this exact worker/session launch.
+        // The hub clears approved on delivery; use its durable, delivered launch
+        // receipt, not a stale in-memory flag. This never authorizes GitHub deeds.
+        if inventory && r.auto && !r.job.is_empty() && !r.stop {
+            let launch = "${r.job}/.ask-"
+            if !read_sql(mut tx,"SELECT 1 FROM decisions d JOIN runs x ON x.id=d.run JOIN routines q ON q.id=x.routine WHERE x.id=? AND x.job=? AND x.stop=0 AND x.auto=1 AND q.task=? AND q.project=? AND q.paused=0 AND d.answer='allow' AND d.delivered=1 AND d.auto=1 AND d.source='Automatic · preapproved start' AND d.scope='This launch only' AND substr(d.request,1,length(?))=?",[num(r.id),txt(r.job),num(p.tasks[r.task].id),num(p.id),txt(launch),txt(launch)])?.is_empty() { next.approved = true }
+        }
+        if !refreshed.is_empty() {
+            if !inventory || read_sql(mut tx,"SELECT id FROM runs WHERE id=? AND stop=0",[num(r.id)])?.is_empty() { return false }
+            if read_sql(mut tx,"$OPEN_TASK_SQL AND t.id=? AND t.project=? AND t.failure_count<3 AND t.chat!=?",[num(p.tasks[r.task].id),num(p.id),num(RECOVERY_TASK)])?.is_empty() { return false }
+            if !read_sql(mut tx,"SELECT id FROM runs WHERE task=? AND live=1 AND id!=? AND status!='$NEXT'",[num(p.tasks[r.task].id),num(r.id)])?.is_empty() { return false }
+            if run_sql(mut tx,"UPDATE routines SET github=? WHERE id=? AND task=? AND project=? AND github=?",[txt(refreshed),num(r.routine),num(p.tasks[r.task].id),num(p.id),txt(prior)])? != 1 { return false }
+        }
         finish(mut tx, r, done)?
         let _ = enqueue(mut tx, p.tasks[r.task].id, next)?
         true
