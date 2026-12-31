@@ -500,6 +500,15 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             if ticket.also.is_empty() || drafts.any(|x| x.node != r.node || x.tree != r.tree) || ticket.deeds.any(|d| d.replace > 0) {
                 ticket.drafts = move drafts
             }
+            let shown = std.json.decode<Vec<Pull>>(option_of(s,"news-fix:${r.id}")) ?? []
+            for x in shown {
+                for n in x.news {
+                    if !n.key.starts_with("review ") { continue }
+                    let fields = n.key.split(" ")
+                    ticket.base = if fields.len() == 3 { "$REPAIR_BASE${fields[1]}" } else { REPAIR_BASE.clone() }
+                    ticket.existing = true
+                }
+            }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
                 else if r.node == "Local" && !launch(dir, p.directory) { if std.sys.Fs.exists(p.directory) ?? false { "Threadlane could not start its own program for this. Quit Threadlane, open it again, and send this again." } else { "The project's folder is not there: ${p.directory}. Put it back, or add the project from its new place." } }
                 else { "" }
@@ -734,6 +743,12 @@ fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock
         let active = !read_sql(mut db, "SELECT 1 FROM runs WHERE id = ? AND live = 1 AND stop = 0 AND request = ''", [num(num_at(rows, i, 3))])?.is_empty()
         if active && (std.sys.Fs.exists(path) ?? false) && (std.sys.Fs.read_text("$path/question") ?? "") == text_at(rows, i, 4) {
             let answer = text_at(rows, i, 2)
+            if answer == "allow" && project_of(s,num_at(rows,i,3)) is .Some(pi) && run_in(s.projects[pi],num_at(rows,i,3)) is .Some(ri) {
+                let deeds = deeds_of(s.projects[pi].runs[ri])
+                if is_verdict(deeds) && deeds[0].args.len() == 1 && !deeds[0].args[0].is_empty() && trusted_id(mut db,s.projects[pi].id)? != deeds[0].args[0] {
+                    answer = "deny\nReviewer authorization changed. Refresh the review."
+                }
+            }
             if answer == "allow" && !option_of(s, "codex-credits").is_empty() {
                 let run = num_at(rows, i, 3)
                 if project_of(s, run) is .Some(project) && run_in(s.projects[project], run) is .Some(index) {

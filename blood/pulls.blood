@@ -240,11 +240,17 @@ fn read_pull(raw: str, notes: str, always: bool = false) -> Pull {
     for r in rows_of(whole, "reviews") {
         if rabbit_news(mut p, r) { continue }
         let body = read(r, "body")
-        // Keep GitHub's decision separate. Only the owning task gets actionable
-        // agent feedback, through the normal head-checked Inbox claim.
-        let agent = read(r,"state") == "COMMENTED" && body.starts_with("**Threadlane agent feedback** at ") && body.contains("<!-- threadlane-review-")
-        if agent && !always && (!workspace_sha(head) || read(r,"commit") != head) { continue }
-        let asks = read(r, "state") == "CHANGES_REQUESTED" || (agent && body.contains("\n\nChanges requested"))
+        let asks = read(r, "state") == "CHANGES_REQUESTED"
+        if !always && body.starts_with("**Threadlane agent feedback** at ") && body.contains("<!-- threadlane-review-") {
+            let (repo,number) = github_url(value(whole,"url")) ?? continue
+            let base = value(whole,"baseRefOid")
+            let pin = "pull/$number/$head/$base/$repo"
+            let id = read(r,"id")
+            if !trusted(read(r,"authorAssociation")) || id.is_empty() || review_pin(pin).is_none() || read(r,"commit") != head || !body.ends_with(review_marker(pin)) { continue }
+            if !(asks || read(r,"state") == "COMMENTED") || !body.starts_with("${review_heading(head,base)}\n\nChanges requested\n\n") { continue }
+            p.news.push(News { key:"review $pin $id", text:"Changes requested at $head · ${read(r,"url")}\n${quote(body)}" })
+            continue
+        }
         if !trusted(read(r, "authorAssociation")) || !(asks || (read(r, "state") == "COMMENTED" && !body.trim().is_empty())) { continue }
         p.news.push(News { key: if asks && !always && workspace_sha(head) && read(r,"commit") == head { "changes $head ${read(r, "id")}" } else { read(r, "id") }, text: "${who(r, "author")} ${if asks { "requested changes" } else { "reviewed" }}${if body.trim().is_empty() { "." } else { ":\n${quote(body)}" }}" })
     }
@@ -411,6 +417,8 @@ priv fn refresh_pulls(mut db: bsqlite.Database, home: str) needs { std.sys.Fs, s
         }
         cache.push(github_refresh(home,repo,numbers,true,now))
     }
+    let board = State { home:home.clone(), projects: [] }
+    if !cache.is_empty() { let _ = sync(mut db,mut board)? }
     for i in 0..rows.len() {
         let url=text_at(rows,i,1)
         let task=num_at(rows,i,0)
@@ -424,6 +432,9 @@ priv fn refresh_pulls(mut db: bsqlite.Database, home: str) needs { std.sys.Fs, s
             if !gh_fresh(p,now) || !github_detail_fresh(p) {
                 pull_problem(mut db,task,url,if !p.meta_problem.is_empty() { p.meta_problem } else if !p.detail_problem.is_empty() { p.detail_problem } else { "Waiting for a fresh complete reading." })?
                 continue
+            }
+            if mine && p.state == "OPEN" && p.url == url {
+                reconcile_linked_review(mut db, board, task, repo, p)?
             }
             without_publication_images(mut db, repo, mut p)?
             raw=std.json.encode(p)
@@ -570,6 +581,12 @@ priv fn claim_pull_fix(mut db: bsqlite.Database, mut s: State, task: u64, shown:
             let p = s.projects[i]
             let j = last_work(p,k) ?? return
             if p.runs[j].id != r.id { s.view.notice = "The owning session changed. News remains pending."; return }
+            for x in shown {
+                if !verified_repair(s,p,r,x) {
+                    s.view.notice = "The reviewed commit, posted feedback or original author changed. Refresh before fixing."
+                    return
+                }
+            }
             let reason = owner_route_hold(s,p,r)
             if !reason.is_empty() { s.view.notice = reason; return }
             for x in shown {
@@ -905,7 +922,7 @@ test "work that is not on GitHub yet waits for the person until it is pushed" {
 // A current complete cache reading is the strongest observed GitHub state;
 // never dispatch a summarized PR or a head-specific failure against stale data.
 // This does not assert an atomic lock on the GitHub head between read and launch.
-priv fn head_action(n: News) -> bool { n.key.starts_with("checks ") || n.key.starts_with("conflict ") || n.key.starts_with("changes ") }
+priv fn head_action(n: News) -> bool { n.key.starts_with("review ") || n.key.starts_with("checks ") || n.key.starts_with("conflict ") || n.key.starts_with("changes ") }
 
 priv fn owner_route_hold(s: State, p: Project, r: Run) -> str needs { std.sys.Fs, std.sys.Clock } {
     let pin = route_for(s,p.id,r.role)
@@ -1218,18 +1235,4 @@ test "displayed dismissal is revision-bound and transient same-head failure stay
         settle_displayed_news(mut db,edited)?
         assert text_at(read_sql(mut db,"SELECT news FROM pulls WHERE task=?",[num(task)])?,0,0) == "[]"
     }
-}
-
-test "owner inbox binds agent changes to the reviewed head without granting approval" {
-    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    let next = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    let row = GhComment { id: "R1", commit: head.clone(), state: "COMMENTED", authorAssociation: "OWNER", body: "**Threadlane agent feedback** at $head against $next\n\nChanges requested: file:7 fix bounds\n\n<!-- threadlane-review-1 -->" }
-    let pr = GithubPull { state: "OPEN", headRefOid: head.clone(), reviews: [row.clone()] }
-    let news = read_pull(std.json.encode(pr),"[]").news
-    assert news.len() == 1 && news[0].key == "changes $head R1" && news[0].text.contains("fix bounds")
-    pr.headRefOid = next.clone()
-    assert read_pull(std.json.encode(pr),"[]").news.is_empty()
-    pr.reviews = [GhComment { id:"R2", commit:next.clone(), body:"**Threadlane agent feedback** at $next against $head\n\nApproved\n\n<!-- threadlane-review-2 -->", ..row.clone() }]
-    let fresh = read_pull(std.json.encode(pr),"[]").news
-    assert fresh.len() == 1 && !head_action(fresh[0])
 }

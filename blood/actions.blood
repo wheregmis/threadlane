@@ -145,7 +145,7 @@ fn deeds_problem(deeds: Vec<Deed>) -> str {
         if numbered && d.number == 0 && !(d.act == "image" && opens) { return "A ${d.act} request has no number." }
         if (d.act == "pull_request" || d.act == "issue" || d.act == "report") && (d.title.trim().is_empty() || d.title.contains("\n") || d.title.contains("\r")) { return "A ${d.act} request needs a title of one line." }
         if d.act == "comment" && (!d.at.is_empty() || !d.base.is_empty()) {
-            if !workspace_sha(d.at) || !workspace_sha(d.base) || rabbit_request(d) || d.text.contains("<!-- threadlane-review-") { return "Invalid review commits or body." }
+            return "Use a pinned review task for commit-specific feedback."
         }
         if d.act == "comment" && d.text.trim().is_empty() { return "A comment request has no text." }
         if d.act == "merge" && !d.method.is_empty() && !one_of(MERGES, d.method) { return "A merge request has an unknown method." }
@@ -296,7 +296,8 @@ fn deed_words(d: Deed, about: str = "") -> str {
     let on = if about.is_empty() { "#${d.number}" } else { "#${d.number} $about" }
     let line = match d.act {
         "pull_request" => if d.replace > 0 { "Open a replacement draft and leave #${d.replace} open: ${d.title}" } else { "Publish the task branch: ${d.title}" }
-        "comment" => if d.at.is_empty() { "Comment on $on:" } else { "Submit agent review (COMMENT) on $on at ${d.at} against ${d.base}:" }
+        "verdict" => "Submit agent review for ${d.to}$on at ${d.at} against ${d.base}:\n${d.text}"
+        "comment" => "Comment on $on:"
         "issue" => "Open an issue: ${d.title}"
         "report" => "Open an issue in ${d.to}, ${if about.is_empty() { "outside this project" } else { about.clone() }}: ${d.title}"
         "image" => "Show ${d.file} on ${if d.number == 0 { "that pull request${if about.is_empty() { "" } else { ", $about" }}" } else { on.clone() }}"
@@ -407,7 +408,7 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
         let current = read_sql(mut tx, "SELECT stop, task FROM runs WHERE id = ? AND live = 1 AND publish = 1", [num(r.id)])?
         if current.is_empty() { return }
         finish(mut tx, r, reply)?
-        if num_at(current, 0, 0) > 0 { return }
+        if num_at(current, 0, 0) > 0 || is_verdict(plan.github) { return }
         if proposal_batch(plan.github) {
             if reply.status == DONE && plan.github.len() > DEED_LIMIT {
                 let note = queue_labels(mut tx, num_at(current,0,1), r, plan.github[DEED_LIMIT..plan.github.len()].to_vec())?
@@ -606,6 +607,8 @@ priv fn wrong_title(title: str, titles: Vec<str>) -> str { "The title \"$title\"
 struct Request { update: DraftUpdate = DraftUpdate {}, seen: Vec<Seen> = [], question: str = "", problem: str = "", draft: DraftPlan = DraftPlan {} }
 
 fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    // Only the hub can build a verdict. It is deliberately absent from the agent action grammar.
+    if is_verdict(t.deeds) { return preview_verdict(t, copies[0].path, "gh") }
     let bad = deeds_problem(t.deeds)
     if !bad.is_empty() { return Request { problem: move bad } }
     let q = Request {}
@@ -688,6 +691,7 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
         }
         rows.push(match d.act {
             "pull_request" => "$PULL_LINE${r.output.replace("\n", "\n$PULL_LINE")}"
+            "verdict" => "$REVIEW_POSTED${r.output}"
             "comment" => "Commented: ${r.output}"
             "issue" | "report" => "Opened an issue: ${r.output}"
             "image" => "Showed ${d.file}: ${r.output}"
@@ -800,7 +804,7 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
     let at = "repos/${q.seen[i].repo}"
     match d.act {
         "pull_request" => if !t.drafts.is_empty() { send_update(home, t, copies, q.update) } else { publish(home, t, d.title, d.text, copies, d.base, q.draft) }
-        "comment" => if !d.at.is_empty() { submit_feedback(home, q.seen[i], d, program) } else if rabbit_request(d) { post_rabbit(home, q.seen[i], d, program) } else { post_comment(dir, at, d, program) }
+        "comment" => if rabbit_request(d) { post_rabbit(home, q.seen[i], d, program) } else { post_comment(dir, at, d, program) }
         "image" => post_image(copies[0].path, q.seen[i].repo, d, q.seen[i].sha, if d.number == 0 { opened } else { d.number })
         "issue" | "report" => gh(dir, ["api", "$at/issues", "-f", "title=${d.title}", "-f", "body=${d.text}", "--jq", ".html_url"])
         "ready" => gh(dir, ["pr", "ready", "${d.number}", "--repo", q.seen[i].repo.clone()])
@@ -825,6 +829,7 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
             if d.act == "assign" && !d.remove.is_empty() { args.push("--remove-assignee"); args.push(std.text.join(d.remove, ",")) }
             gh(dir, args)
         }
+        "verdict" => post_verdict(home, t, q.seen[i], program)
         "resolve" => {
             for id in q.seen[i].sha.split(" ") {
                 if !d.text.trim().is_empty() {
@@ -1213,51 +1218,4 @@ test "gh diagnostic keeps network failures without URL credentials" {
     assert reason.contains(timeout) && !reason.contains("user") && !reason.contains("example") && !reason.contains("private") && !reason.contains("fragment")
     let multiple = gh_reason("request https://host/path?key=first redirected to https://host/path#second: i/o timeout")
     assert multiple.contains("i/o timeout") && !multiple.contains("first") && !multiple.contains("second")
-}
-
-priv fn submit_feedback(home: str, target: Seen, d: Deed, program: str) -> Reply needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
-    let refused = Reply { status: DEED_FAILED, output: "Review blocked. Check current commits and existing reviews before retrying." }
-    let endpoint = "repos/${target.repo}/pulls/${d.number}"
-    let key = hash_of("${endpoint.lower()}/${d.at}/${d.base}")
-    let path = "$home/review-$key"
-    let lock = std.sys.Fs.try_lock_path("$path.lock") ?? return refused
-    let .Some(gate) = lock else { return refused }
-    defer gate.release()
-    let marker = "<!-- threadlane-review-$key -->"
-    let prior = execute(gh_command(target.dir, ["api", "$endpoint/reviews", "--paginate", "--jq", ".[] | select(.commit_id == \"${d.at}\" and .state == \"COMMENTED\" and (.body | endswith(\"$marker\"))) | .html_url"], .None, program))
-    if prior.status != DONE { return refused }
-    if !prior.output.trim().is_empty() { return prior }
-    let live = execute(gh_command(target.dir, ["api", endpoint.clone(), "--jq", "[.state,.head.sha,.base.sha] | join(\":\")"], .None, program))
-    if live.status != DONE || live.output.trim() != "open:${d.at}:${d.base}" { return refused }
-    // An interrupted POST may have succeeded. Reconcile before any further write.
-    if std.sys.Fs.exists(path) ?? return refused { return refused }
-    if !save_projects(path, marker) { return refused }
-    let body = "**Threadlane agent feedback** at ${d.at} against ${d.base}\n\n${d.text}\n\n$marker"
-    execute(gh_command(target.dir, ["api", "$endpoint/reviews", "-f", "commit_id=${d.at}", "-f", "event=COMMENT", "-f", "body=$body", "--jq", ".html_url"], .None, program))
-}
-
-test "native feedback pins two heads and reconciles lost replies" {
-    provide { std.sys.Host } {
-        let tmp = std.test.TempDir.with_prefix("threadlane-feedback-")?
-        defer tmp.close_quiet()
-        let dir = tmp.path().clone()
-        let fake = "$dir/gh"
-        let first = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        let second = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-        let base = "cccccccccccccccccccccccccccccccccccccccc"
-        let target = Seen { dir: dir.clone(), repo: "acme/repo" }
-        assert save_projects(fake, "#!/bin/sh\nset -eu\ncase \"$$*\" in\n*--paginate*) if test -f sent-$(cat head); then echo link; fi;;\n*event=COMMENT*) test \"$$4\" = commit_id=$(cat head) || exit 2; echo sent >> sent-$(cat head); exit 1;;\n*pulls/7*) echo open:$(cat head):$base;;\n*) exit 1;;\nesac\n")
-        assert execute(std.sys.argv_command(["/bin/chmod", "700", fake.clone()])).status == DONE
-        let d = Deed { act: "comment", number: 7, at: first.clone(), base, text: "Changes requested: a:1 fix bounds" }
-        assert save_projects("$dir/head", second)
-        assert submit_feedback(dir,target,d,fake).status != DONE
-        for head in [first,second.clone()] {
-            assert save_projects("$dir/head", head)
-            d.at = head.clone()
-            if head == second { d.text = "Approved after bounds test" }
-            assert submit_feedback(dir,target,d,fake).status != DONE
-            assert submit_feedback(dir,target,d,fake).output.trim() == "link"
-            assert std.sys.Fs.read_text("$dir/sent-$head")? == "sent\n"
-        }
-    }
 }
