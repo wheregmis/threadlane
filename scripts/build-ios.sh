@@ -12,8 +12,15 @@ case "$app" in *.app) ;; *) echo "OUT must end in .app" >&2; exit 2 ;; esac
 case "$app" in /*) ;; *) app="$PWD/$app" ;; esac
 version=$(sed -n 's/^    version: "\(.*\)"$/\1/p' blood/package.blood)
 export BLOOD_CC="${BLOOD_CC:-/usr/bin/clang}"
+if [ -z "${BLOOD_CACHE_DIR:-}" ]; then
+    BLOOD_CACHE_DIR=$(python3 -B scripts/blood_cache.py path --owned) || exit 1
+    export BLOOD_CACHE_DIR
+fi
+: "${BLOOD_PKG_CACHE:=$BLOOD_CACHE_DIR/v1/pkgs}"
+export BLOOD_PKG_CACHE
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
 
 if [ -n "${TEAM:-}" ]; then
     set --

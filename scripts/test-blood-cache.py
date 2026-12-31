@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Exercises the controlled Blood cache helper and its cleanup guarantees."""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+import blood_cache
+
+SCRIPT = Path(__file__).with_name("blood_cache.py")
+REVIEW = Path(__file__).with_name("reviewer-evidence.py")
+FAKE_BLOOD = """#!/usr/bin/env python3
+import os, sys, time
+log = os.environ.get("FAKE_BLOOD_LOG")
+if sys.argv[1:3] == ["cache", "prune"]:
+    if log:
+        with open(log, "a", encoding="utf-8") as out:
+            out.write("start %d %s %s\\n" % (os.getpid(), " ".join(sys.argv[1:]), os.environ.get("BLOOD_CACHE_DIR", "")))
+    time.sleep(float(os.environ.get("FAKE_PRUNE_SLEEP", "0")))
+    if log:
+        with open(log, "a", encoding="utf-8") as out:
+            out.write("end %d\\n" % os.getpid())
+    print('{"ok":true}')
+    sys.exit(0)
+sys.exit(0)
+"""
+
+
+def cli(*args: str, env: dict[str, str] | None = None, timeout: int = 20) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-B", str(SCRIPT), *args],
+        env=env, text=True, capture_output=True, timeout=timeout,
+    )
+
+
+class CacheTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="threadlane-cache-test-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.blood = self.bin / "blood"
+        self.blood.write_text(FAKE_BLOOD, encoding="utf-8")
+        self.blood.chmod(0o700)
+        self.log = self.root / "prune.log"
+        self.env = dict(os.environ)
+        self.env["PATH"] = f"{self.bin}{os.pathsep}{self.env.get('PATH', '')}"
+        self.env["FAKE_BLOOD_LOG"] = str(self.log)
+        for name in ("THREADLANE_VALIDATION_CACHE", "THREADLANE_BLOOD_MAX_GB", "BLOOD_CACHE_DIR",
+                     "BLOOD_PKG_CACHE", "BLOOD_CACHE_MAX_GB", "THREADLANE_CACHE_ROOTS"):
+            self.env.pop(name, None)
+
+    def store(self, cache: Path, name: str, physical: Path | str, *, origin=json.dumps, payload: bytes = b"x" * 4096) -> Path:
+        store = cache / "v1" / "ws" / name
+        (store / "f47").mkdir(parents=True, exist_ok=True)
+        (store / "f47" / "blob").write_bytes(payload)
+        if origin is json.dumps:
+            text = origin({"version": 1, "kind": 0, "slot": None, "physical_path": str(physical)})
+        else:
+            text = origin
+        (store / "origin").write_text(text, encoding="utf-8")
+        return store
+
+    def prune_events(self) -> list[str]:
+        if not self.log.exists():
+            return []
+        return self.log.read_text(encoding="utf-8").splitlines()
+
+    def test_owned_cache_env_and_exit_code(self):
+        root = self.root / "owned"
+        result = cli("run", "--root", str(root), "--", "sh", "-c",
+                     'printf "%s\\n%s\\n%s\\n" "$BLOOD_CACHE_DIR" "$BLOOD_PKG_CACHE" "$BLOOD_CACHE_MAX_GB"',
+                     env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            str(root / "blood"), str(root / "blood" / "v1" / "pkgs"), "4",
+        ])
+        self.assertTrue((root / blood_cache.MARKER).is_file())
+        self.assertEqual(root.lstat().st_mode & 0o777, 0o700)
+        events = self.prune_events()
+        self.assertEqual(len(events), 2, events)
+        self.assertIn("cache prune --max-gb 4", events[0])
+        self.assertIn(str(root / "blood"), events[0])
+
+
+    def test_failure_evidence_and_exit_are_preserved(self):
+        root = self.root / "owned"
+        evidence = self.root / "evidence.txt"
+        result = cli("run", "--root", str(root), "--", "sh", "-c",
+                     f'printf "failed\\n" > "{evidence}"; exit 7', env=self.env)
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(evidence.read_text(encoding="utf-8"), "failed\n")
+        self.assertEqual(len(self.prune_events()), 2)
+        self.assertTrue((root / blood_cache.MARKER).is_file())
+
+    def test_interrupted_run_still_maintains_cache(self):
+        root = self.root / "owned"
+        ready = self.root / "ready"
+        proc = subprocess.Popen(
+            [sys.executable, "-B", str(SCRIPT), "run", "--root", str(root), "--",
+             "sh", "-c", f'echo $$ > "{ready}"; exec sleep 30'],
+            env=self.env, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    self.fail("run exited before the fixture started")
+                time.sleep(0.02)
+            self.assertTrue(ready.exists())
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
+        self.assertEqual(len(self.prune_events()), 2)
+        self.assertTrue((root / blood_cache.MARKER).is_file())
+
+    def test_concurrent_runs_share_cache_and_serialize_maintenance(self):
+        root = self.root / "owned"
+        ready = self.root / "ready"
+        ready.mkdir()
+        build = self.root / "build.log"
+        env = dict(self.env, FAKE_PRUNE_SLEEP="0.25")
+        commands = []
+        for name, other in (("a", "b"), ("b", "a")):
+            shell = (f'touch "{ready / name}"; '
+                     f'for i in $(seq 1 250); do [ -e "{ready / other}" ] && break; sleep 0.02; done; '
+                     f'[ -e "{ready / other}" ] || exit 9; '
+                     f'echo {name} >> "{build}"')
+            commands.append(subprocess.Popen(
+                [sys.executable, "-B", str(SCRIPT), "run", "--root", str(root), "--", "sh", "-c", shell],
+                env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+        for proc in commands:
+            out, err = proc.communicate(timeout=20)
+            self.assertEqual(proc.returncode, 0, (out, err))
+        self.assertEqual(sorted(build.read_text().splitlines()), ["a", "b"])
+        events = self.prune_events()
+        self.assertEqual(len(events), 4, events)
+        self.assertTrue(events[0].startswith("start ") and events[1].startswith("end "))
+        self.assertTrue(events[2].startswith("start ") and events[3].startswith("end "))
+        self.assertNotEqual(events[0].split()[1], events[2].split()[1])
+
+    def test_cleanup_only_removes_verified_dead_stores_under_allowed_roots(self):
+        root = self.root / "owned"
+        cache = Path(cli("path", "--root", str(root), "--owned", env=self.env).stdout.strip())
+        allow = self.root / "worktrees"
+        outside = self.root / "outside"
+        (allow / "live").mkdir(parents=True)
+        outside.mkdir()
+        dead = self.store(cache, "1" * 32, allow / "gone")
+        live = self.store(cache, "2" * 32, allow / "live")
+        other = self.store(cache, "3" * 32, outside / "gone")
+        malformed = self.store(cache, "4" * 32, allow / "bad", origin="not json")
+        busy = self.store(cache, "5" * 32, allow / "busy")
+        target = outside / "keep"
+        target.mkdir()
+        (target / "keep.txt").write_text("keep", encoding="utf-8")
+        link = cache / "v1" / "ws" / ("6" * 32)
+        link.symlink_to(target, target_is_directory=True)
+        unknown_file = cache / "notes.txt"
+        unknown_file.write_text("unknown", encoding="utf-8")
+        unknown_ws = cache / "v1" / "ws" / "not-a-store"
+        unknown_ws.mkdir()
+        (root / "unrelated").write_text("user data", encoding="utf-8")
+
+        locks = cache / "v1" / "locks"
+        locks.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(locks, 0o700)
+        busy_fd = os.open(locks / f"{'5' * 32}.lock", os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(busy_fd, fcntl.LOCK_EX)
+            dry = cli("clean-abandoned", "--root", str(root), "--allow-root", str(allow), "--dry-run", "--json", env=self.env)
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            report = json.loads(dry.stdout)
+            self.assertTrue(report["dry_run"])
+            self.assertEqual(report["removed"], 1)
+            self.assertEqual(report["busy"], 1)
+            self.assertTrue(dead.is_dir() and busy.is_dir() and live.is_dir())
+            actual = cli("clean-abandoned", "--root", str(root), "--allow-root", str(allow), "--json", env=self.env)
+            self.assertEqual(actual.returncode, 0, actual.stderr)
+            report = json.loads(actual.stdout)
+            self.assertEqual(report["removed"], 1)
+            self.assertEqual(report["busy"], 1)
+            self.assertEqual(report["removed_stores"], ["1" * 32])
+            self.assertFalse(dead.exists())
+            self.assertTrue(busy.is_dir(), "an active store lock must protect the store")
+        finally:
+            fcntl.flock(busy_fd, fcntl.LOCK_UN)
+            os.close(busy_fd)
+        again = cli("clean-abandoned", "--root", str(root), "--allow-root", str(allow), "--json", env=self.env)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        report = json.loads(again.stdout)
+        self.assertEqual(report["removed"], 1)
+        self.assertEqual(report["removed_stores"], ["5" * 32])
+        self.assertFalse(busy.exists())
+        for path in (live, other, malformed, link, unknown_file, unknown_ws, target / "keep.txt", root / "unrelated"):
+            self.assertTrue(path.exists() or path.is_symlink(), path)
+        self.assertEqual((target / "keep.txt").read_text(encoding="utf-8"), "keep")
+        self.assertEqual((root / "unrelated").read_text(encoding="utf-8"), "user data")
+
+    def test_cleanup_requires_allow_root_and_respects_ownership_marker(self):
+        root = self.root / "owned"
+        cache = Path(cli("path", "--root", str(root), "--owned", env=self.env).stdout.strip())
+        dead = self.store(cache, "a" * 32, self.root / "worktrees" / "gone")
+        missing = cli("clean-abandoned", "--root", str(root), "--json", env=self.env)
+        self.assertEqual(missing.returncode, 2)
+        self.assertTrue(dead.is_dir())
+        root_slash = cli("clean-abandoned", "--root", str(root), "--allow-root", "/", "--json", env=self.env)
+        self.assertEqual(root_slash.returncode, 2)
+        self.assertTrue(dead.is_dir())
+
+        unowned = self.root / "unmarked"
+        unowned.mkdir()
+        (unowned / "user.txt").write_text("keep", encoding="utf-8")
+        refused = cli("path", "--root", str(unowned), env=self.env)
+        self.assertEqual(refused.returncode, 2)
+        self.assertFalse((unowned / blood_cache.MARKER).exists())
+        self.assertEqual((unowned / "user.txt").read_text(encoding="utf-8"), "keep")
+
+    def test_explicit_legacy_cache_cleanup_is_explicit_and_locked(self):
+        legacy = self.root / "legacy-cache"
+        allow = self.root / "worktrees"
+        allow.mkdir()
+        (legacy / "v1" / "ws").mkdir(parents=True)
+        os.chmod(legacy, 0o700)
+        dead = self.store(legacy, "b" * 32, allow / "gone")
+        result = cli("clean-abandoned", "--cache", str(legacy), "--allow-root", str(allow), "--json", env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["removed"], 1)
+        self.assertFalse(dead.exists())
+        self.assertFalse((legacy / blood_cache.MARKER).exists())
+
+    def test_ambient_cache_dir_is_honored_without_marker(self):
+        external = self.root / "external"
+        external.mkdir()
+        os.chmod(external, 0o700)
+        env = dict(self.env, BLOOD_CACHE_DIR=str(external))
+        result = cli("run", "--", "sh", "-c", 'printf "%s\\n" "$BLOOD_CACHE_DIR"', env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), str(external))
+        self.assertFalse(self.prune_events())
+        self.assertFalse((external / blood_cache.MARKER).exists())
+
+    def test_reviewer_evidence_uses_controlled_cache_and_keeps_failure_output(self):
+        def git(cwd, *args):
+            return subprocess.check_output(["git", "-C", str(cwd), *args], text=True).strip()
+
+        base = self.root / "base"
+        head = self.root / "head"
+        for repo in (base, head):
+            (repo / "blood").mkdir(parents=True)
+            (repo / "blood" / "package.blood").write_text('Package { name: "fixture" }\n', encoding="utf-8")
+            git(repo, "init", "-q", "-b", "main")
+            git(repo, "config", "user.name", "Fixture")
+            git(repo, "config", "user.email", "fixture@example.test")
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "base")
+        (head / "blood" / "extra.blood").write_text("namespace fixture\n", encoding="utf-8")
+        git(head, "add", ".")
+        git(head, "commit", "-qm", "head")
+        fake = self.root / "review-blood"
+        fake.write_text("""#!/usr/bin/env python3
+import os, sys
+if "--version" in sys.argv[1:]:
+    print("blood fake 0.0.27")
+    sys.exit(0)
+if "test" in sys.argv[1:]:
+    print("BLOOD_CACHE_DIR=" + os.environ.get("BLOOD_CACHE_DIR", ""))
+    print("fixture failure")
+    sys.stderr.write("failed on purpose\\n")
+    sys.exit(1)
+sys.exit(2)
+""", encoding="utf-8")
+        fake.chmod(0o700)
+        cache_root = self.root / "evidence-cache"
+        out = self.root / "evidence"
+        env = dict(self.env, THREADLANE_VALIDATION_CACHE=str(cache_root))
+        result = subprocess.run(
+            [sys.executable, "-B", str(REVIEW), "--base", str(base), "--head", str(head),
+             "--blood", str(fake), "--out", str(out)],
+            env=env, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+        summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["results"]["base"]["exit"], 1)
+        self.assertEqual(summary["results"]["head"]["exit"], 1)
+        for role in ("base", "head"):
+            stdout = (out / f"{role}.stdout").read_text(encoding="utf-8")
+            self.assertIn(str(cache_root / "blood"), stdout)
+            self.assertIn("fixture failure", stdout)
+            self.assertIn("failed on purpose", (out / f"{role}.stderr").read_text(encoding="utf-8"))
+            self.assertEqual(git(base if role == "base" else head, "status", "--porcelain"), "")
+        self.assertTrue((cache_root / blood_cache.MARKER).is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

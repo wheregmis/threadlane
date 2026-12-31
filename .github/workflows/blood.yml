@@ -41,6 +41,8 @@ env:
   WGPU_VERSION: 29.0.1.1
   # Always execute tests, even if Blood has a cached successful verdict.
   BLOOD_NO_VERDICT_CACHE: "1"
+  # Keep the runner's compiler cache small; main still saves only after prune.
+  BLOOD_CACHE_MAX_GB: "1"
 
 jobs:
   check:
@@ -197,6 +199,8 @@ jobs:
           cp -R website/index.html website/style.css website/site.js website/fonts blood/icon.png "$RUNNER_TEMP/blood-ci-site/"
           python3 -B website/test_site.py "$RUNNER_TEMP/blood-ci-site"
       - run: scripts/check-build-stamp.sh
+        if: steps.plan.outputs.full != 'false'
+      - run: python3 -B scripts/test-blood-cache.py
         if: steps.plan.outputs.full != 'false'
       - run: python3 -B scripts/test_publish_blood.py
         if: steps.plan.outputs.full != 'false'
