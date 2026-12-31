@@ -1282,6 +1282,17 @@ folder where a project's work should happen, run
 that has `hub.db`. The Rust app may be running: its files are only read, from a
 private copy that is deleted afterwards.
 
+The command previews changes. Stop here to cancel. To import, repeat it with
+`--apply`. For example, preview your choices with
+`threadlane import SPACE PROJECT --preview task-8=skip role-2=rename:ShopDev`,
+then replace `--preview` with `--apply`. Applying also copies project memory.
+
+The importer tracks Rust IDs by source folder and destination project. Keep the
+source folder stable. An existing task with matching text and no import history
+is ambiguous. Choose `task-8=create` for a separate copy or `task-8=skip` to
+remember a skip. Local edits stay in place. Use `task-8=restore` to bring back
+a skipped or deleted item. The same choices work for `routine-4`.
+
 It brings over:
 
 - The team, with each agent's instructions, model and first other CLI as backup.
@@ -1302,12 +1313,13 @@ It brings over:
   content to a fresh local file, review the diff and back up the current file
   before replacing it. Treat paths in the archive as labels only.
 
-A team member you already have stays as it is. The import names the ones whose
-instructions differ in the Rust app.
-
-Permissions are not copied, so agents ask again. The import names what some could
-always do. Running it again adds only what is missing.
-If you removed or changed an imported item, it comes back.
+Compare the ordered Rust CLIs and models with the Blood role. The preview
+lists omitted fallbacks and models. If two names normalize to the same role,
+choose `role-2=keep` to use that existing role, `role-2=rename:ShopDev` to
+create another, `role-2=map:Engineer` to select an existing member, or
+`role-2=skip`. Repeat imports remember these decisions for the source space.
+Use `role-2=restore` for a deleted role. Results and routines that need an
+unresolved role wait for a mapping. Imported permissions stay disabled.
 
 ## Data and recovery
 
