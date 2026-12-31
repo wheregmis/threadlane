@@ -625,7 +625,10 @@ as `AGENTS.md` or `CLAUDE.md`. In the terminal, use `threadlane notes`.
 ### Report a Threadlane limitation
 
 Agents, leads and nightly review can add a single optional field to a final
-Threadlane block, even alongside a question or a note.
+Threadlane block, even alongside a question or a note. Eligible sessions receive
+the instructions once. A resumed session can still report a defect. Independent
+reviewers, guests, news agents, recovery jobs and publication jobs receive no
+reporting instructions or report history, and their reports are ignored.
 
 ```json
 {"report_threadlane_limitation":"lost-note"}
