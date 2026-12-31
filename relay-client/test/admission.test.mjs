@@ -64,6 +64,9 @@ for (const cloudFirst of [true, false]) {
       const cloud = launched(local)
       const cwd = local.HOME
       const pool = join(cwd, '.threadlane-blood/jobs')
+      // Both launch paths consult the shared board for local permission receipts.
+      execFileSync(app, ['project'], { cwd, env: local })
+      assert.ok(existsSync(join(cwd, '.threadlane-blood/threadlane.db')))
       mkdirSync(join(cwd, 'bin'))
       writeFileSync(join(cwd, 'bin/codex'), `#!/bin/sh
 touch "$MARK"
