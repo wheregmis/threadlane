@@ -1349,19 +1349,22 @@ Run `make test`, `make check` and `make build` from the repository root.
 
 ## CI and releases
 
-Every PR receives the same Ubuntu x86-64 check, with validation matched to the changed files.
-Documentation-only and static-website checks avoid starting the Blood toolchain; selected
-rendering changes run full-project check/lint and all-reaching tests, while relay test-only
-changes exercise the native relay fixture. Unknown or shared changes, consolidated merge
-candidates, merge-queue events and main pushes run the full test, package/install and SSH
-checks. See [change-aware pull request checks](RELEASE.md#change-aware-pull-request-checks)
-for the exact scope, fallback behavior and opt-in full validation.
+Blood runs full Ubuntu x86-64 validation daily at 08:23 UTC on the default branch (main).
+PRs, pushes and merge groups do not trigger Blood. Ordinary PRs require no hosted status
+check. Main retains deletion and force-push protection.
+
+Validate the exact PR head in a clean checkout. Record the head SHA and current main SHA.
+In `blood/`, use the compiler pinned in `package.blood` (0.0.27), export
+`BLOOD_NO_VERDICT_CACHE=1` and run `blood check`, `blood lint` and `blood test`.
+Run impacted native worker tests on matching platforms and attach results to the PR.
+Obtain independent review of the exact head against current main. Refresh evidence
+when the comparison changes. Bot checks and quota notices never count as approval.
 
 Manual runs also cover Linux ARM64 and macOS ARM64. To validate all three without publishing, use `gh workflow run blood.yml --ref main -f publish=false` (or select a branch in the
 Actions UI). Every actual release still checks all platforms before signing. Blood checks restore
 only compatible dependency and native-object caches; successful main builds warm them.
 Whenever the compiler is needed it is downloaded and checksum-verified, dependencies are
-verified, selected tests execute without verdict caching, and no release binaries or signing
+verified, tests execute without verdict caching, and no release binaries or signing
 material are cached.
 
 ### Validation caches and temporary files
