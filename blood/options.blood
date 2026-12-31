@@ -61,6 +61,12 @@ fn route_for(s: State, project: u64, role: str) -> str {
     if pinned.is_empty() { home_of(s, project) } else { pinned }
 }
 
+/// The explicit role pin or project default, otherwise the caller's fallback (such as the lead's machine).
+fn placement_for(s: State, project: u64, role: str, fallback: str) -> str {
+    let route = route_for(s, project, role)
+    if route.is_empty() { fallback.clone() } else { route }
+}
+
 /// Explicit selection wins; a fresh run otherwise uses that role's or project's routing.
 fn new_task_target(s: State) -> str { if s.view.route_default { "" } else { s.nodes[s.target].clone() } }
 

@@ -440,7 +440,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             let prompt = if r.tries > 0 && !r.session.is_empty() { "$CONTINUE${r.prompt}" } else if r.publish || p.tasks[r.task].kind != GOAL || !r.session.is_empty() { wake_prompt(r) } else {
                 let who = crew(s, p, r, auto_enabled(s, p.id, "plans") && can_delegate(s, p, r) && !r.auto)
                 let board = lead_context(s, i, r.task)
-                lead_prompt(r.prompt, who.names, r.agent, "${crew_notes(who)}${if board.is_empty() { "" } else { "\n\n$board" }}", "${routine_note(s, p, r.task)}${if r.routine > 0 && !r.prompt.contains(INVENTORY_FORM) { ROUTINE_RESULT_FORM } else { "" }}")
+                lead_prompt(r.prompt, who.names, if r.role.is_empty() { r.agent.clone() } else { r.role.clone() }, "${crew_notes(who)}${if board.is_empty() { "" } else { "\n\n$board" }}", "${routine_note(s, p, r.task)}${if r.routine > 0 && !r.prompt.contains(INVENTORY_FORM) { ROUTINE_RESULT_FORM } else { "" }}")
             }
             let guest = guest_of(s, r.node) > 0 || advisory(r.delegated)
             let night = !r.publish && is_dream(s, p.tasks[r.task].id)

@@ -612,6 +612,7 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
     }
     if load_limitations(mut db, mut s)? { changed = true }
     if load_options(mut db, mut s)? { changed = true }
+    if migrate_routine_bindings(mut db, mut s)? { changed = true }
     for p in mut s.projects {
         for task in mut p.tasks {
             task.review_link = .None
