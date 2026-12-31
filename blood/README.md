@@ -1678,8 +1678,9 @@ verdict caching disabled.
 Use `threadlane import SPACE PROJECT --preview-rules` on the owning hub in the
 mapped Blood project. It is read-only and never grants permissions. Confirm only
 one eligible exact candidate with its printed `--confirm-rule ID TOKEN`. The
-only supported mapping is an active Rust tier-2 repository-only comment rule for
-a confirmed matching role/provider and attached GitHub repository. All other
+only supported mapping is an active Rust tier-2 repository-only comment rule
+from an effective Assisted or Autonomous binding, for a confirmed matching
+role/provider and attached GitHub repository. All other
 rules remain inactive. The grant only covers ordinary task-lane comments by that
 role, never the whole project, other providers, raw gh, merge or release. Remove
 it in Approvals; changing/deleting the role, revoking comment scope, or importing

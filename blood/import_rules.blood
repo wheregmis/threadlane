@@ -109,18 +109,26 @@ priv fn source_gate(mut old: bsqlite.Database, from: u64, agent: u64) -> (str,st
     // Refuse to transfer any nonempty tier overrides: the original authorization
     // may be stricter than it looks. No source instructions, paths or raw
     // overrides are ever included in the preview.
-    let rows = read_sql(mut old,"SELECT s.mode_ceiling,COALESCE(p.mode_ceiling,'inherit'),b.mode,b.overrides,a.backends FROM bindings b JOIN projects p ON p.id=b.project_id JOIN agents a ON a.id=b.agent_id JOIN space s ON s.id=1 WHERE b.project_id=? AND b.agent_id=? AND p.archived_at IS NULL AND a.deleted_at IS NULL",[num(from),num(agent)])?
+    let rows = read_sql(mut old,"SELECT s.mode_ceiling,p.mode_ceiling,b.mode,b.overrides,a.backends,p.mode_ceiling IS NULL,b.mode IS NULL FROM bindings b JOIN projects p ON p.id=b.project_id JOIN agents a ON a.id=b.agent_id JOIN space s ON s.id=1 WHERE b.project_id=? AND b.agent_id=? AND p.archived_at IS NULL AND a.deleted_at IS NULL",[num(from),num(agent)])?
     if rows.len()!=1 { return ("unknown","","") }
     let space = rust_mode(text_at(rows,0,0))
-    let project = if text_at(rows,0,1)=="inherit" { space } else { rust_mode(text_at(rows,0,1)) }
-    let binding = rust_mode(text_at(rows,0,2))
-    let effective = if space<project { space } else { project }
-    if binding<effective { effective=binding }
-    let label = "space ${rust_mode_word(space)}, project ${rust_mode_word(project)}, binding ${rust_mode_word(binding)}, effective ${rust_mode_word(effective)}"
-    if space==4 || project==4 || binding==4 || effective==0 || text_at(rows,0,3)!="{}" { return (label,"","") }
+    // The Rust 0033 migration uses SQL NULL for inherited binding mode.
+    // Inheritance is not a valid literal mode; malformed explicit values do
+    // not acquire authority by looking like a sentinel.
+    let project_inherits=num_at(rows,0,5)==1
+    let binding_inherits=num_at(rows,0,6)==1
+    let project = if project_inherits { space } else { rust_mode(text_at(rows,0,1)) }
+    let cap = if space<project { space } else { project }
+    let binding = if binding_inherits { cap } else { rust_mode(text_at(rows,0,2)) }
+    let effective = if binding<cap { binding } else { cap }
+    let label = "space ${rust_mode_word(space)}, project ${if project_inherits { "inherits" } else { rust_mode_word(project) }}, binding ${if binding_inherits { "inherits" } else { rust_mode_word(binding) }}, effective ${rust_mode_word(effective)}"
+    // Blood's imported receipt cannot establish the Rust run's requested or
+    // tainted origin. Keep On request (and Off) disabled rather than widening
+    // the source's conditional launch/approval authority.
+    if space==4 || project==4 || binding==4 || effective<2 || text_at(rows,0,3)!="{}" { return (label,"","") }
     let backends=std.json.decode<Vec<str>>(text_at(rows,0,4)) ?? []
     if backends.is_empty() || agent_index(backends[0])>=AGENTS.len() { return (label,"","") }
-    let fields: Vec<str>=[text_at(rows,0,0),text_at(rows,0,1),text_at(rows,0,2),text_at(rows,0,3),text_at(rows,0,4)]
+    let fields: Vec<str>=[text_at(rows,0,0),text_at(rows,0,1),text_at(rows,0,2),text_at(rows,0,3),text_at(rows,0,4),"$project_inherits","$binding_inherits"]
     (label,memory_key(std.json.encode(fields)),full_name(backends[0]))
 }
 
@@ -162,7 +170,7 @@ fn import_rule_candidate(mut db: bsqlite.Database, mut old: bsqlite.Database, fr
     // Legacy serde_json stored compact canonical objects. Never discard an
     // extra target (or duplicate JSON key) by decoding into a struct alone.
     if pattern.repository.is_empty() || std.json.encode(pattern)!=x.pattern.trim() { return move out }
-    if gate.is_empty() { out.reason="Source agent, ceiling or overrides unavailable or blocked."; return move out }
+    if gate.is_empty() { out.reason="Source agent, ceiling or overrides unavailable or blocked; only Assisted or Autonomous source rules are eligible."; return move out }
     let repos = read_sql(mut old,"SELECT remote_url FROM repositories WHERE project_id=? AND name=?",[num(from),txt(pattern.repository)])?
     if repos.len()!=1 { out.reason="Source repository cannot be identified."; return move out }
     let source_url = text_at(repos,0,0)
@@ -312,6 +320,39 @@ test "Rust standing rule preview and individual confirmation cannot widen a role
         // The exact source and destination must still match at confirmation.
         assert !confirm_import_rule(mut db,mut old,1,"source",dir,2,preview[0].token)?
         assert !confirm_import_rule(mut db,mut old,1,"source",dir,1,"stale")?
+        // On request source rules are inactive even if the Blood destination
+        // is trusted. No requested/untainted provenance is available to this
+        // import; refuse both direct preview and a stale previously eligible token.
+        let _=old.exec("UPDATE bindings SET mode='on_request' WHERE project_id=1 AND agent_id=2")?
+        let source_rule=rust_rules(mut old,1)?[0].clone()
+        let limited=import_rule_candidate(mut db,mut old,1,"source",snapshot,p,source_rule)?
+        assert limited.token.is_empty() && limited.source_mode.contains("effective on request")
+        assert !confirm_import_rule(mut db,mut old,1,"source",dir,1,preview[0].token)?
+        assert db.query("SELECT id FROM rules")?.is_empty()
+        let _=old.exec("UPDATE bindings SET mode='assisted' WHERE project_id=1 AND agent_id=2")?
+        let _=old.exec("UPDATE space SET mode_ceiling='on_request' WHERE id=1")?
+        assert !confirm_import_rule(mut db,mut old,1,"source",dir,1,preview[0].token)?
+        let _=old.exec("UPDATE space SET mode_ceiling='autonomous' WHERE id=1")?
+        let _=old.exec("UPDATE bindings SET mode=NULL WHERE project_id=1 AND agent_id=2")?
+        let inherited=import_rule_candidate(mut db,mut old,1,"source",snapshot,p,source_rule)?
+        assert !inherited.token.is_empty() && inherited.source_mode.contains("binding inherits, effective assisted")
+        let _=old.exec("UPDATE projects SET mode_ceiling=NULL WHERE id=1")?
+        let both=import_rule_candidate(mut db,mut old,1,"source",snapshot,p,source_rule)?
+        assert !both.token.is_empty() && both.source_mode.contains("project inherits, binding inherits, effective autonomous")
+        assert !confirm_import_rule(mut db,mut old,1,"source",dir,1,inherited.token)?
+        assert confirm_import_rule(mut db,mut old,1,"source",dir,1,both.token)?
+        let scoped_id=num_at(db.query("SELECT id FROM rules")?,0,0)
+        assert drop_rule(mut db,1,scoped_id)?
+        let _=old.exec("UPDATE bindings SET mode='inherit' WHERE project_id=1 AND agent_id=2")?
+        let bad_binding=import_rule_candidate(mut db,mut old,1,"source",snapshot,p,source_rule)?
+        assert bad_binding.token.is_empty()
+        let _=old.exec("UPDATE bindings SET mode=NULL WHERE project_id=1 AND agent_id=2")?
+        let _=old.exec("UPDATE projects SET mode_ceiling='inherit' WHERE id=1")?
+        let bad_project=import_rule_candidate(mut db,mut old,1,"source",snapshot,p,source_rule)?
+        assert bad_project.token.is_empty()
+        assert !confirm_import_rule(mut db,mut old,1,"source",dir,1,both.token)?
+        let _=old.exec("UPDATE projects SET mode_ceiling='assisted' WHERE id=1")?
+        let _=old.exec("UPDATE bindings SET mode='assisted' WHERE project_id=1 AND agent_id=2")?
         let _=old.exec("UPDATE standing_rules SET revoked_at=5 WHERE id=1")?
         assert !confirm_import_rule(mut db,mut old,1,"source",dir,1,preview[0].token)?
         let _=old.exec("UPDATE standing_rules SET revoked_at=NULL WHERE id=1")?
