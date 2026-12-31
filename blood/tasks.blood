@@ -332,6 +332,7 @@ fn task_tools(s: State, k: u64, running: bool, mut v: ui.View<Msg>) {
         button(mut v, "restore", "", if later { "Move to tasks" } else { "Restore" }, .Secondary, .PutAway(id, 0))
         if later { button(mut v, "archive", "archivebox", "Archive", .Quiet, .PutAway(id, ARCHIVED)) } else { button(mut v, "delete", "", "Delete", .Quiet, .PutAway(id, DELETED)) }
     } else if s.view.rewrite.is_empty() {
+        if continue_source(s.projects[s.project],k,std.json.decode<ContinueState>(option_of(s,continue_key(id))) ?? ContinueState {}).is_some() { button(mut v, "continue", "", "Continue remaining objectives", .Secondary, .ContinueTask(id)) }
         review_buttons(s, k, mut v)
         button(mut v, "edit", if small { "" } else { "pencil" }, "Edit", .Quiet, .Rewrite)
         if last_run(s.projects[s.project], k).is_none() { button(mut v, "later", "", "Later", .Quiet, .PutAway(id, LATER)) }

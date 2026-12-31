@@ -185,7 +185,7 @@ fn stage_paused(output: str) -> bool {
 fn finished(p: Project, k: u64) -> bool {
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.task == k && !r.publish { return r.status == DONE && (p.tasks[k].workflow_stage.is_none() || !stage_paused(r.output)) }
+        if r.task == k && !r.publish { return r.status == DONE && !unfinished(r) && (p.tasks[k].workflow_stage.is_none() || !stage_paused(r.output)) }
     }
     false
 }
@@ -196,7 +196,7 @@ fn unmet(p: Project, k: u64) -> str {
     if k < p.tasks.len() {
         for id in p.tasks[k].after {
             let .Some(other) = spot(p, id) else { continue }
-            if !finished(p, other) { names.push("T-$id") }
+            if !finished(p, other) && !review_dependency(p, k, other) { names.push("T-$id") }
         }
     }
     std.text.join(names, ", ")
@@ -456,6 +456,9 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             if r.delegated == "work" { prompt = "$prompt\n\n$ASK_FORM\n\n$SUGGEST_FORM\n\nStay in the worktree. Do not push, publish or schedule further work directly; ask for an approved action instead." }
             if !r.publish && !night && !prompt.contains(ASK_FORM) { prompt = "$prompt\n\n$ASK_FORM" }
             if !r.publish && !guest && !night && (p.tasks[r.task].kind == TASK || r.routine > 0) { prompt.push("\n\n$FACT_FORM") }
+            if !r.publish && !night && task_outcome_eligible(p.tasks[r.task], r) && !prompt.contains(TASK_OUTCOME_FORM) {
+                prompt = "$prompt\n\n$TASK_OUTCOME_FORM"
+            }
             // A lead that continues sees the board as it is now.
             if !r.session.is_empty() && !r.publish && (p.tasks[r.task].kind == CHAT || p.tasks[r.task].kind == GOAL) {
                 let board = if p.tasks[r.task].kind == CHAT { chat_context(s, i, r) } else { goal_context(s, i, r) }
