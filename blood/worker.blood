@@ -235,8 +235,14 @@ fn unpack(mut reply: Reply, a: u64) {
     reply.output = short_label(reply.output, 65536)
 }
 
+const INVALID_TICKET: str = "Invalid task ticket. No agent was launched. Continue again from the original task under its existing permissions."
+
 fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text("$dir/ticket") ?? return .None
+    decode_ticket(raw)
+}
+
+fn decode_ticket(raw: str) -> Option<Ticket> {
     let t = std.json.decode<Ticket>(raw) ?? return .None
     let custom_ok = if t.agent_spec is .Some(spec) { !spec.builtin && valid_agent_spec(spec) } else { false }
     if (!custom_ok && t.agent >= AGENTS.len()) || t.owner_at > 253402300799 || t.session.starts_with("-") || !valid_model(t.model) || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
@@ -245,7 +251,9 @@ fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
         if !valid_receipt_shape(rc) || !t.publish || t.grant_run != 0 || rc.node != t.node || rc.tree != t.tree || t.agent >= AGENTS.len() || rc.agent != AGENTS[t.agent] { return .None }
     }
     if !t.delegated.is_empty() && (!advisory(t.delegated) && t.delegated != "work" || !t.review || (advisory(t.delegated) && t.agent == ANTIGRAVITY) || t.node.is_empty() || t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.session.is_empty()) { return .None }
-    if t.existing && (t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.delegated.is_empty() || !t.review) { return .None }
+    let scoped_existing = t.delegated=="work" && t.session.is_empty() && delegated_continue_marker(t.asked,t.tree) && !t.base.starts_with("pull/") && !t.base.starts_with(REPAIR_BASE)
+    if t.existing && (t.tree.is_empty() || t.publish || !t.deeds.is_empty() || (!t.delegated.is_empty() && !scoped_existing) || !t.review) { return .None }
+    if scoped_existing && !t.existing { return .None }
     if !t.revision.is_empty() && (!t.existing || !valid_merge_oid(t.revision) || t.verified_until <= 0 || !t.session.is_empty() || !t.also.is_empty() || t.node != "Local") { return .None }
     if t.verified_until != 0 && (t.agent != CODEX || !t.session.is_empty() || t.publish || !t.delegated.is_empty() || !t.review) { return .None }
     if t.base.starts_with(REPAIR_BASE) {
@@ -260,7 +268,7 @@ fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
 }
 
 fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let .Some(t) = read_ticket(dir) else { return 2u8 }
+    let .Some(t) = read_ticket(dir) else { return if reject_invalid_ticket(dir,node) { 0u8 } else { 2u8 } }
     if t.node != node { return 2u8 }
     // Held until this process ends, so the hub can tell a slow agent from a dead worker.
     let lock = std.sys.Fs.try_lock_path("$dir/lock") ?? return 2u8
@@ -433,6 +441,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let place = cwd.clone()
     let vcs = detect_vcs(cwd)
     let ws_mode = worker_workspace(t, vcs)
+    if t.existing && t.delegated=="work" && !(ws_mode is .Worktree) {
+        return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"A delegated continuation requires the original Git worktree. No replacement was created."})) { 0u8 } else { 2u8 }
+    }
     if review_pin(t.base).is_some() && !current_review_pin(cwd,t.base) {
         return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"Refresh the pull request. Its current commits could not be verified."})) { 0u8 } else { 2u8 }
     }
@@ -684,7 +695,7 @@ fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.ta
             if !entry.name.starts_with(".job-") { continue }
             let dir = "$pool/${entry.name}"
             if (std.sys.Fs.exists("$dir/claimed") ?? true) || (std.sys.Fs.exists("$dir/result") ?? true) { continue }
-            let .Some(t) = read_ticket(dir) else { continue }
+            let .Some(t) = read_ticket(dir) else { let _=reject_invalid_ticket(dir,node); continue }
             if t.node == node && t.review && installed.contains(AGENTS[t.agent]) {
                 if std.sys.Fs.exists("$dir/stop") ?? false {
                     let _ = finish_unclaimed(dir, Reply { status: STOPPED, output: "Stopped before mounted worker launch." })
@@ -1037,6 +1048,19 @@ test "a shared ticket can only be claimed once" {
         assert claim(dir)
         assert !claim(dir)
     }
+}
+
+// For remote hub-side recovery, only reject legacy tickets which were
+// impossible to forward through read_ticket in every compatible build. A
+// different invalid or changed ticket may already have reached a remote claim.
+fn reject_invalid_ticket(dir: str, node: str, legacy_remote: bool = false) -> bool needs { std.sys.Fs } {
+    if !safe_component(std.path.file_name(dir) ?? "", ".job-") { return false }
+    let raw=std.sys.Fs.read_text("$dir/ticket") ?? return false
+    let t=std.json.decode<Ticket>(raw) ?? return false
+    if t.node!=node || decode_ticket(raw).is_some() { return false }
+    if legacy_remote && (t.delegated.is_empty() || t.session.is_empty() || (std.sys.Fs.exists("$dir/relay-attempted") ?? true)) { return false }
+    let halted=std.sys.Fs.exists("$dir/stop") ?? false
+    finish_unclaimed(dir,if halted { Reply {status:STOPPED,output:"Stopped before launch."} } else { Reply {status:NO_START,output:INVALID_TICKET.clone()} })
 }
 
 // A hub/transport may discover a cancellation or launch failure before a child
