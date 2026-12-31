@@ -1,0 +1,25 @@
+namespace threadlane
+
+/// Inside an immediate write transaction, verify this snapshot is still the run's exact live job.
+fn claim_current(mut db: bsqlite.Database, r: Run) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !read_sql(mut db, "SELECT 1 FROM runs WHERE id = ? AND live = 1 AND job = ? AND tries = ?", [num(r.id), txt(r.job), num(r.tries)])?.is_empty()
+}
+
+/// Finish only if the exact execution still owns the live run.
+fn finish_claimed(mut db: bsqlite.Database, r: Run, reply: Reply, pending_action: bool = false) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        if !claim_current(mut tx, r)? { return false }
+        finish(mut tx, r, reply, pending_action)?
+        true
+    }?
+}
+
+/// Revalidate the exact execution and record its scoped provider cooldown in one transaction.
+fn note_limit_current(mut db: bsqlite.Database, r: Run, reply: Reply, job: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if job.is_empty() || job != r.job { return false }
+    db.transaction_immediate { mut tx =>
+        if read_sql(mut tx, "SELECT 1 FROM runs WHERE id=? AND live=1 AND job=? AND tries=? AND agent=? AND node=?", [num(r.id), txt(job), num(r.tries), txt(r.agent), txt(r.node)])?.is_empty() { return false }
+        note_limit(mut tx, r, reply)?
+        true
+    }?
+}

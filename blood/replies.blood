@@ -147,13 +147,17 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
         if review_changes(mut db, s, r, reply)? { discard(dir); return }
         if !reply.changes.trim().is_empty() && project_of(s,r.id) is .Some(i) && r.task < s.projects[i].tasks.len() && s.projects[i].tasks[r.task].kind == TASK {
             // Persist a skipped outcome even when the task did not request immediate publication.
-            db.transaction_immediate { mut tx =>
+            let finished = db.transaction_immediate { mut tx =>
+                if !claim_current(mut tx, r)? { return false }
                 if !read_sql(mut tx,"SELECT id FROM runs WHERE id=? AND live=1 AND stop=0",[num(r.id)])?.is_empty() {
                     finish(mut tx,r,reply)?
                     record_change_review(mut tx,s,r,reply.changes,reply.revision)?
-                } else { finish(mut tx,r,reply)? }
+                    return true
+                }
+                finish(mut tx,r,reply)?
+                true
             }?
-            discard(dir)
+            if finished { discard(dir) }
             return
         }
     }
@@ -187,6 +191,7 @@ fn send_back(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, a: Answer
     let next = Run { task: 0, routine: if inventory { r.routine } else { 0 }, auto: true, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session, tree: r.tree.clone(), changes: reply.changes.clone(), prompt: "$SENT_BACK${a.problem} Correct it, or say what is in the way.$form", approved: mode_for(s.team, p, r.role) > 0 }
     db.transaction_immediate { mut tx =>
         if !may_go_on(mut tx, p.tasks[r.task].id)? { return false }
+        if !claim_current(mut tx, r)? { return false }
         finish(mut tx, r, done)?
         let _ = enqueue(mut tx, p.tasks[r.task].id, next)?
         true
@@ -242,9 +247,9 @@ fn hold(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply, a: A
         whole_question(p, plan, r, s)
     }
     let text = if asks { "${a.message}\n\n$question".trim() } else { a.message.clone() }
-    let _ = run_sql(mut db, "UPDATE runs SET status = ?, output = ?, session = ?, changes = ?, plan = ?, request = ?, question = ?, waiting = ?, job = '' WHERE id = ? AND live = 1 AND stop = 0",
-        [txt(if asks { WAITING } else { status.clone() }), txt(text), txt(session), txt(reply.changes), txt(std.json.encode(plan)), txt(if asks { ASK_REQUEST } else { PLAN_REQUEST }), txt(question), txt(if lookup { CHECK_FACT } else { "" }), num(r.id)])?
-    discard(dir)
+    let held = run_sql(mut db, "UPDATE runs SET status = ?, output = ?, session = ?, changes = ?, plan = ?, request = ?, question = ?, waiting = ?, job = '' WHERE id = ? AND live = 1 AND stop = 0 AND job = ? AND tries = ?",
+        [txt(if asks { WAITING } else { status.clone() }), txt(text), txt(session), txt(reply.changes), txt(std.json.encode(plan)), txt(if asks { ASK_REQUEST } else { PLAN_REQUEST }), txt(question), txt(if lookup { CHECK_FACT } else { "" }), num(r.id), txt(r.job), num(r.tries)])? == 1
+    if held { discard(dir) }
     true
 }
 
@@ -254,8 +259,7 @@ fn hold_blocker(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Rep
         let blocked = reply.clone()
         blocked.status = "Blocked"
         blocked.output = "Threadlane could not process the request. ${headline(a.problem,300)} No action was applied. Existing permissions remain in effect."
-        finish(mut db,r,blocked)?
-        discard(dir)
+        if finish_claimed(mut db,r,blocked)? { discard(dir) }
         return true
     }
     let question = "How should this task continue within its current permissions?\n\nThreadlane rejected the request: ${a.problem}"

@@ -126,6 +126,7 @@ fn propose_verdict(mut db: bsqlite.Database, s: State, r: Run, reply: Reply) -> 
         if current.is_empty() { return false }
         let trusted = if r.delegated == "review" && r.role == "Reviewer" && can_delegate(s,p,r) { trusted_id(mut tx,p.id)? } else { "" }
         let d = Deed { act:"verdict", to:repo, number, at:head, base, title, method, text:reply.output.trim(), args:[trusted] }
+        if !claim_current(mut tx, r)? { return false }
         finish(mut tx,r,reply,true)?
         let id = enqueue(mut tx,task.id,Run {task:0,agent:r.agent.clone(),node:"Local",status:QUEUED,prompt:deed_words(d),publish:true,approved:false})?
         if id == 0 { fail bsqlite.Error.Io }

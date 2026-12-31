@@ -93,22 +93,52 @@ fn turn_use(agent: u64, now: Used, before: Used) -> Used {
 
 fn both(a: Used, b: Used) -> Used { Used { input: a.input + b.input, output: a.output + b.output, cached: a.cached + b.cached, cost: a.cost + b.cost } }
 
+/// One durable receipt for a worker result execution. A result can still be on
+/// disk after a hub crash, so the same run, retry count and job must not be charged twice.
+@derive(std.Json, Copy) struct UseReceipt {
+    run: u64 = 0
+    tries: u64 = 0
+    job: u64 = 0
+    at: u64 = 0
+}
+
+fn use_receipt_key(r: Run, job: str) -> str {
+    "result-use:${r.id}:${r.tries}:${identity_hash(job)}"
+}
+
 /// Add a turn to its run. A run has more than one when it was tried again or asked something.
-fn note_use(mut db: bsqlite.Database, home: str, r: Run, reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    note_credits(mut db, r, reply)?
+/// `job` names the worker execution; retries and identical later turns have a new one.
+fn note_use(mut db: bsqlite.Database, home: str, r: Run, reply: Reply, job: str = "") -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let attempt = if job.is_empty() { r.job.clone() } else { job.clone() }
+    if attempt.is_empty() || attempt != r.job { return false }
+    let key = use_receipt_key(r, attempt)
     let agent = agent_index(r.agent)
-    if agent < 2 && !r.node.is_empty() && reply.quota_profile > 0 && reply.quota_at > 0 {
+    let now = reply.used
+    // The receipt and durable current execution must be checked under one write lock.
+    // A previously charged *current* result remains eligible for settlement after a crash.
+    let state = db.transaction_immediate { mut tx =>
+        if read_sql(mut tx,"SELECT 1 FROM runs WHERE id=? AND live=1 AND job=? AND tries=? AND agent=? AND node=?",[num(r.id),txt(attempt),num(r.tries),txt(r.agent),txt(r.node)])?.is_empty() { return 0u64 }
+        if !read_sql(mut tx, "SELECT 1 FROM options WHERE name = ?", [txt(key.clone())])?.is_empty() { return 1u64 }
+        note_credits_in(mut tx,r,reply)?
+        let spent = std.json.decode<Spent>(text_at(read_sql(mut tx, "SELECT used FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)) ?? Spent {}
+        if now.input + now.output + now.cost > 0 {
+            let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
+            let last = Spent {}
+            if !session.is_empty() && !r.session.is_empty() { last = std.json.decode<Spent>(text_at(read_sql(mut tx, "SELECT used FROM runs WHERE session = ? AND agent = ? AND used <> '' ORDER BY id DESC LIMIT 1", [txt(session), txt(r.agent)])?, 0, 0)) ?? Spent {} }
+            spent = Spent { sum: both(spent.sum, turn_use(agent, now, last.raw)), raw: now }
+        }
+        let changed = run_sql(mut tx, "UPDATE runs SET used = ?, at = ? WHERE id = ?", [txt(if spent.sum.input + spent.sum.output + spent.sum.cost == 0 { "" } else { std.json.encode(spent) }), num(unix_now().to_u64()), num(r.id)])?
+        if changed == 1 {
+            set_option(mut tx, key, std.json.encode(UseReceipt { run: r.id, tries: r.tries, job: identity_hash(attempt), at: unix_now().to_u64() }))?
+        }
+        if changed == 1 { 2u64 } else { 0u64 }
+    }?
+    // Quota files are monotonic per profile; do not apply a stale job's sample.
+    // A crashed current receipt can replay this idempotent observation.
+    if state > 0 && agent < 2 && !r.node.is_empty() && reply.quota_profile > 0 && reply.quota_at > 0 {
         let _ = store_quota(home, r.node, agent, Reading { profile: reply.quota_profile, at: reply.quota_at, windows: reply.windows.clone() }, unix_now())
     }
-    let now = reply.used
-    let spent = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)) ?? Spent {}
-    if now.input + now.output + now.cost > 0 {
-        let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
-        let last = Spent {}
-        if !session.is_empty() && !r.session.is_empty() { last = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE session = ? AND agent = ? AND used <> '' ORDER BY id DESC LIMIT 1", [txt(session), txt(r.agent)])?, 0, 0)) ?? Spent {} }
-        spent = Spent { sum: both(spent.sum, turn_use(agent, now, last.raw)), raw: now }
-    }
-    let _ = run_sql(mut db, "UPDATE runs SET used = ?, at = ? WHERE id = ?", [txt(if spent.sum.input + spent.sum.output + spent.sum.cost == 0 { "" } else { std.json.encode(spent) }), num(unix_now().to_u64()), num(r.id)])?
+    state > 0
 }
 
 fn token_words(n: u64) -> str {
@@ -432,6 +462,15 @@ test "each CLI's report is read, and session totals count once" {
     assert use_words(Used { input: 1200000, output: 50000, cost: 404000 }) == "1.2M tokens, $$0.40" && money_words(3) == "under $$0.01" && use_words(Used {}).is_empty()
 }
 
+priv fn fixture_usage_attempt(mut db: bsqlite.Database,r: Run,job: str) -> Run needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = run_sql(mut db,"UPDATE runs SET job=?,tries=?,status='$RUNNING',live=1,node=? WHERE id=?",[txt(job),num(r.tries),txt(r.node),num(r.id)])?
+    let current = r.clone()
+    current.job = job.clone()
+    current.status = RUNNING
+    current.live = true
+    move current
+}
+
 test "a run adds up its turns, and a follow-up counts only its own" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
@@ -456,7 +495,8 @@ test "a run adds up its turns, and a follow-up counts only its own" {
                 let received = std.json.decode<Reply>(wire) ?? Reply { status: "Invalid", output: "" }
                 assert received.windows.len() == 1
                 set_option(mut db, "codex-credits", worker.node)?
-                note_use(mut db, "/board", worker, received)?
+                worker = fixture_usage_attempt(mut db,worker,"/jobs/remote-sample")?
+                let _ = note_use(mut db, "/board", worker, received)?
                 let _ = load_options(mut db, mut s)?
                 s.nodes = ["Local", "Office-Linux"]
                 let samples = stored_limits("/board", s.nodes)
@@ -465,19 +505,21 @@ test "a run adds up its turns, and a follow-up counts only its own" {
                 assert samples[AGENTS.len()].profiles[0].at == 100
                 let line = provider_status(s, worker.node, 0, samples, 101)
                 assert line.contains("Workspace credits exhausted") && line.contains("60%")
-                note_use(mut db, "/board", worker, Reply { status: "Done", output: "" })?
+                let _ = note_use(mut db, "/board", worker, Reply { status: "Done", output: "" })?
                 let _ = load_options(mut db, mut s)?
                 assert provider_status(s, worker.node, 0, samples, unix_now()).contains("Workspace credits exhausted")
             }
             let reply = Reply { status: "Done", output: "ok", session: "t", used: Used { input: raw } }
-            note_use(mut db, "/board", r, reply)?
+            r = fixture_usage_attempt(mut db,r,"/jobs/turn:${r.id}")?
+            let _ = note_use(mut db, "/board", r, reply)?
             finish(mut db, r, reply)?
         }
         let _ = sync(mut db, mut s)?
         let p = s.projects[0]
         assert p.runs[0].used.input == 100 && p.runs[1].used.input == 50
         // The same run goes on after a question.
-        note_use(mut db, "/board", p.runs[1], Reply { status: "Done", output: "ok", session: "t", used: Used { input: 180 } })?
+        let continuation = fixture_usage_attempt(mut db,p.runs[1],"/jobs/continuation")?
+        let _ = note_use(mut db, "/board", continuation, Reply { status: "Done", output: "ok", session: "t", used: Used { input: 180 } })?
         let _ = sync(mut db, mut s)?
         assert s.projects[0].runs[1].used.input == 80
         let groups = group_use(s, 2, 0)
