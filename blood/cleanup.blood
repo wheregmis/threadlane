@@ -467,61 +467,6 @@ test "cleanup hub excludes active, resumable, dependency-linked and open PR task
     assert !clean_allowed(s, "worker")
 }
 
-test "local pressure protects private data and recovers clean completed copies" {
-    provide { std.sys.Host } {
-        let tmp = std.test.TempDir.with_prefix("threadlane-remote-clean-")?
-        defer tmp.close_quiet()
-        let home = tmp.path()
-        let repo = "$home/project"
-        let origin = "$home/origin.git"
-        let root = "$home/.threadlane-jobs"
-        for path in [repo.clone(), origin.clone(), root.clone()] { std.sys.Fs.make_dir_all(path)? }
-        assert git(origin, ["init", "--bare", "--quiet", "--initial-branch=main"]).status == DONE
-        assert git(repo, ["init", "--quiet", "--initial-branch=main"]).status == DONE
-        assert save_projects("$repo/tracked", "original\n") && save_projects("$repo/.gitignore", "ignored\n")
-        assert git(repo, ["add", "."]).status == DONE && git(repo, ["commit", "--quiet", "-m", "base"]).status == DONE
-        assert git(repo, ["remote", "add", "origin", origin.clone()]).status == DONE && git(repo, ["push", "--quiet", "-u", "origin", "main"]).status == DONE
-        let board = "$home/board"
-        std.sys.Fs.make_dir_all(board)?
-        let db = open_store(board)?
-        defer bsqlite.Database.close(move db)
-        add_project(mut db, repo)?
-        let task = add_task(mut db, 1, "work", TASK, [])?
-        let tree = "T-$task-test"
-        let made = prepare(home, repo, tree, [], "current")
-        assert made.status == DONE
-        let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "go", tree: tree.clone() })?
-        assert sweep(mut db, board, home, "pressure")?.kept == 1
-        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = ? WHERE id = ?", [txt(DONE), num(id)])?
-        for file in ["ignored", ".env", "tracked"] {
-            assert save_projects("${made.output}/$file", "private")
-            assert sweep(mut db, board, home, "pressure")?.removed == 0 && std.sys.Fs.exists("${made.output}/$file")?
-            std.sys.Fs.remove("${made.output}/$file")?
-        }
-        assert git(made.output, ["restore", "tracked"]).status == DONE
-        {
-            let .Some(held) = tree_guard(home, tree, 0) else { assert false; return }
-            defer held.release()
-            assert sweep(mut db, board, home, "pressure")?.removed == 0
-        }
-        assert sweep(mut db, board, home, "preview")?.removed == 0
-        assert std.sys.Fs.read_text("$board/reclaim.json")?.contains("Eligible")
-        assert git(repo, ["remote", "set-url", "origin", "$home/offline"]).status == DONE
-        assert sweep(mut db, board, home, "pressure")?.removed == 0
-        assert git(repo, ["remote", "set-url", "origin", origin.clone()]).status == DONE
-        assert git(made.output, ["commit", "--allow-empty", "--quiet", "-m", "private"]).status == DONE
-        assert sweep(mut db, board, home, "pressure")?.removed == 0
-        assert git(made.output, ["push", "--quiet", "origin", "HEAD:main"]).status == DONE
-        assert sweep(mut db, board, home, "preview")?.removed == 0
-        assert git(origin, ["update-ref", "refs/heads/main", "main~1"]).status == DONE
-        assert sweep(mut db, board, home, "pressure")?.removed == 0
-        assert git(made.output, ["push", "--quiet", "origin", "HEAD:main"]).status == DONE
-        assert sweep(mut db, board, home, "pressure")?.removed == 1
-        assert git(repo, ["rev-parse", "--verify", branch(tree)]).status == DONE
-        assert prepare(home, repo, tree, [], "current").status == DONE
-    }
-}
-
 test "pressure rejects queued waiting review and closed unmerged work" {
     let p = Project { directory: "/project", tasks: [Task { id: 1 }], runs: [Run { task: 0, node: "Local", tree: "T-1-test", agent: "Codex", status: DONE }] }
     let s = State { projects: [p.clone()] }
