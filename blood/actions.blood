@@ -496,8 +496,12 @@ fn opened_pulls(output: str) -> Vec<str> {
     let found: Vec<str> = []
     // Without words around them, the addresses are all there is.
     let bare = true
-    for line in std.text.lines(output.trim()) { if pull_path(line.trim()).is_empty() { bare = false } }
     for line in std.text.lines(output.trim()) {
+        if line.starts_with(SUPERSEDES_LINE) { continue }
+        if pull_path(line.trim()).is_empty() { bare = false }
+    }
+    for line in std.text.lines(output.trim()) {
+        if line.starts_with(SUPERSEDES_LINE) { continue }
         let url = if line.starts_with(PULL_LINE) { line[PULL_LINE.len()..line.len()].trim() } else if bare { line.trim() } else { "" }
         if !pull_path(url).is_empty() && !found.contains(url) { found.push(url) }
     }
@@ -729,7 +733,13 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
             return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n"), images_sent: images_sent.clone() }
         }
         rows.push(match d.act {
-            "pull_request" => "$PULL_LINE${r.output.replace("\n", "\n$PULL_LINE")}"
+            "pull_request" => {
+                let lines: Vec<str> = []
+                for line in std.text.lines(r.output) {
+                    if line.starts_with(SUPERSEDES_LINE) { lines.push(line.clone()) } else { lines.push("$PULL_LINE$line") }
+                }
+                std.text.join(lines, "\n")
+            }
             "comment" => "Commented: ${r.output}"
             "issue" | "report" => "Opened an issue: ${r.output}"
             "image" => "Showed ${d.file}: ${r.output}"
@@ -842,7 +852,7 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
     let dir = q.seen[i].dir.clone()
     let at = "repos/${q.seen[i].repo}"
     match d.act {
-        "pull_request" => if !t.drafts.is_empty() { send_update(home, t, copies, q.update) } else { publish(home, t, d.title, d.text, copies, d.base, q.draft) }
+        "pull_request" => if !t.drafts.is_empty() { send_update(home, t, d.title, d.text, copies, q.update) } else { publish(home, t, d.title, d.text, copies, d.base, q.draft) }
         "comment" => if rabbit_request(d) { post_rabbit(home, q.seen[i], d, program) } else { post_comment(dir, at, d, program, t.grant_run != 0) }
         "image" => post_image(copies[0].path, q.seen[i].repo, d, q.seen[i].sha, if d.number == 0 { opened } else { d.number })
         "issue" | "report" => gh(dir, ["api", "$at/issues", "-f", "title=${d.title}", "-f", "body=${d.text}", "--jq", ".html_url"])
@@ -924,6 +934,7 @@ test "GitHub requests are checked and shown in full" {
     }
     assert !read_plan("x\n```threadlane\n{\"ask\":\"Which?\",\"github\":[{\"act\":\"close\",\"number\":7}]}\n```", []).problem.is_empty()
     assert std.text.join(opened_pulls("Commented: https://github.com/a/b/pull/7\n${PULL_LINE}https://github.com/a/b/pull/8\n${PULL_LINE}https://github.com/a/c/pull/9"), " ") == "https://github.com/a/b/pull/8 https://github.com/a/c/pull/9"
+    assert std.text.join(opened_pulls("https://github.com/a/b/pull/7\n${SUPERSEDES_LINE}https://github.com/a/c/pull/9"), " ") == "https://github.com/a/b/pull/7"
     assert opened_pulls("https://github.com/a/b/pull/7\nhttps://github.com/a/c/pull/1\n").len() == 2 && opened_pulls("Commented: https://github.com/a/b/pull/7").is_empty()
 }
 
