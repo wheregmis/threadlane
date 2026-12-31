@@ -35,7 +35,10 @@ make check   # type check and lint
 make test
 ```
 
-`scripts/bundle-blood.sh` builds the Mac app. [How to publish a release](blood/README.md#install-update-and-notifications).
+`make` uses `scripts/blood_cache.py` to keep Blood's compiler cache outside checkouts with a
+four GiB budget and official prune after each validation command. [Validation caches and
+temporary files](blood/README.md#validation-caches-and-temporary-files) explains cleanup and
+evidence preservation. `scripts/bundle-blood.sh` builds the Mac app. [How to publish a release](blood/README.md#install-update-and-notifications).
 
 ## The Rust version
 

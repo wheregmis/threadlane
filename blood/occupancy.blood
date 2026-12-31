@@ -32,7 +32,7 @@ fn start_wait(mut db: bsqlite.Database, s: State, r: Run) -> str needs { std.sys
     // A worker behind a link does not say that it waits for a slot, so do not guess it.
     if !(std.sys.Fs.exists("${r.job}/holding") ?? false) { return NOT_BEGUN.clone() }
     let born = num_at(read_sql(mut db, "SELECT COALESCE(MIN(at), 0) FROM steps WHERE run = ?", [num(r.id)])?, 0, 0).to_i64()
-    if !awake_to_start(s.sleep, r.node, owner_started(r), born, r.id) { return WAKE_WAIT.clone() }
+    if !awake_to_start(s.sleep, r.node, owner_started(r), born, r.id, worker_health_at(s, r.node, unix_now())) { return WAKE_WAIT.clone() }
     let name = "$WAIT_MACHINE${r.node}"
     if is_paused(s, r.node) { return if r.node == "Local" { "This computer is paused" } else { "$name is paused" } }
     let lease = benchmark_state(s, r.node)

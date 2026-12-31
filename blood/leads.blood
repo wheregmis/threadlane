@@ -106,7 +106,7 @@ priv fn unfit(s: State, p: Project, node: str, agent: u64) -> str needs { std.sy
 }
 
 /// What new work would meet on a machine now, in the order in which `choose` looks.
-priv fn room_words(s: State, node: str, agent: u64, lead: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn room_words(s: State, node: str, agent: u64, lead: Run, model: str = "") -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if s.ssh.contains(node) && worker_update_busy(route(s, node)) { return "updating, so new work waits" }
     if node != "Local" && roster(route(s, node), node).is_none() { return "offline, so new work waits until it is back" }
     if is_paused(s, node) { return "paused, so new work waits" }
@@ -116,7 +116,7 @@ priv fn room_words(s: State, node: str, agent: u64, lead: Run) -> str needs { st
     let extra = if node == lead.node && !lead.publish && !lead.job.is_empty() && !s.live.any(|job| job.dir == lead.job) { 1u64 } else { 0u64 }
     let (leases, occupied) = lease_words(node)
     let slots = slot_words(s, node, cap, leases, extra)
-    let limit = if limited(s, AGENTS[agent], node) { ", ${AGENTS[agent]} is at its usage limit" } else { "" }
+    let limit = if limited(s, AGENTS[agent], node, model) { ", ${agent_words(AGENTS[agent], model)} is at its usage limit" } else { "" }
     let wait = if cap == 0 { "resource hold" } else if occupied >= cap { "lease limit reached" } else if taken(s, node, "") + extra >= cap { "dispatch limit reached" } else { "" }
     if wait.is_empty() { "$slots$limit" } else { "$slots · $wait, work can queue but execution waits$limit" }
 }
@@ -144,7 +144,7 @@ fn crew(s: State, p: Project, r: Run, starts: bool = false) -> Crew needs { std.
             else {
                 for candidate in s.nodes {
                     if !automatic_worker(s, candidate) || guest_of(s, candidate) > 0 || !has_project(s, candidate, p.id) || !offers(s, candidate, agent) { continue }
-                    choices.push("${worker_name(s, candidate)}: ${room_words(s, candidate, agent, r)}")
+                    choices.push("${worker_name(s, candidate)}: ${room_words(s, candidate, agent, r, m.model)}")
                 }
                 if choices.is_empty() { "no eligible machine currently offers ${m.agent}" } else { "" }
             }
@@ -153,7 +153,7 @@ fn crew(s: State, p: Project, r: Run, starts: bool = false) -> Crew needs { std.
         if !m.about.is_empty() { facts.push(headline(m.about, 200)) }
         facts.push("uses ${m.agent}${if m.model.is_empty() { "" } else { ", ${model_words(m.model)}" }}")
         if node.is_empty() { facts.push("automatic placement: ${std.text.join(choices, "; ")}") }
-        else { facts.push("runs on ${worker_name(s, node)}: ${room_words(s, node, agent, r)}") }
+        else { facts.push("runs on ${worker_name(s, node)}: ${room_words(s, node, agent, r, m.model)}") }
         if m.most > 0 {
             let active = taken(s, "", m.name)
             facts.push("role limit $active/${m.most} in use")

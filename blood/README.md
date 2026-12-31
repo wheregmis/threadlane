@@ -1282,6 +1282,24 @@ folder where a project's work should happen, run
 that has `hub.db`. The Rust app may be running: its files are only read, from a
 private copy that is deleted afterwards.
 
+The command previews changes. Stop here to cancel. To import, repeat it with
+`--apply`. For example, preview your choices with
+`threadlane import SPACE PROJECT --preview task-8=skip role-2=rename:ShopDev`,
+then replace `--preview` with `--apply`. Applying also copies project memory.
+
+The importer tracks Rust IDs by source folder and destination project. Keep the
+source folder stable. An existing task with matching text and no import history
+is ambiguous. Choose `task-8=create` for a separate copy or `task-8=skip` to
+remember a skip. Local edits stay in place. Use `task-8=restore` to bring back
+a skipped or deleted item. The same choices work for `routine-4`.
+
+Re-importing memory also preserves your local edits: the preview lists each
+changed memory file and leaves the local copy in place. To replace one from
+Rust after reviewing the preview, pass its exact choice shown there, for
+example `memory-notes/INDEX.md=replace`. The previous local copy is saved in
+the reported `memory-history` folder under `replaced` before the file is
+written. Files that already match are not rewritten.
+
 It brings over:
 
 - The team, with each agent's instructions, model and first other CLI as backup.
@@ -1302,12 +1320,13 @@ It brings over:
   content to a fresh local file, review the diff and back up the current file
   before replacing it. Treat paths in the archive as labels only.
 
-A team member you already have stays as it is. The import names the ones whose
-instructions differ in the Rust app.
-
-Permissions are not copied, so agents ask again. The import names what some could
-always do. Running it again adds only what is missing.
-If you removed or changed an imported item, it comes back.
+Compare the ordered Rust CLIs and models with the Blood role. The preview
+lists omitted fallbacks and models. If two names normalize to the same role,
+choose `role-2=keep` to use that existing role, `role-2=rename:ShopDev` to
+create another, `role-2=map:Engineer` to select an existing member, or
+`role-2=skip`. Repeat imports remember these decisions for the source space.
+Use `role-2=restore` for a deleted role. Results and routines that need an
+unresolved role wait for a mapping. Imported permissions stay disabled.
 
 ## Data and recovery
 
@@ -1330,20 +1349,58 @@ Run `make test`, `make check` and `make build` from the repository root.
 
 ## CI and releases
 
-Every PR receives the same Ubuntu x86-64 check, with validation matched to the changed files.
-Documentation-only and static-website checks avoid starting the Blood toolchain; selected
-rendering changes run full-project check/lint and all-reaching tests, while relay test-only
-changes exercise the native relay fixture. Unknown or shared changes, consolidated merge
-candidates, merge-queue events and main pushes run the full test, package/install and SSH
-checks. See [change-aware pull request checks](RELEASE.md#change-aware-pull-request-checks)
-for the exact scope, fallback behavior and opt-in full validation.
+Blood runs full Ubuntu x86-64 validation daily at 08:23 UTC on the default branch (main).
+PRs, pushes and merge groups do not trigger Blood. Ordinary PRs require no hosted status
+check. Main retains deletion and force-push protection.
+
+Validate the exact PR head in a clean checkout. Record the head SHA and current main SHA.
+In `blood/`, use the compiler pinned in `package.blood` (0.0.27), export
+`BLOOD_NO_VERDICT_CACHE=1` and run `blood check`, `blood lint` and `blood test`.
+Run impacted native worker tests on matching platforms and attach results to the PR.
+Obtain independent review of the exact head against current main. Refresh evidence
+when the comparison changes. Bot checks and quota notices never count as approval.
 
 Manual runs also cover Linux ARM64 and macOS ARM64. To validate all three without publishing, use `gh workflow run blood.yml --ref main -f publish=false` (or select a branch in the
 Actions UI). Every actual release still checks all platforms before signing. Blood checks restore
 only compatible dependency and native-object caches; successful main builds warm them.
 Whenever the compiler is needed it is downloaded and checksum-verified, dependencies are
-verified, selected tests execute without verdict caching, and no release binaries or signing
+verified, tests execute without verdict caching, and no release binaries or signing
 material are cached.
+
+### Validation caches and temporary files
+
+`make check`, `make test`, `make build`, `scripts/build-ios.sh`, and
+`scripts/reviewer-evidence.py` route Blood through `scripts/blood_cache.py`. Its cache container is
+owned with mode 0700 and an ownership marker under
+`~/Library/Caches/threadlane-blood/validation` on macOS and
+`${XDG_CACHE_HOME:-$HOME/.cache}/threadlane-blood/validation` elsewhere, never inside a checkout
+or a shared temporary directory. Compatible checkouts reuse its object and package caches, and
+the helper runs the official `blood cache prune --max-gb 4` after each command, including after
+a failed or interrupted validation. `make prune-cache` runs that prune directly. The CI runner
+keeps its separate `$RUNNER_TEMP` cache bounded to 1 GiB.
+
+`python3 -B scripts/blood_cache.py clean-abandoned --allow-root DIR` removes only verified
+Blood workspace stores under an explicit cache whose recorded origin checkout is gone and whose
+canonical path is under a verified allowed root; active stores (held by a Blood workspace lock),
+unknown files, worktrees, patches, logs, credentials and unrelated directories stay untouched.
+Cleanup fails closed on missing or unreadable roots, inaccessible/EIO path probes, symlinked
+cache parents, and any path that resolves outside an allowed root, then revalidates under the
+workspace lock immediately before touching the store, including directory device and inode
+identities. Only entries matching Blood 0.0.27's exact generated store layout are removed.
+Unexpected files, directories, links or a concurrently replaced store are preserved by restoring
+the store or leaving it in the private `.threadlane-quarantine` directory instead of recursively
+deleting it. Locks coordinate with Blood; they are not a guarantee against arbitrary
+uncoordinated filesystem writers. Automatic sweeps require a previously observed live origin for
+that exact store and root; unknown or legacy origins are retained, including when a mount/root is
+replaced or unavailable.
+The official bounded prune still runs. For explicit `clean-abandoned` on older stores, confirm
+that the intended source volume is mounted and use `--dry-run` first. Use `--cache DIR` for an older
+explicit cache such as `/private/tmp/blood-cache-501`. Task worktrees and branches are reclaimed
+only by Threadlane's own cleanup, not by this cache helper.
+
+Scripts create disposable fixtures inside an explicitly owned directory and remove them from
+their `EXIT`/`finally` path on failure or interruption. Preserve reviewer evidence under its
+requested directory outside both worktrees and caches; do not bury it in a disposable temp path.
 
 ## Releases
 
