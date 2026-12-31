@@ -5,7 +5,7 @@ namespace threadlane
 // Raise this whenever a worker of an earlier build would do something else with the same ticket.
 // v38 combines prior draft identity, verified fallback and quota/refusal holds.
 const MIN_RELAY_VERSION: u64 = 38
-const RELAY_VERSION: u64 = 45
+const RELAY_VERSION: u64 = 46
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
 
@@ -125,7 +125,9 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>, home: 
     let raw = if q.ticket.is_empty() { std.sys.Fs.read_text("$dir/ticket") ?? return .None } else { q.ticket.clone() }
     let ticket = std.json.decode<Ticket>(raw) ?? return .None
     if ticket.grant_run != 0 || !ticket.review || ticket.node != cfg.node || ticket.agent >= AGENTS.len() || ticket.owner_at > 253402300799 || ticket.session.starts_with("-") { return .None }
+    if !ticket.also.is_empty() || !mapped_shape(ticket.mapped,ticket.place) || !ticket.mapped.is_empty() && q.version < 46 { return .None }
     if ticket.github_receipt is .Some(rc) {
+        if !ticket.mapped.is_empty() && ticket.deeds.any(|d| d.act == "pull_request") { return .None }
         if !ticket.publish || !valid_receipt_shape(rc) || rc.node != ticket.node || rc.tree != ticket.tree || rc.agent != AGENTS[ticket.agent] { return .None }
     }
     if !(std.sys.Fs.exists(dir) ?? return .None) {
@@ -153,6 +155,12 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>, home: 
         // Store the original ticket but do not claim it until this host stays awake.
         if !ticket_awake(wake, ticket) { return .Some(move u) }
         let at = place_dir(cfg, ticket.place)
+        let mapped = resolve_mapped(ticket,cfg,at)
+        if !mapped.problem.is_empty() {
+            let _ = finish_unclaimed(dir,Reply {status:NO_START,output:mapped.problem})
+            u.result = std.sys.Fs.read_text("$dir/result") ?? ""
+            return .Some(move u)
+        }
         if at.is_empty() || !installed.contains(AGENTS[ticket.agent]) || !launch_remote(dir, cfg.node, at) {
             let err = Reply { status: NO_START, output: if at.is_empty() { "This project is not set up on ${cfg.node}. Set it up again in Machines." } else { "Check the worker checkout and CLI installation." } }
             let _ = finish_unclaimed(dir, err)
@@ -223,7 +231,7 @@ fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, st
             u.capabilities = detect_capabilities()
             u.measurement = measurement_words(physical_slots())
             for checkout in cfg.projects {
-                if cfg.projects.len() <= 32 && blood_detected(u.capabilities) {
+                if cfg.projects.len() <= 32 && u.capabilities.detected.contains("git") {
                     let probe = std.sys.argv_command(["git", "-C", checkout.dir.clone(), "rev-parse", "--verify", "HEAD^{commit}"])
                     probe.stdout = .Capture
                     std.sys.timeout(mut probe, 250000000)
@@ -761,8 +769,8 @@ test "a change to what workers receive comes with a new version" {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "45\nTicket node agent prompt session title asked review delegated tree existing publish drafts grant_run github_receipt github_login deeds model bases base also place titles hours build_slots unattended heavy budget_off shelf owner_at access verified_until revision sandbox agent_id agent_spec workspace_mode\nDeed act repo number replace title text method labels remove tag at base people comments args file to keep wip\nReply status output session changes error limit wait used quota_at quota_profile quota_bucket revision default_at windows todo refusal images_sent\nExchange version node id ticket request answer ack stop cleanup\nUpdate version node id installed resources capabilities measurement request question result progress todo cleanup"
-        assert compatible_relay(38) && compatible_relay(39) && compatible_relay(40) && compatible_relay(41) && compatible_relay(42) && compatible_relay(43) && compatible_relay(44) && compatible_relay(45) && !compatible_relay(37)
+        assert std.text.join(rows, "\n") == "46\nTicket node agent prompt session title asked review delegated tree existing publish drafts grant_run github_receipt github_login deeds model bases base also mapped place titles hours build_slots unattended heavy budget_off shelf owner_at access verified_until revision sandbox agent_id agent_spec workspace_mode\nDeed act repo number replace title text method labels remove tag at base people comments args file to keep wip\nReply status output session changes error limit wait used quota_at quota_profile quota_bucket revision default_at windows todo refusal images_sent\nExchange version node id ticket request answer ack stop cleanup\nUpdate version node id installed resources capabilities measurement request question result progress todo cleanup"
+        assert compatible_relay(38) && compatible_relay(39) && compatible_relay(40) && compatible_relay(41) && compatible_relay(42) && compatible_relay(43) && compatible_relay(44) && compatible_relay(45) && compatible_relay(46) && !compatible_relay(37)
     }
 }
 

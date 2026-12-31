@@ -216,8 +216,7 @@ Each task then gets a copy and a branch in every linked repository, made when it
 Review shows all changes together, with `api/` in front of the files from there. A request
 for a pull request opens one draft for each repository that changed, and news from any of
 them goes back to the agent. A linked folder that is a project itself starts from that
-project's branch. Chats and leads can read the linked folders. All this works on this
-computer only: on another machine a task has just the project's own repository.
+project's branch. Chats and leads can read the linked folders. For remote work, add each linked repository as its own project and attach its matching Git checkout to the same worker in Machines. Cloud relay mappings use the same explicit project enrollment on both ends. A remote task requires fresh verified revisions for all repositories and runs in their original isolated worktrees; missing or changed mappings block the whole task. New work can instead choose Local. Remote linked publications keep the ordinary owner review for every changed repository, and do not use a single-repository standing approval. Do not move the original session to another machine to recover it. Automatic remote cleanup retains these linked copies together rather than reclaiming one repository on its own.
 
 ## Keep work apart with spaces
 

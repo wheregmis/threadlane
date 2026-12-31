@@ -74,6 +74,7 @@ fn receipt_need(s: State, p: Project, r: Run, d: Deed) -> (str, str) needs { std
 }
 
 fn build_receipt(mut db: bsqlite.Database, s: State, p: Project, r: Run, deeds: Vec<Deed>, run_id: u64) -> Option<GithubReceipt> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if r.node != "Local" && !p.others.is_empty() && deeds.any(|d| d.act == "pull_request") { return .None }
     if deeds.is_empty() || run_id == 0 || p.paused || p.gone_as != 0 || !r.delegated.is_empty() || mode_for(s.team, p, r.role) == 0 || mode_for_with(s, p, r.role) == 0 || !switched_off(p, r.agent, r.role).is_empty() || !github_write_allowed(s, p.id, r.role) { return .None }
     let repos: Vec<str> = []
     let scopes: Vec<str> = []
@@ -98,6 +99,7 @@ fn receipt_current(mut db: bsqlite.Database, s: State, p: Project, r: Run, rc: G
     if mode_for(s.team, p, r.role) == 0 || mode_for_with(s, p, r.role) == 0 || !switched_off(p, r.agent, r.role).is_empty() || !github_write_allowed(s, p.id, r.role) { return false }
     if rc.expires <= unix_now().to_u64() { return false }
     let deeds = deeds_of(r)
+    if r.node != "Local" && !p.others.is_empty() && deeds.any(|d| d.act == "pull_request") { return false }
     if deeds.is_empty() || rc.digest != receipt_digest(deeds) { return false }
     let repos: Vec<str> = []
     let scopes: Vec<str> = []
@@ -182,6 +184,7 @@ fn resolve_seen_ok(t: Ticket, seen: Seen) -> bool {
 fn granted_ticket(t: Ticket) -> bool { t.grant_run != 0 || t.github_receipt is .Some(_) }
 
 fn receipt_ticket_problem(t: Ticket) -> str needs { std.sys.Clock } {
+    if t.github_receipt.is_some() && !t.mapped.is_empty() && t.deeds.any(|d| d.act == "pull_request") { return "Linked remote publication requires ordinary approval for all targets." }
     let .Some(rc) = t.github_receipt else { return "" }
     if !valid_receipt_shape(rc) || !t.publish || t.grant_run != 0 || rc.node != t.node || rc.tree != t.tree || rc.agent.is_empty() || t.agent >= AGENTS.len() || rc.agent != AGENTS[t.agent] { return "GitHub permission receipt is invalid for this worker." }
     if rc.expires <= unix_now().to_u64() { return "GitHub owner permission receipt expired. Review and request the action again." }
