@@ -17,10 +17,11 @@ fn wants_draft(r: Run) -> bool {
     r.publish && (r.plan.is_empty() || deeds_of(r).any(|d| d.act == "pull_request"))
 }
 
+// Before enqueue the new run has no id. All stored attempts precede it.
 fn prior_drafts(runs: Vec<Run>, current: Run) -> Vec<PriorDraft> {
     let superseded: Vec<str> = []
     for r in runs {
-        if r.task != current.task || r.id >= current.id { continue }
+        if r.task != current.task || (current.id != 0 && r.id >= current.id) { continue }
         for line in std.text.lines(r.output) {
             if !line.starts_with(SUPERSEDES_LINE) { continue }
             let old = line[SUPERSEDES_LINE.len()..line.len()].trim()
@@ -29,7 +30,7 @@ fn prior_drafts(runs: Vec<Run>, current: Run) -> Vec<PriorDraft> {
     }
     let known: Vec<PriorDraft> = []
     for r in runs {
-        if r.task != current.task || r.id >= current.id || !wants_draft(r) { continue }
+        if r.task != current.task || (current.id != 0 && r.id >= current.id) || !wants_draft(r) { continue }
         let urls = opened_pulls(r.output)
         let replaces = 0u64
         for d in deeds_of(r) { if d.act == "pull_request" { replaces = d.replace } }
@@ -56,7 +57,7 @@ fn prior_drafts(runs: Vec<Run>, current: Run) -> Vec<PriorDraft> {
         let latest = ""
         let sent = ""
         for r in runs {
-            if r.task != current.task || r.id >= current.id || (r.tree == current.tree && r.node == current.node) || r.tree != x.tree || r.node != x.node { continue }
+            if r.task != current.task || (current.id != 0 && r.id >= current.id) || (r.tree == current.tree && r.node == current.node) || r.tree != x.tree || r.node != x.node { continue }
             if wants_draft(r) && (opened_pulls(r.output).contains(x.url) || x.url.is_empty()) { sent = latest.clone(); item.pending = false }
             if !r.publish && !advisory(r.delegated) {
                 if !r.changes.is_empty() { latest = r.changes.clone() }
@@ -281,4 +282,13 @@ test "T-48 retains the Linux draft through Mac requests, retries and updates" {
     let next = Run { id: 6, publish: false, plan: "", output: "", ..mac.clone() }
     let current = prior_drafts([linux.clone(), updated, follow], next)
     assert current.len() == 1 && current[0].url == merged && current[0].tree == mac.tree && !current[0].pending
+}
+
+test "dogfood unsaved draft requests retain only the latest superseding prior" {
+    let previous="https://github.com/acme/repo/pull/7"
+    let current="https://github.com/acme/repo/pull/8"
+    let old=Run {id:1,task:1,agent:"Codex",node:"Local",tree:"T-1-copy",status:DONE,publish:true,output:"$PULL_LINE$previous"}
+    let new=Run {id:2,output:"$PULL_LINE$current\n$SUPERSEDES_LINE$previous",..old.clone()}
+    let prior=prior_drafts([old,new],Run {id:0,task:1,agent:"Codex",node:"Local",tree:"T-1-copy",status:"",publish:true})
+    assert prior.len()==1 && prior[0].url==current
 }

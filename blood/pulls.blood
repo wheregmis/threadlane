@@ -1083,7 +1083,7 @@ test "finished work without a pull request waits for the person" {
         let _ = run_sql(mut db, ended, [txt("Ok"), txt("two"), num(second)])?
         let _ = sync(mut db, mut s)?
         assert waiting(s) == 1 && s.pulls[0].task == two
-        // From the Inbox, whatever task is open, one press asks to push it.
+        // The Inbox asks for public wording tied to the selected task.
         s.project = 0
         act(mut db, mut s, .Publish(second))?
         assert s.view.notice.contains("PR T-3") && s.live.is_empty()
@@ -1106,6 +1106,19 @@ test "finished work without a pull request waits for the person" {
         adopt_pulls(mut db, s.projects[0], "[{\"url\":\"https://github.com/a/b/pull/8\",\"headRefName\":\"${branch("T-3-a")}\",\"isCrossRepository\":false}]")?
         let _ = sync(mut db, mut s)?
         assert waiting(s) == 0 && s.pulls.len() == 1 && s.pulls[0].task == two && has_pulls(s)
+        // A fresh run has no id yet, but must still find the existing draft.
+        let sent = enqueue(mut db, two, Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "T-3-a", publish: true })?
+        let _ = run_sql(mut db, ended, [txt("https://github.com/a/b/pull/8"), txt(""), num(sent)])?
+        let _ = sync(mut db, mut s)?
+        let .Some(author) = run_in(s.projects[0], third) else { assert false; return }
+        // Explicit wording may cover a merged successor if GitHub changed since this reading.
+        // A plain existing update clears the input; the worker preserves open PR metadata.
+        assert cli_publish_input(mut s, 0, author, Deed { act: "pull_request", title: "Reword import rules", text: "Changed." })
+        assert s.view.follow.contains("Reword import rules") && s.live.is_empty()
+        assert cli_publish_input(mut s, 0, author, Deed {}) && s.view.follow.is_empty()
+        publish_run(mut db, mut s, 0, author)?
+        let _ = sync(mut db, mut s)?
+        assert s.live.len() == 1 && s.projects[0].runs[s.projects[0].runs.len() - 1].plan.is_empty()
     }
 }
 

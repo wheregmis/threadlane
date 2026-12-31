@@ -219,6 +219,8 @@ test "merge gate requires exact-head checks independent review protection and no
             good_pr.replace("\"isDraft\":false", "\"isDraft\":true")
             good_pr.replace("\"mergeStateStatus\":\"CLEAN\"", "\"mergeStateStatus\":\"BLOCKED\"")
             good_pr.replace("\"reviewDecision\":\"APPROVED\"", "\"reviewDecision\":\"REVIEW_REQUIRED\"")
+            good_pr.replace("\"login\":\"reviewer\"", "\"login\":\"coderabbitai[bot]\"")
+            good_pr.replace("\"author\":{\"login\":\"agent\",\"id\":\"A\"}", "\"author\":{}")
         ] {
             assert save_projects("$home/pr", bad)
             let refused = see(dir, "acme/repo", d, [], true, fake)
@@ -378,12 +380,16 @@ test "remote receipt is scoped expiring and hub recheck denies revoked authority
         watch(mut db, s, live, false)?
         assert (std.sys.Fs.read_text("$ask/answer") ?? "").starts_with("deny\nGitHub permission")
         assert read_sql(mut db, "SELECT id FROM decisions WHERE run = ? AND answer = 'allow'", [num(live.id)])?.is_empty()
-        // restore the grant: the next effect can be revalidated again.
+        // Re-granting alone does not revive the revoked receipt; a new receipt is required.
         assert change_github(mut db, s, s.projects[0], "acme/repo", "issue", true)?
         let _ = load_rules(mut db, mut s)?
+        assert (load_receipt(mut db, live.id)?) is .None
+        assert !publish_question_allowed(mut db, s, live, recheck)?
+        let renewed = GithubReceipt { nonce: "fresh", expires: unix_now().to_u64() + RECEIPT_TTL, ..rc.clone() }
+        save_receipt(mut db, renewed.clone())?
         let ask2 = "$job/.ask-2"
         std.sys.Fs.make_dir_all(ask2.clone())?
-        assert save_projects("$ask2/question", receipt_recheck_question(0, rc.clone()))
+        assert save_projects("$ask2/question", receipt_recheck_question(0, renewed.clone()))
         watch(mut db, s, live, false)?
         deliver(mut db, s)?
         assert (std.sys.Fs.read_text("$ask2/answer") ?? "") == "allow"
@@ -549,8 +555,12 @@ test "durable local receipt rechecks current policy worker branch and revocation
         assert change_github(mut db, s, s.projects[0], "acme/repo", "issue", false)?
         let _ = load_rules(mut db, mut s)?
         assert !still_granted(job, t, q, 0)? && !still_granted(job, t, q, 1)?
+        // Revocation is permanent for the old receipt even if the same scope is enabled again.
         assert change_github(mut db, s, s.projects[0], "acme/repo", "issue", true)?
         let _ = load_rules(mut db, mut s)?
+        assert (load_receipt(mut db, live.id)?) is .None
+        assert !still_granted(job, t, q, 0)? && !still_granted(job, t, q, 1)?
+        save_receipt(mut db, rc.clone())?
         assert still_granted(job, t, q, 0)? && still_granted(job, t, q, 1)?
         // Policy, mode, project pause and worker disable all close the grant.
         set_option(mut db, "policy", "{\"github_writes\":\"Deny\"}")?

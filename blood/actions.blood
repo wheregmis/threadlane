@@ -898,6 +898,7 @@ priv fn merge_gate_problem(dir: str, repo: str, base: str, raw: str, granted: bo
     let author = root.field("author") ?? return "Cannot verify who wrote this pull request."
     let author_login = value(author, "login")
     let author_id = value(author, "id")
+    if author_login.is_empty() && author_id.is_empty() { return "Cannot verify who wrote this pull request." }
     if !independent_review(raw, head, author_login, author_id) { return "An independent reviewer must approve this exact head commit." }
     let roll = rows_of(root, "statusCheckRollup")
     if roll.is_empty() { return "No current checks were reported for this exact head." }
