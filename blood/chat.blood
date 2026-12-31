@@ -207,7 +207,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                     }
                 }
                 // Only the first turn of the wheel is taken, to stop following new words. The page scrolls by itself then.
-                if !s.view.back { v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise: _ } => if dy < 0.0 { .Send(.ReadBack) } else { .Pass }, _ => .Pass } } }
+                if !s.view.back { v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise: _, .. } => if dy < 0.0 { .Send(.ReadBack) } else { .Pass }, _ => .Pass } } }
                 if s.view.back { v.row("newest", ui.Box { justify: .Center }) { mut v => if s.new_reply { para(mut v, "activity", "New activity", face(mut v, 13.0, ui.FACE_REGULAR, SOFT)) }; button(mut v, "latest", "chevron.down", "Latest message", .Secondary, .Latest) } }
             }
             if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }

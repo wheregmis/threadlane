@@ -29,7 +29,7 @@ concurrency:
 
 env:
   # Keep in step with `toolchain` in blood/package.blood.
-  BLOOD_VERSION: 0.0.27
+  BLOOD_VERSION: 0.0.28
   BLOOD_CC: /usr/bin/clang
   WGPU_VERSION: 29.0.1.1
   # Always execute tests, even if Blood has a cached successful verdict.
@@ -80,9 +80,9 @@ jobs:
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" \
             "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-${{ matrix.platform }}.tar.gz"
           case "${{ matrix.platform }}" in
-            macos-arm64) blood_sha=cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a ;;
-            linux-x86_64) blood_sha=cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a ;;
-            linux-arm64) blood_sha=ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8 ;;
+            macos-arm64) blood_sha=67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 ;;
+            linux-x86_64) blood_sha=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;;
+            linux-arm64) blood_sha=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce ;;
             *) exit 1 ;;
           esac
           echo "$blood_sha  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c
