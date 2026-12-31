@@ -431,6 +431,42 @@ test "keys open the palette, run its rows and answer only the question on screen
     }
 }
 
+test "desktop Chat latest shortcut respects text focus and modal; both palette keys work" {
+    provide { ui.WindowHost } {
+        let s = State { projects: [Project { directory: "/code", draft: "keep draft", tasks: [Task { id: 1, text: "Hi", kind: CHAT }] }], view: View {page: .Chat, back: true}, new_reply: true }
+        let sh = ui.Window.open(860.0, 580.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 860.0, 580.0)
+        let g: ui.Input = .Key { key: .Char { ch: 103 } }
+        press_on(mut s, mut scene, mut sh, g)
+        assert !s.view.back && !s.new_reply && s.projects[0].draft == "keep draft"
+        s.view.back = true
+        s.new_reply = true
+        // The global shortcut must not handle G while the actual composer is focused.
+        press_on(mut s, mut scene, mut sh, .Focus {id:chat_column().child("composer").child("chat-entry").child("text")})
+        assert ui.engine.current_field(scene,scene.eph.focus).is_some()
+        press_on(mut s, mut scene, mut sh, g)
+        assert s.view.back && s.new_reply
+        press_on(mut s, mut scene, mut sh, .Commit {text:"g"})
+        assert s.view.back && s.new_reply && s.projects[0].draft.contains("g")
+        press_on(mut s, mut scene, mut sh, .Focus {id:ui.Id.none()})
+        // A modal or a different page has no jump binding, even with history state set.
+        s.view.adding = true
+        press_on(mut s, mut scene, mut sh, g)
+        assert s.view.back && s.view.adding
+        s.view.adding = false
+        s.view.page = .Tasks
+        press_on(mut s, mut scene, mut sh, g)
+        assert s.view.back && s.view.page == .Tasks
+        for ch in [112u32,107u32] {
+            press_on(mut s, mut scene, mut sh, .Key {key:.Char {ch},mods:CMD})
+            assert s.view.menu.kind == PALETTE
+            press_on(mut s, mut scene, mut sh, .Key {key:.Escape})
+            assert s.view.menu.kind == 0
+        }
+    }
+}
+
 test "every card of the graph can be clicked" {
     provide { ui.WindowHost } {
         let s = State { view: View { page: .Tasks, layout: 2 } }

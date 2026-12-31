@@ -176,9 +176,9 @@ priv fn key_list(mut v: ui.View<Msg>) {
     } }
 }
 
-priv const KEYS: [(str, str); 8] = [
-    ("Search tasks, results, projects and commands", "⌘K"), ("New task", "⌘N"), ("New project", "⌘O"), ("Home, Inbox, Team, Machines, Usage and Pull requests", "⌘1 to ⌘6")
-    ("Settings", "⌘,"), ("Approve or decline the open question in Inbox", "⌘↩ and ⌘⌫"), ("Pick an answer in Inbox", "1 to 9"), ("Leave a task or a review", "esc")
+priv const KEYS: [(str, str); 9] = [
+    ("Search tasks, results, projects and commands", "⌘K or ⌘P"), ("New task", "⌘N"), ("New project", "⌘O"), ("Home, Inbox, Team, Machines, Usage and Pull requests", "⌘1 to ⌘6")
+    ("Settings", "⌘,"), ("Jump to the latest Chat message", "G"), ("Approve or decline the open question in Inbox", "⌘↩ and ⌘⌫"), ("Pick an answer in Inbox", "1 to 9"), ("Leave a task or a review", "esc")
 ]
 
 /// One setting: its name, what it does and its control.

@@ -96,12 +96,18 @@ fn menu_rows(s: State) -> u64 { if s.view.menu.kind == PALETTE { acts(s).len() }
 /// Shortcuts that work on every page. A field being typed in keeps its own keys.
 fn shortcuts(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 107 }, CMD, .Palette)
+    v.key(.Char { ch: 112 }, CMD, .Palette)
     v.key(.Char { ch: 110 }, CMD, .NewTask)
     // Pressed again, it would drop what the dialog holds.
     if !s.view.adding { v.key(.Char { ch: 111 }, CMD, .AddFolder) }
     for n in 0..PLACES.len() { v.key(.Char { ch: if PLACES[n] == .Settings { 44u32 } else { 49 + n.to_u32() } }, CMD, .Go(PLACES[n])) }
     // A dialog has its own Escape.
     if s.view.menu.kind != 0 || s.view.adding || s.view.managing { return }
+    // The plain letter belongs to the focused text field/IME, not the page.
+    // Only history needs the shortcut, and a modal must keep its own input.
+    if s.view.page == .Chat && s.view.back && !s.view.creating && !s.view.review.open && !s.view.member_open && !s.view.routine_open && !s.view.join_open && s.relay.step != .Code && s.relay.step != .Linked {
+        v.key(.Char { ch: 103 }, ui.Mods {}, .Latest)
+    }
     if s.view.review.open { v.key(.Escape, ui.Mods {}, .CloseReview) }
     else if s.view.creating { v.key(.Escape, ui.Mods {}, .Go(s.view.page)) }
     // Leaving a task drops the reply being written, so Escape does not do that.
