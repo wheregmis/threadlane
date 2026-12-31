@@ -55,7 +55,9 @@ priv fn fetch_pull(cwd: str, number: str, repo: str) -> (str, str) needs { std.s
     if into.status != DONE || !valid_ref(into.output) { return ("Cannot read pull request #$number: ${headline(into.output, 200)}", "") }
     let got = git(cwd, ["fetch", "--quiet", "origin", "+refs/pull/$number/head:refs/threadlane/pull/$number", "+refs/heads/${into.output}:refs/remotes/origin/${into.output}"])
     if got.status != DONE { return ("Cannot fetch pull request #$number: ${headline(got.output, 200)}", "") }
-    ("", git(cwd, ["rev-parse", "refs/remotes/origin/${into.output}"]).output)
+    let base = git(cwd, ["rev-parse", "--verify", "refs/remotes/origin/${into.output}"])
+    if base.status != DONE || !workspace_sha(base.output) { return ("Cannot resolve fetched base for #$number.", "") }
+    ("", base.output.clone())
 }
 
 /// Get the newest state of a branch such as `origin/main`. Offline, the last known one stays.
@@ -273,7 +275,10 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str
         pull_start="refs/threadlane/pull/$number"
         if parts.len()==3 {
             let head=git(cwd,["rev-parse","--verify",pull_start.clone()])
-            if head.status!=DONE || head.output!=parts[1] || into!=parts[2] { return Reply {status:"Workspace failed",output:"The pull request changed after you chose it. Refresh and ask for a new review or fix."} }
+            if head.status!=DONE || !workspace_sha(head.output) { return Reply {status:"Workspace failed",output:"Cannot resolve fetched head for #$number."} }
+            if head.output!=parts[1] || into!=parts[2] {
+                return Reply {status:"Workspace failed",output:"The pull request changed after you chose it. Expected head ${parts[1]} and base ${parts[2]}. Fetched head ${head.output} and base $into. Refresh and ask for a new review or fix."}
+            }
             pull_start=parts[1].clone()
         }
     }
@@ -684,13 +689,15 @@ test "workspace review checkout refuses a moved approved head or base" {
         let moved=prepare(home,checkout,"T-2-review",[],pin)
         assert moved.status!="Done" && moved.output.contains("changed after you chose")
         let newbase=git(source,["rev-parse","HEAD"]).output
+        assert moved.output.contains("Fetched head $head and base $newbase")
         assert git(source,["switch","--quiet","feature"]).status==DONE
         assert save_projects("$source/feature.txt","new head")
         assert git(source,["add","."]).status==DONE && git(source,["commit","--quiet","-m","Moved head"]).status==DONE
         let newhead=git(source,["rev-parse","HEAD"]).output
-        assert git(source,["update-ref","refs/pull/7/head",newhead]).status==DONE
+        assert git(source,["update-ref","refs/pull/7/head",newhead.clone()]).status==DONE
         let moved=prepare(home,checkout,"T-3-review",[],"pull/7/$head/$newbase")
         assert moved.status!="Done" && moved.output.contains("changed after you chose")
+        assert moved.output.contains("Fetched head $newhead and base $newbase")
     }
 }
 
