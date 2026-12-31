@@ -77,14 +77,25 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64, source: str = "Des
 fn publish_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let r = s.projects[i].runs[j].clone()
     if r.tree.is_empty() || r.changes.is_empty() { return }
-    let rule = title_prefixes(s, s.projects[i].id)
-    let title = task_subject(r.tree)
-    if !title_fits(rule, title) {
-        s.view.notice = "Titles here start with ${std.text.join(rule, ", ")}. Ask the agent to open the pull request, so it can choose a title that fits."
-        return
+    let run = Run { task: r.task, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), tree: r.tree.clone(), publish: true }
+    if prior_drafts(s.projects[i].runs, run).is_empty() {
+        let words = manual_draft(s.view.follow, s.projects[i].tasks[r.task].id)
+        if !draft_wording(words.title, words.text) {
+            s.view.notice = "In the follow-up box enter PR T-${s.projects[i].tasks[r.task].id} on its own line, then your title, then a public summary on the next line. Mark unfinished work clearly. Click Open draft pull request again."
+            return
+        }
+        run.plan = std.json.encode(Plan { github: [words] })
     }
-    let run = Run { task: r.task, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), prompt: title, tree: r.tree.clone(), publish: true }
-    let _ = queue(mut db, mut s, i, r.task, run)?
+    if queue(mut db, mut s, i, r.task, run)? && !run.plan.is_empty() { s.view.follow = "" }
+}
+
+fn manual_draft(input: str, task: u64) -> Deed {
+    let lines = std.text.lines(input.trim())
+    if lines.len() < 3 || lines[0] != "PR T-$task" { return Deed {} }
+    let summary: Vec<str> = []
+    for n in 2..lines.len() { summary.push(lines[n].clone()) }
+    Deed { act: "pull_request", title: lines[1].trim(), text: std.text.join(summary, "\n").trim() }
+
 }
 
 /// `pressed` is false for the command, which an agent could run too, so only the project's rules decide there.
@@ -1287,6 +1298,9 @@ test "the window queues work, keeps one chat session and orders tasks" {
         assert unmet(s.projects[0], 1).is_empty()
         settle(mut db, Run { id: 1, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "ok", session: "s-1", changes: "diff --git a/x b/x\n@@ -0,0 +1 @@\n+x" })?
         let _ = sync(mut db, mut s)?
+        act(mut db, mut s, .Publish(1))?
+        assert s.projects[0].runs.len() == 1 && s.view.notice.contains("PR T-")
+        s.view.follow = "PR T-${s.projects[0].tasks[s.projects[0].runs[0].task].id}\nKeep chat sessions together\nPartial session support."
         act(mut db, mut s, .Publish(1))?
         assert s.projects[0].runs[1].publish && s.projects[0].runs[1].live
         // Chat: the second message waits for the first answer, then resumes that session.

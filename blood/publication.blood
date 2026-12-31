@@ -149,7 +149,25 @@ priv fn same_draft(a: DraftTarget, b: DraftTarget, strict_base: bool = false) ->
     a.path == b.path && a.repo == b.repo && a.push_url == b.push_url && a.name == b.name && a.head == b.head && a.base == b.base && (!strict_base || a.base_head == b.base_head) && a.pull == b.pull
 }
 
+fn draft_wording(title: str, body: str) -> bool {
+    let name = title.trim().lower()
+    !name.is_empty() && !name.starts_with("threadlane task t-") && !name.starts_with("t-") && !body.trim().is_empty()
+}
+
+test "manual public wording is explicit" {
+    assert manual_draft("Private prompt", 224).title.is_empty()
+    let d = manual_draft("PR T-224\nPreview import rules\nPartial mapping.", 224)
+    assert manual_draft("PR T-224\nPreview import rules\nPartial mapping.", 225).title.is_empty()
+    assert deed_words(d) == "Publish the task branch: Preview import rules\n   Partial mapping."
+    assert d.title == "Preview import rules" && d.text == "Partial mapping."
+    assert !draft_wording("Threadlane task T-219", d.text)
+    assert !draft_wording("t-219", d.text)
+    assert !draft_wording("threadlane task t-219", d.text)
+    assert !draft_wording(d.title, " ")
+}
+
 fn publish(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, requested: str, approved: DraftPlan) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    if !draft_wording(title, body) { return Reply { status: PUBLISH_FAILED, output: "Supply a descriptive title and summary in a pull_request request." } }
     let plan = prepare_draft(home, t, parts, requested)
     if !plan.problem.is_empty() { return Reply { status: PUBLISH_FAILED, output: plan.problem.clone() } }
     let changed = Reply { status: PUBLISH_FAILED, output: "The draft targets changed while waiting for approval. Request publication again to review the current base and head." }

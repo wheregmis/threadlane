@@ -1064,8 +1064,11 @@ test "finished work without a pull request waits for the person" {
         // From the Inbox, whatever task is open, one press asks to push it.
         s.project = 0
         act(mut db, mut s, .Publish(second))?
+        assert s.view.notice.contains("PR T-3") && s.live.is_empty()
+        s.view.follow = "PR T-3\nPreview import rules\nPartial mapping."
+        act(mut db, mut s, .Publish(second))?
         let _ = sync(mut db, mut s)?
-        assert s.projects[0].runs[2].prompt == "Threadlane task T-3"
+        assert s.projects[0].runs[2].plan.contains("Partial mapping.")
         assert waiting(s) == 0 && s.live.len() == 1 && s.projects[0].runs[2].publish && !s.projects[0].runs[2].approved
         let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Declined' WHERE live = 1", [])?
         let _ = sync(mut db, mut s)?
