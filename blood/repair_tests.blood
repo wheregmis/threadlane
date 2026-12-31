@@ -224,6 +224,14 @@ test "capacity wait persists one cancellable intent and resumes after restart" {
         let waiting = read_repair_intent(mut db, task)? ?? fail bsqlite.Error.Io
         assert waiting.state == REPAIR_WAITING && waiting.session == "s-1" && waiting.node == "Local"
         assert s.projects[0].runs.len() == 1
+        // Exercise the actual CLI on the same busy request without starting a real hub.
+        let .Some(fake_hub) = std.sys.Fs.try_lock_path("$home/hub.lock")? else { fail bsqlite.Error.Io }
+        defer fake_hub.release()
+        assert obey(mut db,mut s,["fix","T-$task"],"$home/code")? == 0u8
+        let _=sync(mut db,mut s)?
+        let repeated=read_repair_intent(mut db,task)? ?? fail bsqlite.Error.Io
+        assert repeated.state==REPAIR_WAITING && repeated.requested==waiting.requested && repeated.session==waiting.session && std.json.encode(repeated.evidence)==std.json.encode(waiting.evidence)
+        assert s.projects[0].runs.len()==1
         // Capacity returns after a restart; the persisted exact intent resumes once.
         assert save_projects("$home/jobs/resources-Local.json", std.json.encode(Capacity { slots: 1, sampled: unix_now(), reason: "available" }))
         let restart = State { home: home.clone(), projects: [] }
