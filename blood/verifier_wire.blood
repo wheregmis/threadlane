@@ -115,7 +115,7 @@ fn verifier_sync(q: Exchange, cfg: Station, root: str, now: i64, build: str) -> 
 fn verifier_update_shape(q:Exchange,u:Update) -> bool {
     if q.verifier is .Some(f) {
         let v=u.verifier ?? return false
-        return verifier_frame_shape(q,f) && u.version==51 &&
+        return verifier_frame_shape(q,f) && u.version==51 && u.node==q.node && u.id==q.id &&
             v.digest==f.digest && v.nonce==f.request.nonce &&
             (v.state=="unsupported" || v.state=="acknowledged") &&
             u.request.is_empty() && u.question.is_empty() && u.result.is_empty() &&
@@ -129,7 +129,7 @@ fn verifier_update_shape(q:Exchange,u:Update) -> bool {
 
 priv fn fixture_sync(q:Exchange, f:VerifyFrame, cfg:Station, root:str, now:i64, build:str) -> Option<VerifyStatus> needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
     let msg=q.clone()
-    msg.verifier=.Some(f)
+    msg.verifier=.Some(f.clone())
     let u=worker_sync(msg,cfg,root,["Codex"],"",now,SleepWatch {},"",build) ?? return .None
     assert u.result.is_empty() && u.request.is_empty() && u.question.is_empty()
     u.verifier
@@ -206,10 +206,20 @@ test "verifier protocol is disjoint and journal refusal never executes or replay
         u.result="Done"
         assert !verifier_update_shape(q,u)
         u.result=""
+        u.node="foreign"
+        assert !verifier_update_shape(q,u)
+        u.node=q.node.clone()
+        u.verifier=.Some(VerifyStatus {digest:f.digest.clone(),nonce:f.request.nonce.clone(),state:"passed"})
+        assert !verifier_update_shape(q,u)
+        u.verifier=.Some(VerifyStatus {digest:f.digest.clone(),nonce:f.request.nonce.clone(),state:"acknowledged"})
         u.version=50
         assert !verifier_update_shape(q,u)
         assert save_projects("$at/journal","corrupt")
         assert fixture_sync(q,f,cfg,root,11,f.request.build).is_none()
         assert (std.sys.Fs.read_text("$at/journal") ?? "")=="corrupt"
+        std.sys.Fs.remove_tree(at) ?? fail bsqlite.Error.Io
+        std.sys.Fs.create_dir(at) ?? fail bsqlite.Error.Io
+        assert fixture_sync(q,f,cfg,root,11,f.request.build).is_none()
+        assert !(std.sys.Fs.exists("$at/journal") ?? true)
     }
 }
