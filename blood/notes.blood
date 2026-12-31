@@ -265,11 +265,13 @@ fn notes_page(s: State, mut v: ui.View<Msg>) {
         if n.project != p.id && n.project != 0 { continue }
         if n.removed { if !n.offered && gone.len() < 10 { gone.push(n.clone()) } } else if n.offered { offered.push(n.clone()) } else { live.push(n.clone()) }
     }
-    if live.is_empty() && gone.is_empty() && offered.is_empty() {
+    if live.is_empty() && gone.is_empty() && offered.is_empty() && s.team.is_empty() && !s.memories.any(|m| m.project == p.id) {
         nothing(mut v, "note.text", "No notes yet", "Agents read these at the start of each session. They also add what they learn, and you can remove it.") { mut _v => }
         return
     }
     v.scroll("notes", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
+        for member in s.team { memory_panel(s, p.id, member.name, mut v) }
+        for m in s.memories { if m.project == p.id && find_member(s.team, m.role) is .None { memory_card(s, m, mut v) } }
         if !offered.is_empty() {
             let title = strong(mut v)
             v.text("offered", "Suggested rules", title)

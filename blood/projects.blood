@@ -91,8 +91,9 @@ fn put_project(mut db: bsqlite.Database, p: Project, gone: u64) -> str needs { s
         // branch, and the project its folder, until the copies are cleaned up.
         for sql in ["DELETE FROM guesses WHERE run IN (SELECT id FROM runs WHERE task IN (SELECT id FROM tasks WHERE project = ?))", "DELETE FROM decisions WHERE run IN (SELECT id FROM runs WHERE task IN (SELECT id FROM tasks WHERE project = ?))", "DELETE FROM pulls WHERE task IN (SELECT id FROM tasks WHERE project = ?)", "DELETE FROM images WHERE run IN (SELECT id FROM runs WHERE task IN (SELECT id FROM tasks WHERE project = ?))"
             "UPDATE runs SET prompt = '', output = '', changes = '', session = '', plan = '' WHERE task IN (SELECT id FROM tasks WHERE project = ?)"
-            "UPDATE tasks SET title = '', gone = $DELETED WHERE project = ?", "DELETE FROM routines WHERE project = ?", "DELETE FROM flags WHERE project = ?", "DELETE FROM open_pulls WHERE project = ?", "DELETE FROM note_log WHERE note IN (SELECT id FROM notes WHERE project = ?)", "DELETE FROM notes WHERE project = ?", "DELETE FROM rules WHERE project = ?"
+            "UPDATE tasks SET title = '', gone = $DELETED WHERE project = ?", "DELETE FROM routines WHERE project = ?", "DELETE FROM flags WHERE project = ?", "DELETE FROM open_pulls WHERE project = ?", "DELETE FROM note_log WHERE note IN (SELECT id FROM notes WHERE project = ?)", "DELETE FROM notes WHERE project = ?", "DELETE FROM role_delivery WHERE memory IN (SELECT id FROM role_memory WHERE project = ?)", "DELETE FROM role_memory WHERE project = ?", "DELETE FROM rules WHERE project = ?"
             "UPDATE projects SET name = '', draft = '', task_draft = '', messages = '[]', decision = '' WHERE id = ?"] { let _ = run_sql(mut tx, sql, [num(id)])? }
+        let _ = run_sql(mut tx, "DELETE FROM options WHERE name LIKE ?", [txt("memory-paused:$id:%")])?
         let _ = run_sql(mut tx, "DELETE FROM options WHERE name = ?", [txt("machine:$id")])?
         true
     }?
@@ -315,6 +316,7 @@ test "a project is renamed, archived, brought back and deleted, and its folder c
         let _ = sync(mut db, mut s)?
         assert project_name(s.projects[0]) == "Shop" && put_project(mut db, s.projects[0], ARCHIVED)?.starts_with("Stop") && put_project(mut db, s.projects[0], DELETED)?.starts_with("Archive")
         finish(mut db, s.projects[0].runs[0], Reply { status: "Done", output: "Wrote the **CSV** export\nto export.csv" })?
+        let _ = db.exec("INSERT INTO role_memory(project,role,original,body,proof) VALUES(1,'Engineer','Test','Test','Test')")?
         assert add_note(mut db, 1, 0, "Use pnpm")? && put_project(mut db, s.projects[0], ARCHIVED)?.is_empty()
         let _ = sync(mut db, mut s)?
         assert s.projects[0].gone_as == ARCHIVED && named_project(s, "shop") is .None
@@ -328,7 +330,7 @@ test "a project is renamed, archived, brought back and deleted, and its folder c
         assert put_project(mut db, s.projects[0], DELETED)?.is_empty()
         add_project(mut db, "/code")?
         let _ = sync(mut db, mut s)?
-        assert s.projects.len() == 2 && s.projects[0].tasks[0].text.is_empty() && s.projects[0].runs[0].output.is_empty() && s.notes.is_empty() && search_work(s, "export").is_empty()
+        assert s.projects.len() == 2 && s.projects[0].tasks[0].text.is_empty() && s.projects[0].runs[0].output.is_empty() && s.notes.is_empty() && s.memories.is_empty() && search_work(s, "export").is_empty()
         assert select_folder(mut s, "/code") && s.project == 1
     }
 }

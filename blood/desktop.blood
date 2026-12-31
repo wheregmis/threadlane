@@ -413,6 +413,10 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             else if !add_note(mut db, project, 0, s.view.note, NOTE_SHOWN)? { return }
             if s.view.notice.is_empty() { s.view.note = ""; s.view.note_name = "" }
         }
+        .MemoryChange(id, revision, action, body) => {
+            s.view.notice = change_memory(mut db, s.projects[i].id, id, revision, action, body)?
+            if s.view.notice.is_empty() { s.view.memory_id = 0; s.view.memory_text = "" }
+        }
         .KeepNote(id, kept) => { if find_note(s, id) is .Some(n) { let _ = keep_note(mut db, n.project, id, kept)? } }
         .OpenNote(id) => {
             s.view.note_open = if s.view.note_open == id { 0 } else { id }

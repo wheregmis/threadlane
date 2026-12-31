@@ -19,7 +19,8 @@ namespace threadlane
 // v36 combines approval provenance and revisions, merge subjects, roster targets and machine metadata.
 // v38 combines operator follow-ups, displayed Fix news, merge controls and reviewed intent metadata.
 const MIN_FAR_VERSION: u64 = 38
-const FAR_VERSION: u64 = 42
+// v43 adds role memory review and editing.
+const FAR_VERSION: u64 = 43
 
 fn compatible_far(v: u64) -> bool { v >= MIN_FAR_VERSION && v <= FAR_VERSION }
 fn compatible_schema(s: u64) -> bool { s >= 38 && s <= SCHEMA_VERSION }
@@ -87,6 +88,7 @@ priv fn news_for(mut db: bsqlite.Database, home: str, c: Call) -> Parcel needs {
         let tables = tx.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
         for i in 0..tables.len() {
             let name = text_at(tables, i, 0)
+            if name == "role_delivery" || (name == "role_memory" && c.schema < 40) { continue }
             if one_of(["runs", "tasks", "steps", "images", "revs"], name) { continue }
             let sheet = read_sheet(mut tx, name, "ORDER BY rowid", [])?
             sheet.hash = hash_of(std.json.encode(sheet.rows))
@@ -432,13 +434,13 @@ fn for_board(msg: Msg) -> bool {
             | .ChatReply(_, _) | .Submit | .AddRepos(_) | .MainRepo(_) | .MakeProject | .After(_) | .Plan | .Stop(_) | .StopAll(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .RoutineNotify(_, _) | .SaveProject | .PutProject(_)
             | .UpdateCli(_) | .SaveCli | .Option(_, _) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _, _) | .Mode(_) | .Always(_, _, _) | .Merge | .MergeRule(_, _) | .CancelMerge(_) | .CloseFlag(_, _)
             | .GithubGrant(_, _, _, _) | .Forget(_) | .Login | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .AddNote
-            | .RevertPage(_, _) | .SaveDraft | .KeepNote(_, _) | .FixPull(_, _) | .SkipNews(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep
+            | .RevertPage(_, _) | .SaveDraft | .MemoryChange(_, _, _, _) | .KeepNote(_, _) | .FixPull(_, _) | .SkipNews(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep
             | .SyncModels | .Period(_) | .SaveBase => true
         .MachineHost(_) | .MachineName(_) | .WorkerLabel(_) | .WorkerArtifacts(_) | .MachineFolder(_) | .Asked | .SpaceHost(_) | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .SureDelete(_) | .Scan
             | .Target(_) | .AddPics | .ChatChange(_, _, _, _, _) | .ChatLine(_) | .ChatBreak | .ChatPaste | .PastePic | .DropPic(_) | .Follow(_) | .Why(_) | .WhyText(_) | .Include(_) | .Refresh | .ReadAll | .Tick | .Agent(_) | .Task(_)
             | .Pick(_) | .Edit(_) | .NewTask | .AddFolder | .Folder(_) | .DropRepo(_) | .Layout(_) | .RoutineText(_) | .RoutineWhen(_) | .NewRoutine(_) | .EditRoutine(_) | .Role(_)
             | .MemberMachine(_) | .MemberName(_) | .MemberAbout(_) | .MemberBackup(_) | .MemberMode(_) | .MemberMost(_) | .Manage | .OldProjects | .ProjectText(_)
-            | .SignIn(_) | .CliPath(_) | .CliFolder(_) | .EditMember(_) | .Open(_, _) | .Upgrade | .NoteText(_) | .Space(_) | .SpaceName(_)
+            | .SignIn(_) | .CliPath(_) | .CliFolder(_) | .EditMember(_) | .Open(_, _) | .Upgrade | .MemoryEdit(_, _) | .NoteText(_) | .Space(_) | .SpaceName(_)
             | .NewSpace | .Skills(_) | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .OpenSkill(_) | .WriteSkill(_, _, _) | .MemberSkill(_)
             | .NoteAll(_) | .NoteName(_) | .OpenNote(_) | .EditPage(_) | .WritePage | .DropDraft | .Menu(_, _) | .MenuText(_) | .MenuStep(_, _)
             | .MenuPick(_) | .MenuScroll(_) | .CustomizeRun | .MenuShut | .Link(_) | .Review(_, _) | .CloseReview | .Mark(_, _) | .Unmark | .Palette | .AskStep(_)
@@ -666,7 +668,7 @@ test "a change to what linked computers exchange comes with a new version" {
                 all = "$all$shape"
             }
         }
-        assert compatible_far(42) && compatible_far(38) && compatible_far(39) && compatible_far(40) && compatible_far(41) && !compatible_far(37)
+        assert compatible_far(43) && compatible_far(42) && compatible_far(38) && compatible_far(39) && compatible_far(40) && compatible_far(41) && !compatible_far(37)
         assert compatible_schema(38) && !compatible_schema(37) && !all.is_empty()
     }
 }
