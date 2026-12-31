@@ -233,7 +233,7 @@ priv fn pause_restored(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Er
         // ordinary unpause can make their source configuration match again.
         retire_restored_handoffs(mut tx)?
         // A copy inherits audit history, never merge policy authority or reviewer trust.
-        for table in ["merge_rules","merge_trust"] {
+        for table in ["merge_rules","merge_trust","limitation_grants"] {
             if num_at(read_sql(mut tx,"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",[txt(table)])?,0,0)==1 { let _ = tx.exec("DELETE FROM $table")? }
         }
         // Keep the approved targets and completed outcomes. A send may have

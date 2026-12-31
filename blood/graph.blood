@@ -148,3 +148,14 @@ test "Chat contributes neither dependencies nor unlinked tasks" {
     let (places, _, loose) = arrange(p, 4)
     assert places.is_empty() && loose == 1
 }
+
+test "linked pair and loose task with active, archived and restored Chat" {
+    let p = Project { tasks: [
+        Task { id: 1 }, Task { id: 2, after: [1] }, Task { id: 3 }, Task { id: 4, kind: CHAT }
+    ], runs: [Run { task: 3, agent: "Codex", role: LEAD, status: RUNNING, live: true, prompt: "Private" }] }
+    for gone in [0u64, ARCHIVED, 0u64] {
+        p.tasks[3].gone = gone
+        let (places, _, loose) = arrange(p, 4)
+        assert places.len() == 2 && places[0].task == 0 && places[1].task == 1 && loose == 1
+    }
+}

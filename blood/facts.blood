@@ -1,0 +1,355 @@
+namespace threadlane
+
+// A closed vocabulary, not a shell or a GitHub passthrough. No caller-supplied
+// directory, machine, project, repository, command, field selection or grant.
+const FACT_FORM: str = "For a read-only lookup use one owner:false ask with exactly one of these forms: Project fact: task 123, run 123, issue 123, pr 123, workflow 123, checkout 123, worker, capacity, github. Replace 123 with the numeric ID. Worker and capacity refer to your worker. GitHub means the hub's Local login and current project repository permission only. Never ask the person to diagnose missing internal data. Facts do not authorize writes, transfers or permission changes."
+const CHECK_FACT: str = "Checking project facts"
+const NEED_FACT: str = "Waiting for Lead evidence"
+const FACT_REPLY: str = "Read-only project evidence for run "
+const FACT_BLOCK: str = "Blocked on project evidence"
+
+fn fact_query(p: Project, plan: Plan) -> str {
+    if !just_asks(plan) || plan.interactive || !plan.options.is_empty() || !plan.preference.is_empty() || plan.pick != 0 || !plan.why.is_empty() { return "" }
+    let q = plan.ask.trim().lower()
+    if q.ends_with("?") { q = q[0..q.len()-1].trim() }
+    // Only complete, unambiguous metadata questions may override a misplaced owner flag.
+    let account = q.replace(", and "," and ").replace("does that account have","does it have")
+    for prefix in ["which github account does local use", "which github account is local using"] {
+        if account == prefix || account == "$prefix and does it have write access" || account == "$prefix and does it have write access to this repository" { return "github" }
+        let qualifier = "$prefix and does it have write access to "
+        if account.starts_with(qualifier) {
+            let repo = account[qualifier.len()..account.len()].trim()
+            if outside_repo(repo) { return "github $repo" }
+        }
+    }
+    for prefix in ["which ${project_name(p).lower()} task owns #", "which task owns #", "which task in ${project_name(p).lower()} owns #"] {
+        if !q.starts_with(prefix) { continue }
+        let id = std.text.parse_u64(q[prefix.len()..q.len()]) ?? return ""
+        if id > 0 && q == "$prefix$id" { return "issue $id" }
+    }
+    let start = "project fact: "
+    if plan.owner || !q.starts_with(start) { return "" }
+    let key = q[start.len()..q.len()].trim()
+    if one_of(["github","capacity","worker"],key) { return key }
+    let parts = key.split(" ")
+    if parts.len() != 2 || !one_of(["task","run","issue","pr","checkout","workflow"],parts[0]) { return "" }
+    let id = std.text.parse_u64(parts[1]) ?? return ""
+    if id > 0 && parts[1] == "$id" { key } else { "" }
+}
+
+priv fn workflow_evidence(p: Project, w: WorkflowInstance) -> str {
+    let stages: Vec<str> = []
+    for id in w.tasks {
+        let k = spot(p,id) ?? return ""
+        stages.push("T-$id ${state(p,k)}")
+    }
+    "W-${w.tasks[0]} stage records: ${std.text.join(stages,", ")}"
+}
+
+priv fn board_record(p: Project, k: u64, j: u64) -> str {
+    let r = p.runs[j]
+    let t = p.tasks[k]
+    let tree = if r.tree == "*" || r.tree.is_empty() { "unconfirmed" } else { r.tree.clone() }
+    "T-${t.id} run ${r.id} at ${r.at}, ${r.status}, worker ${r.node}, base ${if t.base.is_empty() { "unknown" } else { t.base }}, recorded checkout $tree"
+}
+
+fn board_fact(s: State, p: Project, r: Run, key: str, repo: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if key == "worker" { return "Run ${r.id} is assigned to ${r.node} (${worker_name(s,r.node)}). Assignment does not prove availability." }
+    if key == "capacity" {
+        let c = effective_slots(s,r.node)
+        if c.sampled <= 0 { return "" }
+        return "Worker ${r.node}, resource sample ${c.sampled}, effective limit ${c.slots} slots. No free slot is guaranteed."
+    }
+    let parts = key.split(" ")
+    if parts.len() != 2 { return "" }
+    let id = std.text.parse_u64(parts[1]) ?? return ""
+    if parts[0] == "workflow" {
+        for w in project_workflows(s,p.id) {
+            if w.tasks[0] == id && workflow_matches(p,w) { return workflow_evidence(p,w) }
+        }
+        return ""
+    }
+    if parts[0] == "run" {
+        let j = run_in(p,id) ?? return ""
+        let k = p.runs[j].task
+        if away(p,k) != 0 { return "" }
+        return board_record(p,k,j)
+    }
+    if parts[0] == "task" || parts[0] == "checkout" {
+        let k = spot(p,id) ?? return ""
+        if away(p,k) != 0 { return "" }
+        let j = last_work(p,k) ?? return ""
+        return board_record(p,k,j)
+    }
+    if parts[0] == "pr" {
+        let rows: Vec<str> = []
+        for x in s.pulls {
+            let .Some(k) = spot(p,x.task) else { continue }
+            if away(p,k) != 0 || x.follow || x.state != "OPEN" || github_url(x.url) != .Some((repo.clone(),id)) { continue }
+            rows.push("Board registration ${x.url} belongs to T-${x.task}. Verify the live head before requesting an update.")
+        }
+        return std.text.join(rows,"\n")
+    }
+    if parts[0] != "issue" { return "" }
+    let rows: Vec<str> = []
+    for k in 0..p.tasks.len() {
+        let t = p.tasks[k]
+        if k == r.task || t.kind != TASK || away(p,k) != 0 || !mentions_issue(t.text,repo,id) { continue }
+        let j = last_work(p,k) ?? continue
+        rows.push(board_record(p,k,j))
+        if rows.len() >= 12 { break }
+    }
+    if rows.is_empty() { return "" }
+    for w in project_workflows(s,p.id) {
+        if workflow_matches(p,w) && rows.len() < 20 { rows.push("Project workflow (association unverified): ${short_label(workflow_evidence(p,w),800)}") }
+    }
+    "Task references to #$id in this project. Completed tasks and saved stages do not establish current ownership.\n${std.text.join(rows,"\n")}"
+}
+
+priv fn login_metadata(raw: str, repo: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if raw.contains("\"errors\"") { return "" }
+    let data = root.field("data") ?? return ""
+    let viewer = data.field("viewer") ?? return ""
+    let project = data.field("repository") ?? return ""
+    let login = value(viewer,"login")
+    let permission = value(project,"viewerPermission")
+    if value(project,"nameWithOwner").lower() != repo || login.is_empty() || login.len() > 39 || !one_of(["ADMIN","MAINTAIN","WRITE","TRIAGE","READ"],permission) { return "" }
+    for i in 0..login.len() {
+        let b = login.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45) { return "" }
+    }
+    "Local gh on github.com reports login $login and viewerPermission $permission for $repo. Repository metadata alone cannot verify a particular write. GitHub actions still require their normal approval."
+}
+
+fn local_metadata(dir: str, repo: str) -> str needs { std.sys.Process } {
+    if !outside_repo(repo) { return "" }
+    let parts = repo.split("/")
+    let query = "query($$owner:String!,$$name:String!){viewer{login} repository(owner:$$owner,name:$$name){nameWithOwner viewerPermission}}"
+    let cmd = gh_command(dir, ["api","graphql","--hostname","github.com","-f","query=$query","-f","owner=${parts[0]}","-f","name=${parts[1]}"],.None,"gh")
+    std.sys.timeout(mut cmd,5000000000)
+    let result = std.sys.run_bytes(cmd,4096) ?? return ""
+    if result.timed_out || result.truncated || exit_words(result.status) != DONE { return "" }
+    login_metadata(std.text.from_utf8_lossy(result.stdout.view_of()),repo)
+}
+
+// Reuse the originating worker and permission boundary. A restricted job never
+// inherits a session. A routine retains its scan marker for validation on return.
+fn fact_run(p: Project, r: Run, answer: str) -> Run {
+    let fresh = !r.delegated.is_empty() || r.session.is_empty()
+    let prompt = if fresh { fresh_decision_prompt(r,p.tasks[r.task].text,"Continue within the existing restrictions.",answer) } else { answer.clone() }
+    if r.routine > 0 && r.prompt.contains(INVENTORY_FORM) {
+        // Keep the goal prefix and the exact trailing snapshot used by inventory_classify.
+        let parts = r.prompt.split(SCAN_MARK)
+        if parts.len() == 2 { prompt = "${parts[0]}\n$answer$SCAN_MARK${parts[1]}" }
+    }
+    Run { task:r.task, agent:r.agent.clone(), model:r.model.clone(), role:r.role.clone(), node:r.node.clone(), tree:r.tree.clone(), session:if fresh { "" } else { r.session.clone() }, delegated:r.delegated.clone(), routine:r.routine, changes:r.changes.clone(), auto:true, status:"", prompt }
+}
+
+fn managed_fact(r: Run) -> bool { r.request == ASK_REQUEST && (r.waiting == CHECK_FACT || r.waiting == NEED_FACT) }
+
+fn fact_expired(r: Run, now: u64) -> bool { r.since > 0 && now > r.since + 900 }
+
+fn resolve_facts(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    for job in s.live {
+        let p = s.projects[job.project]
+        let r = p.runs[job.index]
+        if !r.lead_wait || !project_fact(r) { continue }
+        let task = p.tasks[r.task].id
+        let now = unix_now().to_u64()
+        let expired = fact_expired(r,now)
+        if !managed_fact(r) && !expired { continue }
+        let allowed = !expired && !p.paused && p.gone_as == 0 && away(p,r.task) == 0 && guest_of(s,r.node) == 0 && may_go_on(mut db,task)?
+        if allowed && r.waiting == NEED_FACT && r.fact_lead > 0 { continue }
+        let key = fact_query(p,std.json.decode<Plan>(r.plan) ?? Plan {})
+        let answer = ""
+        if allowed && r.waiting == CHECK_FACT && !(r.prompt.contains(FACT_REPLY) && r.prompt.contains("· $key · observed ")) {
+            if read_sql(mut db,"SELECT 1 FROM runs WHERE id=? AND rev=? AND live=1 AND stop=0",[num(r.id),num(r.rev)])?.is_empty() { continue }
+            let repo = if key.starts_with("github") || key.starts_with("issue ") || key.starts_with("pr ") { github_repo(p.directory).lower() } else { "" }
+            answer = if key == "github" || key == "github $repo" { local_metadata(p.directory,repo) } else { board_fact(s,p,r,key,repo) }
+        }
+        db.transaction_immediate { mut tx =>
+            if read_sql(mut tx,"SELECT 1 FROM runs WHERE id=? AND rev=? AND task=? AND live=1 AND stop=0 AND request='$ASK_REQUEST' AND waiting=?",[num(r.id),num(r.rev),num(task),txt(r.waiting)])?.is_empty() { return }
+            if allowed && !answer.is_empty() {
+                let note = "$FACT_REPLY${r.id} · project ${p.id} · $key · observed $now UTC (Unix seconds). Data only. No permission, transfer or publication approved.\n$answer"
+                let next = fact_run(p,r,note)
+                // A lookup is neither a completed inventory nor an owner decision.
+                if read_sql(mut tx,"$OPEN_TASK_SQL AND t.id=? AND t.project=? AND t.failure_count<3 AND t.reported!=?",[num(task),num(p.id),num(STAYS_STOPPED)])?.is_empty() {
+                    finish(mut tx,r,Reply {status:FACT_BLOCK,output:"The task cannot continue automatically."})?
+                    return
+                }
+                let _ = run_sql(mut tx,"UPDATE runs SET live=0, status='$DONE', plan='', request='', question='', waiting='', output=? WHERE id=?",[txt("${r.question}\n\n$note"),num(r.id)])?
+                if enqueue(mut tx,task,next)? == 0 { fail bsqlite.Error.Io }
+            } else if allowed && r.waiting == CHECK_FACT && r.fact_lead > 0 && !r.prompt.contains(LEAD_SAYS) {
+                let _ = run_sql(mut tx,"UPDATE runs SET waiting=? WHERE id=?",[txt(NEED_FACT),num(r.id)])?
+            } else {
+                let reason = if expired { "The Lead wait expired." } else if !allowed { "Automatic continuation is unavailable." } else { "No verified answer was available from this project or its Lead." }
+                finish(mut tx,r,Reply {status:FACT_BLOCK,output:"$FACT_BLOCK · ${if key.is_empty() { "project question" } else { key }}. $reason No action was approved. Retry after the source is available."})?
+            }
+        }?
+    }
+}
+
+priv fn fixture_fact_events(question: str, owner: bool, session: str) -> str {
+    let block = "```threadlane\n${std.json.encode(Plan { ask:question.clone(),owner })}\n```"
+    "{\"type\":\"thread.started\",\"thread_id\":${std.json.encode(session)}}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":${std.json.encode(block)}}}"
+}
+
+priv fn fixture_fact_reply(question: str, owner: bool, session: str) -> Reply {
+    let reply = Reply {status:DONE,output:fixture_fact_events(question,owner,session)}
+    unpack(mut reply,CODEX)
+    move reply
+}
+
+test "Local account fact after rejected handoff is metadata only and resumes once without a grant" {
+    provide { std.sys.Host, Setenv } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-facts-")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let before = std.os.env("PATH") ?? ""
+        defer set_env("PATH",before)
+        assert save_projects("$home/git","#!/bin/sh\ncase \"$$*\" in *'remote get-url origin') ;; *) exit 1;; esac\necho https://github.com/fixture/repo.git\n")
+        assert save_projects("$home/gh","#!/bin/sh\ncase \"$$*\" in 'api graphql --hostname github.com -f query=query('*'viewer{login}'*'nameWithOwner viewerPermission'*'owner=fixture -f name=repo') echo 'read' >> '$home/reads';; *) exit 1;; esac\necho 'stderr-private' >&2\necho '{\"data\":{\"viewer\":{\"login\":\"fixture-user\"},\"repository\":{\"nameWithOwner\":\"fixture/repo\",\"viewerPermission\":\"ADMIN\"}}}'\n")
+        let q = "Which GitHub account does Local use, and does it have write access to fixture/repo?"
+        assert save_projects("$home/codex","#!/bin/sh\ncase \"$$*\" in 'exec resume --json '*same*) ;; *) exit 1;; esac\nprintf '%s\\n' '${fixture_fact_events(q,true,"same")}'\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700","$home/git","$home/gh","$home/codex"])).status == DONE
+        set_env("PATH",home)
+        assert github_repo(home) == "fixture/repo"
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        tell_time(mut db)
+        add_project(mut db,home)?
+        let task = add_task(mut db,1,"Verify #1267",TASK,[])?
+        let _ = enqueue(mut db,task,Run { task:0,agent:"Codex",status:"",node:"Local",tree:"T-230-fixture" })?
+        let s = State { projects:[],home:home.clone() }
+        let _ = sync(mut db,mut s)?
+        let ask = Reply { status:DONE,session:"same",output:"```threadlane\n{\"ask\":\"Use ordinary approvals?\",\"interactive\":true,\"owner\":true}\n```" }
+        settle_turn(mut db,s,s.projects[0].runs[0],"$home/empty",ask)?
+        let _ = sync(mut db,mut s)?
+        assert s.projects[0].runs[1].prompt.starts_with(SENT_BACK) && waiting(s) == 0
+        let correction = s.projects[0].runs[1]
+        let cmd = turn(Ticket {agent:CODEX,node:"Local",tree:correction.tree.clone(),session:correction.session.clone(),prompt:correction.prompt.clone()},"",home)
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let reply = execute(cmd)
+        assert reply.output.trim() == fixture_fact_events(q,true,"same")
+        assert reply.status == DONE
+        unpack(mut reply,CODEX)
+        settle_turn(mut db,s,correction,"$home/empty",reply)?
+        let fresh = State { projects:[],home:home.clone() }
+        let _ = sync(mut db,mut fresh)?
+        assert waiting(fresh) == 0 && fresh.projects[0].runs[1].waiting == CHECK_FACT
+        resolve_facts(mut db,fresh)?
+        resolve_facts(mut db,fresh)?
+        let _ = sync(mut db,mut fresh)?
+        assert fresh.projects[0].runs.len() == 3 && waiting(fresh) == 0
+        let next = fresh.projects[0].runs[2]
+        assert next.session == "same" && next.node == "Local" && next.tree == "T-230-fixture" && !next.approved && !next.publish
+        assert next.prompt.contains("fixture-user") && next.prompt.contains("ADMIN") && !next.prompt.contains("stderr-private")
+        assert std.sys.Fs.read_text("$home/reads")? == "read\n" && db.query("SELECT id FROM decisions")?.is_empty()
+        settle_turn(mut db,fresh,next,"$home/empty",Reply { status:DONE,output:"```threadlane\n{\"github\":[{\"act\":\"comment\",\"number\":1267,\"text\":\"Review this change\"}]}\n```" })?
+        let _ = sync(mut db,mut fresh)?
+        let action = fresh.projects[0].runs[3]
+        assert action.publish && !action.approved && bound_repo(action).is_empty()
+    }
+}
+
+test "project facts reject mixed requests and stale capacity or foreign GitHub metadata" {
+    let p = Project { directory:"/mypi" }
+    let q = "Which mypi task owns #1278?"
+    assert fact_query(p,Plan {ask:q.clone(),owner:true}) == "issue 1278"
+    for plan in [Plan {ask:"Which mypi task owns #1278? Approve a push?",owner:true},Plan {ask:q.clone(),owner:true,interactive:true},Plan {ask:q.clone(),owner:true,options:["Allow","Deny"]},Plan {ask:"May I publish #1278?",owner:true},Plan {ask:"Project fact: github",owner:true},Plan {ask:"Project fact: worker other"}] { assert fact_query(p,plan).is_empty() }
+    let raw = "{\"data\":{\"viewer\":{\"login\":\"reader\"},\"repository\":{\"nameWithOwner\":\"fixture/repo\",\"viewerPermission\":\"READ\"}}}"
+    assert login_metadata(raw,"other/project").is_empty() && login_metadata(raw.replace("reader","invalid login"),"fixture/repo").is_empty()
+    assert login_metadata(raw.replace("READ","WRITE APPROVED"),"fixture/repo").is_empty()
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert board_fact(State { home:"/board" },p,Run {task:0,agent:"Codex",status:"",node:"Local"},"capacity","").is_empty()
+    }
+}
+
+test "missing hub evidence waits for a busy Lead once or ends blocked without an owner retry" {
+    for mode in ["absent","busy","expired","ignored"] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+            let db = open_store("/board")?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db,"/mypi")?
+            for name in [LEAD,"Engineer"] { assert save_member(mut db,[],Member {name:name.clone(),agent:"Codex",mode:3})?.is_empty() }
+            let talk = add_task(mut db,1,"Lead",CHAT,[])?
+            let task = add_task(mut db,1,"Find evidence",TASK,[])?
+            let _ = enqueue(mut db,talk,Run {task:0,agent:"Codex",role:LEAD,node:"Local",session:"lead",status:""})?
+            let _ = enqueue(mut db,task,Run {task:1,agent:"Codex",role:"Engineer",node:"Local",status:""})?
+            let s = State {home:"/board",projects:[]}
+            let _ = sync(mut db,mut s)?
+            if mode == "absent" { set_option(mut db,"lead:1",NO_LEAD)? }
+            settle_turn(mut db,s,s.projects[0].runs[1],"/none",fixture_fact_reply("Which mypi task owns #1278?",true,"child"))?
+            let _ = sync(mut db,mut s)?
+            resolve_facts(mut db,s)?
+            let _ = sync(mut db,mut s)?
+            follow_up(mut db,s)?
+            assert waiting(s) == 0 && s.projects[0].runs.len() == 2
+            if mode == "absent" {
+                assert s.projects[0].runs[1].status == FACT_BLOCK && !s.projects[0].runs[1].live
+                continue
+            }
+            assert s.projects[0].runs[1].fact_lead == talk && s.projects[0].tasks[1].goal == 0
+            finish(mut db,s.projects[0].runs[0],Reply {status:DONE,output:"Ready"})?
+            let _ = sync(mut db,mut s)?
+            follow_up(mut db,s)?
+            let fresh = State {home:"/board",projects:[]}
+            let _ = sync(mut db,mut fresh)?
+            follow_up(mut db,fresh)?
+            let turn = fresh.projects[0].runs[2].clone()
+            assert turn.session == "lead" && turn.prompt.contains("#1278") && waiting(fresh) == 0
+            if mode == "expired" {
+                fresh.projects[0].runs[1].since = 1
+                std.sys.Clock.sleep(std.time.seconds(1000))
+                resolve_facts(mut db,fresh)?
+                let _ = sync(mut db,mut fresh)?
+            }
+            let message = if mode == "ignored" { "No evidence" } else { "```threadlane\n{\"board\":[{\"act\":\"message\",\"task\":$task,\"text\":\"No active owner in the checked board.\"}]}\n```" }
+            settle_turn(mut db,fresh,turn,"/none",Reply {status:DONE,output:message})?
+            let _ = sync(mut db,mut fresh)?
+            resolve_facts(mut db,fresh)?
+            let _ = sync(mut db,mut fresh)?
+            assert waiting(fresh) == 0 && !fresh.projects[0].runs[1].live
+            if mode == "busy" {
+                assert fresh.projects[0].runs.len() == 4 && fresh.projects[0].runs[3].session == "child" && !fresh.projects[0].runs[3].approved
+            } else { assert fresh.projects[0].runs.len() == 3 && fresh.projects[0].runs[1].status == FACT_BLOCK }
+        }
+    }
+}
+
+test "project fact records distinguish registered PRs, checkouts, runs and completed workflow stages" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/mypi")?
+        let _ = db.exec("INSERT INTO tasks(id,project,title,rev) VALUES (133,1,'Inventory',0)")?
+        let w = insert_workflow(mut db,1,software_workflow(),"Investigate #1278")?
+        let s = State {home:"/board",projects:[]}
+        for id in w.tasks {
+            let _ = enqueue(mut db,id,Run {task:0,agent:"Codex",node:"Local",tree:"fixture-$id",status:""})?
+            let _ = sync(mut db,mut s)?
+            finish(mut db,s.projects[0].runs[s.projects[0].runs.len()-1],Reply {status:DONE,output:"Finished"})?
+        }
+        let _ = sync(mut db,mut s)?
+        let p = s.projects[0]
+        let r = Run {task:0,agent:"Codex",node:"Local",status:""}
+        let evidence = board_fact(s,p,r,"issue 1278","fixture/repo")
+        assert evidence.contains("W-134 stage records") && evidence.contains("do not establish current ownership")
+        let stages = board_fact(s,p,r,"workflow 134","")
+        for id in w.tasks { assert stages.contains("T-$id Done") }
+        for key in ["run 1","task 134","checkout 134"] { assert board_fact(s,p,r,key,"").contains("fixture-134") }
+        s.pulls = [Pull {task:134,url:"https://github.com/fixture/repo/pull/55",state:"OPEN"}]
+        assert board_fact(s,p,r,"pr 55","fixture/repo").contains("belongs to T-134")
+        assert board_fact(s,p,r,"pr 55","other/repo").is_empty()
+        s.pulls[0].follow = true
+        assert board_fact(s,p,r,"pr 55","fixture/repo").is_empty()
+        s.pulls[0].follow = false
+        s.pulls[0].state = "CLOSED"
+        assert board_fact(s,p,r,"pr 55","fixture/repo").is_empty()
+    }
+}
