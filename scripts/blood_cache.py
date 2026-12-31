@@ -23,6 +23,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 
 MARKER = ".threadlane-owned"
 MARKER_TEXT = "threadlane validation cache v1\n"
@@ -121,37 +122,45 @@ def ensure_owned_root(root: os.PathLike[str] | str) -> tuple[Path, Path]:
             raise CacheError(f"validation cache must be outside the checkout: {resolved}")
     except ValueError:
         pass
-    if not resolved.exists():
-        resolved.mkdir(mode=0o700, parents=True)
-        os.chmod(resolved, 0o700)
-    st = os.lstat(resolved)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-        raise CacheError(f"cache root is not an owned directory: {resolved}")
-    if st.st_mode & 0o077:
-        raise CacheError(f"cache root must have mode 0700: {resolved}")
-    marker = resolved / MARKER
-    if not marker.exists() and not marker.is_symlink():
-        if any(resolved.iterdir()):
-            if not marker.exists() and not marker.is_symlink():
-                raise CacheError(
-                    f"refusing unmarked non-empty cache directory: {resolved}")
-        try:
-            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        except FileExistsError:
-            pass
-        else:
+    # Concurrent first runs may both see a missing container. Lock its actual
+    # directory before claiming the marker, without injecting a lock into an
+    # unmarked user's existing directory or chmod'ing an existing path.
+    resolved.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root_fd = os.open(resolved, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fcntl.flock(root_fd, fcntl.LOCK_EX)
+        st = os.fstat(root_fd)
+        if _identity(st) != _identity(os.lstat(resolved)):
+            raise CacheError(f"cache root changed during initialization: {resolved}")
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise CacheError(f"cache root is not an owned directory: {resolved}")
+        if st.st_mode & 0o077:
+            raise CacheError(f"cache root must have mode 0700: {resolved}")
+        marker = resolved / MARKER
+        if not marker.exists() and not marker.is_symlink():
+            if any(resolved.iterdir()):
+                if not marker.exists() and not marker.is_symlink():
+                    raise CacheError(
+                        f"refusing unmarked non-empty cache directory: {resolved}")
             try:
-                os.write(fd, MARKER_TEXT.encode())
-            finally:
-                os.close(fd)
-    mst = os.lstat(marker)
-    if not stat.S_ISREG(mst.st_mode) or mst.st_uid != os.getuid():
-        raise CacheError(f"cache marker is not an owned file: {marker}")
-    if _read_small_regular(marker) != MARKER_TEXT:
-        raise CacheError(f"cache marker is not Threadlane's: {marker}")
-    cache = resolved / CACHE_NAME
-    _make_dir(cache, "compiler cache")
-    return resolved, cache
+                fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                try:
+                    os.write(fd, MARKER_TEXT.encode())
+                finally:
+                    os.close(fd)
+        mst = os.lstat(marker)
+        if not stat.S_ISREG(mst.st_mode) or mst.st_uid != os.getuid():
+            raise CacheError(f"cache marker is not an owned file: {marker}")
+        if _read_small_regular(marker) != MARKER_TEXT:
+            raise CacheError(f"cache marker is not Threadlane's: {marker}")
+        cache = resolved / CACHE_NAME
+        _make_dir(cache, "compiler cache")
+        return resolved, cache
+    finally:
+        os.close(root_fd)
 
 
 def external_cache(path: os.PathLike[str] | str) -> Path:
@@ -213,8 +222,23 @@ def _under(path: str, root: str) -> bool:
         return False
 
 
-def _validate_allowed_roots(allow_roots: list[Path]) -> tuple[str, ...]:
-    roots: list[str] = []
+RootIdentity = tuple[str, int, int]
+
+
+def _identity(st):
+    return st.st_dev, st.st_ino
+
+
+def _root_matches(root: RootIdentity) -> bool:
+    try:
+        st = _lstat(root[0])
+        return stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode) and st.st_uid == os.getuid() and _identity(st) == root[1:]
+    except OSError:
+        return False
+
+
+def _validate_allowed_roots(allow_roots: list[Path]) -> tuple[RootIdentity, ...]:
+    roots: list[RootIdentity] = []
     for item in allow_roots:
         root = absolute(item)
         try:
@@ -235,81 +259,124 @@ def _validate_allowed_roots(allow_roots: list[Path]) -> tuple[str, ...]:
             raise CacheError(f"allowed cleanup root is unavailable: {canonical}: {err}") from err
         if not stat.S_ISDIR(cst.st_mode) or stat.S_ISLNK(cst.st_mode) or cst.st_uid != os.getuid():
             raise CacheError(f"allowed cleanup root is not an owned real directory: {canonical}")
-        roots.append(canonical)
+        if _identity(st) != _identity(cst):
+            raise CacheError(f"allowed cleanup root changed: {root}")
+        roots.append((canonical, cst.st_dev, cst.st_ino))
     if not roots:
         raise CacheError("cleanup needs at least one explicit --allow-root")
-    return tuple(sorted(set(roots), key=len, reverse=True))
+    return tuple(sorted(set(roots), key=lambda r: len(r[0]), reverse=True))
 
 
-def _canonical_under(path: str, roots: tuple[str, ...]) -> tuple[str, str] | None:
+def _canonical_under(path: str, roots: tuple[RootIdentity, ...]) -> tuple[str, RootIdentity] | None:
     try:
         canonical = os.path.realpath(path)
     except (OSError, ValueError, RuntimeError):
         return None
     for root in roots:
-        if _under(canonical, root):
+        if _under(canonical, root[0]):
             return canonical, root
     return None
 
 
-def _probe_absent(canonical: str, root: str) -> bool:
-    # The allowed root must still be an accessible, owned directory. A
-    # disappeared/unreadable root is unknown, never evidence of absence.
+def _probe_origin(canonical: str, root: RootIdentity) -> bool | None:
+    """True=absent, False=present, None=unknown; verify every observed ancestor."""
+    if not _root_matches(root):
+        return None
     try:
-        rst = _lstat(root)
-    except OSError:
-        return False
-    if not stat.S_ISDIR(rst.st_mode) or stat.S_ISLNK(rst.st_mode) or rst.st_uid != os.getuid():
-        return False
-    try:
-        rel = os.path.relpath(canonical, root)
+        rel = os.path.relpath(canonical, root[0])
     except ValueError:
-        return False
+        return None
     if rel in ("", ".", "..") or rel.startswith(".." + os.sep):
-        return False
-    current = root
+        return None
+    current = root[0]
+    ancestors = [root]
+    def stable():
+        return all(_root_matches(a) for a in ancestors)
     for part in rel.split(os.sep):
         if not part or part == ".":
             continue
         if part == "..":
-            return False
+            return None
         current = os.path.join(current, part)
         try:
             st = _lstat(current)
         except FileNotFoundError:
-            # Every ancestor from the verified root to here was accessible.
-            return True
+            return True if stable() else None
         except OSError:
-            # PermissionError/EIO/ESTALE/ENOTDIR/ELOOP are unknown, not absent.
-            return False
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            return False
-    return False
+            return None
+        # Do not infer abandonment across a nested mount, symlink or foreign owner.
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_dev != root[1] or st.st_uid != os.getuid():
+            return None
+        ancestors.append((current, st.st_dev, st.st_ino))
+    return False if stable() else None
 
 
-def _store_eligible(store: Path, roots: tuple[str, ...]) -> bool:
+def _store_origin(store: Path) -> str | None:
     origin = store / "origin"
     try:
         ost = _lstat(origin)
         if not stat.S_ISREG(ost.st_mode) or stat.S_ISLNK(ost.st_mode) or ost.st_uid != os.getuid():
-            return False
+            return None
         if ost.st_size > ORIGIN_LIMIT:
-            return False
+            return None
         data = json.loads(_read_small_regular(origin, ORIGIN_LIMIT))
         if not isinstance(data, dict) or data.get("version") != 1:
-            return False
+            return None
         if data.get("kind") != 0 or data.get("slot") is not None:
-            return False
+            return None
         physical = data.get("physical_path")
         if not isinstance(physical, str) or not physical or "\0" in physical or not os.path.isabs(physical):
-            return False
+            return None
     except (OSError, ValueError, CacheError, UnicodeError):
-        return False
-    located = _canonical_under(physical, roots)
+        return None
+    return physical
+
+
+def _store_eligible(store: Path, roots: tuple[RootIdentity, ...]) -> bool:
+    physical = _store_origin(store)
+    located = _canonical_under(physical, roots) if physical else None
+    return located is not None and _probe_origin(*located) is True
+
+
+def _origin_witness(store: Path, roots: tuple[RootIdentity, ...], st, present_only: bool) -> list | None:
+    physical = _store_origin(store)
+    located = _canonical_under(physical, roots) if physical else None
     if located is None:
-        return False
+        return None
     canonical, root = located
-    return _probe_absent(canonical, root)
+    observed = _probe_origin(canonical, root)
+    if observed is None or (present_only and observed is not False):
+        return None
+    return [canonical, list(root), st.st_dev, st.st_ino]
+
+
+def _read_witnesses(path: Path) -> dict:
+    try:
+        st = _lstat(path)
+    except FileNotFoundError:
+        return {}
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > 8 * 1024 * 1024:
+        raise CacheError("validation origin witness file is unavailable or invalid")
+    try:
+        data = json.loads(_read_small_regular(path, 8 * 1024 * 1024))
+    except (ValueError, UnicodeError) as err:
+        raise CacheError("invalid validation origin witness data") from err
+    if not isinstance(data, dict):
+        raise CacheError("invalid validation origin witness data")
+    return data
+
+
+def _write_witnesses(path: Path, values: dict) -> None:
+    # Cache root is private; publish the metadata atomically under prune lock.
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".origins-", delete=False) as f:
+            tmp = Path(f.name)
+            json.dump(values, f, sort_keys=True)
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None and tmp.exists():
+            tmp.unlink()
 
 
 def _tree_bytes(path: Path) -> int:
@@ -325,7 +392,7 @@ def _tree_bytes(path: Path) -> int:
     return total
 
 
-def cleanup_abandoned(cache: Path, allow_roots: list[Path], dry_run: bool) -> dict:
+def cleanup_abandoned(cache: Path, allow_roots: list[Path], dry_run: bool, *, verified_only: bool = False) -> dict:
     roots = _validate_allowed_roots(allow_roots)
     cache = absolute(cache)
     _owned_dir(cache, "compiler cache", mode_check=True)
@@ -347,6 +414,9 @@ def cleanup_abandoned(cache: Path, allow_roots: list[Path], dry_run: bool) -> di
             entries = sorted(os.scandir(ws), key=lambda e: e.name)
         except OSError as err:
             raise CacheError(f"workspace cache is unreadable: {ws}: {err}") from err
+        witness_path = cache / ".threadlane-origin-witnesses.json"
+        witnesses = _read_witnesses(witness_path) if verified_only else {}
+        next_witnesses = {}
         for entry in entries:
             if not STORE_NAME.fullmatch(entry.name):
                 continue
@@ -358,6 +428,18 @@ def cleanup_abandoned(cache: Path, allow_roots: list[Path], dry_run: bool) -> di
                 continue
             report["scanned"] += 1
             store = Path(entry.path)
+            if verified_only:
+                existing = witnesses.get(entry.name)
+                present = _origin_witness(store, roots, st, present_only=True)
+                if present is not None:
+                    next_witnesses[entry.name] = present
+                elif existing is not None:
+                    next_witnesses[entry.name] = existing
+                # Automatic sweeps need evidence this *store* previously had a live
+                # source under the same root identity. Legacy/unseen origins are kept.
+                if existing is None or _origin_witness(store,roots,st,present_only=False) != existing:
+                    report["kept"] += 1
+                    continue
             if not _store_eligible(store, roots):
                 report["kept"] += 1
                 continue
@@ -385,8 +467,15 @@ def cleanup_abandoned(cache: Path, allow_roots: list[Path], dry_run: bool) -> di
                     continue
                 try:
                     size = _tree_bytes(store)
+                    if not _store_eligible(store, roots) or _identity(_lstat(store)) != _identity(st):
+                        report["kept"] += 1
+                        continue
+                    if verified_only and _origin_witness(store, roots, st, present_only=False) != witnesses.get(entry.name):
+                        report["kept"] += 1
+                        continue
                     if not dry_run:
                         shutil.rmtree(store)
+                        next_witnesses.pop(entry.name, None)
                 except OSError:
                     report["kept"] += 1
                     continue
@@ -395,6 +484,8 @@ def cleanup_abandoned(cache: Path, allow_roots: list[Path], dry_run: bool) -> di
                 report["removed_stores"].append(entry.name)
             finally:
                 _close_store_lock(lock)
+        if verified_only and not dry_run:
+            _write_witnesses(witness_path,next_witnesses)
         return report
 
 
@@ -451,7 +542,7 @@ def maintain_owned(root: Path, cache: Path, max_gb: int, clean: bool, prune: boo
     with exclusive_lock(root / ".lock"):
         if clean:
             try:
-                cleanup_abandoned(cache, _default_cleanup_roots(), dry_run=False)
+                cleanup_abandoned(cache, _default_cleanup_roots(), dry_run=False, verified_only=True)
             except (OSError, CacheError) as err:
                 print(f"blood_cache: abandoned-store cleanup skipped: {err}", file=sys.stderr)
         if prune:

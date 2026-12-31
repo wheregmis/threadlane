@@ -47,7 +47,7 @@ class CacheTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="threadlane-cache-test-")
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.blood = self.bin / "blood"
@@ -440,6 +440,63 @@ sys.exit(2)
             self.assertEqual(git(base if role == "base" else head, "status", "--porcelain"), "")
         self.assertTrue((cache_root / blood_cache.MARKER).is_file())
 
+
+class RootReplacement(unittest.TestCase):
+    def test_replaced_allowed_root_is_unknown_not_abandoned(self):
+        with tempfile.TemporaryDirectory(prefix="threadlane-root-replacement-") as tmp:
+            base=Path(tmp)
+            cache=base/"cache"; cache.mkdir(mode=0o700)
+            root=base/"worktrees"; root.mkdir()
+            physical=root/"live"/"blood"; physical.mkdir(parents=True)
+            (physical/"source").write_text("live workspace")
+            store=cache/"v1"/"ws"/("a"*32); store.mkdir(parents=True)
+            (store/"origin").write_text(json.dumps({"version":1,"kind":0,"slot":None,"physical_path":str(physical)}))
+            (store/"blob").write_bytes(b"x"*4096)
+            old=root.stat()
+            moved=base/"disconnected-mount"
+            real=blood_cache._store_eligible
+            switched=False
+            def after_validation(store_arg, roots):
+                nonlocal switched
+                if not switched:
+                    root.rename(moved)
+                    root.mkdir()
+                    switched=True
+                    self.assertNotEqual((old.st_dev,old.st_ino),(root.stat().st_dev,root.stat().st_ino))
+                return real(store_arg,roots)
+            with mock.patch.object(blood_cache,"_store_eligible",side_effect=after_validation):
+                report=blood_cache.cleanup_abandoned(cache,[root],dry_run=True)
+            self.assertTrue((moved/"live"/"blood"/"source").is_file())
+            self.assertTrue(store.is_dir()) # dry-run, no deletion
+            print(report)
+            self.assertEqual(report["removed"],0,"replaced root is not proof workspace was abandoned")
+    def test_automatic_cleanup_requires_prior_live_origin_and_stable_root(self):
+        with tempfile.TemporaryDirectory(prefix="threadlane-origin-witness-") as tmp:
+            base=Path(tmp); cache=base/"cache"; cache.mkdir(mode=0o700)
+            root=base/"worktrees"; root.mkdir()
+            def store(name, physical):
+                path=cache/"v1"/"ws"/(name*32); path.mkdir(parents=True)
+                (path/"origin").write_text(json.dumps({"version":1,"kind":0,"slot":None,"physical_path":str(physical)}))
+                return path
+            unseen=store("a",root/"already-missing")
+            live=root/"live";live.mkdir(); witnessed=store("b",live)
+            second=root/"second";second.mkdir(); replaced=store("c",second)
+            report=blood_cache.cleanup_abandoned(cache,[root],dry_run=True,verified_only=True)
+            self.assertEqual(report["removed"],0)
+            self.assertFalse((cache/".threadlane-origin-witnesses.json").exists())
+            report=blood_cache.cleanup_abandoned(cache,[root],dry_run=False,verified_only=True)
+            self.assertEqual(report["removed"],0)
+            live.rmdir()
+            report=blood_cache.cleanup_abandoned(cache,[root],dry_run=False,verified_only=True)
+            self.assertEqual(report["removed_stores"],["b"*32]);self.assertFalse(witnessed.exists());self.assertTrue(unseen.exists())
+            root.rename(base/"disconnected");root.mkdir()
+            report=blood_cache.cleanup_abandoned(cache,[root],dry_run=False,verified_only=True)
+            self.assertEqual(report["removed"],0);self.assertTrue(replaced.exists());self.assertTrue((base/"disconnected"/"second").exists())
+            # Untrusted/malformed metadata never turns into an authority to delete.
+            (cache/".threadlane-origin-witnesses.json").write_text("not json")
+            with self.assertRaises(blood_cache.CacheError):
+                blood_cache.cleanup_abandoned(cache,[root],dry_run=False,verified_only=True)
+            self.assertTrue(unseen.exists() and replaced.exists())
 
 if __name__ == "__main__":
     unittest.main()

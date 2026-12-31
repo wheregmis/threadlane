@@ -1360,7 +1360,11 @@ canonical path is under a verified allowed root; active stores (held by a Blood 
 unknown files, worktrees, patches, logs, credentials and unrelated directories stay untouched.
 Cleanup fails closed on missing or unreadable roots, inaccessible/EIO path probes, symlinked
 cache parents, and any path that resolves outside an allowed root, then revalidates under the
-workspace lock immediately before removal. Use `--dry-run` first, and `--cache DIR` for an older
+workspace lock immediately before removal, including directory device and inode identities.
+Automatic sweeps require a previously observed live origin for that exact store and root;
+unknown or legacy origins are retained, including when a mount/root is replaced or unavailable.
+The official bounded prune still runs. For explicit `clean-abandoned` on older stores, confirm
+that the intended source volume is mounted and use `--dry-run` first. Use `--cache DIR` for an older
 explicit cache such as `/private/tmp/blood-cache-501`. Task worktrees and branches are reclaimed
 only by Threadlane's own cleanup, not by this cache helper.
 
