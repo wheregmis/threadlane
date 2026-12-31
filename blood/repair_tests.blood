@@ -260,7 +260,7 @@ test "Inbox keeps a persisted repair state and original evidence visible after r
     s.projects[0].tasks.push(Task { id: 23, text: "Fix export" })
     s.pulls.push(Pull { task: 23, url: url.clone(), state: "CLOSED", words: "Closed", news: [] })
     let intent = RepairIntent { task: 23, run: 1, state: REPAIR_CLOSED, reason: "The pull request is closed.",
-        evidence: [RepairEvidence { task: 23, url: url.clone(), repo: "a/b", number: 7, head: head.clone(), news: [News { key: "checks $head", text: "Failed checks:\n- CI" }] }] }
+        evidence: [RepairEvidence { task: 23, url: url.clone(), repo: "a/b", number: 7, head: head.clone(), base: REPAIR_BASE_SHA.clone(), news: [News { key: "checks $head", text: "Failed checks:\n- CI" }] }] }
     s.options.push(Choose { name: repair_key(23), value: std.json.encode(intent) })
     navigate(mut s, .Inbox)
     w.invalidate()
@@ -272,4 +272,102 @@ test "Inbox keeps a persisted repair state and original evidence visible after r
     assert w.rect_of(card.child("repair")).is_some() && w.rect_of(card.child("preserved")).is_some()
     assert w.control(card.child("act").child("skip").child("action")).is_some()
     assert w.control(card.child("act").child("fix").child("action")).is_none()
+}
+
+test "repair refuses legacy missing base and moved base with unchanged head and news" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-repair-base-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$home/code") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("$home/github-cache") ?? fail bsqlite.Error.Io
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "$home/code")?
+        set_mode(mut db, 1, 0)?
+        let task = add_task(mut db, 1, "Fix export", TASK, [])?
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", node: "Local", tree: "T-1-a", session: "s-1", status: "" })?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE' WHERE task = ?", [num(task)])?
+        let url = "https://github.com/acme/repo/pull/7"
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let old_base = REPAIR_BASE_SHA.clone()
+        let new_base = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        let _ = run_sql(mut db, "INSERT INTO pulls(task,url,state) VALUES(?,?,'OPEN')", [num(task), txt(url)])?
+        let pr = GithubPull { number: 7, url: url.clone(), state: "OPEN", headRefOid: head.clone(), baseRefOid: old_base.clone(), headRefName: "threadlane-blood/T-1-a", headRepository: "acme/repo", isCrossRepository: false, ownership_hold: "", meta_at: unix_now(), detail_at: unix_now(), statusCheckRollup: [GhCheck { name: "CI", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://x/1" }] }
+        pr.detail_mark = detail_mark(pr)
+        assert save_projects(cache_path(home, "acme/repo"), std.json.encode(GithubCache { repo: "acme/repo", rows: [pr.clone()] }))
+        let shown = read_pull(std.json.encode(pr), "[]")
+        assert shown.news.len() == 1 && shown.news[0].key == "checks $head"
+        store_pull(mut db, Pull { task: task, url: url.clone(), state: "OPEN", news: shown.news.clone() }, head.clone())?
+        let legacy = RepairIntent { task: task, project: 1, run: 1, agent: "Codex", node: "Local", session: "s-1", tree: "T-1-a", evidence: [RepairEvidence { task: task, url: url.clone(), repo: "acme/repo", number: 7, head: head.clone(), news: shown.news.clone() }], state: REPAIR_REFRESH, requested: unix_now() }
+        save_repair_intent(mut db, legacy.clone())?
+        let s = State { home: home.clone(), projects: [] }
+        let _ = sync(mut db, mut s)?
+        reconcile_repair_intents(mut db, mut s, unix_now())?
+        let refused_legacy = read_repair_intent(mut db, task)? ?? fail bsqlite.Error.Io
+        assert refused_legacy.state == REPAIR_CHANGED && refused_legacy.reason.contains("base") && refused_legacy.evidence[0].base.is_empty()
+        assert s.projects[0].runs.len() == 1
+        let moved_ev = RepairEvidence { base: old_base.clone(), ..legacy.evidence[0].clone() }
+        save_repair_intent(mut db, RepairIntent { state: REPAIR_REFRESH, reason: "", checked: 0, requested: unix_now(), evidence: [moved_ev], ..legacy.clone() })?
+        let pr2 = pr.clone()
+        pr2.baseRefOid = new_base
+        assert save_projects(cache_path(home, "acme/repo"), std.json.encode(GithubCache { repo: "acme/repo", rows: [pr2] }))
+        reconcile_repair_intents(mut db, mut s, unix_now())?
+        let refused_base = read_repair_intent(mut db, task)? ?? fail bsqlite.Error.Io
+        assert refused_base.state == REPAIR_CHANGED && refused_base.reason.contains("base changed") && refused_base.evidence[0].base == old_base
+        assert s.projects[0].runs.len() == 1
+        // A fresh request binds the observed new base and resumes once.
+        let _ = sync(mut db, mut s)?
+        fix_shown_news(mut db, mut s, task, [Pull { task: task, url: url.clone(), state: "OPEN", news: shown.news.clone() }], true)?
+        let _ = sync(mut db, mut s)?
+        assert read_repair_intent(mut db, task)?.is_none()
+        assert s.projects[0].runs.len() == 2
+    }
+}
+
+test "integrated hub finished retains partial blocker and failure dependency gating" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let parent = add_task(mut db, 1, "Implement export", TASK, [])?
+        let child = add_task(mut db, 1, "Document export", TASK, [parent])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let id = enqueue(mut db, parent, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s-1", tree: "T-$parent-a" })?
+        let _ = sync(mut db, mut s)?
+        let r = s.projects[0].runs[run_in(s.projects[0], id) ?? fail bsqlite.Error.Io].clone()
+        finish(mut db, r, Reply { status: DONE, output: "Implemented.\n```task-outcome\n{\"outcome\":\"partial\",\"remaining\":[\"run client acceptance\"],\"checks\":[\"focused tests passed\"]}\n```" })?
+        let _ = sync(mut db, mut s)?
+        let pk = spot(s.projects[0], parent) ?? fail bsqlite.Error.Usage
+        let ck = spot(s.projects[0], child) ?? fail bsqlite.Error.Usage
+        let done = s.projects[0].runs[run_in(s.projects[0], id) ?? fail bsqlite.Error.Io]
+        assert done.status == DONE && done.routine_result == "partial" && unfinished(done) && !finished(s.projects[0], pk)
+        assert unmet(s.projects[0], ck) == "T-$parent"
+        let _ = run_sql(mut db, "UPDATE runs SET routine_result = 'failure' WHERE id = ?", [num(id)])?
+        let _ = sync(mut db, mut s)?
+        let failed = s.projects[0].runs[run_in(s.projects[0], id) ?? fail bsqlite.Error.Io]
+        assert unfinished(failed) && !finished(s.projects[0], pk) && unmet(s.projects[0], ck) == "T-$parent"
+        let blocked = add_task(mut db, 1, "Blocked export", TASK, [])?
+        let blocked_child = add_task(mut db, 1, "Blocked document", TASK, [blocked])?
+        let _ = sync(mut db, mut s)?
+        let bid = enqueue(mut db, blocked, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s-2", tree: "T-$blocked-a" })?
+        let _ = sync(mut db, mut s)?
+        let br = s.projects[0].runs[run_in(s.projects[0], bid) ?? fail bsqlite.Error.Io].clone()
+        finish(mut db, br, Reply { status: DONE, output: "Blocked.\n```task-outcome\n{\"outcome\":\"blocker\",\"remaining\":[\"link the client repository\"],\"checks\":[\"origin check failed\"]}\n```" })?
+        let _ = sync(mut db, mut s)?
+        let bk = spot(s.projects[0], blocked) ?? fail bsqlite.Error.Usage
+        let bck = spot(s.projects[0], blocked_child) ?? fail bsqlite.Error.Usage
+        let bdone = s.projects[0].runs[run_in(s.projects[0], bid) ?? fail bsqlite.Error.Io]
+        assert bdone.routine_result == "blocker" && unfinished(bdone) && !finished(s.projects[0], bk)
+        assert unmet(s.projects[0], bck) == "T-$blocked"
+        let cid = enqueue(mut db, blocked_child, Run { task: 0, agent: "Codex", status: "", node: "Local" })?
+        let _ = sync(mut db, mut s)?
+        let choice = choose(s, 0, run_in(s.projects[0], cid) ?? 0)
+        assert choice.node.is_empty() && choice.reason == "Waits for T-$blocked"
+        reconcile_repair_intents(mut db, mut s, unix_now())?
+        let _ = sync(mut db, mut s)?
+        assert !finished(s.projects[0], bk) && unmet(s.projects[0], bck) == "T-$blocked"
+    }
 }

@@ -16,6 +16,7 @@ const REPAIR_RETRY: i64 = 10
     repo: str = ""
     number: u64 = 0
     head: str = ""
+    base: str = ""
     news: Vec<News> = []
     follow: bool = false
 }
@@ -114,6 +115,16 @@ priv fn repair_news_head(n: News) -> str {
     ""
 }
 
+priv fn repair_news_base(n: News) -> str {
+    if n.key.starts_with("review ") {
+        let parts = n.key.split(" ")
+        if parts.len() == 3 {
+            if review_pin(parts[1]) is .Some((_, _, _, base)) && workspace_sha(base) { return base.clone() }
+        }
+    }
+    ""
+}
+
 fn repair_evidence(s: State, shown: Vec<Pull>) -> Vec<RepairEvidence> needs { std.sys.Fs } {
     let out: Vec<RepairEvidence> = []
     for x in shown {
@@ -121,16 +132,24 @@ fn repair_evidence(s: State, shown: Vec<Pull>) -> Vec<RepairEvidence> needs { st
         let (repo, number) = github_url(x.url) ?? continue
         let cached = cached_pr(github_cached(s.home, repo), number)
         let head = ""
+        let base = ""
         let conflict = false
+        let base_conflict = false
         for n in x.news {
             let h = repair_news_head(n)
             if !h.is_empty() {
                 if !head.is_empty() && head != h { conflict = true } else if head.is_empty() { head = h.clone() }
             }
+            let b = repair_news_base(n)
+            if !b.is_empty() {
+                if !base.is_empty() && base != b { base_conflict = true } else if base.is_empty() { base = b.clone() }
+            }
         }
         if conflict { head = "" }
+        if base_conflict { base = "" }
         if head.is_empty() && cached is .Some(p) && workspace_sha(p.headRefOid) { head = p.headRefOid.clone() }
-        out.push(RepairEvidence { task: x.task, url: x.url.clone(), repo: repo.clone(), number: number, head: head.clone(), news: x.news.clone(), follow: x.follow })
+        if base.is_empty() && cached is .Some(p) && workspace_sha(p.baseRefOid) { base = p.baseRefOid.clone() }
+        out.push(RepairEvidence { task: x.task, url: x.url.clone(), repo: repo.clone(), number: number, head: head.clone(), base: base.clone(), news: x.news.clone(), follow: x.follow })
     }
     move out
 }
@@ -140,7 +159,7 @@ fn repair_evidence_ready(evidence: Vec<RepairEvidence>, shown: Vec<Pull>) -> boo
     for x in shown { if !x.news.is_empty() { wanted += 1 } }
     if wanted == 0 || evidence.len() != wanted { return false }
     for e in evidence {
-        if e.repo.is_empty() || e.number == 0 || !workspace_sha(e.head) || e.news.is_empty() { return false }
+        if e.repo.is_empty() || e.number == 0 || !workspace_sha(e.head) || !workspace_sha(e.base) || e.news.is_empty() { return false }
     }
     true
 }
@@ -155,7 +174,7 @@ priv fn repair_news_same(a: Vec<News>, b: Vec<News>) -> bool {
 priv fn repair_identity(intent: RepairIntent) -> str {
     let parts: Vec<str> = ["${intent.task}", "${intent.project}", "${intent.run}", intent.agent.clone(), intent.role.clone(), intent.model.clone(), intent.node.clone(), intent.session.clone(), intent.tree.clone()]
     for e in intent.evidence {
-        parts.push("${e.task}:${e.url}:${e.repo}:${e.number}:${e.head}:${std.json.encode(e.news)}:${e.follow}")
+        parts.push("${e.task}:${e.url}:${e.repo}:${e.number}:${e.head}:${e.base}:${std.json.encode(e.news)}:${e.follow}")
     }
     std.json.encode(parts)
 }
@@ -213,8 +232,17 @@ priv fn repair_verdict(mut db: bsqlite.Database, home: str, intent: RepairIntent
         if pr.state != "OPEN" {
             return ("closed", "The pull request is ${if pr.state == "MERGED" { "merged" } else { "closed" }}.")
         }
+        if !workspace_sha(e.base) {
+            return ("changed", "The saved repair request has no exact base commit. Ask again to confirm the current base.")
+        }
+        if !workspace_sha(pr.baseRefOid) {
+            return ("failed", "GitHub did not return an exact base commit.")
+        }
         if pr.headRefOid != e.head {
             return ("changed", "The pull request head changed from ${short_label(e.head, 12)} to ${short_label(pr.headRefOid, 12)}.")
+        }
+        if pr.baseRefOid != e.base {
+            return ("changed", "The pull request base changed from ${short_label(e.base, 12)} to ${short_label(pr.baseRefOid, 12)}.")
         }
         let live_p = pr.clone()
         without_publication_images(mut db, e.repo, mut live_p)?
