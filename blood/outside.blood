@@ -58,7 +58,13 @@ priv fn image_receipt(repo: str, number: u64, expected: str, raw: str) -> Option
 }
 
 /// Put the image on its own branch and show it in a comment on pull request `number`.
-fn post_image(tree: str, repo: str, d: Deed, sha: str, number: u64) -> Reply needs { std.sys.Process, std.sys.Fs } {
+priv fn image_gh(tree: str, login: str,args: Vec<str>) -> Reply needs {std.sys.Process} {
+    let words=args.clone()
+    if !login.is_empty() {words.push("--hostname");words.push("github.com")}
+    gh(tree,words)
+}
+
+fn post_image(tree: str, repo: str, d: Deed, sha: str, number: u64, login: str = "") -> Reply needs { std.sys.Process, std.sys.Fs } {
     let gone = Reply { status: DEED_FAILED, output: "${d.file} changed after you were asked, so it was not sent." }
     let .Some(raw) = read_image(tree, d.file) else { return move gone }
     let tmp = std.test.TempDir.new_in("$tree/$IMAGES_DIR", "send-") ?? return Reply { status: DEED_FAILED, output: "Cannot write to $tree." }
@@ -66,28 +72,30 @@ fn post_image(tree: str, repo: str, d: Deed, sha: str, number: u64) -> Reply nee
     let body = "${tmp.path()}/body"
     if !save_projects(body, "{\"encoding\":\"base64\",\"content\":\"${std.enc.base64_str(raw.view_of(), .Standard)}\"}") { return Reply { status: DEED_FAILED, output: "Cannot write to $tree." } }
     let at = "repos/$repo"
-    let blob = gh(tree, ["api", "$at/git/blobs", "--input", body.clone(), "--jq", ".sha"])
+    let blob = image_gh(tree,login,["api", "$at/git/blobs", "--input", body.clone(), "--jq", ".sha"])
     if blob.status != DONE { return move blob }
     // Nothing shows it yet, and GitHub drops what nothing refers to.
     if blob.output != sha { return move gone }
     let name = "image.${picture_kind(raw.view_of())}"
     if !save_projects(body, "{\"tree\":[{\"path\":\"$name\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":\"$sha\"}]}") { return Reply { status: DEED_FAILED, output: "Cannot write to $tree." } }
-    let dir = gh(tree, ["api", "$at/git/trees", "--input", body.clone(), "--jq", ".sha"])
+    let dir = image_gh(tree,login,["api", "$at/git/trees", "--input", body.clone(), "--jq", ".sha"])
     if dir.status != DONE { return move dir }
-    let commit = gh(tree, ["api", "$at/git/commits", "-f", "message=Image for #$number", "-f", "tree=${dir.output}", "--jq", ".sha"])
+    let commit = image_gh(tree,login,["api", "$at/git/commits", "-f", "message=Image for #$number", "-f", "tree=${dir.output}", "--jq", ".sha"])
     if commit.status != DONE { return move commit }
-    let made = gh(tree, ["api", "$at/git/refs", "-f", "ref=refs/heads/${image_branch(sha)}", "-f", "sha=${commit.output}", "--jq", ".ref"])
+    let made = image_gh(tree,login,["api", "$at/git/refs", "-f", "ref=refs/heads/${image_branch(sha)}", "-f", "sha=${commit.output}", "--jq", ".ref"])
     // The same image was sent before. Its branch keeps it.
     if made.status != DONE {
-        let old = gh(tree, ["api", "$at/git/ref/heads/${image_branch(sha)}", "--jq", ".object.sha"])
+        let old = image_gh(tree,login,["api", "$at/git/ref/heads/${image_branch(sha)}", "--jq", ".object.sha"])
         if old.status != DONE { return move made }
         commit = move old
     }
-    let home = gh(tree, ["api", at.clone(), "--jq", ".html_url"])
+    let home = image_gh(tree,login,["api", at.clone(), "--jq", ".html_url"])
     if home.status != DONE { return move home }
-    let words = headline(d.text.replace("[", "(").replace("]", ")"), 200)
-    let expected = "![${if words.is_empty() { "Screenshot" } else { words }}](${home.output}/blob/${commit.output}/$name?raw=true)"
-    let posted = gh(tree, ["api", "$at/issues/$number/comments", "-f", "body=$expected", "--jq", "{node_id, updated_at, user: {login: .user.login}, body, html_url}"])
+    let (caption,footer)=split_footer(d.text)
+    let words = headline(caption.replace("[", "(").replace("]", ")"), 200)
+    let expected = "![${if words.is_empty() { "Screenshot" } else { words }}](${home.output}/blob/${commit.output}/$name?raw=true)${if footer.is_empty() { "" } else { "\n\n$footer" }}"
+    if !login.is_empty() && verified_publisher(tree,"gh")!=login { return Reply {status:DEED_FAILED,output:"Cannot confirm the approved GitHub publisher. No image comment was posted."} }
+    let posted = image_gh(tree,login,["api", "$at/issues/$number/comments", "-f", "body=$expected", "--jq", "{node_id, updated_at, user: {login: .user.login}, body, html_url}"])
     if posted.status != DONE { return move posted }
     if image_receipt(repo, number, expected, posted.output) is .Some(receipt) { posted.images_sent.push(receipt) }
     let url = read(posted.output, "html_url")

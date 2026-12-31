@@ -109,7 +109,7 @@ fn review_result(output: str) -> str {
 
 // A read-only agent supplies text only. The hub owns the repository, identity,
 // review task, revision and publication plan, and always asks the owner.
-fn propose_verdict(mut db: bsqlite.Database, s: State, r: Run, reply: Reply) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+fn propose_verdict(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, dir: str="") -> bool needs { std.sys.Fs,std.sys.Process } fails { bsqlite.Error } {
     if r.publish || r.stop || reply.status != DONE || !reply.changes.is_empty() || !r.prompt.ends_with(VERDICT_FORM) || guest_of(s,r.node) > 0 { return false }
     let i = project_of(s,r.id) ?? return false
     let p = s.projects[i]
@@ -120,17 +120,23 @@ fn propose_verdict(mut db: bsqlite.Database, s: State, r: Run, reply: Reply) -> 
     if method.is_empty() { return false }
     let number = std.json.decode<u64>(n) ?? return false
     let previous = previous_review(p,repo,number)
-    let title = "Reviewed by ${run_name(r)} · T-${task.id}${if previous.is_empty() { "" } else { "\nPrevious review: $previous" }}"
+    let author=if dir.is_empty() {stamped_author(r,reply.attribution)} else {executed_author(r,read_ticket(dir))}
+    // Review submission is a local publication, even if the independent
+    // reviewer ran on a worker. Bind the actual local publisher, never the
+    // reviewer's possibly different remote GitHub account.
+    let login=if dir.is_empty() {""} else {verified_publisher(p.directory,"gh")}
+    let name=if author.agent.is_empty() {"Threadlane agent"} else {run_name(author)}
+    let title = "Reviewed by $name · T-${task.id}${if previous.is_empty() { "" } else { "\nPrevious review: $previous" }}"
     db.transaction_immediate { mut tx =>
         let current = read_sql(mut tx,"SELECT r.id FROM runs r JOIN tasks t ON r.task=t.id WHERE r.id=? AND t.id=? AND t.project=? AND t.base=? AND t.gone=0 AND r.live=1 AND r.stop=0 AND r.rev=? AND r.prompt=? AND r.agent=? AND r.role=?",[num(r.id),num(task.id),num(p.id),txt(task.base),num(r.rev),txt(r.prompt),txt(r.agent),txt(r.role)])?
         if current.is_empty() { return false }
         let trusted = if r.delegated == "review" && r.role == "Reviewer" && can_delegate(s,p,r) { trusted_id(mut tx,p.id)? } else { "" }
-        let d = Deed { act:"verdict", to:repo, number, at:head, base, title, method, text:reply.output.trim(), args:[trusted] }
+        let d = Deed { act:"verdict", to:repo, number, at:head, base, title, method, text:signed_body(reply.output.trim(),agent_footer(author,login),false), args:[trusted] }
         if !claim_current(mut tx, r)? { return false }
         finish(mut tx,r,reply,true)?
         let id = enqueue(mut tx,task.id,Run {task:0,agent:r.agent.clone(),node:"Local",status:QUEUED,prompt:deed_words(d),publish:true,approved:false})?
         if id == 0 { fail bsqlite.Error.Io }
-        let _ = run_sql(mut tx,"UPDATE runs SET plan=? WHERE id=?",[txt(std.json.encode(Plan {github:[d]})),num(id)])?
+        let _ = run_sql(mut tx,"UPDATE runs SET plan=? WHERE id=?",[txt(std.json.encode(Plan {github:[d],github_login:login.clone()})),num(id)])?
         true
     }?
 }

@@ -117,6 +117,9 @@ priv fn publish_current_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u
     let legacy = explicit == "PR T-$task"
     let wording = if legacy { manual_draft(s.view.follow, task) } else { Deed {} }
     let draft = draft_wording_for_run(s, s.projects[i], k, r.id)
+    let stamp=recorded_attribution(s,r.id)
+    let author=stamped_author(r,stamp)
+    let login=stamped_login(stamp)
     let unsent = s.pulls.any(|x| x.task == task && x.url.is_empty() && x.behind == r.id)
     if wording_needed(s, s.projects[i], run) || legacy || unsent {
         if legacy {
@@ -126,7 +129,11 @@ priv fn publish_current_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u
                 s.view.notice = draft_wording_notice(task)
                 return
             }
-            run.plan = std.json.encode(Plan { github: [wording] })
+            let deeds: Vec<Deed>=[wording]
+            if !fresh_deeds_problem(deeds).is_empty() {s.view.notice="Review the public summary without a supplied attribution footer.";return}
+            attribute_deeds(mut deeds,author,login)
+            if !deeds_problem(deeds).is_empty() { s.view.notice="Review the public summary including attribution; no draft was queued.";return }
+            run.plan = std.json.encode(Plan { github: deeds, github_login:login.clone() })
         } else {
             let title = draft_effective_title(draft)
             let text = draft_effective_text(draft)
@@ -135,7 +142,11 @@ priv fn publish_current_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u
                 return
             }
             let words = Deed { act: "pull_request", title: title.trim(), text: text.trim(), base: draft.base.clone(), replace: draft.replace, wip:draft.wip }
-            run.plan = std.json.encode(Plan { github: [words] })
+            let deeds: Vec<Deed>=[words]
+            if !fresh_deeds_problem(deeds).is_empty() {s.view.notice="Review the public summary without a supplied attribution footer.";return}
+            attribute_deeds(mut deeds,author,login)
+            if !deeds_problem(deeds).is_empty() { s.view.notice="Review the public summary including attribution; no draft was queued.";return }
+            run.plan = std.json.encode(Plan { github: deeds, github_login:login.clone() })
         }
     }
     if queue_in_tx(mut db, mut s, i, k, run)? && !run.plan.is_empty() { s.view.follow = "" }

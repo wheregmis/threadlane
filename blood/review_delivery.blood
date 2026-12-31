@@ -65,6 +65,7 @@ fn preview_verdict(t: Ticket, dir: str, program: str) -> Request needs { std.sys
     let target = review_identity(dir,d,program)
     if !target.problem.is_empty() { return Request { problem:target.problem.clone() } }
     let as_user = read(target.subject,"login")
+    if !t.github_login.is_empty() && t.github_login != as_user { return Request {problem:"The approved GitHub publisher changed. Request the review again."} }
     Request { question:"Submit GitHub review ${target.about} as @$as_user on ${d.to}#${d.number}?\n\n${review_body(d)}", seen:[target] }
 }
 
@@ -88,7 +89,7 @@ priv fn review_receipt(target: Seen, d: Deed, program: str) -> Reply needs { std
 
 fn post_verdict(home: str, t: Ticket, target: Seen, program: str) -> Reply needs { std.sys.Process, std.sys.Fs } {
     let blocked = Reply { status:DEED_FAILED, output:"Review blocked. The identity, commits or previous delivery need verification." }
-    if !is_verdict(t.deeds) || t.base != review_pin_text(t.deeds[0]) { return blocked }
+    if !is_verdict(t.deeds) || t.base != review_pin_text(t.deeds[0]) || (!t.github_login.is_empty() && t.github_login!=read(target.subject,"login")) { return blocked }
     let d = t.deeds[0]
     let path = "$home/review-${comment_body_hash(t.base)}"
     let lock = std.sys.Fs.try_lock_path("$path.lock") ?? return blocked
