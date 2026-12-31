@@ -114,7 +114,13 @@ fn review_dependency(p: Project, k: u64, other: u64) -> bool {
     let author = p.runs[last_work(p,other) ?? return false]
     let review = p.runs[last_work(p,k) ?? return false]
     if author.live || author.status != DONE || review.id <= author.id || review.delegated != "review" { return false }
-    review.prompt.starts_with(review_source_line(p.tasks[other].id,author.id))
+    if review.role != "Reviewer" || author.role == review.role || review.stop || review.agent.is_empty() || review.node.is_empty() || !review.prompt.starts_with(review_source_line(p.tasks[other].id,author.id)) { return false }
+    if p.tasks[other].review_link is .Some(link) {
+        if link.queued != task.id || link.run != author.id || link.author_digest != review_author_digest(author) { return false }
+        if review.live { return link.reviewer_run == 0 }
+        return review.status == DONE && review.changes.is_empty() && link.reviewer_run == review.id && valid_merge_oid(link.head) && link.reviewed_head == link.head && (link.verdict == "Ready" || link.verdict == "Not ready")
+    }
+    review.live && unfinished(author)
 }
 
 fn task_live(p: Project, k: u64) -> bool {
@@ -293,7 +299,9 @@ test "blocker keeps ordinary dependents waiting while repair and reviewer paths 
         assert state(s.projects[0], ak) == "Blocked" && !finished(s.projects[0], ak)
         assert unmet(s.projects[0], dk) == "T-$author"
         // A genuine read-only review created by the hub can inspect partial work.
-        let review = review_task(mut db,mut s,0,ak,"Codex")?
+        assert save_member(mut db, [], Member { name: "Reviewer", agent: "Codex", mode: 3 })?.is_empty()
+        let _ = sync(mut db,mut s)?
+        let review = review_task(mut db,mut s,0,ak,"Reviewer")?
         assert review > 0
         let _ = sync(mut db,mut s)?
         let rk = spot(s.projects[0],review) ?? fail bsqlite.Error.Usage
@@ -493,6 +501,12 @@ test "dogfood review ordinary child title cannot bypass unfinished parent" {
     p.runs[1].prompt = review_source_line(1,99)
     assert !review_dependency(p,1,0)
     p.runs[1].prompt = review_source_line(1,1)
+    p.runs[1].status = DONE
+    assert !review_dependency(p,1,0)
+    p.runs[1].role = "Reviewer"
+    assert !review_dependency(p,1,0)
+    p.runs[1].live = true
+    p.runs[1].status = QUEUED
     assert review_dependency(p,1,0)
     p.runs.push(Run {id:3,task:0,agent:"Codex",status:QUEUED,node:"Local",live:true})
     assert !review_dependency(p,1,0)
