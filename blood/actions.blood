@@ -3,6 +3,8 @@ namespace threadlane
 // What an agent may ask for on GitHub. It never acts itself: the worker shows the exact text and does it after a yes.
 const DEED_LIMIT: u64 = 10
 const DEED_FAILED: str = "GitHub request failed"
+const RABBIT_DEFERRED: str = "Deferred"
+const RABBIT_BATCH_DEFERRED: str = "All CodeRabbit requests deferred; no GitHub write was made."
 // How the result of a declined run begins when the person gave a reason.
 const REFUSED: str = "Declined: "
 const PULL_LINE: str = "Draft pull request: "
@@ -651,7 +653,8 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
     attribute_deeds(mut a.plan.github, executed_author(r, read_ticket(dir)), login)
     let words = deeds_text(a.plan.github)
     reply.output = if a.message.trim().is_empty() { "Asked for on GitHub:\n$words" } else { a.message.clone() }
-    // Looking at this repository's own page changes nothing, so it needs no answer unless the person wants to be asked about every start.
+    // Keep unprepared requests until the worker can identify the repository
+    // and exact live head. A pending request on A must not swallow head B.
     let look = reads_github(a.plan.github)
     if look { a.plan.resume = true }
     let inventory_read = look && a.plan.resume && r.routine > 0 && r.prompt.contains(INVENTORY_FORM)
@@ -661,21 +664,6 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
     db.transaction_immediate { mut tx =>
         let task = num_at(read_sql(mut tx, "SELECT task FROM runs WHERE id = ? AND live = 1 AND stop = 0", [num(r.id)])?, 0, 0)
         if task != 0 {
-            if a.plan.github.any(|d| rabbit_request(d)) {
-                let pending = read_sql(mut tx, "SELECT r.plan FROM runs r JOIN tasks t ON t.id=r.task WHERE r.live=1 AND r.publish=1 AND t.project=(SELECT project FROM tasks WHERE id=?)", [num(task)])?
-                for i in 0..pending.len() {
-                    let plan = std.json.decode<Plan>(text_at(pending, i, 0)) ?? continue
-                    for prior in plan.github {
-                        if rabbit_request(prior) && a.plan.github.any(|d| rabbit_request(d) && d.number == prior.number && d.repo == prior.repo) {
-                            if reply.status == DONE { record_change_review(mut tx, s, r, reply.changes,reply.revision)? }
-                            reply.status = DEED_FAILED
-                            reply.output = "CodeRabbit review already pending for #${prior.number}. Nothing was done. $INDEPENDENT_REVIEW"
-                            finish(mut tx, r, reply)?
-                            return
-                        }
-                    }
-                }
-            }
             finish(mut tx, r, reply, true)?
             if proposal_batch(a.plan.github) {
                 let note = queue_labels(mut tx, task, r, a.plan.github)?
@@ -714,7 +702,7 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
     let prompt = if !why.is_empty() { if plan.github.is_empty() { "I did not publish your work. $why" } else { "I declined your GitHub request. $why" } }
         else if plan.github.is_empty() { "" }
         else if reply.status == DEED_FAILED { "Your GitHub request did not go through. Correct it, or say what is in the way." }
-        else if reply.status == DONE && plan.resume { "Your GitHub request is done. Continue." }
+        else if reply.status == DONE && plan.resume && !all_rabbit_deferred_result(plan.github, reply) { "Your GitHub request is done. Continue." }
         else { "" }
     db.transaction_immediate { mut tx =>
         let current = read_sql(mut tx, "SELECT stop, task FROM runs WHERE id = ? AND live = 1 AND publish = 1", [num(r.id)])?
@@ -1116,7 +1104,7 @@ priv fn wrong_title(title: str, titles: Vec<str>) -> str { "The title \"$title\"
 /// Everything a yes will do, read from GitHub just before asking.
 struct Request { update: DraftUpdate = DraftUpdate {}, seen: Vec<Seen> = [], question: str = "", problem: str = "", draft: DraftPlan = DraftPlan {} }
 
-fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
+fn prepare_deeds(t: Ticket, copies: Vec<Part>, home: str = "") -> Request needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
     // Only the hub can build a verdict. It is deliberately absent from the agent action grammar.
     if is_verdict(t.deeds) { return preview_verdict(t, copies[0].path, "gh") }
     let bad = deeds_problem(t.deeds)
@@ -1184,6 +1172,14 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Clock,
             if !check.problem.is_empty() { return Request { problem: check.problem.clone() } }
             s.sha = check.sha.clone()
             s.deferred = check.deferred.clone()
+            if s.deferred.is_empty() && !home.is_empty() {
+                let key = "${known[at].2.lower()}#${d.number}@${s.sha}"
+                if rabbit_pending(home, key) {
+                    let head = rabbit_head(known[at].1, known[at].2, d.number, s.sha, "gh")
+                    if !head.problem.is_empty() { return Request { problem: head.problem.clone() } }
+                    s.deferred = "CodeRabbit review already pending for $key. $INDEPENDENT_REVIEW"
+                }
+            }
             if s.deferred.is_empty() { s.about.push(" at ${s.sha}. $INDEPENDENT_REVIEW") }
             else { s.about.push(" (deferred: ${s.deferred})") }
         }
@@ -1201,6 +1197,35 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Clock,
     move q
 }
 
+// This envelope is written only when every typed CodeRabbit request was
+// skipped, never copied from a GitHub response. Keep the successful terminal
+// status for older readers without treating a bot-only defer as a correction.
+priv fn all_rabbit_deferred_result(deeds: Vec<Deed>, reply: Reply) -> bool {
+    !deeds.is_empty() && deeds.all(|d| rabbit_request(d)) && reply.status == DONE && reply.output.starts_with("$RABBIT_BATCH_DEFERRED\n")
+}
+
+fn all_rabbit_preflight_deferred(t: Ticket, q: Request) -> bool {
+    if t.deeds.is_empty() || t.deeds.len() != q.seen.len() || !q.problem.is_empty() { return false }
+    for i in 0..t.deeds.len() {
+        if !rabbit_request(t.deeds[i]) || q.seen[i].sha.is_empty() || q.seen[i].deferred.is_empty() || !q.seen[i].problem.is_empty() { return false }
+    }
+    true
+}
+
+// Write a terminal result before the worker can create an approval request.
+// The caller must still use the ordinary approval path for any remaining deed.
+fn finish_deferred_rabbits(dir: str, t: Ticket, q: Request) -> Option<u8> needs { std.sys.Fs } {
+    if !all_rabbit_preflight_deferred(t, q) { return .None }
+    let rows: Vec<str> = []
+    for i in 0..t.deeds.len() { rows.push("Deferred CodeRabbit #${t.deeds[i].number}: ${q.seen[i].deferred}") }
+    let halted = std.sys.Fs.exists("$dir/stop") ?? false
+    let expired = std.sys.Fs.exists("$dir/over") ?? false
+    let reply = if halted { Reply { status: STOPPED, output: "Stopped before launch." } }
+        else if expired { Reply { status: DECLINED, output: "Denied or expired before launch." } }
+        else { Reply { status: DONE, output: "$RABBIT_BATCH_DEFERRED\n${std.text.join(rows, "\n")}" } }
+    .Some(if save_projects("$dir/result", std.json.encode(reply)) { 0u8 } else { 2u8 })
+}
+
 /// Independent reads can finish after a request error. Any batch with writes
 /// keeps its original stop on the first nonzero exit.
 fn perform(home: str, t: Ticket, q: Request, copies: Vec<Part>) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs } {
@@ -1213,18 +1238,26 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
     let opened = 0u64
     let independent = reads_github(t.deeds)
     let failed = false
+    let deferred = 0u64
     for i in 0..t.deeds.len() {
         let d = t.deeds[i]
+        if rabbit_request(d) && !q.seen[i].deferred.is_empty() {
+            let head = rabbit_head(q.seen[i].dir, q.seen[i].repo, d.number, q.seen[i].sha, program)
+            if q.seen[i].sha.is_empty() || !head.problem.is_empty() {
+                rows.push(if q.seen[i].sha.is_empty() { RABBIT_UNVERIFIED.clone() } else { head.problem.clone() })
+                rows.push("The rest was not done.")
+                return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n"), images_sent: images_sent.clone() }
+            }
+            rows.push("Deferred CodeRabbit #${d.number}: ${q.seen[i].deferred}")
+            deferred += 1
+            continue
+        }
         if granted_ticket(t) && !(still_granted(job, t, q, i, copies) catch { e => {
             rows.push("Cannot verify GitHub owner permission: ${bsqlite.error_text(e)}")
             return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n") }
         } }) {
             rows.push("GitHub permission expired, revoked or target changed before ${deed_words(d)}. Remaining actions stopped.")
             return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n") }
-        }
-        if rabbit_request(d) && !q.seen[i].deferred.is_empty() {
-            rows.push("Deferred CodeRabbit #${d.number}: ${q.seen[i].deferred}")
-            continue
         }
         if !t.github_login.is_empty() && conversational_write(d) && verified_publisher(q.seen[i].dir, program) != t.github_login {
             return Reply { status: DEED_FAILED, output: "Cannot confirm the approved GitHub account. Remaining actions stopped." }
@@ -1233,8 +1266,9 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
             return Reply {status:DEED_FAILED,output:"Permission review or GitHub target changed. Nothing was done."}
         }
         let r = do_deed(home, t, q, i, copies, opened, program, job)
-        if r.status == "Deferred" {
+        if rabbit_request(d) && r.status == RABBIT_DEFERRED {
             rows.push("Deferred CodeRabbit #${d.number}: ${r.output}")
+            deferred += 1
             continue
         }
         if d.act == "image" && r.status == DONE { for receipt in r.images_sent { images_sent.push(receipt.clone()) } }
@@ -1274,7 +1308,8 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
             _ => "Created the tag ${d.tag}."
         })
     }
-    Reply { status: if failed { DEED_FAILED } else { DONE }, output: std.text.join(rows, "\n"), images_sent: images_sent.clone() }
+    let output = std.text.join(rows, "\n")
+    Reply { status: if failed { DEED_FAILED } else { DONE }, output: if deferred > 0 && deferred == t.deeds.len() { "$RABBIT_BATCH_DEFERRED\n$output" } else { output.clone() }, images_sent: images_sent.clone() }
 }
 
 // What `gh` needs to sign in and connect. The worker's other variables can hold secrets.
@@ -1316,6 +1351,15 @@ priv fn post_comment(dir: str, at: str, d: Deed, program: str, granted: bool = f
     move posted
 }
 
+// A durable reservation only suppresses the exact validated head. Legacy
+// and malformed receipts remain subject to the locked reconciliation below.
+priv fn rabbit_pending(home: str, key: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("$home/rabbit-${hash_of(key)}") ?? return false
+    let started = std.json.decode<i64>(raw) ?? 0
+    let now = unix_now()
+    started > 0 && started <= now && now - started < 3600
+}
+
 // Serialize workers sharing the board. Keep an uncertain write reserved across
 // restarts. A matching review closes the request and a new head gets a new key.
 priv fn post_rabbit(home: str, target: Seen, d: Deed, program: str) -> Reply needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
@@ -1324,10 +1368,19 @@ priv fn post_rabbit(home: str, target: Seen, d: Deed, program: str) -> Reply nee
     let key = "${target.repo.lower()}#${d.number}@${target.sha}"
     let path = "$home/rabbit-${hash_of(key)}"
     let lock = std.sys.Fs.try_lock_path("$path.lock") ?? return refused
-    let .Some(gate) = lock else { return refused }
+    let .Some(gate) = lock else {
+        let head = rabbit_head(target.dir, target.repo, d.number, target.sha, program)
+        if !head.problem.is_empty() { return Reply { status: DEED_FAILED, output: head.problem.clone() } }
+        return Reply { status: RABBIT_DEFERRED, output: "CodeRabbit request already pending for $key. $INDEPENDENT_REVIEW" }
+    }
     defer gate.release()
     let check = rabbit_check(target.dir, target.repo, d.number, target.sha, program)
-    if !check.deferred.is_empty() { return Reply { status: "Deferred", output: check.deferred.clone() } }
+    if !check.deferred.is_empty() {
+        if check.sha == target.sha && check.deferred.starts_with("CodeRabbit already reviewed ") && (std.sys.Fs.exists(path) ?? false) {
+            std.sys.Fs.remove(path) ?? return refused
+        }
+        return Reply { status: RABBIT_DEFERRED, output: check.deferred.clone() }
+    }
     if !check.problem.is_empty() {
         if check.sha == target.sha && (std.sys.Fs.exists(path) ?? false) {
             std.sys.Fs.remove(path) ?? return refused
@@ -1339,12 +1392,12 @@ priv fn post_rabbit(home: str, target: Seen, d: Deed, program: str) -> Reply nee
         let raw = std.sys.Fs.read_text(path) ?? return refused
         let started = std.json.decode<i64>(raw) ?? 0
         if started > 0 && started <= now && now - started < 3600 {
-            return Reply { status: DEED_FAILED, output: "CodeRabbit review already pending for $key. $INDEPENDENT_REVIEW" }
+            return Reply { status: RABBIT_DEFERRED, output: "CodeRabbit review already pending for $key. $INDEPENDENT_REVIEW" }
         }
         // Give legacy and interrupted writes one reconciliation window.
         if started <= 0 || started > now {
             if !save_projects(path, "$now") { return refused }
-            return Reply { status: DEED_FAILED, output: "CodeRabbit review already pending for $key. $INDEPENDENT_REVIEW" }
+            return Reply { status: RABBIT_DEFERRED, output: "CodeRabbit review already pending for $key. $INDEPENDENT_REVIEW" }
         }
     }
     if !save_projects(path, "$now") { return refused }
@@ -1635,22 +1688,155 @@ test "approved typed GitHub results resume delegated work once in the same restr
     }
 }
 
-test "CodeRabbit pending requests are shared across tasks within one project" {
+test "CodeRabbit unprepared pending requests retain all current-head candidates" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
         add_project(mut db, "/code")?
         let s = State { projects: [], home: "/board" }
-        for agent in ["Codex", "Claude"] {
+        let before = Deed { act: "comment", number: 6, text: "Ordinary before." }
+        let after = Deed { act: "comment", number: 8, text: "Ordinary after." }
+        for agent in ["Codex", "Claude", "OpenCode"] {
             let task = add_task(mut db, 1, agent, TASK, [])?
             let r = Run { task: 0, agent: agent.clone(), status: "", node: "Local", prompt: "Review" }
             r.id = enqueue(mut db, task, r)?
-            let a = Answer { message: "", plan: Plan { github: [Deed { act: "comment", number: 7, text: "@coderabbitai review\n$agent" }] } }
+            let bot = Deed { act: "comment", number: 7, text: "@coderabbitai review\n$agent" }
+            let actions = if agent == "Claude" { [before.clone(), bot, after.clone()].to_vec() } else { [bot].to_vec() }
+            let a = Answer { message: "", plan: Plan { github: actions, resume: true } }
             hand_over(mut db, s, r, "/job-$agent", Reply { status: DONE, output: "" }, move a)?
         }
-        assert db.query("SELECT id FROM runs WHERE live=1 AND publish=1")?.len() == 1
-        assert db.query("SELECT id FROM runs WHERE live=0 AND output LIKE '%already pending%'")?.len() == 1
+        let pending = read_sql(mut db, "SELECT plan FROM runs WHERE live=1 AND publish=1 ORDER BY id", [])?
+        assert pending.len() == 3
+        let mixed = std.json.decode<Plan>(text_at(pending, 1, 0)) ?? fail bsqlite.Error.Io
+        assert mixed.github.len() == 3 && mixed.github[0].number == 6 && mixed.github[1].number == 7 && mixed.github[2].number == 8
+        assert rabbit_request(mixed.github[1])
+        assert db.query("SELECT id FROM runs WHERE status='$DEED_FAILED'")?.is_empty()
+    }
+}
+
+test "CodeRabbit edited 3540 second cooldown isolates two independent writes" {
+    provide { std.sys.Host, Setenv } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-rabbit-mixed-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let fake = "$dir/gh"
+        let old = std.os.env("PATH") ?? ""
+        defer set_env("PATH", old)
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let notice = "> ## Review limit reached\n> You've used all free OSS reviews for now. Wait for the free limit to reset to keep reviewing this public repository.\n> **Next included review available in 59 minutes.**"
+        assert delay_seconds(notice) == 3540
+        let now = execute(gh_command(dir, ["-u", "+%Y-%m-%dT%H:%M:%SZ"], .None, "/bin/date"))
+        assert now.status == DONE
+        let stamp = now.output.trim()
+        let instant = std.time.parse_rfc3339(stamp)?
+        let latest = GhComment { id: "fixture-edited", updatedAt: stamp.clone(), body: notice.clone(), kind: "quota", delay: delay_seconds(notice) }
+        let older = GhComment { id: latest.id.clone(), updatedAt: "1970-01-01T00:00:00Z", body: notice.clone(), kind: "quota", delay: 3540 }
+        assert rabbit_hold(latest, unix_now()) && !rabbit_hold(older, unix_now())
+        assert rabbit_hold(latest, instant.ns / 1000000000 + 3539) && !rabbit_hold(latest, instant.ns / 1000000000 + 3540)
+        assert save_projects(fake, "#!/bin/sh\nset -eu\ncase \"$$*\" in\n*'repo view'*) echo acme/repo;;\n*issues/comments*) if test -f quota; then cat quota; fi;;\n*/reviews*) if test -f reviewed; then echo review; fi; exit 0;;\n*pulls/*) if test -f changed; then echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb; else echo $sha; fi;;\n*issues/*/comments*) printf '%s\\n' \"$$*\" >> writes; echo https://github.com/acme/repo/issues/7#issuecomment-1;;\n*issues/*) echo '{\"title\":\"Fixture\",\"pull_request\":{}}';;\n*) exit 99;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", fake.clone()])).status == DONE
+        set_env("PATH", "$dir:/usr/bin:/bin")
+        let before = Deed { act: "comment", number: 6, text: "Ordinary before." }
+        let bot = Deed { act: "comment", number: 7, text: "@coderabbitai review" }
+        let after = Deed { act: "comment", number: 8, text: "Ordinary after." }
+        let t = Ticket { node: "fixture", agent: 0, prompt: "", deeds: [before.clone(), bot.clone(), after.clone()] }
+        let copies: Vec<Part> = [Part { cwd: dir.clone(), path: dir.clone() }]
+        let active = "${std.json.encode(latest)}\n${std.json.encode(older)}\n"
+        assert save_projects("$dir/quota", active)
+        let q = prepare_deeds(t, copies)
+        assert q.problem.is_empty() && q.seen.len() == 3 && q.seen[1].deferred.contains("3540 seconds")
+        assert q.seen[1].sha == sha && q.seen[0].deferred.is_empty() && q.seen[2].deferred.is_empty()
+        assert q.question.contains("Ordinary before.") && q.question.contains("Ordinary after.") && q.question.contains("deferred:")
+        let sent = perform_with_gh(dir, t, q, copies, fake)
+        assert sent.status == DONE && sent.output.contains("Deferred CodeRabbit #7") && !all_rabbit_deferred_result(t.deeds, sent)
+        let writes = std.sys.Fs.read_text("$dir/writes")?
+        assert std.text.lines(writes).len() == 2 && writes.contains("issues/6/comments") && writes.contains("issues/8/comments") && !writes.contains("issues/7/comments")
+        std.sys.Fs.remove("$dir/writes")?
+        // The same edited notice can arrive after approval. The bot is skipped
+        // under the exact reviewed head and neither independent write repeats.
+        assert save_projects("$dir/quota", "${std.json.encode(older)}\n")
+        let approved = prepare_deeds(t, copies)
+        assert approved.problem.is_empty() && approved.seen[1].deferred.is_empty() && approved.seen[1].sha == sha
+        assert save_projects("$dir/quota", active)
+        let after_approval = perform_with_gh(dir, t, approved, copies, fake)
+        assert after_approval.status == DONE && after_approval.output.contains("3540 seconds")
+        let later = std.sys.Fs.read_text("$dir/writes")?
+        assert std.text.lines(later).len() == 2 && later == writes
+        std.sys.Fs.remove("$dir/writes")?
+        // All-bot preflight does not manufacture an approval question.
+        let just_bot = Ticket { node: "fixture", agent: 0, prompt: "", deeds: [bot.clone()] }
+        let held = prepare_deeds(just_bot, copies)
+        assert all_rabbit_preflight_deferred(just_bot, held) && !all_rabbit_preflight_deferred(t, q)
+        std.sys.Fs.make_dir_all("$dir/job")?
+        assert finish_deferred_rabbits("$dir/job", just_bot, held) == .Some(0u8)
+        let terminal = std.json.decode<Reply>(std.sys.Fs.read_text("$dir/job/result")?) ?? fail bsqlite.Error.Io
+        assert all_rabbit_deferred_result(just_bot.deeds, terminal)
+        let job = std.sys.Fs.list("$dir/job")?
+        assert job.len() == 1 && job[0].name == "result" && !(std.sys.Fs.exists("$dir/writes") ?? false)
+        // Changed head is genuine, not a cooldown; later writes remain stopped.
+        assert save_projects("$dir/changed", "1")
+        // Head changed after a held preparation too: never misreport the old
+        // head's defer or continue through dependent writes.
+        let held_stale = perform_with_gh(dir, t, q, copies, fake)
+        assert held_stale.status == DEED_FAILED && held_stale.output.contains("Head changed") && !held_stale.output.contains("Deferred CodeRabbit")
+        assert std.text.lines(std.sys.Fs.read_text("$dir/writes")?).len() == 1
+        std.sys.Fs.remove("$dir/writes")?
+        let stale = perform_with_gh(dir, t, approved, copies, fake)
+        assert stale.status == DEED_FAILED && stale.output.contains("Head changed") && stale.output.contains("The rest was not done")
+        let stopped = std.sys.Fs.read_text("$dir/writes")?
+        assert std.text.lines(stopped).len() == 1 && stopped.contains("issues/6/comments") && !stopped.contains("issues/8/comments")
+        std.sys.Fs.remove("$dir/changed")?
+        std.sys.Fs.remove("$dir/writes")?
+        // Deferral is not permission to perform a dependent write or bypass
+        // independent ready/merge evidence. The fixture lacks a branch/head
+        // pair and must fail closed before any GitHub write.
+        let gated = Ticket { node: "fixture", agent: 0, prompt: "", deeds: [bot.clone(), Deed { act: "ready", number: 7 }] }
+        let gated_q = Request { seen: [held.seen[0].clone(), Seen { dir: dir.clone(), repo: "acme/repo", sha: sha.clone(), branch: "branch" }] }
+        let denied = perform_with_gh(dir, gated, gated_q, copies, fake)
+        assert denied.status == DEED_FAILED && denied.output.contains("Cannot verify the pull request branch and head") && !(std.sys.Fs.exists("$dir/writes") ?? false)
+        // A duplicate reservation is also a scoped defer, not a replay.
+        assert save_projects("$dir/quota", "${std.json.encode(older)}\n")
+        let key = "acme/repo#7@$sha"
+        let reservation = "$dir/rabbit-${hash_of(key)}"
+        assert save_projects(reservation, "${unix_now()}")
+        let duplicate = perform_with_gh(dir, t, approved, copies, fake)
+        assert duplicate.status == DONE && duplicate.output.contains("already pending")
+        assert std.text.lines(std.sys.Fs.read_text("$dir/writes")?).len() == 2
+        std.sys.Fs.remove("$dir/writes")?
+        // Existing durable A receipt stops same-head preflight without owner
+        // approval, but a different current B head is eligible for approval.
+        let pending_a = prepare_deeds(just_bot, copies, dir)
+        assert all_rabbit_preflight_deferred(just_bot, pending_a) && pending_a.seen[0].sha == sha
+        assert save_projects("$dir/changed", "1")
+        let pending_b = prepare_deeds(just_bot, copies, dir)
+        assert pending_b.problem.is_empty() && pending_b.seen[0].sha != sha && pending_b.seen[0].deferred.is_empty()
+        let new_head = perform_with_gh(dir, just_bot, pending_b, copies, fake)
+        assert new_head.status == DONE && !all_rabbit_deferred_result(just_bot.deeds, new_head)
+        assert std.sys.Fs.read_text("$dir/writes")?.contains("issues/7/comments")
+    }
+}
+
+test "CodeRabbit bot-only terminal deferral does not wake correction or retry" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Review", TASK, [])?
+        let r = Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "Review", tree: "T-1-copy", session: "s-1" }
+        r.id = enqueue(mut db, task, r)?
+        let bot = Deed { act: "comment", number: 7, text: "@coderabbitai review" }
+        let a = Answer { message: "", plan: Plan { github: [bot], resume: true } }
+        let s = State { projects: [], home: "/board" }
+        hand_over(mut db, s, r, "/gone", Reply { status: DONE, output: "", session: "s-1" }, move a)?
+        let _ = sync(mut db, mut s)?
+        let published = s.projects[0].runs[s.projects[0].runs.len() - 1]
+        let result = Reply { status: DONE, output: "$RABBIT_BATCH_DEFERRED\nDeferred CodeRabbit #7: quota. $INDEPENDENT_REVIEW" }
+        settle_publish(mut db, s, published, "/gone", result)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 2 && s.live.is_empty()
+        assert s.projects[0].runs[1].status == DONE && s.projects[0].runs[1].output.contains("Deferred CodeRabbit #7")
     }
 }
 
@@ -1680,7 +1866,7 @@ test "CodeRabbit rechecks across paired PRs after approval and pins the head" {
         let key = "acme/repo#1205@$sha"
         let path = "$dir/rabbit-${hash_of(key)}"
         let .Some(gate) = std.sys.Fs.try_lock_path("$path.lock")? else { assert false; return }
-        assert post_rabbit(dir, target, t.deeds[0], fake).status == DEED_FAILED
+        assert post_rabbit(dir, target, t.deeds[0], fake).status == RABBIT_DEFERRED
         gate.release()
         assert save_projects("$dir/reject", "1")
         assert post_rabbit(dir, target, t.deeds[0], fake).output.contains("HTTP 422")
