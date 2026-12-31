@@ -46,7 +46,7 @@ fn generic_preferred_choice(s: State, p: Project, r: Run, pol: PlacementPolicy) 
     }
     let now = unix_now()
     for node in pol.order {
-        if !role_eligible(s, node, p.id) || is_paused(s, node) || limited(s, r.agent, node) { continue }
+        if !role_eligible(s, node, p.id) || is_paused(s, node) || limited(s, r.agent, node, r.model) { continue }
         if pol.require_provider_check {
             let .Some(check) = provider_check(s, node, now) else { continue }
             if now - check.at > pol.check_ttl_secs || check.local_only { continue }
@@ -74,7 +74,7 @@ fn preferred_choice(s: State, p: Project, r: Run, primary: str) -> Choice needs 
     }
     let now = unix_now()
     let .Some(check) = provider_check(s, primary, now) else { return Choice { reason: "$label · availability unknown or stale. Verify in Machines." } }
-    if limited(s, r.agent, primary) || limited(s, r.agent, "Local") { return Choice { reason: "$label · provider cooldown, quota scope may be shared" } }
+    if limited(s, r.agent, primary, r.model) || limited(s, r.agent, "Local", r.model) { return Choice { reason: "$label · provider cooldown, quota scope may be shared" } }
     let .Some(installed) = roster(route(s, primary), primary) else { return Choice { reason: "$label · Linux disconnected or stale" } }
     let until = check.at + 300
     let missing = !installed.contains(r.agent)
