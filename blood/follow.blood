@@ -280,13 +280,16 @@ test "a followed thread tells only what is new, and a review goes back to its au
         assert news_text(s.pulls[0]) == "ana commented:\n> Done\n\nIt was closed." && !follows(s) && unfollow(mut db, task, url)?
 
         // A review starts from the finished work, and its result goes to the agent who did it.
-        assert review_task(mut db, mut s, 0, 0, "codex")? == 0
+        assert save_member(mut db, [], Member { name: "Reviewer", agent: "Codex", mode: 3 })?.is_empty()
+        let _ = sync(mut db, mut s)?
+        assert review_task(mut db, mut s, 0, 0, "Reviewer")? == 0
         let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', session = 's-1', node = 'build', tree = 'T-1-a', output = 'Fixed'", [])?
         let _ = sync(mut db, mut s)?
-        assert review_task(mut db, mut s, 0, 0, "codex")? == 2
+        assert review_task(mut db, mut s, 0, 0, "codex")? == 0
+        assert review_task(mut db, mut s, 0, 0, "Reviewer")? == 2
         let _ = sync(mut db, mut s)?
         let r = s.projects[0].runs[1]
-        assert r.node == "build" && r.agent == "Codex" && r.tree == "*" && s.projects[0].tasks[1].after == [1u64] && r.prompt.contains("The work of T-1 is in this folder") && reviewed(s.projects[0], 1) is .None
+        assert r.role == "Reviewer" && r.node == "build" && r.agent == "Codex" && r.tree == "*" && s.projects[0].tasks[1].after == [1u64] && r.prompt.contains("The work of T-1 is in this folder") && reviewed(s.projects[0], 1) is .None
         let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', output = 'Line 3 is wrong' WHERE id = 2", [])?
         let _ = sync(mut db, mut s)?
         assert send_review(mut db, mut s, 0, 1)?
@@ -299,6 +302,8 @@ test "a followed thread tells only what is new, and a review goes back to its au
         assert !s.projects[0].runs[2].live && reviewed(s.projects[0], 1) is .None
         // Someone who is switched off here is not asked.
         s.view.agent = 0
+        assert reviewer(s) == "Reviewer"
+        s.team = []
         assert reviewer(s) == "Codex"
         s.projects[0].off = ["Codex"]
         assert reviewer(s) == "Claude"
