@@ -404,7 +404,7 @@ test "label proposals isolate pending approval references across repository chan
 
 test "resumed inventory correction uses persisted pages and waits for one owner approval" {
     provide { std.sys.Host } {
-        for outcome in ["read","read-missing","read-drift","read-duplicate","read-repeat","correct","drift","omit","stale","stale-complete","absent","changed-labels","changed-time","retry-stale"] {
+        for outcome in ["read","read-implicit","read-missing","read-drift","read-duplicate","read-repeat","read-repeat-implicit","correct","drift","omit","stale","stale-complete","absent","changed-labels","changed-time","retry-stale"] {
             let tmp = std.test.TempDir.with_prefix("inventory-session-")?
             defer tmp.close_quiet()
             let dir = tmp.path().clone()
@@ -432,7 +432,8 @@ test "resumed inventory correction uses persisted pages and waits for one owner 
             let original = s.projects[0].runs[0].clone()
             if outcome == "absent" { original.prompt = "Open issue inventory and propose labels$INVENTORY_FORM" }
             if outcome.starts_with("read") {
-                let request = "Checking PRs\n```threadlane\n{\"github\":[{\"act\":\"gh\",\"args\":[\"pr\",\"list\"]}],\"resume\":true}\n```"
+                let resume = if outcome.ends_with("-implicit") { "" } else { ",\"resume\":true" }
+                let request = "Checking PRs\n```threadlane\n{\"github\":[{\"act\":\"gh\",\"args\":[\"pr\",\"list\"]}]$resume}\n```"
                 settle_lead(mut db,s,original,"$dir/read",Reply { status:DONE,session:"session-1",output:request.clone() },fake)?
                 let _ = sync(mut db,mut s)?
                 assert s.projects[0].runs.len() == 2
@@ -451,7 +452,7 @@ test "resumed inventory correction uses persisted pages and waits for one owner 
                 assert s.projects[0].runs[1].routine_result == "intermediate"
                 assert original.routine == job.routine && original.prompt.contains("\nInventory receipt ")
                 assert original.session == "session-1"
-                if outcome == "read-repeat" {
+                if outcome.starts_with("read-repeat") {
                     settle_lead(mut db,s,original,"$dir/repeat",Reply { status:DONE,session:"session-1",output:request },fake)?
                     let _ = sync(mut db,mut s)?
                     assert s.projects[0].runs.len() == 3 && s.live.is_empty()

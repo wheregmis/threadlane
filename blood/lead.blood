@@ -301,7 +301,7 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
                     }
                 }
             }
-            if r.routine > 0 && r.prompt.contains(INVENTORY_FORM) && reads_github(a.plan.github) && a.plan.resume {
+            if r.routine > 0 && r.prompt.contains(INVENTORY_FORM) && reads_github(a.plan.github) {
                 if r.prompt.starts_with(SENT_BACK) || r.prompt.contains("\nInventory receipt ") || !a.plan.ask.is_empty() || !a.plan.tasks.is_empty() || !a.proposals.is_empty() {
                     reply.output = interrupted_inventory("", "Invalid or repeated inventory read.")
                     settle(mut db,r,dir,reply)?
