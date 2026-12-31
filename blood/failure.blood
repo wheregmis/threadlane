@@ -104,15 +104,20 @@ fn until_clock(text: str) -> u64 needs { std.sys.Clock } fails { std.sys.IoError
     if left > 0 && left < 32 * 86400 { left.to_u64() } else { 0 }
 }
 
+/// Whether this exact execution is still the run's current live job.
+priv fn postpone_current(mut db: bsqlite.Database, r: Run) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !read_sql(mut db, "SELECT 1 FROM runs WHERE id = ? AND live = 1 AND job = ? AND tries = ?", [num(r.id), txt(r.job), num(r.tries)])?.is_empty()
+}
+
 /// Keep a run that can go on later. The person approved it already, so it starts again without a question.
 fn postpone(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     if reply.status == ACCOUNT_WAIT && reply.wait > 0 && !r.stop && !r.publish {
         let due = unix_now().to_u64() + reply.wait
         let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
-        let kept = run_sql(mut db, "UPDATE runs SET status = '$QUEUED', waiting = ?, due = ?, approved = 1, session = ?, output = ?, tries = tries + ?, job = '', request = '', question = '' WHERE id = ? AND live = 1 AND stop = 0",
-            [txt("${short_label(reply.output, 160)} Continues ${day_label(due.to_i64())}."), num(due), txt(session), txt(if reply.limit { reply.output.clone() } else { r.output.clone() }), num(if reply.limit { 1 } else { 0 }), num(r.id)])? == 1
+        let kept = run_sql(mut db, "UPDATE runs SET status = '$QUEUED', waiting = ?, due = ?, approved = 1, session = ?, output = ?, tries = tries + ?, job = '', request = '', question = '' WHERE id = ? AND live = 1 AND stop = 0 AND job = ? AND tries = ?",
+            [txt("${short_label(reply.output, 160)} Continues ${day_label(due.to_i64())}."), num(due), txt(session), txt(if reply.limit { reply.output.clone() } else { r.output.clone() }), num(if reply.limit { 1 } else { 0 }), num(r.id), txt(r.job), num(r.tries)])? == 1
         if kept { discard(dir) }
-        return kept
+        return !postpone_current(mut db, r)?
     }
     if reply.wait == 0 || r.stop || r.publish || r.tries >= (if reply.limit { LIMIT_TRIES } else { GLITCH_TRIES }) { return false }
     let kind = if project_of(s, r.id) is .Some(i) && r.task < s.projects[i].tasks.len() { s.projects[i].tasks[r.task].kind } else { TASK }
@@ -120,10 +125,10 @@ fn postpone(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply) 
     let talk = if reply.limit { chat_stand_in(s, r) } else { "" }
     let next = if r.prompt.starts_with(HANDOFF_SCOPE) { "" } else if chat { move talk } else if reply.limit { stand_in(s, r) } else { "" }
     if !next.is_empty() {
-        let kept = run_sql(mut db, "UPDATE runs SET status = '$QUEUED', waiting = ?, agent = ?, model = ?, session = '', tries = tries + 1, approved = ?, output = ?, job = '', request = '', question = '' WHERE id = ? AND live = 1 AND stop = 0",
-            [txt("${r.agent} reached its usage limit. $next takes over."), txt(next), txt(if find_member(s.team, r.role) is .Some(m) && m.agent == next { m.model.clone() } else { "" }), num(if chat && next == AGENTS[ANTIGRAVITY] { 0 } else { 1 }), txt(reply.output), num(r.id)])? == 1
+        let kept = run_sql(mut db, "UPDATE runs SET status = '$QUEUED', waiting = ?, agent = ?, model = ?, session = '', tries = tries + 1, approved = ?, output = ?, job = '', request = '', question = '' WHERE id = ? AND live = 1 AND stop = 0 AND job = ? AND tries = ?",
+            [txt("${r.agent} reached its usage limit. $next takes over."), txt(next), txt(if find_member(s.team, r.role) is .Some(m) && m.agent == next { m.model.clone() } else { "" }), num(if chat && next == AGENTS[ANTIGRAVITY] { 0 } else { 1 }), txt(reply.output), num(r.id), txt(r.job), num(r.tries)])? == 1
         if kept { discard(dir) }
-        return kept
+        return !postpone_current(mut db, r)?
     }
     let wait = reply.wait
     if !reply.limit { for _ in 0..r.tries { wait *= 4 } }
@@ -132,10 +137,10 @@ fn postpone(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply) 
     // A lead starts over, because its instructions may not have reached the session.
     let lead = kind == GOAL
     let session = if lead || reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
-    let kept = run_sql(mut db, "UPDATE runs SET status = '$QUEUED', waiting = ?, due = ?, tries = tries + 1, approved = 1, session = ?, output = ?, node = ?, job = '', request = '', question = '' WHERE id = ? AND live = 1 AND stop = 0",
-        [txt(waiting), num(due.to_u64()), txt(session), txt(reply.output), txt(r.node), num(r.id)])? == 1
+    let kept = run_sql(mut db, "UPDATE runs SET status = '$QUEUED', waiting = ?, due = ?, tries = tries + 1, approved = 1, session = ?, output = ?, node = ?, job = '', request = '', question = '' WHERE id = ? AND live = 1 AND stop = 0 AND job = ? AND tries = ?",
+        [txt(waiting), num(due.to_u64()), txt(session), txt(reply.output), txt(r.node), num(r.id), txt(r.job), num(r.tries)])? == 1
     if kept { discard(dir) }
-    kept
+    !postpone_current(mut db, r)?
 }
 
 priv fn fate(text: str) -> (bool, u64) needs { std.sys.Clock } {
@@ -245,6 +250,33 @@ test "quota retry only indexes the owning project" {
         let retry = s.projects[owner].runs[index]
         assert retry.live && retry.job.is_empty() && retry.session == "quota-session" && retry.tries == 1 && retry.due > unix_now().to_u64()
         assert s.projects[1].runs.is_empty()
+    }
+}
+
+test "a stale retry cannot increment tries twice or overwrite the first schedule" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let dir = "/board/jobs/.job-retry"
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Retry once", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", status: "", node: "Local", prompt: "x", tree: "*" })?
+        let _ = run_sql(mut db, "UPDATE runs SET job = ?, status = ? WHERE id = ?", [txt(dir), txt(RUNNING), num(id)])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let stale = s.projects[0].runs[0].clone()
+        let reply = Reply { status: "Failed (exit 1)", output: "Free usage limit reached", session: "retry-s", limit: true, wait: 600 }
+        assert postpone(mut db, s, stale, dir, reply)?
+        let after = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut after)?
+        let first = after.projects[0].runs[0].clone()
+        assert first.live && first.job.is_empty() && first.tries == 1 && first.due > unix_now().to_u64()
+        assert postpone(mut db, s, stale, dir, reply)?
+        let check = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut check)?
+        let kept = check.projects[0].runs[0].clone()
+        assert kept.live && kept.job.is_empty() && kept.tries == 1 && kept.due == first.due && kept.waiting == first.waiting
     }
 }
 

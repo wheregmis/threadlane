@@ -190,8 +190,7 @@ fn go_on(mut db: bsqlite.Database, s: State, r: Run, dir: str, mut reply: Reply,
             waiting: if look { "" } else { wait_words(a.plan.until, due.to_i64()) }, approved: mode_for(s.team, p, r.role) > 0 }
         db.transaction_immediate { mut tx =>
             if !may_go_on(mut tx, p.tasks[r.task].id)? { reply.output = "${reply.output}\n\nIt went on by itself $AUTO_LIMIT times in a row, so it stops here. Send it a message to let it continue.".trim() }
-            else {
-                finish(mut tx, r, reply)?
+            else if finish(mut tx, r, reply)? {
                 next.auto = true
                 let id = enqueue(mut tx, p.tasks[r.task].id, next)?
                 if !look && !a.plan.until.is_empty() { let _ = run_sql(mut tx, "UPDATE runs SET plan = ? WHERE id = ?", [txt(std.json.encode(Plan { until: a.plan.until.clone(), text: a.plan.text.clone() })), num(id)])? }
