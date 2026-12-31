@@ -151,7 +151,7 @@ priv fn same_draft(a: DraftTarget, b: DraftTarget, strict_base: bool = false) ->
 
 fn draft_wording(title: str, body: str) -> bool {
     let name = title.trim().lower()
-    !name.is_empty() && !name.starts_with("threadlane task t-") && !name.starts_with("t-") && !body.trim().is_empty()
+    !name.is_empty() && !name.contains("\n") && !name.contains("\r") && name != "threadlane task" && !name.starts_with("threadlane task t-") && !name.starts_with("t-") && !body.trim().is_empty()
 }
 
 test "manual public wording is explicit" {
@@ -161,6 +161,7 @@ test "manual public wording is explicit" {
     assert deed_words(d) == "Publish the task branch: Preview import rules\n   Partial mapping."
     assert d.title == "Preview import rules" && d.text == "Partial mapping."
     assert !draft_wording("Threadlane task T-219", d.text)
+    assert !draft_wording("Threadlane task", d.text)
     assert !draft_wording("t-219", d.text)
     assert !draft_wording("threadlane task t-219", d.text)
     assert !draft_wording(d.title, " ")
