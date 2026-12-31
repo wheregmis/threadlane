@@ -655,3 +655,57 @@ test "stale Lead delivery cannot answer a changed fact and incremental sync rest
         assert db.query("SELECT id FROM runs")?.len() == 3
     }
 }
+
+test "an unprefixed PR ownership question reaches Lead and only the registered task requests an update" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        add_project(mut db, "/other")?
+        for name in [LEAD, "Engineer"] { assert save_member(mut db, [], Member { name: name.clone(), agent: "Codex", mode: 3 })?.is_empty() }
+        let _ = db.exec("INSERT INTO tasks(id, project, title, chat, goal, rev) VALUES (24,1,'Coordinate',$CHAT,0,0),(240,1,'Draft safeguards',$TASK,24,0),(251,1,'Check candidate',$TASK,24,0),(252,2,'Other project',$TASK,0,0)")?
+        let url = "https://github.com/fixture/repo/pull/1300"
+        let _ = run_sql(mut db,"INSERT INTO pulls(task,url,state,follow) VALUES (240,?1,'OPEN',0),(251,?1,'OPEN',1),(252,?1,'OPEN',0)",[txt(url)])?
+        let _ = db.exec("INSERT INTO pulls(task,url,state) VALUES (240,'https://github.com/fixture/repo/pull/130','OPEN')")?
+        let _ = enqueue(mut db,24,Run { task:0, agent:"Codex", role:LEAD, status:"", node:"Local" })?
+        let _ = enqueue(mut db,240,Run { task:1, agent:"Codex", role:"Engineer", status:"", node:"Local", tree:"T-240-original" })?
+        let s = State { projects:[], home:"/board" }
+        let _ = sync(mut db,mut s)?
+        finish(mut db,s.projects[0].runs[0],Reply { status:DONE, output:"OK", session:"lead" })?
+        finish(mut db,s.projects[0].runs[1],Reply { status:DONE, output:"Ready", session:"author" })?
+        let _ = enqueue(mut db,240,Run { task:1, agent:"Codex", status:"", node:"Local", tree:"T-240-original", publish:true })?
+        let _ = sync(mut db,mut s)?
+        finish(mut db,s.projects[0].runs[2],Reply { status:DONE, output:"$PULL_LINE$url" })?
+        let _ = enqueue(mut db,251,Run { task:2, agent:"Codex", role:"Engineer", status:"", node:"Local", tree:"T-251-candidate" })?
+        let _ = sync(mut db,mut s)?
+        let question = "Which existing project approval path can publish T-251’s tested changes to T-240’s #1300 branch without opening another PR?"
+        settle_turn(mut db,s,s.projects[0].runs[3],"/none",Reply { status:DONE, session:"candidate", output:"```threadlane\n{\"ask\":\"$question\",\"owner\":false,\"interactive\":false}\n```" })?
+        let _ = sync(mut db,mut s)?
+        assert waiting(s) == 0 && !followed(s.projects[0],2)
+        follow_up(mut db,s)?
+        let fresh = State { projects:[], home:"/board" }
+        let _ = sync(mut db,mut fresh)?
+        let turn = lead_turn(fresh)
+        let evidence = chat_context(fresh,0,turn)
+        assert turn.session == "lead" && turn.prompt.contains(question) && waiting(fresh) == 0
+        assert !evidence.contains("/pull/130:")
+        assert evidence.contains("Registered task for $url: T-240") && !evidence.contains("$url: T-251") && !evidence.contains("$url: T-252")
+        settle_turn(mut db,fresh,turn,"/none",Reply { status:DONE, session:"lead", output:"```threadlane\n{\"board\":[{\"act\":\"message\",\"task\":251,\"text\":\"T-240 can resume and request the existing PR update through approval.\"}]}\n```" })?
+        let _ = sync(mut db,mut fresh)?
+        let child = fresh.projects[0].runs[5]
+        assert child.session == "candidate" && child.tree == "T-251-candidate" && child.prompt.contains("T-240") && !child.approved
+        assert fresh.live.len() == 1 && !child.publish
+        // A separate board message continues the author. Stop at the pending GitHub request.
+        assert change_board(mut db,fresh,0,turn,Change { act:"message", task:240, text:"Request the verified update" })? == "Sent your message to T-240."
+        let _ = sync(mut db,mut fresh)?
+        let author = fresh.projects[0].runs[6].clone()
+        assert author.session == "author" && author.tree == "T-240-original"
+        settle_turn(mut db,fresh,author,"/none",Reply { status:DONE, output:"```threadlane\n{\"github\":[{\"act\":\"pull_request\",\"title\":\"Preserve draft wording\",\"text\":\"Keep the approved summary through dispatch.\"}]}\n```" })?
+        let _ = sync(mut db,mut fresh)?
+        let update = fresh.projects[0].runs[7]
+        let prior = prior_drafts(fresh.projects[0].runs,update)
+        assert wants_draft(update) && update.task == 1 && !update.approved && update.job.is_empty()
+        assert prior.len() == 1 && prior[0].url == url && prior[0].tree == author.tree
+    }
+}
