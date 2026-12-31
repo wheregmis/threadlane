@@ -904,12 +904,14 @@ commands. They are not a sandbox.
 
 Chat and a folder that is not a Git checkout run in place and read
 only. Antigravity has no read-only switch there and follows its own settings.
-Claude's tool calls in Chat each wait for you, in Chat and in the Inbox. Copies of
-finished tasks stay until you remove them on Machines under **Tasks' copies of projects**
-with **Remove unused** (`threadlane copies clean`), when the task is archived, or when disk
-space is low. The hub then reclaims idle copies automatically at most once an hour, keeping
-copies with uncommitted changes and leaving branches intact. You can also use
-`git worktree remove` in the checkout.
+Claude's tool calls in Chat each wait for you, in Chat and in the Inbox. Under disk pressure the hub inspects up to four local copies per hour without deleting them. It requires
+completed work, no active claims or unfinished dependents, a clean managed checkout
+(including ignored files), no open PR and a tip reachable from the current remote
+default branch. Offline or uncertain checks keep the copy. Git retains the branch.
+Run `threadlane copies preview` for a read-only inspection of checkout eligibility.
+The latest inspection records per-copy reasons in `reclaim.json` in the board folder.
+**Remove unused** (`threadlane copies clean`) uses the broader manual policy and can
+discard ignored files; archival and background cleanup only inspect copies. Stop external writers before explicitly removing copies.
 
 ### News from GitHub
 
@@ -1014,9 +1016,10 @@ considered. Live/waiting tasks, resumable sessions and task dependencies are kep
 Reports include retained reasons and estimated space; use `--offset N` for the next
 bounded batch if shown. Worktree removal uses Git without force, and leaves the
 branch in place. The project checkout is never removed. The hub also checks owned
-online workers once an hour, and automatically removes only verified eligible
-copies when the worker's own free-disk sample is below the existing 2 GB admission
-threshold; it stops when the pressure is relieved. Guests are never cleaned.
+online workers once an hour and reports eligible copies without deleting them.
+Automatic requests use preview even for older workers. Stop external writers before
+explicitly applying removal; Git can discard ignored files created after inspection.
+Guests are never cleaned.
 A busy, disconnected or outdated worker defers/refuses the request. Update both
 ends together before using the new cleanup protocol.
 
@@ -1279,6 +1282,17 @@ folder where a project's work should happen, run
 that has `hub.db`. The Rust app may be running: its files are only read, from a
 private copy that is deleted afterwards.
 
+The command previews changes. Stop here to cancel. To import, repeat it with
+`--apply`. For example, preview your choices with
+`threadlane import SPACE PROJECT --preview task-8=skip role-2=rename:ShopDev`,
+then replace `--preview` with `--apply`. Applying also copies project memory.
+
+The importer tracks Rust IDs by source folder and destination project. Keep the
+source folder stable. An existing task with matching text and no import history
+is ambiguous. Choose `task-8=create` for a separate copy or `task-8=skip` to
+remember a skip. Local edits stay in place. Use `task-8=restore` to bring back
+a skipped or deleted item. The same choices work for `routine-4`.
+
 It brings over:
 
 - The team, with each agent's instructions, model and first other CLI as backup.
@@ -1299,12 +1313,13 @@ It brings over:
   content to a fresh local file, review the diff and back up the current file
   before replacing it. Treat paths in the archive as labels only.
 
-A team member you already have stays as it is. The import names the ones whose
-instructions differ in the Rust app.
-
-Permissions are not copied, so agents ask again. The import names what some could
-always do. Running it again adds only what is missing.
-If you removed or changed an imported item, it comes back.
+Compare the ordered Rust CLIs and models with the Blood role. The preview
+lists omitted fallbacks and models. If two names normalize to the same role,
+choose `role-2=keep` to use that existing role, `role-2=rename:ShopDev` to
+create another, `role-2=map:Engineer` to select an existing member, or
+`role-2=skip`. Repeat imports remember these decisions for the source space.
+Use `role-2=restore` for a deleted role. Results and routines that need an
+unresolved role wait for a mapping. Imported permissions stay disabled.
 
 ## Data and recovery
 

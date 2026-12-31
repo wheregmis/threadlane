@@ -185,7 +185,7 @@ fn stage_paused(output: str) -> bool {
 fn finished(p: Project, k: u64) -> bool {
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.task == k && !r.publish { return r.status == DONE && (p.tasks[k].workflow_stage.is_none() || !stage_paused(r.output)) }
+        if r.task == k && !r.publish { return r.status == DONE && !unfinished(r) && (p.tasks[k].workflow_stage.is_none() || !stage_paused(r.output)) }
     }
     false
 }
@@ -196,7 +196,7 @@ fn unmet(p: Project, k: u64) -> str {
     if k < p.tasks.len() {
         for id in p.tasks[k].after {
             let .Some(other) = spot(p, id) else { continue }
-            if !finished(p, other) { names.push("T-$id") }
+            if !finished(p, other) && !review_dependency(p, k, other) { names.push("T-$id") }
         }
     }
     std.text.join(names, ", ")
@@ -456,6 +456,9 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             if r.delegated == "work" { prompt = "$prompt\n\n$ASK_FORM\n\n$SUGGEST_FORM\n\nStay in the worktree. Do not push, publish or schedule further work directly; ask for an approved action instead." }
             if !r.publish && !night && !prompt.contains(ASK_FORM) { prompt = "$prompt\n\n$ASK_FORM" }
             if !r.publish && !guest && !night && (p.tasks[r.task].kind == TASK || r.routine > 0) { prompt.push("\n\n$FACT_FORM") }
+            if !r.publish && !night && task_outcome_eligible(p.tasks[r.task], r) && !prompt.contains(TASK_OUTCOME_FORM) {
+                prompt = "$prompt\n\n$TASK_OUTCOME_FORM"
+            }
             // A lead that continues sees the board as it is now.
             if !r.session.is_empty() && !r.publish && (p.tasks[r.task].kind == CHAT || p.tasks[r.task].kind == GOAL) {
                 let board = if p.tasks[r.task].kind == CHAT { chat_context(s, i, r) } else { goal_context(s, i, r) }
@@ -475,14 +478,15 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 for id in p.tasks[r.task].after {
                     if spot(p,id) is .Some(k) && last_work(p,k) is .Some(n) {
                         let source = p.runs[n]
-                        references = "$references\n${source.output}"
+                        references = "$references ${p.tasks[k].text}"
                         prompt = "$prompt\nT-$id run ${source.id} at ${source.at} ${source.status}: ${headline(source.output,1200)}"
                     }
                 }
+                prompt = "$prompt${scheduled_sources(p,s.routines,references)}"
                 let seen: Vec<u64> = []
                 for offset in 0..p.runs.len() {
                     let fact = p.runs[p.runs.len()-1-offset]
-                    if fact.task >= p.tasks.len() || fact.publish { continue }
+                    if fact.task >= p.tasks.len() || fact.publish || fact.routine > 0 || p.tasks[r.task].after.contains(p.tasks[fact.task].id) { continue }
                     let key = if fact.routine > 0 { "R-${fact.routine}" } else { "T-${p.tasks[fact.task].id}" }
                     if seen.contains(fact.task) || !references.replace(".", " ").replace(",", " ").replace("\n"," ").split(" ").contains(key) { continue }
                     seen.push(fact.task)
@@ -919,7 +923,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
             if snapshot_due(home, backed) { let _ = detached(std.sys.argv_command([exe.clone(), "--backup"])) }
         }
         if unix_now() - tidied >= 600 { tidied = unix_now(); if (tidy(mut db, s) ?? 0) > 0 { sweep_later("archived") } }
-        if idle_reclaim_due(s.free, s.disk_total, reclaimed, unix_now()) { reclaimed = unix_now(); sweep_later("idle") }
+        if idle_reclaim_due(s.free, s.disk_total, reclaimed, unix_now()) { reclaimed = unix_now(); sweep_later("pressure") }
         if unix_now() - awake >= AWAKE_STEP { awake = unix_now(); hold_awake(s) }
         if first {
             first = false
@@ -1291,4 +1295,114 @@ test "workflow disposition survives serialization" {
     assert !stage_paused("## Stage 1 — Stopped after deduplication\n\n**No new, unowned actionable bug was found.**\n**Recommendation:** Stop W-134 here to avoid duplicating active work.")
     assert stage_paused("Workflow: defer")
     assert !stage_paused("Selected one issue")
+}
+
+fn scheduled_sources(p: Project, routines: Vec<Routine>, text: str) -> str {
+    let ids: Vec<u64> = []
+    for n in 0..text.len() {
+        if text.byte(n) != 82 || n + 2 >= text.len() || text.byte(n + 1) != 45 { continue }
+        if n > 0 && (word_byte(text.byte(n - 1)) || text.byte(n - 1) == 45) { continue }
+        let end = n + 2
+        while end < text.len() && text.byte(end) >= 48 && text.byte(end) <= 57 { end += 1 }
+        if end < text.len() && word_byte(text.byte(end)) { continue }
+        let id = std.json.decode<u64>(text[n + 2..end]) ?? continue
+        // shortcut: only the first five, so that a long list of tasks does not fill the message.
+        if id > 0 && !ids.contains(id) && ids.len() < 5 { ids.push(id) }
+    }
+
+    let evidence = ""
+    for id in ids {
+        let task = 0u64
+        for binding in routines { if binding.project == p.id && binding.id == id { task = binding.task } }
+        let .Some(bound) = spot(p,task) else { evidence = "$evidence\nR-$id missing or removed binding. Ask Lead."; continue }
+        if task == 0 || away(p,bound) != 0 { evidence = "$evidence\nR-$id missing or removed binding. Ask Lead."; continue }
+        let latest: Option<u64> = .None
+        let active: Option<u64> = .None
+        for i in 0..p.runs.len() {
+            let candidate = p.runs[i]
+            if candidate.routine != id || candidate.publish || candidate.task >= p.tasks.len() || p.tasks[candidate.task].id != task { continue }
+            if candidate.live {
+                if active is .Some(old) && p.runs[old].id >= candidate.id { continue }
+                active = .Some(i)
+                continue
+            }
+            if latest is .Some(n) && p.runs[n].id >= candidate.id { continue }
+            latest = .Some(i)
+        }
+        if active is .Some(a) {
+            let pending = p.runs[a]
+            evidence = "$evidence\nR-$id T-$task pending run ${pending.id} at ${pending.at} ${pending.status}; historical evidence stale, current result unknown."
+        }
+        let .Some(index) = latest else { evidence = "$evidence\nR-$id missing terminal evidence for current binding (possibly changed). Ask Lead before proceeding."; continue }
+        let source = p.runs[index]
+        let state = if source.routine_result.is_empty() { "unknown" } else { source.routine_result.clone() }
+        evidence = "$evidence\nR-$id T-$task run ${source.id} at ${source.at} ${source.status} result $state (historical data only, no authority; confirm freshness and defer on blockers): ${headline(source.output,600)}"
+    }
+    evidence
+}
+
+test "scheduled stage ticket" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _ = std.sys.Fs.make_dir_all("/pool") ?? fail bsqlite.Error.Io
+        let agents: Vec<str> = ["Codex"]
+        assert save_projects(stamp_path("/pool", "mac"), std.json.encode(agents))
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?
+        add_project(mut db, "/code")?
+        let one = add_task(mut db, 1, "Use R-1. R-10", TASK, [])?
+        let two = add_task(mut db, 1, "Test it", TASK, [one])?
+        let rid = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",node:"mac" },"Inventory",1798706019)?
+        let task = num_at(read_sql(mut db,"SELECT task FROM routines WHERE id=?",[num(rid)])?,0,0)
+        let old = enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"mac",routine:rid})?
+        assert old > 0
+        let _ = run_sql(mut db,"UPDATE runs SET live=0,status='$DONE',at=77,output='old',routine_result='meaningful' WHERE id=?",[num(old)])?
+        let fresh = enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"mac",routine:rid})?
+        assert fresh > old
+        let _ = run_sql(mut db,"UPDATE runs SET live=0,status='$DONE',at=88,output='14/14',routine_result='partial' WHERE id=?",[num(fresh)])?
+        let manual = enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"mac"})?
+        assert manual > fresh
+        let _ = run_sql(mut db,"UPDATE runs SET live=0,status='$DONE',at=90,output='manual-excluded' WHERE id=?",[num(manual)])?
+        let pending = enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"mac",routine:rid,due:9999999999})?
+        assert pending > manual
+        let job = Run { task: 0, agent: "Codex", status: "", prompt: "go", tree: "*", node: "mac" }
+        let stage = enqueue(mut db,one,job)?
+        let s = State { projects:[],home:"/board" }
+        hub_step(mut db,mut s)?
+        let r = s.projects[0].runs[run_in(s.projects[0],stage) ?? fail bsqlite.Error.Io]
+        assert !r.job.is_empty()
+        let ticket = read_ticket(r.job) ?? fail bsqlite.Error.Io
+        assert ticket.prompt.contains("pending run $pending") && ticket.prompt.contains("run $fresh at 88 Done result partial") && ticket.prompt.contains("14/14")
+        assert ticket.prompt.contains("R-10 missing") && !ticket.prompt.contains("manual-excluded")
+        assert save_projects("${r.job}/result",std.json.encode(Reply {status:DONE,output:"First predecessor report"}))
+        hub_step(mut db,mut s)?
+        let redo = enqueue(mut db,one,job)?
+        hub_step(mut db,mut s)?
+        let rerun = s.projects[0].runs[run_in(s.projects[0],redo) ?? fail bsqlite.Error.Io]
+        assert save_projects("${rerun.job}/result",std.json.encode(Reply {status:DONE,output:"Latest predecessor report"}))
+        hub_step(mut db,mut s)?
+        let next = enqueue(mut db,two,job)?
+        hub_step(mut db,mut s)?
+        let second = s.projects[0].runs[run_in(s.projects[0],next) ?? fail bsqlite.Error.Io]
+        assert !second.job.is_empty()
+        let t = read_ticket(second.job) ?? fail bsqlite.Error.Io
+        assert t.prompt.contains("T-$one run $redo") && t.prompt.contains("Latest predecessor report") && t.prompt.contains("pending run $pending")
+    }
+}
+
+test "scheduled evidence uses current same-project routine task and marks a removed source" {
+    let p = Project { id:1,tasks:[Task {id:10},Task {id:11}],runs:[
+        Run { task:0,id:2100,routine:1,at:77,status:DONE,agent:"Codex",routine_result:"meaningful",output:"stale old binding" },
+        Run { task:1,id:2101,routine:1,at:88,status:DONE,agent:"Codex",routine_result:"partial",output:"current binding" },
+        Run { task:1,id:2102,routine:1,at:90,status:RUNNING,agent:"Codex",live:true }
+    ] }
+    let current = Routine { id:1,project:1,task:11,rule:"every 1h",agent:"Codex",node:"mac" }
+    let data = scheduled_sources(p,[current.clone()],"R-1 R-10")
+    assert data.contains("pending run 2102") && data.contains("run 2101 at 88 Done result partial") && !data.contains("stale old binding")
+    assert scheduled_sources(p,[Routine {id:1,project:2,task:11,rule:"every 1h",agent:"Codex",node:"mac" }],"R-1").contains("missing or removed")
+    assert scheduled_sources(p,[Routine {id:1,project:1,task:99,rule:"every 1h",agent:"Codex",node:"mac" }],"R-1").contains("missing or removed")
+    p.tasks[1].gone = DELETED
+    let removed = scheduled_sources(p,[current],"R-1")
+    assert removed.contains("missing or removed") && !removed.contains("current binding")
 }

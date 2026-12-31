@@ -309,6 +309,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if making_draft {
         if t.drafts.is_empty() { wanted.draft = prepare_draft(home, t, copies, requested_base) }
         else { wanted.update = check_update(home, t, copies) }
+        if !wanted.update.replacement_base.is_empty() && !t.deeds.any(|d| d.act == "pull_request" && draft_wording(d.title, d.text)) {
+            return if save_projects("$dir/result", std.json.encode(Reply { status: PUBLISH_FAILED, output: "The previous draft is no longer open. Supply a descriptive title and public summary for the new draft." })) { 0u8 } else { 2u8 }
+        }
         let problem = if t.drafts.is_empty() { wanted.draft.problem.clone() } else { wanted.update.problem.clone() }
         if !problem.is_empty() {
             let status = if t.deeds.is_empty() { PUBLISH_FAILED } else { DEED_FAILED }
@@ -321,7 +324,8 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if t.publish && t.deeds.is_empty() && (t.drafts.is_empty() || wanted.update.fresh) && !title_fits(t.titles, draft) {
         return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "Request a draft with an explicit title that fits this project." })) { 0u8 } else { 2u8 }
     }
-    let question = if !wanted.update.url.is_empty() { "${wanted.update.note}${if t.deeds.is_empty() { "" } else { "\n${wanted.question}" }}${push_note(copies)}" }
+    let wording_note=if !wanted.update.url.is_empty() && wanted.update.replacement_base.is_empty() && t.deeds.any(|d| d.act=="pull_request") { "\nThe existing pull request title and summary remain unchanged. Supplied wording is only used for a new draft." } else { "" }
+    let question = if !wanted.update.url.is_empty() { "${wanted.update.note}${if t.deeds.is_empty() { "" } else { "\n${wanted.question}" }}$wording_note${push_note(copies)}" }
         else if !t.deeds.is_empty() { "${wanted.question}${wanted.draft.note}" } else if t.publish { "Publish the draft pull request from $node?\nDraft title: $draft${wanted.draft.note}" }
         else { "$mode ${agent_words(AGENTS[t.agent], t.model)} on $node in $place?\n${if t.asked.is_empty() { t.prompt } else { t.asked }}" }
     let said = if t.review || t.publish || !t.deeds.is_empty() { ask(dir, question, 86400, "", .Some(t.owner_at)) } else { "allow" }
@@ -406,9 +410,15 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
                 }
                 root = made.output.clone()
                 place = std.path.normalize("$root/${prefix.output}")
+                let start_note = git(cwd, ["config", "--get", "branch.${branch(t.tree)}.threadlane-base-note"]).output
+                if !start_note.is_empty() { note = "$start_note\n" }
                 for b in t.also {
                     let more = if t.existing { existing_copy(annex(home, b), b.dir, t.tree) } else { prepare(annex(home, b), b.dir, t.tree, t.bases, b.base, "", "$dir/stop") }
-                    if more.status == DONE { continue }
+                    if more.status == DONE {
+                        let extra = git(more.output, ["config", "--get", "branch.${branch(t.tree)}.threadlane-base-note"]).output
+                        if !extra.is_empty() { note = "$note$extra\n" }
+                        continue
+                    }
                     more.output = "${b.name}: ${more.output}"
                     return if save_projects("$dir/result", std.json.encode(more)) { 0u8 } else { 2u8 }
                 }
@@ -446,6 +456,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         let exe = own_path()
         hook_settings(exe, dir, edit, open, write_also)
     } else { "" }
+    if !note.is_empty() { t.prompt = "$note${t.prompt}" }
     let cmd = turn(t, settings, place, open, write_also)
     if !t.budget_off {
         let budget = build_budget(read_resources(place), BuildPolicy { seats: t.build_slots, unattended: t.unattended, heavy: t.heavy })
