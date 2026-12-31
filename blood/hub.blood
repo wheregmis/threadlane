@@ -580,8 +580,12 @@ fn finish(mut db: bsqlite.Database, r: Run, reply: Reply, pending_action: bool =
 
 /// Store a result, then drop the job folder. The folder stays if the store fails.
 fn settle(mut db: bsqlite.Database, r: Run, dir: str, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
-    db.transaction_immediate { mut tx => finish(mut tx, r, reply)? }?
-    discard(dir)
+    let finished = db.transaction_immediate { mut tx =>
+        if !claim_current(mut tx, r)? { return false }
+        finish(mut tx, r, reply)?
+        true
+    }?
+    if finished { discard(dir) }
 }
 
 // The file behind a lock on "lock" in a job folder.
@@ -607,29 +611,41 @@ fn run_in(p: Project, id: u64) -> Option<u64> {
     .None
 }
 
+/// One watcher at a time handles a worker result. The OS releases this claim
+/// on a crash, so the durable receipt and exact run/job/tries checks recover it.
+priv fn result_guard(home: str, r: Run, dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    if home.is_empty() || dir.is_empty() { return .None }
+    let locks = "$home/result-claims"
+    std.sys.Fs.make_dir_all(locks) ?? return .None
+    std.sys.Fs.try_lock_path("$locks/${r.id}-${r.tries}-${identity_hash(dir)}") ?? .None
+}
+
 fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let dir = r.job.clone()
     // Look before reading the result: a worker saves its result first and only then lets go.
     let gone = r.node == "Local" && abandoned(dir)
     let raw = std.sys.Fs.read_text("$dir/result") ?? ""
     if !raw.is_empty() {
+        let .Some(claim) = result_guard(s.home, r, dir) else { return }
+        defer claim.release()
         let reply = std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." }
         if r.node != "Local" { temper(mut reply) }
-        if r.status == APPROVED && !r.waiting.is_empty() { let _ = run_sql(mut db, "UPDATE runs SET waiting = '' WHERE id = ? AND live = 1 AND job = ?", [num(r.id), txt(dir)])? }
+        if !note_use(mut db, s.home, r, reply, dir)? { return }
+        if r.status == APPROVED && !r.waiting.is_empty() { let _ = run_sql(mut db, "UPDATE runs SET waiting = '' WHERE id = ? AND live = 1 AND job = ? AND tries = ?", [num(r.id), txt(dir), num(r.tries)])? }
         if reply.output.contains("report_threadlane_limitation") {
             if project_of(s, r.id) is .Some(i) && can_report_limitation(s, s.projects[i], r) {
                 let answer = read_plan(reply.output, s.team)
                 if answer.problem.is_empty() { capture_limitation(mut db, s.projects[i].id, r.id, answer.plan.report_threadlane_limitation)? }
             }
         }
-        note_use(mut db, s.home, r, reply)?
         note_access(mut db, r, reply)?
         save_todo(mut db, r, reply.todo)?
         if !r.publish && r.agent == "Codex" && workspace_empty(reply) {
             let i = project_of(s, r.id) ?? fail bsqlite.Error.Io
             let task = s.projects[i].tasks[r.task].id
             reply.output.push("\n\nHeld · Codex shared workspace credits exhausted on ${worker_name(s, r.node)} · run ${r.id}. Check with the workspace owner. Keep the original session and edits. Verify worktree, revision and prior external actions before continuing.")
-            db.transaction_immediate { mut tx =>
+            let saved = db.transaction_immediate { mut tx =>
+                if !claim_current(mut tx, r)? { return false }
                 if valid_merge_oid(reply.revision) && guest_of(s, r.node) == 0 {
                     if !reply.session.is_empty() && r.node != "Local" && !r.role.is_empty() && option_of(s, fallback_key(s.projects[i].id, r.role)) == r.node {
                         reply.output.push("\n\nOnly after independently verifying a clean matching Local Mac worktree and no prior external effects, enter this exact first line in the reply box, followed by new instructions on the next line:\n${review_line(r.id, reply.revision)}")
@@ -638,11 +654,12 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
                 }
                 if s.projects[i].tasks[r.task].kind != CHAT { set_option(mut tx, "interrupted:$task", "${r.id}")? }
                 finish(mut tx, r, reply)?
+                true
             }?
-            discard(dir)
+            if saved { discard(dir) }
             return
         }
-        note_limit(mut db, r, reply)?
+        if !note_limit_current(mut db, r, reply, dir)? { return }
         if reply.status == ACCOUNT_WAIT && reply.limit && r.tries >= LIMIT_TRIES {
             reply.status = ACCOUNT_BLOCKED
             reply.output = "The account retry limit was reached; review and resume explicitly.\n${reply.output}"
@@ -1064,6 +1081,112 @@ fn discard(dir: str) needs { std.sys.Fs } {
         if entry.name != "ticket" && entry.name != "result" && entry.name != "claimed" && entry.name != LOCK_FILE && entry.name != "holding" && entry.name != "stop" && entry.name != "progress" && entry.name != "todo" && entry.name != "shelf" { return }
     }
     std.sys.Fs.remove_tree(dir) ?? {}
+}
+
+test "a superseded result cannot record a provider cooldown for its previous agent or node" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = "/board/jobs/.job-limit-race"
+        let next = "/board/jobs/.job-limit-next"
+        std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Quota race", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", status: "", node: "Local", prompt: "x", tree: "*" })?
+        let _ = run_sql(mut db, "UPDATE runs SET job = ?, status = ? WHERE id = ?", [txt(dir), txt(RUNNING), num(id)])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let stale = s.projects[0].runs[0].clone()
+        let limit_reply = Reply { status: "Failed (exit 1)", output: "Free usage limit reached", session: "quota-race-s", limit: true, wait: 600, used: Used { input: 12, output: 2 } }
+        // Accounting succeeded for the current execution before another actor superseded it.
+        assert note_use(mut db, s.home, stale, limit_reply, dir)?
+        let _ = run_sql(mut db, "UPDATE runs SET job = ?, tries = 1, agent = 'Claude', node = 'Office-Linux' WHERE id = ?", [txt(next), num(id)])?
+        // The late cooldown write must fail closed and leave both scopes unheld.
+        assert !note_limit_current(mut db, stale, limit_reply, dir)?
+        let after = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut after)?
+        assert !limited(after, "OpenCode", "Local") && !limited(after, "Claude", "Office-Linux")
+        assert option_of(after, "limit:OpenCode@Local").is_empty() && option_of(after, "limit:Claude@Office-Linux").is_empty()
+        let spent = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(id)])?, 0, 0)) ?? Spent {}
+        assert spent.sum.input == 12 && spent.sum.output == 2
+        // A current result still records the same scope and cooldown duration.
+        let current = Run { id, task: 0, agent: "Claude", status: RUNNING, node: "Office-Linux", job: next.clone(), tries: 1 }
+        let now = unix_now().to_u64()
+        assert note_limit_current(mut db, current, Reply { status: "Failed (exit 1)", output: "usage limit", session: "quota-race-s", limit: true, wait: 600 }, next)?
+        let check = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut check)?
+        let until = std.json.decode<u64>(option_of(check, "limit:Claude@Office-Linux")) ?? 0
+        assert until >= now + 600 && until <= unix_now().to_u64() + 600
+        assert option_of(check, "limit:OpenCode@Local").is_empty()
+        assert !limited(check, "OpenCode", "Local") && limited(check, "Claude", "Office-Linux")
+    }
+}
+
+test "two watchers claim one retry result and a stale replay cannot overwrite it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = "/board/jobs/.job-race"
+        let retry = "/board/jobs/.job-race-2"
+        std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Retry race", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", status: "", node: "Local", prompt: "x", tree: "*" })?
+        let _ = run_sql(mut db, "UPDATE runs SET job = ?, status = ? WHERE id = ?", [txt(dir), txt(RUNNING), num(id)])?
+        let limited = Reply { status: "Failed (exit 1)", output: "Free usage limit reached", session: "race-s", limit: true, wait: 600, used: Used { input: 30, output: 3 } }
+        assert save_projects("$dir/result", std.json.encode(limited))
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let r = s.projects[0].runs[0].clone()
+        // Watcher one claimed the job and charged its result, then paused before settlement.
+        {
+            let .Some(held) = result_guard(s.home, r, dir) else { assert false; return }
+            defer held.release()
+            let _ = note_use(mut db, s.home, r, limited, dir)?
+            // Watcher two sees the same durable result but cannot process it concurrently.
+            watch(mut db, s, r, false)?
+            assert std.sys.Fs.exists("$dir/result") ?? false
+            let row = read_sql(mut db, "SELECT status, job, tries, live FROM runs WHERE id = ?", [num(id)])?
+            assert text_at(row, 0, 0) == RUNNING && text_at(row, 0, 1) == dir && num_at(row, 0, 2) == 0 && num_at(row, 0, 3) == 1
+        }
+        // Watcher one resumes: usage stays charged once and the retry posts once.
+        watch(mut db, s, r, false)?
+        let after = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut after)?
+        let waiting = after.projects[0].runs[0].clone()
+        assert waiting.live && waiting.status == QUEUED && waiting.job.is_empty() && waiting.tries == 1 && waiting.due > unix_now().to_u64()
+        let spent = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(id)])?, 0, 0)) ?? Spent {}
+        assert spent.sum.input == 30 && spent.sum.output == 3
+        // A duplicate watcher with the stale job must not settle the queued retry.
+        watch(mut db, after, r, false)?
+        let stale = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut stale)?
+        let kept = stale.projects[0].runs[0].clone()
+        assert kept.live && kept.status == QUEUED && kept.job.is_empty() && kept.tries == 1 && kept.due == waiting.due && kept.waiting == waiting.waiting
+        // The retry result is a new job and counts its identical turn separately.
+        std.sys.Fs.make_dir_all(retry) ?? fail bsqlite.Error.Io
+        let _ = run_sql(mut db, "UPDATE runs SET job = ?, status = ? WHERE id = ?", [txt(retry), txt(RUNNING), num(id)])?
+        let done = Reply { status: DONE, output: "ok", session: "race-s", used: Used { input: 30, output: 3 } }
+        assert save_projects("$retry/result", std.json.encode(done))
+        let next_state = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut next_state)?
+        let next = next_state.projects[0].runs[0].clone()
+        assert next.job == retry && next.tries == 1
+        watch(mut db, next_state, next, false)?
+        let final_state = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut final_state)?
+        let finished_run = final_state.projects[0].runs[0].clone()
+        assert finished_run.status == DONE && !finished_run.live && finished_run.tries == 1
+        let final_spent = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(id)])?, 0, 0)) ?? Spent {}
+        assert final_spent.sum.input == 60 && final_spent.sum.output == 6
+        // A duplicate of the finished retry cannot reopen or recharge it.
+        watch(mut db, final_state, next, false)?
+        let final_check = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut final_check)?
+        assert final_check.projects[0].runs[0].status == DONE && !final_check.projects[0].runs[0].live
+        let checked = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(id)])?, 0, 0)) ?? Spent {}
+        assert checked.sum.input == 60 && checked.sum.output == 6
+    }
 }
 
 test "a legacy run can still be opened without a worker or session" {

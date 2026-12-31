@@ -18,7 +18,8 @@ fn set_option(mut db: bsqlite.Database, name: str, value: str) needs { std.sys.F
 }
 
 fn load_options(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT name, value FROM options ORDER BY name")?
+    // Result usage receipts are durable idempotency records, not board settings.
+    let rows = db.query("SELECT name, value FROM options WHERE name NOT LIKE 'result-use:%' ORDER BY name")?
     let found: Vec<Choose> = []
     for i in 0..rows.len() { found.push(Choose { name: text_at(rows, i, 0), value: text_at(rows, i, 1) }) }
     if std.json.encode(found) == std.json.encode(s.options) { return false }
