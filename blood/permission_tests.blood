@@ -137,16 +137,71 @@ test "permission reviewer limits updates to a single prior draft on the owning t
     assert permission_kind(r,t,p).is_empty()
 }
 
-test "permission reviewer adds an empty audit on a version 40 board without enabling a policy" {
+// Reconstruct the independently published table layouts in memory. A numeric
+// version alone cannot distinguish either 40 or prove that 41 included 40.
+test "permission reviewer repairs intermediate boards without changing owner authority or legacy rows" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        let db = open_store("/upgrade")?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("DROP TABLE permission_reviews")?
-        let _ = db.exec("PRAGMA user_version=40")?
-        setup(mut db)?
-        setup(mut db)?
-        assert db.query("SELECT run,request,consumed FROM permission_reviews")?.is_empty()
-        assert db.query("SELECT name FROM options WHERE name LIKE 'permission-review:%'")?.is_empty()
-        assert num_at(db.query("PRAGMA user_version")?,0,0) == SCHEMA_VERSION
+        for shape in ["pre40","role40","reports40","both40","review41","role41","reports41","all41","missingAudit","missingIndex","missingGrants"] {
+            let db = open_store("/$shape")?
+            defer bsqlite.Database.close(move db)
+            let role = shape.starts_with("role") || shape == "both40" || shape == "all41"
+            let reports = shape.starts_with("reports") || shape == "both40" || shape == "all41" || shape.starts_with("missing")
+            let reviews = shape.ends_with("41") || shape == "missingIndex" || shape == "missingGrants"
+            let version = if shape == "pre40" { 39u64 } else if shape.ends_with("40") { 40u64 } else if shape.ends_with("41") { 41u64 } else { SCHEMA_VERSION }
+            // Only the disposable fixture is stripped back to an earlier layout.
+            for table in ["role_memory","role_delivery","limitation_events","limitations","limitation_grants","permission_reviews"] {
+                let _ = db.exec("DROP TABLE IF EXISTS $table")?
+            }
+            if role {
+                let _ = db.exec("CREATE TABLE IF NOT EXISTS role_memory(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, role TEXT NOT NULL COLLATE NOCASE, original TEXT NOT NULL, body TEXT NOT NULL, proof TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'Suggested', used INTEGER NOT NULL DEFAULT 0, applied INTEGER NOT NULL DEFAULT 0, history TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1, UNIQUE(project,role,original))")?
+                let _ = db.exec("CREATE TABLE IF NOT EXISTS role_delivery(run INTEGER NOT NULL, memory INTEGER NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(run,memory))")?
+                let _ = db.exec("INSERT INTO role_memory(id,project,role,original,body,proof,state,revision) VALUES(7,1,'Engineer','lint','Run lint','T-3','Active',3)")?
+                let _ = db.exec("INSERT INTO role_delivery VALUES(12,7,3)")?
+            }
+            if reports {
+                let _ = db.exec("CREATE TABLE IF NOT EXISTS limitation_events(run INTEGER PRIMARY KEY, project INTEGER NOT NULL, kind TEXT NOT NULL)")?
+                let _ = db.exec("CREATE TABLE IF NOT EXISTS limitations(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, kind TEXT NOT NULL, version TEXT NOT NULL, detail TEXT NOT NULL, verified INTEGER DEFAULT 0, result TEXT DEFAULT 'Private draft', url TEXT DEFAULT '', due INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0, sending INTEGER DEFAULT 0, UNIQUE(project,kind))")?
+                let _ = db.exec("INSERT INTO limitation_events VALUES(17,1,'fixture')")?
+                let _ = db.exec("INSERT INTO limitations(project,kind,version,detail,result,attempts,sending) VALUES(1,'fixture','old','private','Retry',2,1)")?
+                if shape != "missingGrants" {
+                    let _ = db.exec("CREATE TABLE IF NOT EXISTS limitation_grants(project INTEGER, scope TEXT, PRIMARY KEY(project,scope))")?
+                    // A different project's explicit lookup grant must never become create.
+                    let _ = db.exec("INSERT INTO limitation_grants VALUES(2,'lookup')")?
+                }
+                if shape != "missingIndex" { let _ = db.exec("CREATE INDEX limitation_sources ON limitation_events(project,kind)")? }
+            }
+            if reviews {
+                let _ = db.exec("CREATE TABLE IF NOT EXISTS permission_reviews(run INTEGER, request TEXT, evidence TEXT NOT NULL, at INTEGER, outcome TEXT, consumed INTEGER DEFAULT 0, PRIMARY KEY(run,request))")?
+                let _ = db.exec("INSERT INTO permission_reviews VALUES(8,'once','evidence',123,'allowed',1),(9,'pending','original',124,'waiting',0)")?
+            }
+            let _ = db.exec("INSERT INTO rules(project,text) VALUES(2,'github:acme/repo:title')")?
+            let _ = db.exec("PRAGMA user_version=$version")?
+            setup(mut db)?
+            setup(mut db)?
+            assert num_at(db.query("PRAGMA user_version")?,0,0) == SCHEMA_VERSION
+            assert db.query("SELECT name FROM options WHERE name LIKE 'permission-review:%'")?.is_empty()
+            assert db.query("SELECT project FROM rules")?.len() == 1
+            assert db.query("SELECT project FROM rules WHERE project=2 AND text='github:acme/repo:title'")?.len() == 1
+            assert db.query("SELECT run FROM permission_reviews")?.len() == (if reviews { 2 } else { 0 })
+            if reviews {
+                assert db.query("SELECT run FROM permission_reviews WHERE run=8 AND request='once' AND evidence='evidence' AND consumed=1")?.len()==1
+                assert db.query("SELECT run FROM permission_reviews WHERE run=9 AND request='pending' AND evidence='original' AND consumed=0")?.len()==1
+            }
+            if role {
+                assert db.query("SELECT id FROM role_memory WHERE id=7 AND state='Active' AND body='Run lint' AND revision=3")?.len()==1
+                assert db.query("SELECT run FROM role_delivery WHERE run=12 AND memory=7 AND revision=3")?.len()==1
+            }
+            if reports {
+                assert db.query("SELECT run FROM limitation_events WHERE run=17 AND kind='fixture'")?.len()==1
+                assert db.query("SELECT id FROM limitations WHERE detail='private' AND result='Retry' AND attempts=2 AND sending=1")?.len()==1
+                if shape != "missingGrants" { assert db.query("SELECT project FROM limitation_grants WHERE project=2 AND scope='lookup'")?.len()==1 }
+            }
+            if SCHEMA_VERSION >= 42 {
+                assert db.query("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('role_memory','role_delivery','limitations','limitation_events','limitation_grants','permission_reviews')")?.len()==6
+                assert db.query("SELECT name FROM sqlite_master WHERE type='index' AND name='limitation_sources'")?.len()==1
+                assert db.query("SELECT project FROM limitation_grants WHERE project=1 OR scope='create'")?.is_empty()
+            }
+            assert text_at(db.query("PRAGMA integrity_check")?,0,0) == "ok"
+        }
     }
 }
