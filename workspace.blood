@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.28"
-    members: ["blood", "pkg/identity"]
+    members: ["blood", "pkg/identity", "pkg/diff", "pkg/check-report"]
 }

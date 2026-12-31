@@ -3,6 +3,8 @@ Package {
     version: "0.2.5"
     entry: "threadlane.main"
     deps: [
+        Dep { name: "threadlane_diff", source: .Path { path: "../pkg/diff" }, caps: [] }
+        Dep { name: "threadlane_check_report", source: .Path { path: "../pkg/check-report" }, caps: [] }
         Dep { name: "threadlane_identity", source: .Path { path: "../pkg/identity" }, caps: [] }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "md", source: .Blood }

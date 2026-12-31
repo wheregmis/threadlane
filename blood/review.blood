@@ -3,81 +3,10 @@ namespace threadlane
 /// The changes of one run, opened for reading. `marked` holds the rows quoted in the next reply.
 @derive(std.Json) struct Review { open: bool = false, run: u64 = 0, file: u64 = 0, marked: Vec<u64> = [], anchor: u64 = 0 }
 
-@derive(Copy, Eq) enum Side { Same, Added, Removed, Hunk, Note }
-/// One line of a diff. `no` is its line number in the new file, or in the old one when it was removed.
-priv struct Row { side: Side, text: str, no: u64 = 0 }
-/// One changed file and its rows, from `first` up to `end`.
-priv struct Changed { path: str, added: u64 = 0, removed: u64 = 0, first: u64, end: u64 }
-priv struct Diff { files: Vec<Changed> = [], rows: Vec<Row> = [] }
-
 const FILE_ROWS: u64 = 1500
 
-/// Reads `git diff` output. The summary that git prints first is left out.
-fn read_diff(text: str) -> Diff {
-    let d = Diff {}
-    // How many lines of the current hunk are still to come. A removed "-- x" looks like a header otherwise.
-    let old_left = 0u64
-    let new_left = 0u64
-    let old_no = 0u64
-    let new_no = 0u64
-    for line in std.text.lines(text) {
-        let first = if line.is_empty() { 32u8 } else { line.byte(0) }
-        let inside = (old_left > 0 || new_left > 0) && (first == 32 || first == 43 || first == 45 || first == 92)
-        if !inside && line.starts_with("diff --git ") {
-            let at = line.rfind(" b/") ?? line.len()
-            d.files.push(Changed { path: if at + 3 < line.len() { line[at + 3..line.len()].clone() } else { line.clone() }, first: d.rows.len(), end: d.rows.len() })
-            old_left = 0
-            new_left = 0
-            continue
-        }
-        if d.files.is_empty() { continue }
-        let f = d.files.len() - 1
-        if inside {
-            let words = if line.is_empty() { "" } else { line[line.floor_char_boundary(1)..line.len()].clone() }
-            if line.starts_with("+") {
-                d.rows.push(Row { side: .Added, text: words, no: new_no })
-                d.files[f].added += 1
-                new_no += 1
-                if new_left > 0 { new_left -= 1 }
-            } else if line.starts_with("-") {
-                d.rows.push(Row { side: .Removed, text: words, no: old_no })
-                d.files[f].removed += 1
-                old_no += 1
-                if old_left > 0 { old_left -= 1 }
-            } else if line.starts_with("\\") { d.rows.push(Row { side: .Note, text: words.trim() }) }
-            else {
-                d.rows.push(Row { side: .Same, text: words, no: new_no })
-                old_no += 1
-                new_no += 1
-                if old_left > 0 { old_left -= 1 }
-                if new_left > 0 { new_left -= 1 }
-            }
-        } else if line.starts_with("@@ ") {
-            let parts = std.text.split(line, " ")
-            if parts.len() < 3 { continue }
-            let (a, b) = span_of(parts[1])
-            let (c, e) = span_of(parts[2])
-            old_no = a
-            old_left = b
-            new_no = c
-            new_left = e
-            d.rows.push(Row { side: .Hunk, text: line.clone() })
-        } else if line.starts_with("new file") { d.rows.push(Row { side: .Note, text: "New file" }) }
-        else if line.starts_with("deleted file") { d.rows.push(Row { side: .Note, text: "Deleted file" }) }
-        else if line.starts_with("rename from ") { d.rows.push(Row { side: .Note, text: "Renamed from ${line[12..line.len()]}" }) }
-        else if line.starts_with("Binary files") { d.rows.push(Row { side: .Note, text: "Binary file, not shown" }) }
-        else if line.starts_with("\\") { d.rows.push(Row { side: .Note, text: line[1..line.len()].trim() }) }
-        d.files[f].end = d.rows.len()
-    }
-    move d
-}
-
-/// "-12,3" is (12, 3), and "+12" is (12, 1).
-priv fn span_of(part: str) -> (u64, u64) {
-    let digits = if part.is_empty() { "" } else { part[1..part.len()].clone() }
-    let pair = std.text.split(digits, ",")
-    (std.text.parse_u64(pair[0]) ?? 0, if pair.len() > 1 { std.text.parse_u64(pair[1]) ?? 0 } else { 1 })
-}
+// Keep existing application callers on the pure workspace parser.
+fn read_diff(text: str) -> threadlane_diff.Diff { threadlane_diff.read_diff(text) }
 
 fn open_review(mut s: State, run: u64, file: u64) {
     if s.view.review.run != run { s.view.review = Review { run } }
@@ -111,38 +40,7 @@ fn mark_row(mut s: State, row: u64, extend: bool) {
 fn quotes(s: State) -> str {
     if s.view.review.marked.is_empty() || s.view.review.run >= s.projects[s.project].runs.len() { return "" }
     let d = read_diff(s.projects[s.project].runs[s.view.review.run].changes)
-    quote_rows(d, s.view.review.marked)
-}
-
-/// Walk the selected rows once, in diff order, and append each line without copying the text so far.
-priv fn quote_rows(d: Diff, marked: Vec<u64>) -> str {
-    let marks = marked.clone()
-    marks.sort()
-    let pick = 0u64
-    let out = std.bytes.Bytes.new()
-    for f in d.files {
-        let last: Option<u64> = .None
-        while pick < marks.len() && marks[pick] < f.first { pick += 1 }
-        while pick < marks.len() && marks[pick] < f.end {
-            let n = marks[pick]
-            // A restored selection can be unordered or contain duplicates; the same row is still quoted only once.
-            while pick < marks.len() && marks[pick] == n { pick += 1 }
-            let r = d.rows[n]
-            if n == 0 || last != .Some(n - 1) {
-                let gone = if r.side == .Removed { " (removed)" } else { "" }
-                if out.len() > 0 { out.push_byte(10u8) }
-                out.push_str("${f.path}, line ${r.no}$gone:\n")
-            }
-            out.push_str("> ")
-            out.push_str(match r.side { .Added => "+", .Removed => "-", _ => " " })
-            out.push_str(r.text)
-            out.push_byte(10u8)
-            last = .Some(n)
-        }
-        if pick == marks.len() { break }
-    }
-    if out.len() > 0 { out.push_byte(10u8) }
-    std.bytes.Bytes.into_str(move out) ?? ""
+    threadlane_diff.quote_rows(d, s.view.review.marked)
 }
 
 fn counts(mut v: ui.View<Msg>, added: u64, removed: u64) {
@@ -153,7 +51,7 @@ fn counts(mut v: ui.View<Msg>, added: u64, removed: u64) {
 }
 
 /// Whether the files are in more than one repository, each of which gets its own pull request.
-fn several(files: Vec<Changed>, also: Vec<Beside>) -> bool {
+fn several(files: Vec<threadlane_diff.Changed>, also: Vec<Beside>) -> bool {
     let first: Option<str> = .None
     for f in files {
         let place = ""
@@ -203,7 +101,7 @@ priv fn missing(run: Run, mut v: ui.View<Msg>) {
     if !why.is_empty() { v.col("missing", ui.Box { pad: ui.Insets.all(8.0) }) { mut v => banner(mut v, "cut", "exclamationmark.triangle.fill", AMBER, why, "", .Refresh) } }
 }
 
-priv fn file_row(mut v: ui.View<Msg>, key: str, f: Changed, here: bool, move msg: Msg) {
+priv fn file_row(mut v: ui.View<Msg>, key: str, f: threadlane_diff.Changed, here: bool, move msg: Msg) {
     let st = ui.Style { bg: .Some(if here { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, HOVER)), pad: ui.Insets.xy(12.0, 0.0) }
     press(mut v, key, "${f.path}, ${f.added} added, ${f.removed} removed", if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0 }, st, move msg) { mut v =>
         let ink = face(mut v, 12.0, ui.FACE_MONO, if here { INK } else { CODE_INK })
@@ -269,7 +167,7 @@ fn review_pane(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn file_rows(s: State, d: Diff, f: Changed, mut v: ui.View<Msg>) {
+priv fn file_rows(s: State, d: threadlane_diff.Diff, f: threadlane_diff.Changed, mut v: ui.View<Msg>) {
     // The rows are many and rarely change, so they are built again only when one is marked.
     let seen = std.json.encode(s.view.review.marked)
     let rev = std.hash.wyhash(std.bytes.of_str(seen).view_of(), std.hash.wyhash(std.bytes.of_str(s.projects[s.project].runs[s.view.review.run].changes).view_of(), f.first * 65536 + v.width().to_u64()))
@@ -287,7 +185,7 @@ priv fn file_rows(s: State, d: Diff, f: Changed, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn diff_row(mut v: ui.View<Msg>, n: u64, r: Row, marked: bool) {
+priv fn diff_row(mut v: ui.View<Msg>, n: u64, r: threadlane_diff.Row, marked: bool) {
     let (ink, fill) = match r.side {
         .Added => (ADDED, wash(v, BG, GREEN, 0.12))
         .Removed => (GONE, wash(v, BG, RED, 0.12))
@@ -314,7 +212,7 @@ priv fn diff_row(mut v: ui.View<Msg>, n: u64, r: Row, marked: bool) {
     }
 }
 
-priv fn diff_line(mut v: ui.View<Msg>, r: Row, marked: bool, ink: u32) {
+priv fn diff_line(mut v: ui.View<Msg>, r: threadlane_diff.Row, marked: bool, ink: u32) {
     let quiet = v.style(ui.Style { font: ui.Font { face: ui.FACE_MONO, size_pt: 11.0, align: .Right }, color: .Some(rgb(v, if marked { INK } else { DIM })) })
     v.text_box("no", if r.no == 0 { " " } else { "${r.no}" }, .Fixed(44.0), .Hug, quiet)
     let mono = face(mut v, 12.0, ui.FACE_MONO, ink)
@@ -385,16 +283,4 @@ test "review gives one file the whole pane and keeps narrow multi-file navigatio
         on(mut s, .Review(0, 0), mut cmds)
         s.projects[0].runs[0].changes = first.clone()
     }
-}
-
-test "large sparse review quotes keep file order, gaps, and unique rows" {
-    let text = std.bytes.Bytes.new()
-    text.push_str("diff --git a/a.txt b/a.txt\n@@ -0,0 +1,5000 @@\n")
-    for n in 1..5001u64 { text.push_str("+row $n\n") }
-    text.push_str("diff --git a/b.txt b/b.txt\n@@ -1,2 +1 @@\n-old\n next\n")
-    let d = read_diff(text.to_str() ?? "")
-    assert d.rows.len() == 5004 && d.files.len() == 2
-    // Sparse, reversed and duplicated marks must have the same result as a scan of the full diff.
-    assert quote_rows(d, [5003, 1, 2500, 5000, 5002, 1, 99999, 2]) == "a.txt, line 1:\n> +row 1\n> +row 2\n\na.txt, line 2500:\n> +row 2500\n\na.txt, line 5000:\n> +row 5000\n\nb.txt, line 1 (removed):\n> -old\n>  next\n\n"
-    assert quote_rows(d, []) == "" && quote_rows(d, [99999]) == ""
 }

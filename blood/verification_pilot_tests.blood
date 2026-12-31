@@ -69,7 +69,7 @@ impl verify.Model<u64,u64> for RetryProof {
         if allowed!=(s==0) { broken.push(verify.FailureId.invariant("retry-eligibility",verify.FailureKind.Custom("stale-or-incorrect-job"))) }
         // An allowed retry must never be a passed check, or an executed test in the reporting path.
         if allowed {
-            let report=read_jobs("{\"jobs\":[$job]}")
+            let report=threadlane_check_report.read_jobs("{\"jobs\":[$job]}")
             if report.unrun.len()!=1 || report.passed!=0 || !report.failed.is_empty() || report.total!=1 { broken.push(verify.FailureId.invariant("retry-report",verify.FailureKind.Custom("false-result"))) }
         }
     }
@@ -100,7 +100,7 @@ impl verify.Model<u64,u64> for JobReportProof {
         let end=["success","neutral","skipped","cancelled","failure","timed_out","startup_failure","other"][(s/4)%8]
         let step_kind=s%4
         let step=if step_kind==0 {""} else if step_kind==1 && !m.collapse_null {",\"steps\":null"} else if step_kind==2 || step_kind==1 {",\"steps\":[]"} else {",\"steps\":[{\"name\":\"Validate\",\"conclusion\":\"failure\"}]"}
-        let got=read_jobs("{\"jobs\":[{\"name\":\"Linux\",\"status\":\"$status\",\"conclusion\":\"$end\"$step}]}")
+        let got=threadlane_check_report.read_jobs("{\"jobs\":[{\"name\":\"Linux\",\"status\":\"$status\",\"conclusion\":\"$end\"$step}]}")
         let complete=status=="completed"
         let failedish=one_of(["cancelled","failure","timed_out","startup_failure"],end)
         let expected: Vec<u64> = [

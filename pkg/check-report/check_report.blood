@@ -1,0 +1,119 @@
+namespace threadlane_check_report
+
+priv fn rows_of(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rows = if key.is_empty() { c } else { c.field(key) ?? return move out }
+    while (rows.next_elem() ?? .None) is .Some(row) { out.push(std.bytes.to_str(row.raw() ?? break) ?? "") }
+    move out
+}
+
+priv fn read(raw: str, key: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let row = std.json.Cursor.new(bytes.view_of())
+    let field = row.field(key) ?? return ""
+    field.as_str() ?? ""
+}
+
+priv fn short_label(value: str, limit: u64) -> str {
+    if value.len() <= limit { return value.clone() }
+    let end = value.floor_char_boundary(limit)
+    "${value[0..end]}…"
+}
+
+priv fn headline(prompt: str, limit: u64) -> str {
+    for line in std.text.lines(prompt) { if !line.trim().is_empty() { return short_label(line.trim(), limit) } }
+    ""
+}
+
+priv fn one_of(list: [str], word: str) -> bool {
+    for x in list { if x == word { return true } }
+    false
+}
+
+// GitHub calls a run a failure even when a job in it never got a runner. These words keep that apart from a failed test.
+
+/// The jobs of a workflow run by how far they came. `known` is false when GitHub's answer had no jobs.
+pub struct RunJobs { pub known: bool = false, pub total: u64 = 0, pub passed: u64 = 0, pub queued: Vec<str> = [], pub unrun: Vec<str> = [], pub unknown: Vec<str> = [], pub cut: Vec<str> = [], pub failed: Vec<str> = [], pub skipped: Vec<str> = [], pub unclear: Vec<str> = [] }
+
+/// Only an explicit empty array confirms that no step ran.
+pub fn job_steps(job: str) -> Option<Vec<str>> {
+    let bytes = std.bytes.of_str(job)
+    let steps = std.json.Cursor.new(bytes.view_of()).field("steps") ?? return .None
+    let text = std.bytes.to_str(steps.raw() ?? return .None) ?? return .None
+    if !text.trim().starts_with("[") || !text.trim().ends_with("]") { return .None }
+    .Some(rows_of(std.json.Cursor.new(bytes.view_of()), "steps"))
+}
+
+pub fn read_jobs(raw: str) -> RunJobs {
+    let bytes = std.bytes.of_str(raw)
+    let whole = std.json.Cursor.new(bytes.view_of())
+    let out = RunJobs {}
+    for job in rows_of(whole, "jobs") {
+        out.known = true
+        out.total += 1
+        // The name carries the platform of a matrix job.
+        let name = headline(read(job, "name"), 120)
+        if name.is_empty() { name = "a job without a name" }
+        let (status, end) = (read(job, "status").lower(), read(job, "conclusion").lower())
+        if status != "completed" {
+            if status == "queued" { out.queued.push(move name) }
+            continue
+        }
+        match end {
+            "success" | "neutral" => { out.passed += 1 }
+            "skipped" => { out.skipped.push(move name) }
+            "cancelled" | "failure" | "timed_out" | "startup_failure" => {
+                let .Some(steps) = job_steps(job) else {
+                    out.unknown.push("$name (${end.replace("_", " ")})")
+                    continue
+                }
+                if steps.is_empty() { out.unrun.push("$name (${end.replace("_", " ")})") }
+                else if end == "cancelled" { out.cut.push(move name) }
+                else {
+                    let step = ""
+                    for s in steps { if step.is_empty() && one_of(["failure", "timed_out"], read(s, "conclusion").lower()) { step = headline(read(s, "name"), 120) } }
+                    out.failed.push(if step.is_empty() { move name } else { "$name, at the step \"$step\"" })
+                }
+            }
+            _ => { out.unclear.push(move name) }
+        }
+    }
+    move out
+}
+
+/// How a workflow run ended. A job that did not run is neither passed nor a failed test.
+pub fn run_report(name: str, raw: str, commit_label: str = "") -> str {
+    let end = short_label(read(raw, "conclusion"), 40)
+    let j = read_jobs(raw)
+    let first = "Workflow run $name$commit_label ended: $end."
+    if !j.known { return first }
+    let lines: Vec<str> = ["$first ${j.passed} of ${j.total} jobs passed."]
+    if !j.failed.is_empty() { lines.push("Failed: ${std.text.join(j.failed, "; ")}.") }
+    if !j.unrun.is_empty() { lines.push("Ended before any step ran, so nothing was tested: ${std.text.join(j.unrun, "; ")}. GitHub may have had no free runner. The job's page says why. This is not a failed test, and the result is still missing. A guarded retry can be requested for the exact job after checking its ID and run attempt.") }
+    if !j.unknown.is_empty() { lines.push("GitHub did not report whether any step ran: ${std.text.join(j.unknown, "; ")}.") }
+    if !j.cut.is_empty() { lines.push("Cancelled while it ran, so the result is still missing: ${std.text.join(j.cut, "; ")}.") }
+    if !j.unclear.is_empty() { lines.push("Ended without a clear result: ${std.text.join(j.unclear, "; ")}.") }
+    if !j.skipped.is_empty() { lines.push("Skipped, so not done: ${std.text.join(j.skipped, "; ")}.") }
+    std.text.join(lines, "\n")
+}
+
+/// What holds up a workflow run that goes on, or empty.
+pub fn run_progress(raw: str, commit_label: str = "") -> str {
+    let j = read_jobs(raw)
+    let parts: Vec<str> = []
+    if !j.queued.is_empty() { parts.push("Waiting for a runner$commit_label: ${std.text.join(j.queued, "; ")}.") }
+    if !j.unrun.is_empty() { parts.push("Ended before any step ran$commit_label: ${std.text.join(j.unrun, "; ")}.") }
+    std.text.join(parts, " ")
+}
+
+
+test "check report separates executed, absent and unknown steps" {
+    let raw = "{\"conclusion\":\"failure\",\"jobs\":[{\"name\":\"Linux\",\"status\":\"completed\",\"conclusion\":\"success\"},{\"name\":\"Mac\",\"status\":\"completed\",\"conclusion\":\"cancelled\",\"steps\":[]},{\"name\":\"ARM\",\"status\":\"completed\",\"conclusion\":\"failure\",\"steps\":[{\"name\":\"Compile\",\"conclusion\":\"failure\"}]},{\"name\":\"Unknown\",\"status\":\"completed\",\"conclusion\":\"cancelled\",\"steps\":null}]}"
+    let jobs = read_jobs(raw)
+    assert jobs.known && jobs.total == 4 && jobs.passed == 1
+    assert jobs.unrun == ["Mac (cancelled)"] && jobs.failed == ["ARM, at the step \"Compile\""] && jobs.unknown == ["Unknown (cancelled)"]
+    assert run_report("3", raw, " on commit abc").starts_with("Workflow run 3 on commit abc ended: failure. 1 of 4 jobs passed.")
+    assert run_progress(raw) == "Ended before any step ran: Mac (cancelled)."
+    assert job_steps("{\"steps\":[]}") is .Some(steps) && steps.is_empty()
+    assert job_steps("{}") is .None && job_steps("{\"steps\":null}") is .None
+}
