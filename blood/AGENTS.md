@@ -5,6 +5,8 @@ Run `make check`, `make test`, and `make build` (or prefix standalone Blood comm
 described in `README.md#validation-caches-and-temporary-files`.
 Run `blood check` and `blood test` after edits (both auto-sync disk).
 
+For isolated compiler validation, use `python3 -B ../scripts/blood_cache.py run --scratch-db -- blood ...` from the Blood package. It owns and removes the disposable database instead of leaving a raw `--db` directory.
+
 Keep temporary validation paths owned and disposable: create them with `mktemp -d` inside an
 explicit repository/temp root, remove them with `trap ... EXIT` or `finally` on failure and
 interruption, and do not leave `--db` stores behind. Never sweep `/tmp`, `/private/tmp`,

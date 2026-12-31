@@ -181,10 +181,9 @@ priv fn routine_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
         if agent_index(r.agent) >= AGENTS.len() { return problem("Unknown agent ${r.agent}.") }
         let wrong_model = model_problem(agent_index(r.agent), r.model)
         if !wrong_model.is_empty() { return problem(wrong_model) }
-        let wrong = change_routine(mut db, s, r, text)?
+        let pin: Option<str> = if explicit_machine { .Some(r.node.clone()) } else if !was_pinned { .Some("") } else { .None }
+        let wrong = change_routine(mut db, s, r, text,pin)?
         if !wrong.is_empty() { return problem(wrong) }
-        if explicit_machine { set_option(mut db, routine_machine_key(id), r.node.clone())? }
-        else if !was_pinned { set_option(mut db, routine_machine_key(id), "")? }
         let _ = sync(mut db, mut s)?
         if find_routine(s, id) is .Some(now) {
             say("R-$id  ${routine_route_words(s, now)}  Next ${now.next}${if routine_binding_stale(s, now) { "\n${routine_stale_words(s, now)}" } else { "" }}")
@@ -216,11 +215,9 @@ priv fn routine_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
     if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
     if !enter_or_add(mut db, mut s, cwd)? { return problem("Cannot add $cwd.") }
     let target = if !node.is_empty() { node.clone() } else { placement_for(s, s.projects[s.project].id, s.view.role, "Local") }
-    let wrong = add_routine(mut db, Routine { project: s.projects[s.project].id, rule: args[1].clone(), agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: model.clone(), node: target }, args[3])?
-    if !wrong.is_empty() { return problem(wrong) }
+    let id = match add_routine_bound(mut db, Routine { project: s.projects[s.project].id, rule: args[1].clone(), agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: model.clone(), node: target }, args[3],node.clone())? { .Ok(created) => created, .Err(wrong) => return problem(wrong) }
     let _ = sync(mut db, mut s)?
-    let r = s.routines[s.routines.len() - 1]
-    if !node.is_empty() { set_option(mut db, routine_machine_key(r.id), r.node.clone())? }
+    let .Some(r) = find_routine(s,id) else { return problem("Routine R-$id was removed before it could be shown.") }
     say("R-${r.id}  Next ${r.next}")
     if ensure_hub(s.home) { 0u8 } else { problem("Added, but the hub could not start.") }
 }

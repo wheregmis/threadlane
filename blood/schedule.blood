@@ -215,15 +215,14 @@ fn save_routine(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.
     if !s.view.notice.is_empty() { return }
     let r = Routine { id: s.view.routine_edit, project: s.projects[s.project].id, rule: rule.clone(), agent: who.agent.clone(), role: who.role.clone(), model: model.clone(), node: s.view.routine_node.clone() }
     let editing = find_routine(s, r.id).is_some()
+    // Store only an explicit person choice, atomically with the routine.
+    let pin = if s.view.routine_machine_explicit { r.node.clone() } else { "" }
     s.view.notice = if editing {
         let .Some(old) = find_routine(s, r.id) else { return }
         r.task = old.task
-        change_routine(mut db, s, r, s.view.routine_text)?
-    } else { add_routine(mut db, r, s.view.routine_text)? }
+        change_routine(mut db, s, r, s.view.routine_text,.Some(pin))?
+    } else { match add_routine_bound(mut db,r,s.view.routine_text,pin)? { .Ok(_) => "", .Err(wrong) => move wrong } }
     if s.view.notice.is_empty() {
-        let rid = if editing { r.id } else { num_at(read_sql(mut db, "SELECT id FROM routines WHERE project = ? ORDER BY id DESC LIMIT 1", [num(r.project)])?, 0, 0) }
-        // Store only an explicit person choice; inherited machines follow future role/project routes.
-        set_option(mut db, routine_machine_key(rid), if s.view.routine_machine_explicit { r.node.clone() } else { "" })?
         s.view.routine_open = false
         s.view.routine_edit = 0
         s.view.routine_text = ""

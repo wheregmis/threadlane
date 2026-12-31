@@ -157,13 +157,20 @@ fn day_label(at: i64) -> str needs { std.sys.Clock } {
 
 /// Add a repeating goal. Returns what is wrong with it, or empty.
 fn add_routine(mut db: bsqlite.Database, r: Routine, text: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
-    if text.trim().is_empty() { return "Describe what the routine should do." }
+    match add_routine_bound(mut db,r,text,"")? { .Ok(_) => "", .Err(wrong) => move wrong }
+}
+
+/// Create the routine and persist its explicit machine pin in the same transaction.
+fn add_routine_bound(mut db: bsqlite.Database, r: Routine, text: str, machine_pin: str) -> Result<u64,str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    if text.trim().is_empty() { return .Err("Describe what the routine should do.") }
     let first = first_due(r.rule)
-    let .Ok(due) = first else { return problem_of(first) }
-    db.transaction_immediate { mut tx =>
-        let _ = insert_routine(mut tx, r, text, due)?
+    let .Ok(due) = first else { return .Err(problem_of(first)) }
+    let id = db.transaction_immediate { mut tx =>
+        let rid = insert_routine(mut tx, r, text, due)?
+        set_option(mut tx,routine_machine_key(rid),machine_pin)?
+        rid
     }?
-    ""
+    .Ok(id)
 }
 
 // Also used by the hub when the approval and its schedule must commit together.
@@ -297,7 +304,7 @@ priv fn tidy_rule(text: str) -> str {
 
 /// Change a routine in place. Its task, history, due time and active runs stay unless the schedule itself changes.
 /// A role rebind keeps the schedule, due time, history and any run already in progress.
-fn change_routine(mut db: bsqlite.Database, s: State, r: Routine, text: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+fn change_routine(mut db: bsqlite.Database, s: State, r: Routine, text: str, machine_pin: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
     let first = first_due(r.rule)
     let .Ok(next_due_at) = first else { return problem_of(first) }
     let tidy = tidy_rule(r.rule)
@@ -321,6 +328,7 @@ fn change_routine(mut db: bsqlite.Database, s: State, r: Routine, text: str) -> 
             if wrong.is_empty() {
                 let _ = run_sql(mut tx, "UPDATE routines SET rule = ?, agent = ?, role = ?, model = ?, node = ?, due = ?, next = ?, seen = CASE WHEN ? = 1 THEN seen ELSE '' END, idle = CASE WHEN ? = 1 THEN idle ELSE '' END WHERE id = ? AND project = ?",
                     [txt(tidy), txt(r.agent), txt(r.role), txt(r.model), txt(r.node), num(due), txt(next), num(if same_rule { 1 } else { 0 }), num(if same_rule { 1 } else { 0 }), num(r.id), num(p.id)])?
+                if machine_pin is .Some(pin) { set_option(mut tx,routine_machine_key(r.id),pin)? }
             }
         }?
     }
@@ -999,5 +1007,27 @@ test "routine edit preserves a due occurrence already advanced by a concurrent p
         let _ = sync(mut db, mut latest)?
         let kept = find_routine(latest, id) ?? fail bsqlite.Error.Io
         assert kept.due == old_due && kept.next == old_next
+    }
+}
+
+
+test "routine creation binds its own machine pin without selecting the newest routine" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/repo")?
+        let r=Routine {project:1,rule:"every 1h",agent:"Codex",node:"Local"}
+        let .Ok(a)=add_routine_bound(mut db,r,"Pinned first","Local")? else { fail bsqlite.Error.Corrupt }
+        let .Ok(b)=add_routine_bound(mut db,r,"Inherited second","")? else { fail bsqlite.Error.Corrupt }
+        assert a!=b
+        let s=State {projects:[]}
+        let _=sync(mut db,mut s)?
+        assert option_of(s,routine_machine_key(a))=="Local" && option_of(s,routine_machine_key(b)).is_empty()
+        let first=find_routine(s,a) ?? fail bsqlite.Error.Corrupt
+        assert change_routine(mut db,s,first,"Pinned first",.Some(""))?.is_empty()
+        let _=sync(mut db,mut s)?
+        assert option_of(s,routine_machine_key(a)).is_empty() && option_of(s,routine_machine_key(b)).is_empty()
+        assert add_routine_bound(mut db,r,"","Local")? is .Err(_)
     }
 }
