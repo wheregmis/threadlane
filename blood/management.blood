@@ -80,7 +80,8 @@ fn management_context(mut db: bsqlite.Database, s: State, p: Project) -> str nee
         let revision = routine_revision(mut db, p.id, r.id)?
         if revision.is_empty() { continue }
         let link = handoff_link(mut db,r.id)?
-        if link.workflow > 0 { lines.push("R-${r.id} → W-${link.workflow}: ${handoff_status(mut db,link)?}") }
+        if link.workflow > 0 { lines.push("R-${r.id} → W-${link.workflow}: ${handoff_words(mut db,link)?}") }
+        else { lines.push("R-${r.id} → no workflow: disabled") }
         lines.push("R-${r.id} revision \"$revision\": ${r.rule}, ${r.role} (${r.agent}), ${r.node}, ${if r.paused { "paused" } else { "scheduled" }}, ${short_label(p.tasks[k].text, 1500)}")
     }
     for w in project_workflows(s, p.id) {
@@ -192,7 +193,7 @@ priv fn management_check(mut db: bsqlite.Database, team: Vec<Member>, project: u
     ""
 }
 
-priv fn management_question(mut db: bsqlite.Database, project: u64, run: u64, team: Vec<Member>, m: Management) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn management_question(mut db: bsqlite.Database, project: u64, run: u64, team: Vec<Member>, m: Management, repo: str = "") -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let action = m.act.replace("-", " ")
     let rows: Vec<str> = ["Approve $action in this project (P-$project)? Only this exact change is authorized."]
     if m.id > 0 {
@@ -212,6 +213,11 @@ priv fn management_question(mut db: bsqlite.Database, project: u64, run: u64, te
     if m.template is .Some(t) { rows.push("New workflow:\n${workflow_preview(t,m.text)}") }
     if m.act == "routine-bind" {
         let w = get_workflow(mut db,binding_target(m))? ?? return ""
+        let context = binding_review_context(mut db,project,m,repo)?
+        if context.is_empty() { return "" }
+        rows.push(context)
+        let old = handoff_link(mut db,m.id)?
+        if old.workflow > 0 && handoff_status(mut db,old)? != "enabled" { rows.push("Current handoff is ${handoff_words(mut db,old)?} Approving replaces it with the exact binding below.") }
         rows.push("Automatically launch a fresh W-${binding_target(m)} per verified issue under existing approvals.
 ${workflow_preview(w.template,w.goal)}")
     }
@@ -219,7 +225,7 @@ ${workflow_preview(w.template,w.goal)}")
     std.text.join(rows,"\n")
 }
 
-fn hold_management(mut db: bsqlite.Database,s: State,r: Run,dir: str,reply: Reply,a: Answer) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+fn hold_management(mut db: bsqlite.Database,s: State,r: Run,dir: str,reply: Reply,a: Answer) -> bool needs { std.sys.Fs,std.sys.Process } fails { bsqlite.Error } {
     let m = a.plan.manage ?? return false
     // A worker can finish before the next poll changes Approved to Running.
     // Match the original job and plan, not that transient launch status.
@@ -228,13 +234,15 @@ fn hold_management(mut db: bsqlite.Database,s: State,r: Run,dir: str,reply: Repl
         let project = management_project(mut tx,r.id)?
         let team = load_team(mut tx)?
         let wrong = management_check(mut tx,team,project,r.id,m)?
+        let repo = if m.act == "routine-bind" { github_repo(text_at(read_sql(mut tx,"SELECT directory FROM projects WHERE id=?",[num(project)])?,0,0)) } else { "" }
+        let question = if wrong.is_empty() { management_question(mut tx,project,r.id,team,m,repo)? } else { "" }
+        if wrong.is_empty() && question.is_empty() { wrong = "Cannot verify the binding and repository. Review the current configuration again." }
         if !wrong.is_empty() {
             let done = Reply { output:"${a.message}\n\nThreadlane did not save anything: $wrong", ..reply.clone() }
             if !finish(mut tx,r,done)? { return false }
             if project > 0 && change_reviewer(s,r,reply.changes) is .Some(by) { let _ = queue_change_review(mut tx,s,r,by)? }
             return true
         }
-        let question = management_question(mut tx,project,r.id,team,m)?
         let text = "${a.message}\n\nThreadlane: this change is not saved yet. Review the approval below."
         run_sql(mut tx,"UPDATE runs SET status='$WAITING', output=?, session=?, changes=?, plan=?, request='$PLAN_REQUEST', question=?, job='' WHERE id=? AND live=1 AND stop=0 AND job=? AND plan=? AND request=?",
             [txt(text),txt(if reply.session.is_empty() {r.session.clone()} else {reply.session.clone()}),txt(reply.changes),txt(std.json.encode(a.plan)),txt(question),num(r.id),txt(r.job),txt(r.plan),txt(r.request)])? == 1
@@ -257,11 +265,10 @@ priv fn retire_workflow(mut db: bsqlite.Database,w: WorkflowInstance) needs { st
 
 /// Called under the same transaction as the durable decision. No replay can
 /// create more tasks or schedules after the decision has been delivered.
-priv fn apply_management(mut db: bsqlite.Database,team: Vec<Member>,project: u64,run: u64,m: Management) -> str needs { std.sys.Fs,std.sys.Clock,std.sys.Process } fails { bsqlite.Error } {
+priv fn apply_management(mut db: bsqlite.Database,team: Vec<Member>,project: u64,run: u64,m: Management,repo: str = "") -> str needs { std.sys.Fs,std.sys.Clock,std.sys.Process } fails { bsqlite.Error } {
     if m.act.starts_with("routine-") {
         if m.act == "routine-bind" || m.act == "routine-unbind" {
-            let dir = text_at(read_sql(mut db,"SELECT directory FROM projects WHERE id=?",[num(project)])?,0,0)
-            return save_link(mut db,project,m,github_repo(dir))?
+            return save_link(mut db,project,m,repo)?
         }
         if m.act == "routine-create" || m.act == "routine-update" {
             let r = routine_target(mut db,team,project,run,m)?
@@ -310,8 +317,12 @@ fn accept_management(mut db: bsqlite.Database,s: State,decision: u64,run: u64,sa
             let team = load_team(mut tx)?
             let wrong = management_check(mut tx,team,project,run,m)?
             if !wrong.is_empty() { result = "Not saved: $wrong" }
-            else if management_question(mut tx,project,run,team,m)? != text_at(rows,0,1) { result = "Not saved: the request changed since approval." }
-            else { result = apply_management(mut tx,team,project,run,m)? }
+            else {
+                let repo = if m.act == "routine-bind" { github_repo(text_at(read_sql(mut tx,"SELECT directory FROM projects WHERE id=?",[num(project)])?,0,0)) } else { "" }
+                let current = management_question(mut tx,project,run,team,m,repo)?
+                if current.is_empty() || current != text_at(rows,0,1) { result = "Not saved: the request changed since approval." }
+                else { result = apply_management(mut tx,team,project,run,m,repo)? }
+            }
         }
         let source = read_sql(mut tx,"SELECT task,agent,node,model,session,tree,role,delegated,changes,output FROM runs WHERE id=? AND live=1",[num(run)])?
         let _ = run_sql(mut tx,"UPDATE runs SET output=trim(output || ?),status='$DONE',live=0,plan='',request='',question='' WHERE id=? AND live=1", [txt("\n\nThreadlane: $result"),num(run)])?
@@ -748,13 +759,55 @@ fn review_link_action(mut db: bsqlite.Database,mut s: State,action: str,id: u64,
         if handoff_status(mut tx,old)? == "enabled" { return "R-$id already connected to W-${old.workflow}." }
         if pending_link(p,target) { return "Pending approval · review the existing request." }
         if parts[0] == "review-link" {
-            let preview = management_question(mut tx,project,0,s.team,m)?
+            let preview = management_question(mut tx,project,0,s.team,m,repo)?
+            if preview.is_empty() { return "Cannot verify the binding. Review it again." }
             s.link_review = .Some(LinkReview { project,home:s.home.clone(),repo:repo.clone(),request:m.clone(),preview })
             return ""
         }
         let prior = previous ?? return "Review the routine first."
         if parts[0] != "enable-link" || prior.home != s.home || prior.project != project || prior.repo != repo || std.json.encode(prior.request) != std.json.encode(m) { return "The link changed. Review it again." }
+        let current = management_question(mut tx,project,0,s.team,m,repo)?
+        if current.is_empty() || current != prior.preview { return "The link changed. Review it again." }
         save_link(mut tx,project,m,repo)?
     }?
     let _ = sync(mut db,mut s)?
+}
+
+test "dogfood review changed handoff evidence cannot inherit an old approval" {
+    provide { std.sys.Host } {
+      for change in ["policy","role","repo","legacy"] {
+        let tmp = std.test.TempDir.with_prefix("threadlane-binding-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        assert git(root,["init","--quiet"]).status == DONE
+        assert git(root,["remote","add","origin","https://github.com/acme/repo.git"]).status == DONE
+        let db = open_store("$root/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,root)?
+        assert save_member(mut db,[],Member {name:LEAD,agent:"Codex",mode:3})?.is_empty()
+        let team = load_team(mut db)?
+        assert save_member(mut db,team,Member {name:"Builder",agent:"Codex",model:"gpt-6",mode:3})?.is_empty()
+        let s = State {projects:[],home:"$root/board"}
+        let id = insert_routine(mut db,Routine { project:1,rule:"every 1h",agent:"Codex",role:"Builder",node:"Local" },"Inspect",1)?
+        let w = insert_workflow(mut db,1,software_workflow(),"Investigate")?
+        let target = w.tasks[0]
+        let revision = workflow_revision(mut db,1,target)?
+        let m = Management { act:"routine-bind",id,revision:routine_revision(mut db,1,id)?,text:"$target $revision" }
+        let denied = request_management(mut db,mut s,1,m)?
+        confirm_management(mut db,mut s,denied,false)?
+        assert handoff_link(mut db,id)?.workflow == 0
+        let allowed = request_management(mut db,mut s,1,m)?
+        if change == "policy" { set_option(mut db,"handoff-policy","{\"max_active_children\":2,\"verify_github_issue\":true,\"allow_prose_finding\":true}")? }
+        if change == "role" { set_option(mut db,"role-machine:1:builder","another-machine")? }
+        if change == "repo" { assert git(root,["remote","set-url","origin","https://github.com/acme/other.git"]).status == DONE }
+        if change == "legacy" { let _ = run_sql(mut db,"UPDATE runs SET question='Legacy pending binding approval' WHERE id=?",[num(allowed)])? }
+        confirm_management(mut db,mut s,allowed)?
+        assert handoff_link(mut db,id)?.workflow == 0
+        // An explicit new approval can bind the current, changed configuration.
+        let fresh = Management {act:"routine-bind",id,revision:routine_revision(mut db,1,id)?,text:"$target ${workflow_revision(mut db,1,target)?}"}
+        let renewed = request_management(mut db,mut s,1,fresh)?
+        confirm_management(mut db,mut s,renewed)?
+        assert handoff_link(mut db,id)?.workflow == target
+      }
+    }
 }

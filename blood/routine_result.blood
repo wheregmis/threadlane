@@ -14,7 +14,14 @@ priv fn result_marker(kind: str) -> str { "```routine-result\n{\"kind\":\"$kind\
 // The terminal result and suppression decision commit together. An exact repeated non-action blocker is
 // coalesced for notifications only (still visible in the result stream). A recovery is never quiet.
 fn classify_routine(mut db: bsqlite.Database, r: Run, reply: Reply) -> (str, bool, str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    if r.routine == 0 { return ("", false, reply.output.clone()) }
+    if r.routine == 0 {
+        if r.publish || advisory(r.delegated) { return ("", false, reply.output.clone()) }
+        let rows = read_sql(mut db, "SELECT t.chat, t.title, t.base FROM tasks t JOIN runs r ON r.task = t.id WHERE r.id = ?", [num(r.id)])?
+        if rows.is_empty() { return ("", false, reply.output.clone()) }
+        let task = Task { kind: num_at(rows, 0, 0), text: text_at(rows, 0, 1), base: text_at(rows, 0, 2) }
+        if !task_outcome_eligible(task, r) { return ("", false, reply.output.clone()) }
+        return classify_task(r, reply)
+    }
     if reply.status != DONE || !reply.error.is_empty() || reply.limit || reply.wait > 0 { return ("failure", false, reply.output.clone()) }
     // A prior decision on the same attempt stays visible even if subsequent text resembles an unchanged result.
     let state = read_sql(mut db, "SELECT routine_result, task, tries, stop FROM runs WHERE id = ?", [num(r.id)])?

@@ -2,7 +2,7 @@ namespace threadlane
 
 // A closed vocabulary, not a shell or a GitHub passthrough. No caller-supplied
 // directory, machine, project, repository, command, field selection or grant.
-const FACT_FORM: str = "For a read-only lookup use one owner:false ask with exactly one of these forms: Project fact: task 123, run 123, issue 123, pr 123, workflow 123, checkout 123, worker, capacity, github. Replace 123 with the numeric ID. Worker and capacity refer to your worker. GitHub means the hub's Local login and current project repository permission only. Never ask the person to diagnose missing internal data. Facts do not authorize writes, transfers or permission changes."
+const FACT_FORM: str = "For a read-only lookup use one owner:false ask with exactly one of these forms: Project fact: task 123, run 123, issue 123, pr 123, workflow 123, review 123 (PR number, existing pinned runs only), checkout 123, worker, capacity, github. Replace 123 with the numeric ID. Worker and capacity refer to your worker. GitHub means the hub's Local login and current project repository permission only. Never ask the person to diagnose missing internal data. Facts do not authorize writes, transfers or permission changes."
 const CHECK_FACT: str = "Checking project facts"
 const NEED_FACT: str = "Waiting for Lead evidence"
 const FACT_REPLY: str = "Read-only project evidence for run "
@@ -27,12 +27,29 @@ fn fact_query(p: Project, plan: Plan) -> str {
         let id = std.text.parse_u64(q[prefix.len()..q.len()]) ?? return ""
         if id > 0 && q == "$prefix$id" { return "issue $id" }
     }
+    // A scoped Lead request can look up a matching review, never authorize creation.
+    let prefix = "lead, can you queue independent mac reviewer for existing t-"
+    if !plan.owner && q.starts_with(prefix) && q.ends_with(", and confirm the review run id") {
+        let fields = q.split(" ")
+        if fields.len() >= 19 && fields[10] == "pr" && fields[11].starts_with("#") && fields[12] == "at" && fields[13] == "head" && workspace_sha(fields[14]) && fields[15] == "against" && fields[16] == "base" && fields[17].len() == 41 && fields[17].ends_with(",") && workspace_sha(fields[17][0..40]) {
+            let number = std.text.parse_u64(fields[11][1..fields[11].len()]) ?? return ""
+            if number > 0 { return "review $number ${fields[14]} ${fields[17][0..40]}" }
+        }
+    }
+    if !plan.owner && q.starts_with("coordinate review ") {
+        let fields = q.split(" ")
+        if fields.len() == 5 && workspace_sha(fields[3]) && workspace_sha(fields[4]) {
+            let number = std.text.parse_u64(fields[2]) ?? return ""
+            if number > 0 && fields[2] == "$number" { return q }
+        }
+        return ""
+    }
     let start = "project fact: "
     if plan.owner || !q.starts_with(start) { return "" }
     let key = q[start.len()..q.len()].trim()
     if one_of(["github","capacity","worker"],key) { return key }
     let parts = key.split(" ")
-    if parts.len() != 2 || !one_of(["task","run","issue","pr","checkout","workflow"],parts[0]) { return "" }
+    if parts.len() != 2 || !one_of(["task","run","issue","pr","checkout","workflow","review"],parts[0]) { return "" }
     let id = std.text.parse_u64(parts[1]) ?? return ""
     if id > 0 && parts[1] == "$id" { key } else { "" }
 }
@@ -54,6 +71,19 @@ priv fn board_record(p: Project, k: u64, j: u64) -> str {
 }
 
 fn board_fact(s: State, p: Project, r: Run, key: str, repo: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if key.starts_with("review ") && !repo.is_empty() {
+        let pins = key.split(" ")
+        let number = pins[1]
+        for offset in 0..p.runs.len() {
+            let job = p.runs[p.runs.len()-1-offset]
+            if job.task >= p.tasks.len() || job.publish { continue }
+            let task = p.tasks[job.task]
+            if (pins.len() == 2 || (pins.len() == 4 && job.role == "Reviewer" && task.base == "pull/$number/${pins[2]}/${pins[3]}/$repo")) && task.base.starts_with("pull/$number/") && task.base.ends_with("/$repo") && review_pin(task.base).is_some() {
+                return "Recorded T-${task.id} run ${job.id} ${job.role} on ${job.node} ${job.status} at ${job.at}: ${task.base}. Confirm current refs separately."
+            }
+        }
+        return ""
+    }
     if key == "worker" { return "Run ${r.id} is assigned to ${r.node} (${worker_name(s,r.node)}). Assignment does not prove availability." }
     if key == "capacity" {
         let c = effective_slots(s,r.node)
@@ -166,8 +196,20 @@ fn resolve_facts(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys
         let answer = ""
         if allowed && r.waiting == CHECK_FACT && !(r.prompt.contains(FACT_REPLY) && r.prompt.contains("· $key · observed ")) {
             if read_sql(mut db,"SELECT 1 FROM runs WHERE id=? AND rev=? AND live=1 AND stop=0",[num(r.id),num(r.rev)])?.is_empty() { continue }
-            let repo = if key.starts_with("github") || key.starts_with("issue ") || key.starts_with("pr ") { github_repo(p.directory).lower() } else { "" }
-            answer = if key == "github" || key == "github $repo" { local_metadata(p.directory,repo) } else { board_fact(s,p,r,key,repo) }
+            let repo = if key.starts_with("review ") || key.starts_with("github") || key.starts_with("issue ") || key.starts_with("pr ") { github_repo(p.directory).lower() } else { "" }
+            if key.starts_with("coordinate review ") && r.role == LEAD && p.tasks[r.task].kind == CHAT && lead_starts(s,p,r) {
+                let fields = key.split(" ")
+                let origin = github_repo(p.directory)
+                if outside_repo(origin) {
+                    let url = "https://github.com/$origin/pull/${fields[2]}"
+                    let refs = gh(p.directory,pin_args(url))
+                    let local = s.clone()
+                    let (review,ticket_id) = coordinate_review(mut db,mut local,job.project,url,fields[3],fields[4],"Reviewer",refs,r)?
+                    if ticket_id > 0 {
+                        let status = text_at(read_sql(mut db,"SELECT status FROM runs WHERE id=?",[num(ticket_id)])?,0,0)
+                        answer = "Verified internal Reviewer T-$review run $ticket_id status $status for $url head ${fields[3]} base ${fields[4]}. No publication authorized." }
+                }
+            } else { answer = if key == "github" || key == "github $repo" { local_metadata(p.directory,repo) } else { board_fact(s,p,r,key,repo) } }
         }
         db.transaction_immediate { mut tx =>
             if read_sql(mut tx,"SELECT 1 FROM runs WHERE id=? AND rev=? AND task=? AND live=1 AND stop=0 AND request='$ASK_REQUEST' AND waiting=?",[num(r.id),num(r.rev),num(task),txt(r.waiting)])?.is_empty() { return }
@@ -352,4 +394,14 @@ test "project fact records distinguish registered PRs, checkouts, runs and compl
         s.pulls[0].state = "CLOSED"
         assert board_fact(s,p,r,"pr 55","fixture/repo").is_empty()
     }
+}
+
+
+test "T218 Lead coordination is scoped to the exact review and never grants permission" {
+    let head = "873cee3883a648e145accd475f185f5a4e78908a"
+    let base = "657166719e9d7cf1c292524ab758a51b8855e58c"
+    let q = "Lead, can you queue independent Mac Reviewer for existing T-218 PR #1329 at head $head against base $base, covering dependency closure, restoration safeguards and role mapping, and confirm the review run ID?"
+    assert fact_query(Project {},Plan { ask:q.clone(),owner:false }) == "review 1329 $head $base"
+    assert fact_query(Project {},Plan { ask:q.clone(),owner:true }).is_empty()
+    assert fact_query(Project {},Plan { ask:"Coordinate review 1329 $head $base",owner:true }).is_empty()
 }
