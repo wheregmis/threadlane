@@ -78,9 +78,37 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64, source: str = "Des
     if queue(mut db, mut s, i, r.task, run)? { s.view.follow = ""; s.view.review = Review {}; drop_pictures(mut s) }
 }
 
-fn publish_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn publish_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let expected=s.projects[i].runs[j].clone()
+    let project=s.projects[i].id
+    let _=db.transaction_immediate { mut tx =>
+        let _=sync(mut tx,mut s,true)?
+        for n in 0..s.projects.len() {
+            if s.projects[n].id!=project { continue }
+            let current=run_in(s.projects[n],expected.id) ?? break
+            let r=s.projects[n].runs[current]
+            if r.tree!=expected.tree || r.node!=expected.node || r.changes!=expected.changes || !publish_current(s,s.projects[n],r) { break }
+            publish_current_run(mut tx,mut s,n,current)?
+            return true
+        }
+        s.view.notice="This work changed. Review the latest unpublished changes before publishing."
+        false
+    }?
+}
+
+priv fn publish_current(s: State,p: Project,r: Run) -> bool {
+    if r.task>=p.tasks.len() || r.live || r.publish || r.status!=DONE || advisory(r.delegated) || r.tree.is_empty() || r.changes.is_empty() { return false }
+    let task=p.tasks[r.task].id
+    if p.runs.any(|x| x.task==r.task && x.live) { return false }
+    if p.runs.any(|x| x.task==r.task && x.id>r.id && !x.publish && !advisory(x.delegated) && x.tree==r.tree && x.node==r.node) { return false }
+    // A linked PR card can target a specific older copy whose work is still
+    // unpublished; otherwise only the last actual author run is eligible.
+    if s.pulls.any(|x| x.task==task && !x.follow && x.behind==r.id) { return true }
+    !p.runs.any(|x| x.task==r.task && x.id>r.id && !x.publish && !advisory(x.delegated) && !x.tree.is_empty())
+}
+
+priv fn publish_current_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let r = s.projects[i].runs[j].clone()
-    if r.tree.is_empty() || r.changes.is_empty() { return }
     let k = r.task
     let task = s.projects[i].tasks[k].id
     let run = Run { task: k, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), tree: r.tree.clone(), publish: true }
@@ -93,6 +121,7 @@ fn publish_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { s
     if wording_needed(s, s.projects[i], run) || legacy || unsent {
         if legacy {
             wording.text = draft_effective_text(DraftWording { text:wording.text.clone(),partial:draft.partial })
+            wording.base=draft.base.clone();wording.replace=draft.replace;wording.wip=draft.wip
             if !draft_wording(wording.title, wording.text) {
                 s.view.notice = draft_wording_notice(task)
                 return
@@ -109,7 +138,7 @@ fn publish_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { s
             run.plan = std.json.encode(Plan { github: [words] })
         }
     }
-    if queue(mut db, mut s, i, k, run)? && !run.plan.is_empty() { s.view.follow = "" }
+    if queue_in_tx(mut db, mut s, i, k, run)? && !run.plan.is_empty() { s.view.follow = "" }
 }
 
 // Cached state only decides whether to prompt now; the worker rechecks GitHub and the exact commit.

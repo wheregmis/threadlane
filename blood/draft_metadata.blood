@@ -486,17 +486,18 @@ test "draft publication keeps author target metadata" {
         add_project(mut db, "/code")?
         let task = add_task(mut db, 1, "Target export", TASK, [])?
         let diff = "diff --git a/src/export.blood b/src/export.blood\n@@ -0,0 +1 @@\n+x\n"
-        let block = "Done.\n```threadlane\n{\"github\":[{\"act\":\"pull_request\",\"title\":\"Targeted export\",\"text\":\"Public summary.\",\"base\":\"release\",\"replace\":9}]}\n```"
+        let block = "Done.\n```threadlane\n{\"github\":[{\"act\":\"pull_request\",\"title\":\"Targeted export\",\"text\":\"Public summary.\",\"base\":\"release\",\"replace\":9,\"wip\":true}]}\n```"
         let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "T-1-copy" })?
         let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = ?, changes = ?, output = ? WHERE id = ?", [txt(DONE), txt(diff), txt(block), num(id)])?
         let s = State { home: "/board", projects: [] }
         let _ = sync(mut db, mut s)?
         let j = run_in(s.projects[0], id) ?? fail bsqlite.Error.Io
+        s.view.follow="PR T-$task\nOwner edited title\nOwner public summary."
         publish_run(mut db, mut s, 0, j)?
         let _ = sync(mut db, mut s)?
         let queued = s.projects[0].runs[s.projects[0].runs.len() - 1]
         let exact = deeds_of(queued)[0]
-        assert exact.title == "Targeted export" && exact.text == "Public summary." && exact.base == "release" && exact.replace == 9
+        assert exact.title == "Owner edited title" && exact.text == "Owner public summary." && exact.base == "release" && exact.replace == 9 && exact.wip
     }
 }
 
@@ -600,5 +601,53 @@ test "delayed new draft field cannot overwrite the newer author run" {
         update_draft_wording(mut db,mut s,task,draft_identity(original),true,"Delayed old edit")?
         let kept=draft_wording_for_task(s,task)
         assert kept.run==next && kept.title==fresh.title && kept.prior_title=="Old owner title"
+    }
+}
+
+test "stale publish button cannot bind old wording to a newer checkout" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let task=add_task(mut db,1,"Export",TASK,[])?
+        let first=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Local",tree:"T-1-copy",status:""})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,changes=? WHERE id=?",[txt(DONE),txt("diff --git a/old.blood b/old.blood\n@@ -0,0 +1 @@\n+x\n"),num(first)])?
+        let s=State {home:"/board",projects:[]}
+        let _=sync(mut db,mut s)?
+        let j=run_in(s.projects[0],first) ?? fail bsqlite.Error.Io
+        let next=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Local",tree:"T-1-copy",status:""})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,changes=? WHERE id=?",[txt(DONE),txt("diff --git a/new.blood b/new.blood\n@@ -0,0 +1 @@\n+y\n"),num(next)])?
+        // No sync: simulate the old UI card arriving after the newer DB commit.
+        publish_run(mut db,mut s,0,j)?
+        assert s.view.notice.contains("work changed") && read_sql(mut db,"SELECT id FROM runs WHERE publish=1",[])?.is_empty()
+        let fresh=run_in(s.projects[0],next) ?? fail bsqlite.Error.Io
+        publish_run(mut db,mut s,0,fresh)?
+        let _=sync(mut db,mut s)?
+        let r=s.projects[0].runs[s.projects[0].runs.len()-1]
+        assert r.publish && deeds_of(r)[0].title.contains("new.blood")
+    }
+}
+
+test "placeholder repair failure and explicit decline never resume author session" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        for outcome in [DEED_FAILED,DECLINED,STOPPED,DONE] {
+            std.sys.Fs.make_dir_all("/board-$outcome") ?? fail bsqlite.Error.Io
+            let db=open_store("/board-$outcome")?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db,"/code")?
+            let task=add_task(mut db,1,"Export",TASK,[])?
+            let author=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Local",tree:"T-1-copy",session:"author-session",status:""})?
+            let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,changes=? WHERE id=?",[txt(DONE),txt("diff"),num(author)])?
+            let deed=Deed {act:"edit",method:PLACEHOLDER_EDIT,number:7,title:"Public title",text:"Public summary",at:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",tag:draft_metadata_hash("T-1",""),to:"acme/app",file:"threadlane-blood/T-1-copy"}
+            let run=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Local",status:"",publish:true,plan:std.json.encode(Plan {github:[deed]})})?
+            let s=State {home:"/board-$outcome",projects:[]}
+            let _=sync(mut db,mut s)?
+            let r=s.projects[0].runs[run_in(s.projects[0],run) ?? fail bsqlite.Error.Io]
+            let words=if outcome==DECLINED { "$REFUSED Keep my own metadata." } else { "Draft metadata changed." }
+            settle_publish(mut db,s,r,"/job",Reply {status:outcome.clone(),output:words})?
+            let _=sync(mut db,mut s)?
+            assert s.live.is_empty() && s.projects[0].runs.len()==2
+        }
     }
 }

@@ -723,7 +723,7 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
         let current = read_sql(mut tx, "SELECT stop, task FROM runs WHERE id = ? AND live = 1 AND publish = 1", [num(r.id)])?
         if current.is_empty() { return }
         finish(mut tx, r, reply)?
-        if num_at(current, 0, 0) > 0 || is_verdict(plan.github) { return }
+        if num_at(current, 0, 0) > 0 || is_verdict(plan.github) || plan.github.any(|d| d.method == PLACEHOLDER_EDIT) { return }
         if proposal_batch(plan.github) {
             if reply.status == DONE && plan.github.len() > DEED_LIMIT {
                 let note = queue_labels(mut tx, num_at(current,0,1), r, plan.github[DEED_LIMIT..plan.github.len()].to_vec())?
