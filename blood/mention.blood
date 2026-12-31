@@ -82,6 +82,18 @@ fn pick_mention(mut s: State, value: str) {
 fn talk(s: State, mut v: ui.View<Msg>, key: str, box: u8, hint: str, value: str, move enter: Msg, send: |move str| -> Msg) {
     v.stack(key, ui.Box { h: .Fixed(34.0) }) { mut v =>
         let field = v.scope_id().child("text")
+        // Bind only the composer that was actually rendered, not a guessed
+        // task field or a field hidden by a dialog. Plain text keys stay with
+        // a focused field (including IME), just as the Inbox shortcuts do.
+        if !phone(mut v) && composer_shortcut_context(s) {
+            let p = s.projects[s.project]
+            let available = box == CHAT_BOX && s.view.page == .Chat && talkers(s).contains(chosen(s))
+            if box == REPLY_BOX && s.view.page == .Tasks && s.task is .Some(k) && k < p.tasks.len() && away(p,k) == 0 {
+                let run = match enter { .QueueFollowup(id) => id, .Resume(id, _) => id, _ => 0u64 }
+                if run_in(p,run) is .Some(j) { available = p.runs[j].task == k && switched_off(p,p.runs[j].agent,p.runs[j].role).is_empty() }
+            }
+            if available { v.key(.Char {ch:47},ui.Mods {},.FocusComposer(field.bits)) }
+        }
         let rows = if s.view.mention.box == box { named(s) } else { [] }
         if box == CHAT_BOX {
             let f = chat_field(s, value)

@@ -467,6 +467,62 @@ test "desktop Chat latest shortcut respects text focus and modal; both palette k
     }
 }
 
+test "slash focuses visible desktop composers without changing drafts, history or sending" {
+    provide { ui.WindowHost } {
+        let s = State { projects: [Project { id:1, directory:"/code", draft:"keep draft", tasks:[Task {id:1,text:"Chat",kind:CHAT},Task {id:2,text:"Fix export",kind:TASK}], runs:[Run {id:2,task:1,agent:"Codex",status:DONE,session:"old-session",prompt:"Fix export",output:"Done"}] }], view: View {page:.Chat,back:true}, new_reply:true }
+        let sh=ui.Window.open(1240.0,760.0,"Threadlane",.Dark,.Headless)
+        defer sh.close()
+        let scene=ui.Scene.open<Msg>(4096,1240.0,760.0)
+        let slash: ui.Input=.Key {key:.Char {ch:47}}
+        let chat=chat_column().child("composer").child("chat-entry").child("text")
+        press_on(mut s,mut scene,mut sh,slash)
+        assert scene.eph.focus==chat && ui.engine.current_field(scene,scene.eph.focus).is_some()
+        assert s.view.page==.Chat && s.view.back && s.new_reply && s.projects[0].draft=="keep draft"
+        press_on(mut s,mut scene,mut sh,slash)
+        press_on(mut s,mut scene,mut sh,.Commit {text:"/"})
+        assert s.projects[0].draft.contains("/") && s.view.back && s.projects[0].runs.len()==1
+        // A real task follow-up composer, not the project Chat, receives focus.
+        press_on(mut s,mut scene,mut sh,.Focus {id:ui.Id.none()})
+        s.view.page=.Tasks
+        s.task=.Some(1)
+        s.view.follow="keep followup"
+        let reply=ui.key("window").child("middle").child("project").child("task").child("main").child("reply").child("follow").child("text")
+        press_on(mut s,mut scene,mut sh,slash)
+        assert scene.eph.focus==reply && ui.engine.current_field(scene,scene.eph.focus).is_some()
+        assert s.task==.Some(1) && s.view.follow=="keep followup"
+        press_on(mut s,mut scene,mut sh,slash)
+        press_on(mut s,mut scene,mut sh,.Commit {text:"/"})
+        assert s.view.follow.contains("/") && s.projects[0].runs.len()==1
+        // A disabled or modal task does not move focus or lose the reply.
+        press_on(mut s,mut scene,mut sh,.Focus {id:ui.Id.none()})
+        s.projects[0].off=["Codex"]
+        press_on(mut s,mut scene,mut sh,slash)
+        assert scene.eph.focus!=reply && s.task==.Some(1) && s.view.follow.contains("/")
+        s.projects[0].off=[]
+        s.view.adding=true
+        press_on(mut s,mut scene,mut sh,slash)
+        assert scene.eph.focus!=reply && s.view.adding && s.task==.Some(1)
+        s.view.adding=false
+        s.view.page=.Home
+        press_on(mut s,mut scene,mut sh,slash)
+        assert s.view.page==.Home && scene.eph.focus!=chat
+        // Tasks-list parity opens its own active project's Chat, never a task draft.
+        s.view.page=.Tasks
+        s.task=.None
+        s.view.follow=""
+        s.projects[0].task_draft="unsent task"
+        s.projects[0].gone_as=ARCHIVED
+        press_on(mut s,mut scene,mut sh,slash)
+        assert s.view.page==.Tasks
+        s.projects[0].gone_as=0
+        press_on(mut s,mut scene,mut sh,slash)
+        assert s.view.page==.Chat && s.projects[0].task_draft=="unsent task" && s.projects[0].draft.contains("/") && s.projects[0].runs.len()==1
+        // Go(Chat) focuses its new field after layout, just as other navigation does.
+        press_on(mut s,mut scene,mut sh,.Move {x:20.0,y:20.0})
+        assert scene.eph.focus==chat && ui.engine.current_field(scene,scene.eph.focus).is_some()
+    }
+}
+
 test "every card of the graph can be clicked" {
     provide { ui.WindowHost } {
         let s = State { view: View { page: .Tasks, layout: 2 } }
