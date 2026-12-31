@@ -69,6 +69,18 @@ priv fn feedback_key(raw: str) -> str {
 
 /// Whether a pull request waits for the person.
 fn repairable(p: Pull) -> bool { p.news.any(|n| !informational(n)) }
+fn inbox_reviewer(s: State, p: Project, pull: Pull) -> str {
+    let k=spot(p,pull.task) ?? return ""
+    if away(p,k)!=0 || p.gone_as!=0 { return "" }
+    let m=find_member(s.team,"Reviewer") ?? return ""
+    if !switched_off(p,m.agent,m.name).is_empty() || m.agent=="Antigravity" { return "" }
+    if !pull.follow {
+        let author=p.runs[last_work(p,k) ?? return ""]
+        if author.role==m.name { return "" }
+    }
+    m.name.clone()
+}
+
 fn needs_look(p: Pull) -> bool { repairable(p) || p.behind > 0 }
 
 fn is_open(p: Pull) -> bool { p.state != "MERGED" && p.state != "CLOSED" }
@@ -763,8 +775,8 @@ fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
             if !repairable(p) {
                 for project in s.projects {
                     if spot(project,p.task).is_some() {
-                        let name = project_reviewer(s,project)
-                        para(mut v, "reason", "No code finding. $name can review the current head in a separate session.", muted(mut v))
+                        let name = inbox_reviewer(s,project,p)
+                        para(mut v, "reason", if name.is_empty() { "No code finding. Configure a distinct Reviewer in Team." } else { "No code finding. $name can review the current head in a separate session." }, muted(mut v))
                     }
                 }
                 button(mut v, "review", "", "Review", .Secondary, .ReviewNews(p.task,p.url.clone()))

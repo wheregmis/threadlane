@@ -418,11 +418,23 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
         }
         .CancelFix(task, expected) => cancel_waiting_fix(mut db,task,expected)?
         .ReviewNews(task, url) => {
-            if !s.pulls.any(|p| p.task == task && p.url == url && is_open(p)) { s.view.notice = "Refresh Inbox before reviewing."; return }
+            let _=sync(mut db,mut s)?
+            let pull=s.pulls.filter(|p| p.task==task && p.url==url && p.state=="OPEN" && !p.news.is_empty() && !repairable(p))
+            if pull.len()!=1 { s.view.notice="Refresh Inbox. This notice changed or now has actionable feedback."; return }
             for n in 0..s.projects.len() {
-                if spot(s.projects[n], task).is_some() {
-                    if n != s.project { select_project(mut s,n) }
-                    board_action(mut db,mut s,.ReviewLink(url.clone()),source)?
+                if spot(s.projects[n],task).is_some() {
+                    if inbox_reviewer(s,s.projects[n],pull[0]).is_empty() { s.view.notice="Configure a distinct Reviewer in Team before reviewing this notice."; return }
+                    if n!=s.project { select_project(mut s,n) }
+                    if s.desktop {
+                        if s.pending_review.is_some() { s.view.notice="Already checking a pull request."; return }
+                        board_action(mut db,mut s,.ReviewLink(url.clone()),source)?
+                        if s.pending_review is .Some(pending) {
+                            let q=pending.clone()
+                            q.news_task=task
+                            q.news_key=dismiss_key(pull[0])
+                            s.pending_review=.Some(q)
+                        }
+                    } else { if review_pull(mut db,mut s,n,url,"Reviewer",.Some(pull[0].clone()))?>0 { navigate(mut s,.Tasks) } }
                     return
                 }
             }
@@ -662,7 +674,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
     let _ = sync(mut db, mut s)?
 }
 
-struct PendingReview { url: str, project: u64, dir: str, name: str, model: str, until: u64 }
+struct PendingReview { url: str, project: u64, dir: str, name: str, model: str, until: u64, news_task: u64 = 0, news_key: str = "" }
 
 fn stop_review_lookup(move child: Option<std.sys.IoChild>) needs { std.sys.Process } {
     if move child is .Some(c) { c.abort() }
@@ -704,7 +716,17 @@ fn poll_review(mut db: bsqlite.Database, mut s: State, mut child: Option<std.sys
     c.abort()
     s.pending_review = .None
     let got = Reply { status, output: std.text.from_utf8_lossy(out.view_of()) }
-    if queue_pinned_review(mut db, mut s, i, q.url, q.name, got)? == 0 { return false }
+    let source: Option<Pull>=.None
+    if q.news_task>0 {
+        let _=sync(mut db,mut s)?
+        let matching=s.pulls.filter(|p| p.task==q.news_task && p.url==q.url && p.state=="OPEN" && !p.news.is_empty() && !repairable(p) && dismiss_key(p)==q.news_key && !inbox_reviewer(s,s.projects[i],p).is_empty())
+        if s.projects[i].id!=q.project || matching.len()!=1 {
+            s.view.notice="Inbox feedback or reviewer changed while checking GitHub. Refresh and request review again."
+            return false
+        }
+        source=.Some(matching[0].clone())
+    }
+    if queue_pinned_review(mut db, mut s, i, q.url, q.name, got,source)? == 0 { return false }
     if thread_url(s.projects[i].task_draft) == q.url {
         let before = draft_text(s.projects[i])
         s.projects[i].task_draft = ""
@@ -1449,18 +1471,39 @@ test "desktop review waits for delayed GitHub pins without blocking input or dup
         let _ = sync(mut db, mut s)?
         assert s.projects[0].tasks.len() == 1
 
-        s.pulls = [Pull { task: existing, url: url.clone(), state: "OPEN" }]
-        act(mut db,mut s,.ReviewNews(existing,url.clone()))?
-        while s.pending_review.is_some() && std.sys.Clock.now() - start < 6000000000 {
-            let _ = poll_review(mut db,mut s,mut child,mut out)?
-        }
-        assert s.view.notice.contains("Queued a review") && s.projects[0].tasks.len() == 1
+        let author=add_task(mut db,1,"Implement feature",TASK,[])?
+        let author_run=enqueue(mut db,author,Run {task:0,agent:"Codex",role:"Developer",node:"Local",status:"",tree:"T-2-copy"})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=? WHERE id=?",[txt(DONE),num(author_run)])?
+        let notice=Pull {task:author,url:url.clone(),state:"OPEN",news:[News {key:"review-info request",text:"Independent review requested"}]}
+        let _=run_sql(mut db,"INSERT INTO pulls(task,url,state,news) VALUES(?,?,?,?)",[num(author),txt(url),txt("OPEN"),txt(std.json.encode(notice.news))])?
+        let _=sync(mut db,mut s)?
+        act(mut db,mut s,.ReviewNews(author,url.clone()))?
+        assert s.pending_review.is_none() && s.view.notice.contains("distinct Reviewer")
+        assert save_member(mut db,[],Member {name:"Reviewer",agent:"Codex",mode:0})?.is_empty()
+        let _=sync(mut db,mut s)?
+        act(mut db,mut s,.ReviewNews(author,url.clone()))?
+        assert s.pending_review.is_some()
+        assert !poll_review(mut db,mut s,mut child,mut out)?
+        let _=run_sql(mut db,"UPDATE pulls SET news=? WHERE task=? AND url=?",[txt(std.json.encode([News {key:"checks $head",text:"Failed checks"}].to_vec())),num(author),txt(url)])?
+        while s.pending_review.is_some() && std.sys.Clock.now()-start<6000000000 { let _=poll_review(mut db,mut s,mut child,mut out)? }
+        assert s.view.notice.contains("feedback or reviewer changed") && s.projects[0].tasks.len()==2
+        let _=run_sql(mut db,"UPDATE pulls SET news=? WHERE task=? AND url=?",[txt(std.json.encode(notice.news)),num(author),txt(url)])?
+        let _=sync(mut db,mut s)?
+        act(mut db,mut s,.ReviewNews(author,url.clone()))?
+        while s.pending_review.is_some() && std.sys.Clock.now()-start<6000000000 { let _=poll_review(mut db,mut s,mut child,mut out)? }
+        assert s.view.notice.contains("another agent") && s.projects[0].tasks.len()==2
+        let old_review=s.projects[0].runs[last_work(s.projects[0],spot(s.projects[0],existing) ?? fail bsqlite.Error.Io) ?? fail bsqlite.Error.Io]
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=? WHERE id=?",[txt(DONE),num(old_review.id)])?
+        let _=sync(mut db,mut s)?
+        act(mut db,mut s,.ReviewNews(author,url.clone()))?
+        while s.pending_review.is_some() && std.sys.Clock.now()-start<6000000000 { let _=poll_review(mut db,mut s,mut child,mut out)? }
+        assert s.view.notice.contains("Queued a review") && s.projects[0].tasks.len()==3 && s.projects[0].runs[s.projects[0].runs.len()-1].role=="Reviewer"
         act(mut db, mut s, .ReviewLink(url))?
         assert !poll_review(mut db, mut s, mut child, mut out)?
         assert git(repo, ["remote", "set-url", "origin", "https://github.com/acme/other.git"]).status == DONE
         while s.pending_review.is_some() && std.sys.Clock.now() - start < 6000000000 {
             assert !poll_review(mut db, mut s, mut child, mut out)?
         }
-        assert s.view.notice.contains("origin") && s.projects[0].tasks.len() == 1
+        assert s.view.notice.contains("origin") && s.projects[0].tasks.len() == 3
     }
 }

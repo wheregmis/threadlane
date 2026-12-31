@@ -256,6 +256,7 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
     if agent >= AGENTS.len() { return Choice { reason: "Unknown agent ${r.agent}" } }
     if !r.publish && find_member(s.team, r.role) is .Some(m) && m.most > 0 && taken(s, "", r.role) >= m.most { return Choice { reason: "${m.name} already has ${m.most} run${if m.most == 1 { "" } else { "s" }}" } }
     let p = s.projects[i]
+    if !r.publish && review_pin(p.tasks[r.task].base).is_some() && agent == ANTIGRAVITY { return Choice { reason: "This agent cannot run a protected PR review. Choose a read-only reviewer." } }
     let hold = placement_hold(s, p, r)
     if !hold.is_empty() { return Choice { reason: hold } }
     let blocked = option_of(s, "codex-credits")
@@ -437,6 +438,9 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             }
             // The claim is committed, but s.live still describes the queue before dispatch.
             r.job = dir.clone()
+            // Explicitly requested, repository-pinned reviews are read-only at the worker too.
+            // Keep the durable manual run unchanged: it is not automatic delegation or a trusted verdict grant.
+            if !r.publish && r.delegated.is_empty() && review_pin(p.tasks[r.task].base).is_some() { r.delegated = "review" }
             let prompt = if r.tries > 0 && !r.session.is_empty() { "$CONTINUE${r.prompt}" } else if r.publish || p.tasks[r.task].kind != GOAL || !r.session.is_empty() { wake_prompt(r) } else {
                 let who = crew(s, p, r, auto_enabled(s, p.id, "plans") && can_delegate(s, p, r) && !r.auto)
                 let board = lead_context(s, i, r.task)
