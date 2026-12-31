@@ -381,8 +381,17 @@ fn provider_status(s: State, node: str, a: u64, limits: Vec<Limits>, now: i64) -
     }
     if is_paused(s, node) { status = "$status · Paused" }
     if a == 0 && option_of(s, "codex-credits") != "" { status = "$status · Workspace credits exhausted shared or unknown scope" }
-    let until = std.json.decode<u64>(option_of(s, "limit:${AGENTS[a]}@$node")) ?? 0
-    if now > 0 && until > now.to_u64() { status = "$status · Provider cooldown" }
+    let prefix = limit_shared_key(AGENTS[a], node)
+    let held: Vec<str> = []
+    for o in s.options {
+        if o.name != prefix && !o.name.starts_with("$prefix/") { continue }
+        let until = std.json.decode<u64>(o.value) ?? 0
+        if now > 0 && until > now.to_u64() {
+            let scope = if o.name == prefix { "shared or unknown" } else { o.name[prefix.len() + 1..o.name.len()].clone() }
+            if !held.contains(scope) { held.push(scope) }
+        }
+    }
+    if !held.is_empty() { status = "$status · Provider cooldown (${std.text.join(held, ", ")})" }
     if a >= 2 { quota = "Quota unsupported" }
     "$node · ${AGENTS[a]} · $status · $quota"
 }

@@ -3,10 +3,12 @@ namespace threadlane
 // Sleep and link loss are missing observations, not agent inactivity. Clock.now is monotonic;
 // a wall/monotonic divergence identifies suspension or a clock adjustment. A very long gap
 // in both clocks is also ambiguous (some monotonic clocks include sleep), so be conservative.
-const WAKE_SETTLE: u64 = 600000000000
+// Short bounded anti-flap debounce after wake/reconnect. Fresh authenticated worker
+// health and capacity observations gate admission; never a blanket ten-minute wait.
+const WAKE_SETTLE: u64 = 10000000000
 const TICK_GAP: u64 = 120000000000
 const CLOCK_SKEW: i64 = 5000000000
-const WAKE_WAIT: str = "Waiting for the machine to stay awake after reconnect or sleep"
+const WAKE_WAIT: str = "Waiting for fresh machine health after reconnect or sleep"
 
 @derive(std.Json) struct LinkWake {
     node: str
@@ -116,20 +118,40 @@ priv fn fresh_owner(owner: bool, born: i64, run: u64, woke: i64, floor: Option<u
     !backwards && born > woke
 }
 
-fn awake_to_start(w: SleepWatch, node: str, owner: bool, born: i64, run: u64 = 0) -> bool {
+// `health_at` is the timestamp of a fresh authenticated worker health and capacity
+// observation, or 0 when unavailable. -1 keeps pure callers on the debounce only.
+// A wake or reconnect needs both a fresh post-wake observation and the short stable
+// debounce window; repeated flapping resets the window and never extends it.
+fn awake_to_start(w: SleepWatch, node: str, owner: bool, born: i64, run: u64 = 0, health_at: i64 = -1) -> bool {
     if !w.seen { return true }
-    if w.woke != 0 && w.last - w.since < WAKE_SETTLE && !fresh_owner(owner, born, run, w.woke, w.floor, w.backwards) { return false }
+    if w.woke != 0 && !fresh_owner(owner, born, run, w.woke, w.floor, w.backwards) {
+        if w.last < w.since || w.last - w.since < WAKE_SETTLE { return false }
+        if health_at >= 0 && (health_at <= 0 || health_at < w.woke) { return false }
+    }
     for x in w.workers {
         if x.node != node { continue }
         // A heartbeat can become fresh after observe_sleep but before choose.
         // Wait for the next observation to record the reconnect before admitting.
         if !x.online { return false }
-        if x.woke != 0 && w.last - x.since < WAKE_SETTLE && !fresh_owner(owner, born, run, x.woke, x.floor, w.backwards) { return false }
+        if x.woke != 0 && !fresh_owner(owner, born, run, x.woke, x.floor, w.backwards) {
+            if w.last < x.since || w.last - x.since < WAKE_SETTLE { return false }
+            if health_at >= 0 && (health_at <= 0 || health_at < x.woke) { return false }
+        }
     }
     true
 }
 
-test "overnight sleep and remote reconnect defer only background admissions and reset silence" {
+/// Fresh authenticated health and capacity for starting work after a wake or reconnect.
+/// Remote workers need a current relay heartbeat; every worker needs a current resource sample.
+fn worker_health_at(s: State, node: str, now: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+    if node != "Local" && roster(route(s, node), node) is .None { return 0 }
+    let cap = fresh_capacity(resource_pool(s, node), node, now)
+    if cap.sampled <= 0 || now < cap.sampled || now - cap.sampled > PRESSURE_AGE { return 0 }
+    if cap.stats.cpu > 100 || cap.stats.cores == 0 || cap.stats.memory == 0 || cap.stats.disk == 0 { return 0 }
+    cap.sampled
+}
+
+test "overnight sleep and remote reconnect use short health debounce and reset silence" {
     let w = SleepWatch {}
     let epoch = 1000000000000i64
     sleep_beat(mut w, 1000000000, epoch)
@@ -140,26 +162,57 @@ test "overnight sleep and remote reconnect defer only background admissions and 
     // Overnight sleep with a monotonic clock that stops on suspend.
     let morning = epoch + 28810000000000
     sleep_beat(mut w, 12000000000, morning)
+    let woke = morning / 1000000000
     assert observed_quiet(w, "Local", true) == 0
     assert !awake_to_start(w, "Local", false, 0)
-    assert !awake_to_start(w, "Local", true, morning / 1000000000)
-    assert awake_to_start(w, "Local", true, morning / 1000000000 + 1)
-    // A short maintenance wake is not enough to admit background work.
-    for n in 1..6u64 { sleep_beat(mut w, 12000000000 + n * 60000000000, morning + (n * 60000000000).to_i64()) }
-    assert !awake_to_start(w, "Local", false, 0)
+    assert !awake_to_start(w, "Local", false, 0, 0, 0)
+    assert !awake_to_start(w, "Local", false, 0, 0, woke - 1)
+    assert !awake_to_start(w, "Local", true, woke)
+    assert awake_to_start(w, "Local", true, woke + 1)
+    // Healthy and stable after the short bounded debounce, not ten minutes.
+    sleep_beat(mut w, 23000000000, morning + 11000000000)
+    assert awake_to_start(w, "Local", false, 0, 0, woke)
+    // Remote reconnect needs fresh post-reconnect health plus a stable window.
+    sleep_beat(mut w, 60000000000, morning + 60000000000)
     link_beat(mut w, "mac", false)
     assert observed_quiet(w, "mac", true) == 0
     link_beat(mut w, "mac", true)
-    for n in 6..11u64 { sleep_beat(mut w, 12000000000 + n * 60000000000, morning + (n * 60000000000).to_i64()) }
-    assert awake_to_start(w, "Local", false, 0)
-    assert !awake_to_start(w, "mac", false, 0)
-    assert observed_quiet(w, "mac", true) == 300
-    for n in 11..16u64 { sleep_beat(mut w, 12000000000 + n * 60000000000, morning + (n * 60000000000).to_i64()) }
-    assert awake_to_start(w, "mac", false, 0)
+    let mac_woke = (morning + 60000000000) / 1000000000
+    assert !awake_to_start(w, "mac", false, 0, 0, mac_woke)
+    sleep_beat(mut w, 64000000000, morning + 64000000000)
+    link_beat(mut w, "mac", false)
+    link_beat(mut w, "mac", true)
+    let flap_woke = (morning + 64000000000) / 1000000000
+    sleep_beat(mut w, 73000000000, morning + 73000000000)
+    assert !awake_to_start(w, "mac", false, 0, 0, flap_woke)
+    assert !awake_to_start(w, "mac", false, 0, 0, flap_woke - 1)
+    sleep_beat(mut w, 75000000000, morning + 75000000000)
+    assert awake_to_start(w, "mac", false, 0, 0, flap_woke)
     // A clock that keeps ticking during suspension still resets after a large gap.
     sleep_beat(mut w, 30000000000000, morning + 29988000000000)
     assert observed_quiet(w, "mac", true) == 0
     assert !awake_to_start(w, "mac", false, 0)
+}
+
+test "fresh authenticated health waits for relay heartbeat and a current resource sample" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.sleep(std.time.seconds(20))
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/links/office") ?? fail bsqlite.Error.Io
+        let s = State { home: "/board", links: "/links", nodes: ["Local", "office"], ssh: ["office"] }
+        let now = unix_now()
+        save_capacity("/links/office", "office", Resources { cpu: 5, cores: 8, memory: 8000000, disk: 80000000 }, now)
+        assert worker_health_at(s, "office", now) == 0
+        assert save_projects(stamp_path("/links/office", "office"), std.json.encode(["OpenCode"].to_vec()))
+        assert worker_health_at(s, "office", now) == now
+        save_capacity("/board/jobs", "Local", Resources { cpu: 5, cores: 8, memory: 8000000, disk: 80000000 }, now)
+        assert worker_health_at(s, "Local", now) == now
+        std.sys.Clock.sleep(std.time.seconds(PRESSURE_AGE + 1))
+        assert worker_health_at(s, "Local", unix_now()) == 0
+        let fresh = unix_now()
+        save_capacity("/links/office", "office", Resources { cpu: 101, cores: 8, memory: 8000000, disk: 80000000 }, fresh)
+        assert worker_health_at(s, "office", fresh) == 0
+    }
 }
 
 test "an overnight wall gap cannot make a live agent appear stalled" {

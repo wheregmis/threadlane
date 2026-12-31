@@ -173,7 +173,9 @@ fn unpack(mut reply: Reply, a: u64) {
         if kind == "error" {
             let error = row.field("error") ?? row
             reply.error = value(error, "message")
-            if value(error, "type").contains("limit") { reply.limit = true }
+            let kind = value(error, "type")
+            if kind.contains("limit") { reply.limit = true }
+            if kind.contains("free-limit") || kind.contains("free_limit") { reply.quota_bucket = "free" }
             reply.wait = (error.u64_or("retryAfterMs", 0) ?? 0) / 1000
         }
         if a == CODEX && kind == "turn.failed" {
