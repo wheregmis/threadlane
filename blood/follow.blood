@@ -143,6 +143,21 @@ priv fn review_commits(raw: str) -> Option<(str, str)> {
     .Some((head, base))
 }
 
+// Call only from an authorized internal coordination path. The requested
+// pins are constraints, never evidence of the current GitHub refs.
+fn coordinate_review(mut db: bsqlite.Database, mut s: State, i: u64, url: str, head: str, base: str, role: str, refs: Reply) -> (u64,u64) needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let (repo,number) = github_url(url) ?? return (0,0)
+    let .Some((current,target)) = review_commits(refs.output) else { return (0,0) }
+    if refs.status != DONE || current != head || target != base || role != "Reviewer" { return (0,0) }
+    let .Some(member) = cast(s.team,role,"") else { return (0,0) }
+    if member.role != role { return (0,0) }
+    let id = queue_pinned_review(mut db,mut s,i,url,role,refs)?
+    if id == 0 { return (0,0) }
+    let rows = read_sql(mut db,"SELECT r.id FROM tasks t JOIN runs r ON t.id=r.task WHERE t.project=? AND t.id=? AND t.base=? AND r.role=? AND r.live=1 AND r.stop=0 ORDER BY r.id LIMIT 1",[num(s.projects[i].id),num(id),txt("pull/$number/$head/$base/$repo"),txt(role)])?
+    if rows.is_empty() { return (0,0) }
+    (id,num_at(rows,0,0))
+}
+
 fn queue_pinned_review(mut db: bsqlite.Database, mut s: State, i: u64, url: str, name: str, got: Reply) -> u64 needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
     let (repo, number) = github_url(url) ?? return 0
     if github_repo(s.projects[i].directory) != repo { s.view.notice = "Open the project whose GitHub origin is $repo."; return 0 }
@@ -326,6 +341,11 @@ test "portable PR reviews wait for their role worker and dispatch once" {
             assert queue_pinned_review(mut db, mut s, 0, "https://github.com/acme/repo/pull/7", "Reviewer", wrong)? == 0
             assert s.view.notice.contains("Cannot verify")
             assert review_pull(mut db, mut s, 0, "https://github.com/acme/repo/pull/7", "Reviewer")? == 2
+            let url = "https://github.com/acme/repo/pull/7"
+            let refs = gh(repo,pin_args(url))
+            assert coordinate_review(mut db,mut s,0,url,stale,base,"Reviewer",refs)? == (0,0)
+            let (queued,actual) = coordinate_review(mut db,mut s,0,url,head,base,"Reviewer",refs)?
+            assert queued == 2 && actual > 0
             // Reopen the store without a cached review lookup.
         }
         let db = open_store(home)?
