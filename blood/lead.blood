@@ -38,6 +38,7 @@ const PLAN_LIMIT: u64 = 12
     pick: u64 = 0
     @std.Json(omit_empty) why: str = ""
     // Notes for the project to add, and the numbers of ones to retire.
+    @std.Json(omit_empty) report_threadlane_limitation: str = ""
     @std.Json(omit_empty) remember: Vec<str> = []
     @std.Json(omit_empty) forget: Vec<u64> = []
     // Longer notes, and rules that only a nightly tidying offers the person.

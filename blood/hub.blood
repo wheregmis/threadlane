@@ -434,6 +434,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             let night = !r.publish && is_dream(s, p.tasks[r.task].id)
             if night { prompt = dream_prompt(mut db, s, p, p.tasks[r.task].id, r.id)? }
             if !night && r.session.is_empty() && !r.publish && !guest { prompt = "$prompt${notes_text(s, p.id)}${past_text(s, p, j)}" }
+            if r.session.is_empty() && can_report_limitation(s, p, r) { prompt.push(limitation_prompt(mut db, p.id)?) }
             let shelf: Vec<Paper> = if r.publish || guest { [] } else { pages_for(mut db, p.id)? }
             if !r.publish && !guest {
                 let (told, files) = skills_for(mut db, s, r.role)?
@@ -588,6 +589,12 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         let reply = std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." }
         if r.node != "Local" { temper(mut reply) }
         if r.status == APPROVED && !r.waiting.is_empty() { let _ = run_sql(mut db, "UPDATE runs SET waiting = '' WHERE id = ? AND live = 1 AND job = ?", [num(r.id), txt(dir)])? }
+        if reply.output.contains("report_threadlane_limitation") {
+            if project_of(s, r.id) is .Some(i) && can_report_limitation(s, s.projects[i], r) {
+                let answer = read_plan(reply.output, s.team)
+                if answer.problem.is_empty() { capture_limitation(mut db, s.projects[i].id, r.id, answer.plan.report_threadlane_limitation)? }
+            }
+        }
         note_use(mut db, s.home, r, reply)?
         note_access(mut db, r, reply)?
         save_todo(mut db, r, reply.todo)?
@@ -829,6 +836,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
     let linked: Vec<str> = []
     let first = true
     let polled = 0i64
+    let reporting = 0i64
     let merging = 0i64
     let listed = 0i64
     let fired = 0i64
@@ -902,6 +910,12 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
         if has_pulls(s) && unix_now() - polled >= PULL_WAIT {
             polled = unix_now()
             let _ = detached(std.sys.argv_command([exe.clone(), "--pulls"]))
+        }
+        if unix_now() - reporting >= 60 {
+            reporting = unix_now()
+            if limitation_due(mut db, reporting.to_u64()) ?? false {
+                let _ = detached(std.sys.argv_command([exe.clone(), "--limitations"]))
+            }
         }
         if merge_pending(s,unix_now()) && unix_now() - merging >= MERGE_QUEUE_WAIT {
             merging = unix_now()
