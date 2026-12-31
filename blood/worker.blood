@@ -288,7 +288,12 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if t.drafts.is_empty() && t.deeds.any(|d| d.replace > 0) {
         return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "No original draft is known for this replacement." })) { 0u8 } else { 2u8 }
     }
+    // Older manual tickets have no public wording. Updates keep the existing PR metadata.
     let making_draft = t.deeds.is_empty() && t.publish
+    let fresh = t.drafts.is_empty() || t.deeds.any(|d| d.replace > 0)
+    if fresh && (making_draft || t.deeds.any(|d| d.act == "pull_request" && !draft_wording(d.title, d.text))) {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: if making_draft { PUBLISH_FAILED } else { DEED_FAILED }, output: "Supply a descriptive title and public summary before publishing a new draft." })) { 0u8 } else { 2u8 }
+    }
     let requested_base = ""
     for d in t.deeds {
         if d.act != "pull_request" { continue }
