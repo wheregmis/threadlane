@@ -803,6 +803,13 @@ fn reap() needs { std.sys.ProcSys } {
     loop { if (std.sys.ProcSys.wait(-1, mut status, std.sys.WNOHANG) ?? 0) <= 0 { return } }
 }
 
+fn decision_ready(home: str) -> bool needs { std.sys.Fs } {
+    let path = "$home/decision-ready"
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    std.sys.Fs.remove(path) ?? return false
+    true
+}
+
 /// The background process that starts queued runs. One per account, whatever windows are open.
 fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let home = base_dir()
@@ -942,7 +949,15 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
             return 0u8
         }
         reap()
-        std.sys.Clock.sleep(std.time.millis(if s.live.is_empty() { 500 } else { 250 }))
+        if s.live.is_empty() {
+            std.sys.Clock.sleep(std.time.millis(500))
+        } else {
+            // Bound filesystem probes even when the marker cannot be removed.
+            for _ in 0..5u64 {
+                if decision_ready(home) { break }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+        }
     }
 }
 
@@ -1130,10 +1145,15 @@ test "the hub fills slots in order, holds dependent tasks and passes on one answ
         let revised = s.projects[0].runs[1].clone()
         assert revised.question == "Start revised work?" && revised.rev != first.rev
         assert !answer(mut db, r.id, first.rev, q, true)?
-        assert answer(mut db, r.id, revised.rev, q, true)?
+        assert answer(mut db, r.id, revised.rev, q, true, "", "", "", s.home)?
+        assert decision_ready(s.home) && !decision_ready(s.home)
+        // Simulate loss of the hint before dispatch. Only SQLite survives.
         assert !answer(mut db, r.id, revised.rev, q, false)?
         hub_step(mut db, mut s)?
         assert (std.sys.Fs.read_text("$q/answer") ?? "") == "allow" && s.projects[0].runs[1].request.is_empty()
+        std.sys.Fs.remove("$q/answer") ?? fail bsqlite.Error.Io
+        deliver(mut db, s)?
+        assert !(std.sys.Fs.exists("$q/answer") ?? true)
         std.sys.Fs.remove_tree(q) ?? fail bsqlite.Error.Io
         // Its result frees the slot, and the run that was queued first goes next.
         assert save_projects("${r.job}/result", std.json.encode(Reply { status: "Done", output: "ok", session: "s-1", changes: "+line" }))

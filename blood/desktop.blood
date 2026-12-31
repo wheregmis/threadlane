@@ -506,10 +506,10 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
         .Pause(id) => { if find_routine(s, id) is .Some(r) { pause_routine(mut db, r, !r.paused)? } }
         .Drop(id) => { drop_routine(mut db, id)?; s.view.routine_open = false; s.view.routine_edit = 0 }
         .After(id) => toggle_after(mut db, mut s, spot(s.projects[i], id) ?? return)?
-        .Answer(id, rev, path, ok) => { s.view.notice = if answer(mut db, id, rev, path, ok, "", source)? { "" } else { STALE_DECISION.clone() } }
+        .Answer(id, rev, path, ok) => { s.view.notice = if answer(mut db, id, rev, path, ok, "", source, "", s.home)? { "" } else { STALE_DECISION.clone() } }
         .Refuse(id, rev, path) => {
             if !s.view.why.trim().is_empty() {
-                if !answer(mut db, id, rev, path, false, s.view.why, source)? { s.view.notice = STALE_DECISION.clone(); return }
+                if !answer(mut db, id, rev, path, false, s.view.why, source, "", s.home)? { s.view.notice = STALE_DECISION.clone(); return }
                 s.view.notice = ""
                 s.view.why = ""
                 s.view.why_for = ""
@@ -549,7 +549,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             if s.projects[n].runs[j].rev != rev { s.view.notice = STALE_DECISION.clone(); return }
             // The rule covers the question that was on screen, and only if it is still the open one.
             let question = s.projects[n].runs[j].question
-            if answer(mut db, id, rev, path, true, "", source, question)? { s.view.notice = ""; add_rule(mut db, s.projects[n].id, question)? }
+            if answer(mut db, id, rev, path, true, "", source, question, s.home)? { s.view.notice = ""; add_rule(mut db, s.projects[n].id, question)? }
             else { s.view.notice = STALE_DECISION.clone() }
         }
         .Reply(id, rev, text) => {
