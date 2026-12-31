@@ -12,6 +12,7 @@ end() {
   rm -rf "$root"
 }
 trap end EXIT
+trap 'exit 1' HUP INT TERM
 here=$root/here there=$root/there
 mkdir -p "$here/.ssh" "$here/board" "$there/.local/bin"
 ssh-keygen -q -t ed25519 -N '' -f "$root/host"

@@ -56,8 +56,12 @@ const SECRET_PLACES: [str; 17] = [".cargo/credentials", ".cargo/credentials.toml
 // Of Claude's own folder: what the person did elsewhere.
 const CLAUDE_PRIVATE: [str; 6] = ["projects", "history.jsonl", "file-history", "uploads", "paste-cache", "todos"]
 // Tools that keep a cache in the home folder get one for the project instead.
-const CACHES: [(str, str); 17] = [("MBX_CACHE_DIR", "mbx"), ("npm_config_cache", "npm"), ("YARN_CACHE_FOLDER", "yarn"), ("YARN_GLOBAL_FOLDER", "yarn-berry"), ("npm_config_store_dir", "pnpm"), ("BUN_INSTALL_CACHE_DIR", "bun"), ("DENO_DIR", "deno"), ("CARGO_HOME", "cargo"), ("PIP_CACHE_DIR", "pip"), ("UV_CACHE_DIR", "uv"), ("POETRY_CACHE_DIR", "poetry")
-    ("GOCACHE", "go-build"), ("GOMODCACHE", "go-mod"), ("GRADLE_USER_HOME", "gradle"), ("COMPOSER_CACHE_DIR", "composer"), ("PUB_CACHE", "pub"), ("NUGET_PACKAGES", "nuget")]
+// Blood's cache holds both shared objects and per-checkout compiler stores, so it must stay inside that owned folder.
+const CACHES: [(str, str); 19] = [("MBX_CACHE_DIR", "mbx"), ("npm_config_cache", "npm"), ("YARN_CACHE_FOLDER", "yarn"), ("YARN_GLOBAL_FOLDER", "yarn-berry"), ("npm_config_store_dir", "pnpm"), ("BUN_INSTALL_CACHE_DIR", "bun"), ("DENO_DIR", "deno"), ("CARGO_HOME", "cargo"), ("PIP_CACHE_DIR", "pip"), ("UV_CACHE_DIR", "uv"), ("POETRY_CACHE_DIR", "poetry")
+    ("GOCACHE", "go-build"), ("GOMODCACHE", "go-mod"), ("GRADLE_USER_HOME", "gradle"), ("COMPOSER_CACHE_DIR", "composer"), ("PUB_CACHE", "pub"), ("NUGET_PACKAGES", "nuget"),
+    ("BLOOD_CACHE_DIR", "blood"), ("BLOOD_PKG_CACHE", "blood/v1/pkgs")]
+// A project cache is bounded. Four GiB keeps one typical test checkout useful without accumulating abandoned stores.
+const BLOOD_CACHE_MAX_GB: str = "4"
 
 /// Folders of tools on PATH in the home folder. A tool deeper inside comes with the folder around its `bin`, if it keeps parts there.
 fn tool_folders(path: str, home: str) -> Vec<str> needs { std.sys.Fs } {
@@ -134,6 +138,7 @@ priv fn agent_env_with(agent: u64, port: u64, cache: str, delegated: bool, accou
     }
     if policy.paths.redirect_caches {
         for c in CACHES { args.push("${c.0}=$cache/${c.1}") }
+        args.push("BLOOD_CACHE_MAX_GB=$BLOOD_CACHE_MAX_GB")
         // The person's own file can hold a token, so it is closed.
         args.push("npm_config_userconfig=$cache/npmrc")
         // Without the second one Claude Code offers other tools than TodoWrite for its checklist, which send only parts of it.
@@ -467,6 +472,17 @@ test "a command knows when an agent's worker is above it" {
 
 test "Claude's session folder is named after the directory" {
     assert claude_folder("/Users/you/.threadlane-worktrees/a_é/T-1") == "-Users-you--threadlane-worktrees-a---T-1"
+}
+
+test "agents keep Blood's compiler cache inside the project cache with a budget" {
+    provide { std.sys.Host } {
+        let env = agent_env_with(1, 0, "/project-cache", false, "", SandboxPolicy {})
+        assert env.contains("BLOOD_CACHE_DIR=/project-cache/blood")
+        assert env.contains("BLOOD_PKG_CACHE=/project-cache/blood/v1/pkgs")
+        assert env.contains("BLOOD_CACHE_MAX_GB=$BLOOD_CACHE_MAX_GB")
+        let direct = agent_env_with(1, 0, "/project-cache", false, "", SandboxPolicy { paths: PathPolicy { redirect_caches: false } })
+        assert !direct.contains("BLOOD_CACHE_DIR=/project-cache/blood") && !direct.contains("BLOOD_CACHE_MAX_GB=$BLOOD_CACHE_MAX_GB")
+    }
 }
 
 test "an agent writes only to its copy, and cannot answer its own question" {
