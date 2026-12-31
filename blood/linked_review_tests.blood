@@ -1,0 +1,213 @@
+namespace threadlane
+
+test "verdict identity needs an authorized independent account and an open current non-draft PR" {
+    let d = Deed { act:"verdict", to:"a/b", number:7, at:"a", base:"b", method:"Approved", args:["U2"] }
+    assert github_action(d,"") is .Ask && !deeds_problem([d.clone()]).is_empty()
+    let user = ReviewViewer {login:"other", node_id:"U2", type:"User"}
+    let pr = ReviewTarget {repo:"a/b",head:"a",base:"b",state:"open",author:"me",authorId:"U1",write:true,draft:false}
+    assert review_event(d,user,pr) == "APPROVE"
+    d.method = "Changes requested"
+    assert review_event(d,user,pr) == "REQUEST_CHANGES"
+    assert review_event(d,user,ReviewTarget {author:"Other", ..pr.clone()}) == "COMMENT"
+    assert review_event(d,user,ReviewTarget {authorId:"U2", ..pr.clone()}) == "COMMENT"
+    assert review_event(d,user,ReviewTarget {write:false, ..pr.clone()}) == "COMMENT"
+    assert review_event(d,user,ReviewTarget {draft:true, ..pr.clone()}) == "COMMENT"
+    assert review_event(d,user,ReviewTarget {state:"closed", ..pr.clone()}).is_empty()
+    assert review_event(d,user,ReviewTarget {base:"moved", ..pr.clone()}).is_empty()
+    assert review_event(d,ReviewViewer {type:"Bot", ..user.clone()},pr).is_empty()
+    d.args = []
+    assert review_event(d,user,pr) == "COMMENT"
+    assert review_result("Ready\nno checks").is_empty()
+    assert review_result("Not ready\nChecks: none\nvague").is_empty()
+    assert review_result("Ready\nChecks: none\n@coderabbitai review").is_empty()
+}
+
+// The fixture executes the same jq filters as the GitHub CLI. Its only
+// transport is the temporary directory, including the lost POST response.
+const REVIEW_FAKE: str = "#!/bin/sh
+set -eu
+if test \"$$1\" = pr; then cat live; exit; fi
+test \"$$2\" = --hostname
+test \"$$3\" = github.com
+case \"$$4\" in
+  user) jq -c \"$$6\" viewer;;
+  repos/acme/repo/pulls/7) jq -c \"$$6\" target;;
+  repos/acme/repo/pulls/7/reviews)
+    if test \"$$5\" = --paginate; then
+      if test -e transient; then rm transient; exit 1; fi
+      jq -r \"$$7\" history
+      exit
+    fi
+    test \"$$8\" = event=COMMENT
+    test \"$$6\" = \"commit_id=$$(jq -r .head.sha target)\"
+    if test -e reject; then echo 'gh: Invalid (HTTP 422)' >&2; exit 1; fi
+    shift 9
+    url=$$(cat link)
+
+    jq --arg body \"$$(printf %s \"$$1\" | sed '1s/^body=//')\" --arg url \"$$url\" --arg head \"$$(jq -r .head.sha target)\" '. + [{commit_id:$$head,user:{node_id:\"U1\"},state:\"COMMENTED\",body:$$body,html_url:$$url}]' history > next
+    mv next history
+    echo POST >> writes
+    if test -e lost; then exit 1; fi
+    echo \"$$url\";;
+  *) exit 9;;
+esac
+"
+
+test "linked reviews hand one repair to the original author and publish a fresh second verdict" {
+    provide { std.sys.Host, Setenv } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-verdicted-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let dir = "$home/code"
+        let fake = "$home/gh"
+        let repo = "acme/repo"
+        let url = "https://github.com/$repo/pull/7"
+        let tree = "T-1-author"
+        std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("$home/github-cache") ?? fail bsqlite.Error.Io
+        assert git(dir,["init","--quiet","-b","main"]).status == DONE
+        assert git(dir,["remote","add","origin","https://github.com/acme/repo.git"]).status == DONE
+        assert git(dir,["commit","--allow-empty","-m","base"]).status == DONE
+        let base = git(dir,["rev-parse","HEAD"]).output
+        let copy = tree_path(home,tree)
+        assert git(dir,["worktree","add","-b",branch(tree),copy.clone()]).status == DONE
+        assert save_projects(fake,REVIEW_FAKE)
+        assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status == DONE
+        let old = std.os.env("PATH") ?? ""
+        defer set_env("PATH",old)
+        set_env("PATH","$home:/usr/bin:/bin")
+        assert save_projects("$dir/history","[]")
+        let viewer = ReviewViewer {login:"owner",node_id:"U1",type:"User"}
+        assert save_projects("$dir/viewer",std.json.encode(viewer))
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,dir)?
+        let _ = db.exec("UPDATE projects SET mode=3")?
+        assert save_member(mut db,[],Member {name:"Reviewer",about:"Check it.",agent:"Codex",mode:3})?.is_empty()
+        let task = add_task(mut db,1,"Fix bounds",TASK,[])?
+        let _ = enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Local",tree:tree.clone(),session:"original",status:""})?
+        let _ = run_sql(mut db,"INSERT INTO pulls(task,url,state) VALUES(?,?,'OPEN')",[num(task),txt(url)])?
+        let s = State {home:home.clone(),projects:[]}
+        let pr = GithubPull {number:7,state:"OPEN",url:url.clone(),headRepository:repo.clone(),headRefName:branch(tree),isCrossRepository:false,ownership_hold:"",baseRefOid:base.clone()}
+        for round in 1..=2 {
+            assert git(copy,["commit","--allow-empty","-m","revision $round"]).status == DONE
+            let head = git(copy,["rev-parse","HEAD"]).output
+            pr.headRefOid = head.clone()
+            pr.meta_at = unix_now()
+            pr.detail_at = pr.meta_at
+            pr.detail_mark = detail_mark(pr)
+            assert save_projects("$dir/live",std.json.encode(pr))
+            let target = "{\"state\":\"open\",\"head\":{\"sha\":\"$head\"},\"base\":{\"sha\":\"$base\",\"repo\":{\"full_name\":\"$repo\",\"permissions\":{\"push\":true}}},\"user\":{\"login\":\"owner\",\"node_id\":\"U1\"},\"draft\":false}"
+            assert save_projects("$dir/target",target)
+            let link = "$url#pullrequestreview-$round"
+            assert save_projects("$dir/link",link)
+            let _ = sync(mut db,mut s)?
+            let author = s.projects[0].runs[last_work(s.projects[0],0) ?? fail bsqlite.Error.Io].clone()
+            assert author.live && author.session == "original" && author.tree == tree
+            let done = Reply {status:DONE,output:"Fixed",changes:"bounds $round",revision:head.clone()}
+            assert review_changes(mut db,s,author,done)?
+            let sent = enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",tree:tree.clone(),node:"Local",publish:true})?
+            let _ = run_sql(mut db,"UPDATE runs SET live=0,status=?,output=? WHERE id=?",[txt(DONE),txt("$PULL_LINE$url"),num(sent)])?
+            let _ = sync(mut db,mut s)?
+            let pin = linked_pin(repo,pr)
+            assert read_pull(std.json.encode(pr),"[]").news.is_empty()
+            reconcile_linked_review(mut db,s,task,repo,pr)?
+            reconcile_linked_review(mut db,s,task,repo,pr)?
+            let _ = sync(mut db,mut s)?
+            let p = s.projects[0]
+            assert p.tasks.len() == round + 1 && p.tasks[round].base == pin
+            let reviewer = p.runs[last_work(p,round) ?? fail bsqlite.Error.Io].clone()
+            assert reviewer.delegated == "review" && reviewer.live && reviewer.role == "Reviewer"
+            let ticket = Ticket {agent:0,node:"Local",tree:"review",base:pin.clone(),prompt:reviewer.prompt.clone(),delegated:"review"}
+            assert worker_workspace(ticket,detect_vcs(dir)) is .Worktree
+            assert std.json.encode(turn(ticket,"",dir).args).contains("read-only")
+            if round == 2 { assert reviewer.prompt.contains("#pullrequestreview-1") }
+            let output = if round == 1 { "Not ready\nChecks: bounds failed\nsrc/lib.rs:7 fix the upper bound" } else { "Ready\nChecks: bounds passed\nThe upper bound is fixed." }
+            let answer = Reply {status:DONE,output:output.clone(),revision:head.clone()}
+            assert !propose_verdict(mut db,s,reviewer,Reply {revision:base.clone(),..answer.clone()})?
+            settle_turn(mut db,s,reviewer,"$home/finished",answer.clone())?
+            settle_turn(mut db,s,reviewer,"$home/finished",answer.clone())?
+            let _ = sync(mut db,mut s)?
+            assert linked_review_words(s.projects[0],pin).contains("pending publication")
+            assert s.live.len() == 1
+            let pending = s.projects[0].runs[s.projects[0].runs.len()-1].clone()
+            assert pending.publish && pending.live && !pending.approved
+            let t = Ticket {agent:0,node:"Local",prompt:"",base:pin.clone(),review:true,publish:true,deeds:deeds_of(pending)}
+            let q = prepare_deeds(t,only(dir,dir))
+            assert q.problem.is_empty() && q.question.contains("COMMENT as @owner") && q.question.contains(head) && q.question.contains(base) && q.question.contains("Reviewer (Codex)") && q.question.contains(output)
+            if round == 1 {
+                assert save_projects("$dir/target",target.replace(head,base))
+                assert perform_with_gh(home,t,q,[],fake).status == DEED_FAILED
+                assert save_projects("$dir/target",target)
+                assert save_projects("$dir/viewer",std.json.encode(ReviewViewer {login:"other",node_id:"U2",type:"User"}))
+                assert perform_with_gh(home,t,q,[],fake).status == DEED_FAILED
+                assert save_projects("$dir/viewer",std.json.encode(viewer))
+                assert !std.sys.Fs.exists("$dir/writes")?
+                assert save_projects("$dir/reject","1")
+                assert perform_with_gh(home,t,q,[],fake).status == DEED_FAILED
+                std.sys.Fs.remove("$dir/reject")?
+                assert save_projects("$dir/transient","1")
+                assert save_projects("$dir/lost","1")
+            }
+            let result = perform_with_gh(home,t,q,[],fake)
+            assert result.status == DONE && result.output == "$REVIEW_POSTED$link"
+            assert perform_with_gh(home,t,q,[],fake).output == result.output
+            settle_publish(mut db,s,pending,"$home/publication",result)?
+            let _ = sync(mut db,mut s)?
+            assert linked_review_words(s.projects[0],pin).contains(link)
+            let actual = std.sys.Fs.read_text("$dir/history")?
+            assert save_projects("$dir/history",actual.replace("Checks:", "Edited:"))
+            assert perform_with_gh(home,t,q,[],fake).status == DEED_FAILED
+            assert save_projects("$dir/history",actual)
+            let history = std.json.decode<Vec<ReviewFixture>>(actual) ?? fail bsqlite.Error.Io
+            assert history.len() == round
+            let row = history[round-1]
+            assert row.commit_id == head && row.state == "COMMENTED"
+            pr.reviews.push(GhComment {id:"R$round",url:link.clone(),authorAssociation:"OWNER",state:row.state.clone(),commit:row.commit_id.clone(),body:row.body.clone()})
+            assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo:repo.clone(),rows:[pr.clone()]}))
+            let shown = read_pull(std.json.encode(pr),"[]")
+            shown.task = task
+            shown.url = url.clone()
+            store_pull(mut db,shown,head)?
+            if round == 1 {
+                std.sys.Fs.remove("$dir/lost")?
+                assert shown.news.len() == 1 && shown.news[0].text.contains("src/lib.rs:7")
+                let replaced = s.projects[0].clone()
+                let newer = "https://github.com/$repo/pull/9999"
+                replaced.runs.push(Run {id:sent+1000, task:0, agent:"Codex", status:DONE, publish:true, tree:tree.clone(), node:"Local", output:"$PULL_LINE$newer\nSuperseded merged draft: $url"})
+                assert review_owner(replaced,0,pr).is_none()
+                assert !verified_repair(s,replaced,author,shown)
+                let stale = GithubPull {baseRefOid:head.clone(),..pr.clone()}
+                assert read_pull(std.json.encode(stale),"[]").news.is_empty()
+                assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo:repo.clone(),rows:[stale.clone()]}))
+                fix_shown_news(mut db,mut s,task,[shown.clone()],true)?
+                assert s.view.notice.contains("stale")
+                assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo:repo.clone(),rows:[pr.clone()]}))
+                fix_shown_news(mut db,mut s,task,[shown.clone()],true)?
+                assert s.view.notice.is_empty()
+                fix_shown_news(mut db,mut s,task,[shown.clone()],false)?
+                store_pull(mut db,shown,head)?
+                let restart = State {home:home.clone(),projects:[]}
+                let _ = sync(mut db,mut restart)?
+                assert restart.pulls[0].news.is_empty() && restart.live.len() == 1
+                let repair = restart.projects[0].runs[restart.live[0].index]
+                assert repair.task == 0 && repair.session == "original" && repair.tree == tree && repair.prompt.contains("fix the upper bound")
+                let guard = Ticket {agent:0,node:"Local",tree:tree.clone(),prompt:"",session:"original",existing:true,review:true,base:"${REPAIR_BASE}$pin"}
+                assert save_projects("$home/ticket",std.json.encode(guard))
+                assert read_ticket(home).is_some()
+                assert repair_checkout(home,dir,guard)
+                assert save_projects("$dir/live",std.json.encode(stale))
+                assert !repair_checkout(home,dir,guard)
+                assert save_projects("$dir/live",std.json.encode(pr))
+                assert save_projects("$copy/manual","keep")
+                assert !repair_checkout(home,dir,guard)
+                std.sys.Fs.remove("$copy/manual")?
+            } else {
+                assert row.body.contains("Approved") && row.body.contains("#pullrequestreview-1") && shown.news.is_empty()
+            }
+        }
+        assert std.sys.Fs.read_text("$dir/writes")? == "POST\nPOST\n"
+    }
+}
+
+@derive(std.Json) struct ReviewFixture { state:str, commit_id:str, body:str }

@@ -91,6 +91,7 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
         let a = read_plan(reply.output, s.team)
         if a.problem.is_empty() && a.plan.owner && !a.plan.interactive && just_asks(a.plan) && hold(mut db, s, r, dir, reply, a, WAITING)? { return }
     }
+    if propose_verdict(mut db,s,r,reply)? { discard(dir); return }
     if advisory(r.delegated) {
         if reply.status == DONE {
             let a = read_plan(reply.output, s.team)

@@ -9,13 +9,13 @@ const DETAIL_FRESH: i64 = 600
 const GH_PAGE_LIMIT: u64 = 100
 const META_FIELDS: str = "number title url state closingIssuesReferences(first:5){pageInfo{hasNextPage} nodes{state closedByPullRequestsReferences(first:5,includeClosedPrs:true){pageInfo{hasNextPage} nodes{url state}}}} isDraft headRefOid baseRefOid baseRefName headRefName isCrossRepository headRepository{nameWithOwner} mergeable reviewDecision updatedAt author{login} comments(first:1){totalCount} reviews(first:1){totalCount} reviewThreads(first:1){totalCount} commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage endCursor} nodes{... on CheckRun{name status conclusion detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}"
 const COMMENT_FIELDS: str = "id updatedAt author{login} authorAssociation body"
-const REVIEW_FIELDS: str = "id updatedAt author{login} authorAssociation body state commit{oid}"
+const REVIEW_FIELDS: str = "id url updatedAt author{login} authorAssociation body state commit{oid}"
 const THREAD_FIELDS: str = "id isResolved"
 const DETAIL_FIELDS: str = "number headRefOid updatedAt comments(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{$COMMENT_FIELDS}} reviews(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{$REVIEW_FIELDS}} reviewThreads(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{$THREAD_FIELDS}}"
 
 @derive(std.Json) struct GhPerson { login: str = "" }
 @derive(std.Json) struct GhCheck { name: str = "", status: str = "", conclusion: str = "", detailsUrl: str = "", context: str = "", state: str = "", targetUrl: str = "" }
-@derive(std.Json) struct GhComment { updatedAt: str = "", kind: str = "", delay: i64 = 0, commit: str = "", id: str = "", author: GhPerson = GhPerson {}, authorAssociation: str = "", body: str = "", bodyHash: str = "", state: str = "" }
+@derive(std.Json) struct GhComment { url: str = "", updatedAt: str = "", kind: str = "", delay: i64 = 0, commit: str = "", id: str = "", author: GhPerson = GhPerson {}, authorAssociation: str = "", body: str = "", bodyHash: str = "", state: str = "" }
 @derive(std.Json) struct GhLineComment { id: u64 = 0, node_id: str = "", user: GhPerson = GhPerson {}, author_association: str = "", path: str = "", body: str = "" }
 
 /// The fields understood by read_pull/read_thread, plus freshness and exact
@@ -252,7 +252,7 @@ priv fn parse_comment(raw: str) -> GhComment {
     let state = value(c, "state")
     let kind = if trusted(association) && rabbit_command(body) && login != "coderabbitai" && login != "coderabbitai[bot]" { "review requested by $login" } else { rabbit_kind(login, body, state) }
     let commit = read(raw_field(c, "commit"), "oid")
-    GhComment { id: value(c,"id"), updatedAt: value(c,"updatedAt"), author: GhPerson { login }, authorAssociation: association,
+    GhComment { id: value(c,"id"), url:value(c,"url"), updatedAt: value(c,"updatedAt"), author: GhPerson { login }, authorAssociation: association,
         delay: if kind == "quota" { delay_seconds(body) } else { 0 }, kind, commit, state, bodyHash: comment_body_hash(body), body: if trusted(association) { move body } else { "" } }
 }
 /// Fetch remaining pages of one detail connection. Every page must match the

@@ -155,6 +155,9 @@ fn deeds_problem(deeds: Vec<Deed>) -> str {
         if d.act == "report" && !outside_repo(d.to) { return "A report request needs the repository it goes to, as owner/name." }
         if numbered && d.number == 0 && !(d.act == "image" && opens) { return "A ${d.act} request has no number." }
         if (d.act == "pull_request" || d.act == "issue" || d.act == "report") && (d.title.trim().is_empty() || d.title.contains("\n") || d.title.contains("\r")) { return "A ${d.act} request needs a title of one line." }
+        if d.act == "comment" && (!d.at.is_empty() || !d.base.is_empty()) {
+            return "Use a pinned review task for commit-specific feedback."
+        }
         if d.act == "comment" && d.text.trim().is_empty() { return "A comment request has no text." }
         if d.act == "merge" && !d.method.is_empty() && !one_of(MERGES, d.method) { return "A merge request has an unknown method." }
         if d.act == "label_unlabelled" && (!outside_repo(d.at) || !d.repo.is_empty() || d.text.trim().is_empty() || d.labels.is_empty() || !d.remove.is_empty()) { return "Issue proposals need a repository, additions and a reason." }
@@ -304,6 +307,7 @@ fn deed_words(d: Deed, about: str = "") -> str {
     let on = if about.is_empty() { "#${d.number}" } else { "#${d.number} $about" }
     let line = match d.act {
         "pull_request" => if d.replace > 0 { "Open a replacement draft and leave #${d.replace} open: ${d.title}" } else { "Publish the task branch: ${d.title}" }
+        "verdict" => "Submit agent review for ${d.to}$on at ${d.at} against ${d.base}:\n${d.text}"
         "comment" => "Comment on $on:"
         "issue" => "Open an issue: ${d.title}"
         "report" => "Open an issue in ${d.to}, ${if about.is_empty() { "outside this project" } else { about.clone() }}: ${d.title}"
@@ -602,7 +606,7 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
         let current = read_sql(mut tx, "SELECT stop, task FROM runs WHERE id = ? AND live = 1 AND publish = 1", [num(r.id)])?
         if current.is_empty() { return }
         finish(mut tx, r, reply)?
-        if num_at(current, 0, 0) > 0 { return }
+        if num_at(current, 0, 0) > 0 || is_verdict(plan.github) { return }
         if proposal_batch(plan.github) {
             if reply.status == DONE && plan.github.len() > DEED_LIMIT {
                 let note = queue_labels(mut tx, num_at(current,0,1), r, plan.github[DEED_LIMIT..plan.github.len()].to_vec())?
@@ -812,6 +816,8 @@ priv fn wrong_title(title: str, titles: Vec<str>) -> str { "The title \"$title\"
 struct Request { update: DraftUpdate = DraftUpdate {}, seen: Vec<Seen> = [], question: str = "", problem: str = "", draft: DraftPlan = DraftPlan {} }
 
 fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    // Only the hub can build a verdict. It is deliberately absent from the agent action grammar.
+    if is_verdict(t.deeds) { return preview_verdict(t, copies[0].path, "gh") }
     let bad = deeds_problem(t.deeds)
     if !bad.is_empty() { return Request { problem: move bad } }
     let q = Request {}
@@ -936,6 +942,7 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
             "edit" => "Changed #${d.number}."
             "assign" => "Changed who is assigned to #${d.number}."
             "review" => "Asked ${std.text.join(d.people, ", ")} to review #${d.number}."
+            "verdict" => "$REVIEW_POSTED${r.output}"
             "resolve" => "Resolved the review threads on #${d.number}."
             "retry_job" => "Requested retry of job ${d.args[0]}. Check GitHub for its new attempt; a successful retry request is not a passed check."
             "gh" => "Ran gh ${shell_line(d.args)}${if r.output.is_empty() { "" } else { "\n${short_label(r.output, if reads_github([d.clone()]) { 20000 } else { 2000 })}" }}"
@@ -1064,6 +1071,7 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
             if d.act == "assign" && !d.remove.is_empty() { args.push("--remove-assignee"); args.push(std.text.join(d.remove, ",")) }
             gh(dir, args)
         }
+        "verdict" => post_verdict(home, t, q.seen[i], program)
         "resolve" => {
             for id in q.seen[i].sha.split(" ") {
                 if !d.text.trim().is_empty() {

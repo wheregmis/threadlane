@@ -1,0 +1,115 @@
+namespace threadlane
+
+// A verdict is a hub-created publication, never an agent-supplied GitHub action.
+const REVIEW_POSTED: str = "Posted GitHub review: "
+const VERDICT_FORM: str = "Return plain text for an owner-approved GitHub review. First line exactly Ready or Not ready. Second line Checks: followed by commands and results or what you could not run. Then explain the verdict. For Not ready, start each finding with path:line and give the failure and fix. Do not include a threadlane block."
+
+fn is_verdict(deeds: Vec<Deed>) -> bool { deeds.len() == 1 && deeds[0].act == "verdict" }
+
+fn review_pin_text(d: Deed) -> str { "pull/${d.number}/${d.at}/${d.base}/${d.to}" }
+
+fn review_marker(pin: str) -> str { "<!-- threadlane-review-${comment_body_hash(pin)} -->" }
+
+fn review_heading(head: str, base: str) -> str { "**Threadlane agent feedback** at $head against $base" }
+
+fn review_body(d: Deed) -> str {
+    "${review_heading(d.at,d.base)}\n\n${d.method}\n\n${d.title}\n\n${d.text}\n\n${review_marker(review_pin_text(d))}"
+}
+
+@derive(std.Json) struct ReviewViewer { login: str, node_id: str, type: str }
+@derive(std.Json) struct ReviewTarget {
+    state: str
+    head: str
+    base: str
+    repo: str
+    author: str
+    authorId: str
+    draft: bool
+    write: bool
+}
+
+// The project's trusted reviewer ID alone grants no write. The owner sees the
+// effective event, account and full body, then the worker checks them again.
+fn review_event(d: Deed, viewer: ReviewViewer, pr: ReviewTarget) -> str {
+    if viewer.type != "User" || viewer.login.is_empty() || viewer.node_id.is_empty() || pr.author.is_empty() || pr.authorId.is_empty() { return "" }
+    if pr.state != "open" || pr.head != d.at || pr.base != d.base || pr.repo.lower() != d.to { return "" }
+    if viewer.login.lower() == pr.author.lower() || viewer.node_id == pr.authorId || pr.draft || !pr.write || d.args.len() != 1 || d.args[0] != viewer.node_id { return "COMMENT" }
+    if d.method == "Approved" { "APPROVE" } else { "REQUEST_CHANGES" }
+}
+
+priv fn review_read(dir: str, args: Vec<str>, program: str) -> Reply needs { std.sys.Process } {
+    let result = execute(gh_command(dir,args,.None,program))
+    if result.status == DONE { return result }
+    execute(gh_command(dir,args,.None,program))
+}
+
+priv fn review_identity(dir: str, d: Deed, program: str) -> Seen needs { std.sys.Process } {
+    let blocked = Seen { problem: "Review blocked. Verify the GitHub account, repository and both current commits." }
+    let user = review_read(dir, ["api","--hostname","github.com","user","--jq","{login,node_id,type}"], program)
+    if user.status != DONE { return blocked }
+    let viewer = std.json.decode<ReviewViewer>(user.output) ?? return blocked
+    let fields = "{state,head:.head.sha,base:.base.sha,repo:.base.repo.full_name,author:.user.login,authorId:.user.node_id,draft,write:(.base.repo.permissions.push // false)}"
+    let live = review_read(dir, ["api","--hostname","github.com","repos/${d.to}/pulls/${d.number}","--jq",fields], program)
+    if live.status != DONE { return blocked }
+    let pr = std.json.decode<ReviewTarget>(live.output) ?? return blocked
+    let event = review_event(d,viewer,pr)
+    if event.is_empty() { return blocked }
+    Seen { dir:dir.clone(), repo:d.to.clone(), sha:d.at.clone(), subject:std.json.encode(viewer), about:event }
+}
+
+fn preview_verdict(t: Ticket, dir: str, program: str) -> Request needs { std.sys.Process } {
+    let d = t.deeds[0]
+    if !t.publish || !t.review || t.node != "Local" || !t.delegated.is_empty() || t.base != review_pin_text(d) || review_pin(t.base).is_none() || github_repo(dir).lower() != d.to || !one_of(["Changes requested","Approved"],d.method) {
+        return Request { problem: "The review does not match this checkout and pull request." }
+    }
+    let target = review_identity(dir,d,program)
+    if !target.problem.is_empty() { return Request { problem:target.problem.clone() } }
+    let as_user = read(target.subject,"login")
+    Request { question:"Submit GitHub review ${target.about} as @$as_user on ${d.to}#${d.number}?\n\n${review_body(d)}", seen:[target] }
+}
+
+priv fn review_link(d: Deed, url: str) -> bool {
+    let parts = url.split("#pullrequestreview-")
+    parts.len() == 2 && parts[0].lower() == "https://github.com/${d.to}/pull/${d.number}" && retry_number(parts[1])
+}
+
+priv fn review_receipt(target: Seen, d: Deed, program: str) -> Reply needs { std.sys.Process } {
+    let state = match target.about { "APPROVE" => "APPROVED", "REQUEST_CHANGES" => "CHANGES_REQUESTED", _ => "COMMENTED" }
+    let id = std.json.encode(read(target.subject,"node_id"))
+    let marker = std.json.encode(review_marker(review_pin_text(d)))
+    let filter = ".[] | select(.commit_id == \"${d.at}\" and .user.node_id == $id and ((.body // \"\") | contains($marker))) | if .state == \"$state\" and .body == ${std.json.encode(review_body(d))} then .html_url else \"changed\" end"
+    let prior = review_read(target.dir, ["api","--hostname","github.com","repos/${d.to}/pulls/${d.number}/reviews","--paginate","--jq",filter],program)
+    let url = prior.output.trim()
+    if prior.status != DONE || (!url.is_empty() && !review_link(d,url)) {
+        return Reply { status:DEED_FAILED, output:"Cannot verify prior review. Check GitHub for a changed or dismissed review." }
+    }
+    Reply { status:DONE, output:url }
+}
+
+fn post_verdict(home: str, t: Ticket, target: Seen, program: str) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    let blocked = Reply { status:DEED_FAILED, output:"Review blocked. The identity, commits or previous delivery need verification." }
+    if !is_verdict(t.deeds) || t.base != review_pin_text(t.deeds[0]) { return blocked }
+    let d = t.deeds[0]
+    let path = "$home/review-${comment_body_hash(t.base)}"
+    let lock = std.sys.Fs.try_lock_path("$path.lock") ?? return blocked
+    let .Some(gate) = lock else { return blocked }
+    defer gate.release()
+    let prior = review_receipt(target,d,program)
+    if prior.status != DONE { return prior }
+    let live = review_identity(target.dir,d,program)
+    if !live.problem.is_empty() || live.about != target.about || live.subject != target.subject || live.repo != target.repo { return blocked }
+    if !prior.output.is_empty() { return prior }
+    // An interrupted POST can still commit. Reconcile its exact receipt on
+    // restart, never replay an ambiguous write just because a timer expired.
+    if std.sys.Fs.exists(path) ?? return blocked { return blocked }
+    if !save_projects(path,review_marker(t.base)) { return blocked }
+    let posted = execute(gh_command(target.dir,["api","--hostname","github.com","repos/${d.to}/pulls/${d.number}/reviews","-f","commit_id=${d.at}","-f","event=${target.about}","-f","body=${review_body(d)}","--jq",".html_url"],.None,program))
+    if posted.status == DONE && review_link(d,posted.output.trim()) { return Reply {status:DONE,output:posted.output.trim()} }
+    let receipt = review_receipt(target,d,program)
+    if receipt.status == DONE && !receipt.output.is_empty() { return receipt }
+    if posted.status != DONE && (posted.output.contains("(HTTP 422)") || posted.output.contains("(HTTP 403)")) {
+        std.sys.Fs.remove(path) ?? return blocked
+        return Reply { status:DEED_FAILED, output:"GitHub rejected this review. Check permissions and refresh before asking again." }
+    }
+    blocked
+}
