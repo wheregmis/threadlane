@@ -97,6 +97,8 @@ struct Crew { names: Vec<str> = [], out: Vec<str> = [] }
 priv fn unfit(s: State, p: Project, node: str, agent: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if !s.nodes.contains(node) { return "its machine was removed" }
     if guest_of(s, node) > 0 { return "it is assigned to a guest machine, where only the person can send work" }
+    let linked = linked_mapping_problem(s,p,node)
+    if !linked.is_empty() { return linked }
     if !has_project(s, node, p.id) { return "this project is not set up on ${worker_name(s, node)}" }
     let gone = "${AGENTS[agent]} is not available on ${worker_name(s, node)}"
     if node == "Local" { return if offers(s, node, agent) { "" } else { gone } }
@@ -143,7 +145,7 @@ fn crew(s: State, p: Project, r: Run, starts: bool = false) -> Crew needs { std.
             else if !node.is_empty() { unfit(s, p, node, agent) }
             else {
                 for candidate in s.nodes {
-                    if !automatic_worker(s, candidate) || guest_of(s, candidate) > 0 || !has_project(s, candidate, p.id) || !offers(s, candidate, agent) { continue }
+                    if !automatic_worker(s, candidate) || guest_of(s, candidate) > 0 || !has_project(s, candidate, p.id) || !linked_mapping_problem(s,p,candidate).is_empty() || !offers(s, candidate, agent) { continue }
                     choices.push("${worker_name(s, candidate)}: ${room_words(s, candidate, agent, r, m.model)}")
                 }
                 if choices.is_empty() { "no eligible machine currently offers ${m.agent}" } else { "" }

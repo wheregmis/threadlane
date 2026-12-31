@@ -34,6 +34,7 @@ priv fn clean_allowed(s: State, node: str) -> bool {
 priv fn cleanup_reason(s: State, p: Project, k: u64, tree: str, node: str) -> str {
     let t = p.tasks[k]
     if away(p, k) != ARCHIVED && p.gone_as != ARCHIVED { return "Not archived." }
+    if !option_of(s,"remote-linked:$node:$tree").is_empty() { return "Linked repository task: retain all copies together until independent cleanup can verify every repository." }
     for other in s.projects { for dep in other.tasks {
         if dep.id != t.id && (dep.after.contains(t.id) || dep.goal == t.id) { return "Another task depends on it." }
     } }
@@ -193,6 +194,7 @@ fn clean_worker_copy(home: str, root: str, cfg: Station, item: CleanItem, mode: 
     if !cleanup_dir(root) || !cleanup_tree(item.tree) || item.place.is_empty() || item.at <= 0 || now < item.at || now - item.at < CLEAN_AGE { row.reason = "Invalid or too recent candidate."; return move row }
     let cwd = place_dir(cfg, item.place)
     if cwd.is_empty() || !cfg.projects.any(|p| p.name == item.place && p.dir == cwd) { row.reason = "No owned project mapping."; return move row }
+    if !annexed(home,item.tree).is_empty() { row.reason = "Linked worktree copies retained together."; return move row }
     let tree_root = "$home/.threadlane-worktrees"
     let path = tree_path(home, item.tree)
     if !(std.sys.Fs.exists(path) ?? true) { row.reason = "Copy already absent."; return move row }

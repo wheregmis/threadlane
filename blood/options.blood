@@ -53,7 +53,7 @@ fn home_of(s: State, project: u64) -> str { option_of(s, "machine:$project") }
 /// A member can prefer a worker for one project without changing the shared team or other projects.
 fn role_key(project: u64, role: str) -> str { "role-machine:$project:${role.lower()}" }
 fn role_eligible(s: State, node: str, project: u64) -> bool {
-    s.nodes.contains(node) && guest_of(s, node) == 0 && (node == "Local" || s.ssh.contains(node) && has_places(s, node) && has_project(s, node, project))
+    s.nodes.contains(node) && guest_of(s, node) == 0 && (node == "Local" || s.ssh.contains(node) && has_places(s, node) && has_project(s, node, project) && !s.projects.any(|p| p.id == project && !linked_mapping_problem(s,p,node).is_empty()))
 }
 fn role_home_of(s: State, project: u64, role: str) -> str { if role.is_empty() { "" } else { option_of(s, role_key(project, role)) } }
 fn route_for(s: State, project: u64, role: str) -> str {
@@ -215,6 +215,10 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
             let action = worker_action(words)
             if !action.is_empty() { button(mut v, "update", "", action, .Secondary, .UpdateMachine(node.clone())) }
         } }
+    }
+    if p.id > 0 && node != "Local" && !p.others.is_empty() {
+        let linked = linked_mapping_problem(s,p,node)
+        if !linked.is_empty() { para(mut v,"linked-mapping",linked,meta(mut v)) }
     }
     if p.id > 0 && s.nodes.len() > 1 && has_project(s, node, p.id) {
         let here = home_of(s, p.id) == node

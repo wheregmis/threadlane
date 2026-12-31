@@ -287,6 +287,12 @@ fn detach_place(mut db: bsqlite.Database, s: State, node: str, project: u64) -> 
     let detached = db.transaction_immediate { mut tx =>
         let busy = num_at(read_sql(mut tx, "SELECT COUNT(*) FROM runs r JOIN tasks t ON t.id = r.task WHERE r.live = 1 AND r.node = ? AND t.project = ?", [txt(node), num(project)])?, 0, 0)
         if busy > 0 { return false }
+        let directory = text_at(read_sql(mut tx,"SELECT directory FROM projects WHERE id=?",[num(project)])?,0,0)
+        let parents = read_sql(mut tx,"SELECT DISTINCT p.others FROM projects p JOIN tasks t ON t.project=p.id JOIN runs r ON r.task=t.id WHERE r.live=1 AND r.node=?",[txt(node)])?
+        for n in 0..parents.len() {
+            let others = std.json.decode<Vec<str>>(text_at(parents,n,0)) ?? return false
+            if others.contains(directory) { return false }
+        }
         set_option(mut tx, "managed:$node", "1")?
         set_option(mut tx, "place:$node:$project", "")?
         true
@@ -434,6 +440,8 @@ priv fn join_steps(mut db: bsqlite.Database, home: str, mut j: Joining, trust: s
         let (url, alternate) = far_url(if from.status == DONE { from.output.clone() } else { "" })
         let roots = git(dir, ["rev-list", "--max-parents=0", "HEAD"])
         label = project_place_label(dir)
+        let previous = text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt("place:${j.host}:${j.project}")])?,0,0)
+        if !previous.is_empty() && previous != label { j.problem = "Detach the existing project mapping before changing it; live linked work must finish first."; return }
         let to = ""
         if j.folder.is_empty() { to = fetch_there(home, mut j, dir, label, seen, had) }
         else {

@@ -46,7 +46,7 @@ fn generic_preferred_choice(s: State, p: Project, r: Run, pol: PlacementPolicy) 
     }
     let now = unix_now()
     for node in pol.order {
-        if !role_eligible(s, node, p.id) || is_paused(s, node) || limited(s, r.agent, node, r.model) { continue }
+        if !role_eligible(s, node, p.id) || !linked_route_problem(s,p,node).is_empty() || is_paused(s, node) || limited(s, r.agent, node, r.model) { continue }
         if pol.require_provider_check {
             let .Some(check) = provider_check(s, node, now) else { continue }
             if now - check.at > pol.check_ttl_secs || check.local_only { continue }
