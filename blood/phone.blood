@@ -375,7 +375,7 @@ fn phone_draw(s: State, mut v: ui.View<Msg>) {
         menu_shade(s, mut v)
         waiting_for(s, mut v)
         v.col("middle", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            let there = linked(s) is .Some(_)
+            let there = s.desktop || linked(s) is .Some(_)
             v.col("project", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 8.0 } }) { mut v =>
                 if !there { connect_page(s, mut v); return }
                 phone_header(s, mut v)
@@ -385,7 +385,7 @@ fn phone_draw(s: State, mut v: ui.View<Msg>) {
                     .Inbox => inbox(s, mut v)
                     .Chat => transcript(s, mut v)
                     .Tasks => if s.task is .Some(k) { task_page(s, k, mut v) } else { board(s, mut v) }
-                    .Settings => phone_settings_page(s, mut v)
+                    .Settings => if s.desktop { settings_page(s, mut v) } else { phone_settings_page(s, mut v) }
                     _ => home_page(s, mut v)
                 }
             }

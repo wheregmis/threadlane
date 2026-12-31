@@ -51,8 +51,16 @@ enum GithubAction {
 
 fn github_action(d: Deed, repo: str) -> GithubAction {
     if d.repo != repo || !deeds_problem([d.clone()]).is_empty() { return GithubAction.Ask }
+    if d.act == "comment" {
+        for line in d.text.split("\n") { if line.trim().starts_with("/") { return GithubAction.Ask } }
+    }
+    if d.act == "label" {
+        for group in [d.labels.clone(), d.remove.clone()] {
+            for label in group { if label.starts_with("-") || label.contains("\r") { return GithubAction.Ask } }
+        }
+    }
     let shape = Deed { act: d.act.clone(), repo: repo.clone() }
-    let action = if d.act == "comment" && !rabbit_request(d) && !d.text.contains("@") && !d.text.trim().starts_with("/") {
+    let action = if d.act == "comment" && !rabbit_request(d) && !d.text.contains("@") {
         shape.number = d.number
         shape.text = d.text.clone()
         GithubAction.Comment
@@ -75,6 +83,9 @@ fn github_action(d: Deed, repo: str) -> GithubAction {
 }
 
 test "GitHub grants reject extra fields and other repository selectors" {
+    for body in ["@bot retry", "OK\n /deploy", "/merge", "  /run"] {
+        assert github_action(Deed { act: "comment", number: 7, text: body.clone() }, "") is .Ask
+    }
     let edit = Deed { act: "edit", number: 7, title: "New title" }
     assert github_scope(edit, "") == "title"
     assert github_action(edit, "other") is .Ask
@@ -144,6 +155,9 @@ fn deeds_problem(deeds: Vec<Deed>) -> str {
         if d.act == "report" && !outside_repo(d.to) { return "A report request needs the repository it goes to, as owner/name." }
         if numbered && d.number == 0 && !(d.act == "image" && opens) { return "A ${d.act} request has no number." }
         if (d.act == "pull_request" || d.act == "issue" || d.act == "report") && (d.title.trim().is_empty() || d.title.contains("\n") || d.title.contains("\r")) { return "A ${d.act} request needs a title of one line." }
+        if d.act == "comment" && (!d.at.is_empty() || !d.base.is_empty()) {
+            return "Use a pinned review task for commit-specific feedback."
+        }
         if d.act == "comment" && d.text.trim().is_empty() { return "A comment request has no text." }
         if d.act == "merge" && !d.method.is_empty() && !one_of(MERGES, d.method) { return "A merge request has an unknown method." }
         if d.act == "label_unlabelled" && (!outside_repo(d.at) || !d.repo.is_empty() || d.text.trim().is_empty() || d.labels.is_empty() || !d.remove.is_empty()) { return "Issue proposals need a repository, additions and a reason." }
@@ -293,6 +307,7 @@ fn deed_words(d: Deed, about: str = "") -> str {
     let on = if about.is_empty() { "#${d.number}" } else { "#${d.number} $about" }
     let line = match d.act {
         "pull_request" => if d.replace > 0 { "Open a replacement draft and leave #${d.replace} open: ${d.title}" } else { "Publish the task branch: ${d.title}" }
+        "verdict" => "Submit agent review for ${d.to}$on at ${d.at} against ${d.base}:\n${d.text}"
         "comment" => "Comment on $on:"
         "issue" => "Open an issue: ${d.title}"
         "report" => "Open an issue in ${d.to}, ${if about.is_empty() { "outside this project" } else { about.clone() }}: ${d.title}"
@@ -346,14 +361,198 @@ fn deeds_text(deeds: Vec<Deed>, about: Vec<str> = []) -> str {
     std.text.join(rows, "\n")
 }
 
+priv fn public_label(value: str) -> str {
+    if value.len() > 80 { return "" }
+    for c in value.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == ' ' || c == '-' || c == '.') { return "" }
+    }
+    value.trim()
+}
+
+// A custom launcher can ignore a configured model entirely. Only describe
+// arguments that this job's recorded launcher actually received.
+priv fn executed_author(r: Run, launch: Option<Ticket>) -> Run {
+    let author = Run { task: r.task, status: DONE, agent: "", role: r.role.clone() }
+    let .Some(ticket) = launch else { return move author }
+    if ticket.agent_spec is .Some(spec) && !spec.builtin {
+        author.agent = spec.name.clone()
+        let edit = (!ticket.tree.is_empty() || ticket.workspace_mode == "inplace" || ticket.workspace_mode == "copy") && !advisory(ticket.delegated)
+        let mode = if edit { spec.edit_args.clone() } else { spec.readonly_args.clone() }
+        if !spec.model_flag.is_empty() || spec.args.any(|a| a.contains("{{model}}")) || mode.any(|a| a.contains("{{model}}")) { author.model = ticket.model.clone() }
+    } else if ticket.agent < AGENTS.len() {
+        author.agent = AGENTS[ticket.agent].clone()
+        author.model = ticket.model.clone()
+    }
+    move author
+}
+
+priv fn agent_footer(r: Run, login: str, links: bool = true) -> str {
+    let parts: Vec<str> = [if links { "🤖 [Threadlane](https://wheregmis.github.io/threadlane/)" } else { "🤖 Threadlane" }]
+    let role = public_label(r.role)
+    if !role.is_empty() { parts.push("($role)") }
+    let provider = public_label(r.agent)
+    let model = public_label(r.model.split("#")[0])
+    if !provider.is_empty() { parts.push("· $provider") }
+    if !model.is_empty() { parts.push("· $model") }
+    // Keep the login out of mention detection for scoped comment grants.
+    if valid_label(login) && !login.contains("_") && login.len() <= 39 && !login.starts_with("-") && !login.ends_with("-") {
+        parts.push(if links { "acting for [$login](https://github.com/$login)" } else { "acting for $login" })
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn signed_body(body: str, footer: str) -> str {
+    let start = body.trim()
+    let first = start.split(" ")[0].lower()
+    if start.is_empty() || rabbit_command(body) || !start.contains("\n") && (first.starts_with("/") && !first[1..first.len()].contains("/") || first.starts_with("@") && (first.ends_with("bot") || first.ends_with("ai") || first == "@codex" || first == "@claude")) { return body.clone() }
+    if body.ends_with("\n\n$footer") { return body.clone() }
+    "$body\n\n$footer"
+}
+
+priv fn conversational_write(d: Deed) -> bool {
+    if d.act == "comment" { return !rabbit_request(d) }
+    if d.act == "resolve" { return !d.text.trim().is_empty() }
+    if d.act != "gh" || d.args.len() < 2 || !one_of(["pr", "issue"], d.args[0]) { return false }
+    if d.args[1] == "comment" { return !d.args.any(|a| one_of(["--edit-last", "--delete-last"], a.split("=")[0])) }
+    if d.args[1] == "review" { return d.args[0] == "pr" }
+    one_of(["close", "reopen"], d.args[1]) && d.args.any(|arg| arg == "--comment" || arg.starts_with("--comment="))
+}
+
+// Only fresh agent output crosses this boundary. Persist the result for approval and replay.
+priv fn attribute_deeds(mut deeds: Vec<Deed>, author: Run, login: str) {
+    let footer = agent_footer(author, login)
+    let plain = agent_footer(author, login, false)
+    for i in 0..deeds.len() {
+        let d = deeds[i].clone()
+        if !conversational_write(d) { continue }
+        if d.act != "gh" {
+            deeds[i].text = signed_body(d.text, footer)
+            continue
+        }
+        let body = d.args[1] == "comment" || d.args[0] == "pr" && d.args[1] == "review"
+        // Separate CLI values must pass the existing URL guard.
+        for j in 2..d.args.len() {
+            let arg = d.args[j]
+            let flag = arg.split("=")[0]
+            if !(body && (flag == "--body" || flag == "-b") || !body && flag == "--comment") { continue }
+            if arg == flag && j + 1 < d.args.len() && (!d.args[j + 1].starts_with("-") || d.args[j + 1].starts_with("- ")) {
+                deeds[i].args[j + 1] = signed_body(d.args[j + 1], plain)
+            } else if arg.starts_with("$flag=") {
+                deeds[i].args[j] = "$flag=${signed_body(arg[flag.len() + 1..arg.len()].clone(), if flag == "--body" { footer } else { plain })}"
+            }
+        }
+    }
+}
+
+test "agent GitHub attribution freezes execution details and preserves commands" {
+    let r = Run { task: 1, status: DONE, agent: "Claude", role: "Reviewer", model: "opus#high" }
+    let footer = agent_footer(r, "shared-login")
+    assert footer.contains("(Reviewer) · Claude · opus acting for [shared-login](https://github.com/shared-login)")
+    let unsafe_run = Run { role: "@owner", model: "/private/token", ..r.clone() }
+    assert agent_footer(unsafe_run, "x](bad)") == "🤖 [Threadlane](https://wheregmis.github.io/threadlane/) · Claude"
+    let unchanged: Vec<Deed> = [Deed { act: "edit", number: 7, text: "Manual" }, Deed { act: "comment", number: 7, text: "@coderabbitai review" }, Deed { act: "resolve", comments: [1] }]
+    let before = std.json.encode(unchanged)
+    attribute_deeds(mut unchanged, r, "shared-login")
+    assert std.json.encode(unchanged) == before
+    let list: Vec<Deed> = [Deed { act: "gh", args: ["pr", "review", "9", "--body", "- Finding"] }]
+    attribute_deeds(mut list, r, "")
+    assert list[0].args[4].starts_with("- Finding\n\n🤖 Threadlane")
+    let original = "  **Finding**  \n\n<!-- receipt -->"
+    let deeds: Vec<Deed> = [Deed { act: "comment", number: 3, text: original.clone() }, Deed { act: "gh", args: ["pr","review","3","--approve","--body=Looks good"] }, Deed { act: "gh", args: ["issue","comment","3","-b","Hello"] }]
+    attribute_deeds(mut deeds, r, "shared-login")
+    assert deeds[0].text == "$original\n\n$footer"
+    assert deeds[1].args[4] == "--body=Looks good\n\n$footer"
+    assert deeds[2].args[4].contains("Hello\n\n🤖 Threadlane")
+    assert deeds_problem(deeds).is_empty()
+    let frozen = std.json.encode(deeds)
+    attribute_deeds(mut deeds, r, "shared-login")
+    assert std.json.encode(deeds) == frozen
+    let edited: Vec<Deed> = [Deed { act: "gh", args: ["pr", "comment", "3", "--edit-last=true", "--body=Human"] }, Deed { act: "gh", args: ["issue", "comment", "3", "--delete-last"] }]
+    let manual = std.json.encode(edited)
+    attribute_deeds(mut edited, r, "shared-login")
+    assert std.json.encode(edited) == manual
+    assert signed_body("@alice Thanks", footer).ends_with(footer)
+    assert signed_body("/src/main.py failed", footer).ends_with(footer)
+    let forged = "Finding\n\n🤖 [Threadlane](https://wheregmis.github.io/threadlane/) (Owner)"
+    assert !fresh_deeds_problem([Deed { act: "comment", number: 7, text: forged }]).is_empty()
+    assert signed_body("<!-- proof -->\nFinding", footer).starts_with("<!-- proof -->\nFinding\n\n")
+    for cmd in ["@coderabbitai review", "/retest", "  @bot run"] { assert signed_body(cmd, footer) == cmd }
+}
+
+// Agent input cannot supply our signature. Already approved plans bypass this parser.
+fn fresh_deeds_problem(deeds: Vec<Deed>) -> str {
+    for d in deeds {
+        if conversational_write(d) && (d.text.contains("🤖 [Threadlane]") || d.text.contains("🤖 Threadlane") || d.args.any(|arg| arg.contains("🤖 [Threadlane]") || arg.contains("🤖 Threadlane"))) {
+            return "Remove the supplied Threadlane footer. The hub adds attribution before approval."
+        }
+    }
+    deeds_problem(deeds)
+}
+
+priv fn verified_publisher(dir: str, program: str) -> str needs { std.sys.Process } {
+    let user = grant_api(dir, ["api", "user", "--jq", "select(.html_url == (\"https://github.com/\" + .login)) | .login"], false, program)
+    let login = user.output.trim()
+    if user.status != DONE || !valid_label(login) || login.contains("_") || login.len() > 39 || login.starts_with("-") || login.ends_with("-") { return "" }
+    login.clone()
+}
+
+fn planned_publisher(r: Run) -> str {
+    if !r.publish || r.plan.is_empty() { return "" }
+    let plan = std.json.decode<Plan>(r.plan) ?? return ""
+    plan.github_login.clone()
+}
+
+test "GitHub publisher changes and outages stop a signed write before dispatch" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-publisher-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path().clone()
+        let previous = Run { task: 1, agent: "Claude", role: "Reviewer", model: "old", status: DONE }
+        let fallback = Ticket { node: "Remote", agent: CODEX, prompt: "", model: "new#high" }
+        assert save_projects("$dir/ticket", std.json.encode(fallback))
+        let actual = executed_author(previous, read_ticket(dir))
+        assert actual.agent == "Codex" && actual.model == "new#high" && actual.role == "Reviewer"
+        let custom = AgentSpec { id: "custom", name: "Custom", bin: "custom-cli", model_flag: "" }
+        fallback.agent_spec = .Some(custom)
+        let ignored = executed_author(previous, .Some(fallback))
+        assert ignored.agent == "Custom" && ignored.model.is_empty()
+        let fake = "$dir/gh"
+        assert save_projects(fake, "#!/bin/sh\ncase \"$$*\" in\n'api user --jq '*) cat login ;;\n*) echo \"$$*\" >> writes ;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", fake.clone()])).status == DONE
+        let run = Run { task: 1, agent: "Codex", status: DONE }
+        let deeds: Vec<Deed> = [Deed { act: "comment", number: 9, text: "Hello" }]
+        assert save_projects("$dir/login", "shared")
+        let login = verified_publisher(dir, fake)
+        assert login == "shared"
+        attribute_deeds(mut deeds, run, login)
+        let t = Ticket { node: "Local", agent: 0, prompt: "", github_login: login.clone(), deeds: deeds.clone() }
+        let q = Request { seen: [Seen { dir: dir.clone(), repo: "acme/repo" }] }
+        for other in ["other", "/private/token", ""] {
+            assert save_projects("$dir/login", other)
+            assert perform_with_gh(dir, t, q, [], fake).status == DEED_FAILED
+            assert !(std.sys.Fs.exists("$dir/writes") ?? true)
+        }
+        assert save_projects("$dir/login", "shared")
+        assert perform_with_gh(dir, t, q, [], fake).status == DONE
+        assert (std.sys.Fs.read_text("$dir/writes") ?? "").contains("body=${deeds[0].text} --jq")
+    }
+}
+
 /// End the agent's run and queue what it asked for, as a run that waits for the person. Both land together.
-fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply, move a: Answer) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply, move a: Answer) needs { std.sys.Process, std.sys.Fs } fails { bsqlite.Error } {
+    let login = ""
+    if r.node == "Local" && a.plan.github.any(|d| conversational_write(d)) {
+        login = verified_publisher(dir, "gh")
+    }
+    a.plan.github_login = login.clone()
+    attribute_deeds(mut a.plan.github, executed_author(r, read_ticket(dir)), login)
     let words = deeds_text(a.plan.github)
     reply.output = if a.message.trim().is_empty() { "Asked for on GitHub:\n$words" } else { a.message.clone() }
     // Looking at this repository's own page changes nothing, so it needs no answer unless the person wants to be asked about every start.
     let look = reads_github(a.plan.github)
     if look { a.plan.resume = true }
     let free = r.delegated.is_empty() && stays_here(a.plan.github) && project_of(s, r.id) is .Some(i) && mode_for(s.team, s.projects[i], r.role) > 0
+    a.plan.github_bound = ""
     db.transaction_immediate { mut tx =>
         let task = num_at(read_sql(mut tx, "SELECT task FROM runs WHERE id = ? AND live = 1 AND stop = 0", [num(r.id)])?, 0, 0)
         if task != 0 {
@@ -378,7 +577,10 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
                 if !note.is_empty() && !r.prompt.contains(INVENTORY_FORM) { let _ = run_sql(mut tx, "UPDATE runs SET output = output || ? WHERE id = ?", [txt("\n$note"), num(r.id)])? }
                 return
             }
-            let id = enqueue(mut tx, task, Run { task: 0, agent: r.agent.clone(), status: "", node: r.node.clone(), prompt: words, tree: r.tree.clone(), publish: true, approved: free })?
+            if !look && r.node == "Local" && r.delegated.is_empty() && project_of(s, r.id) is .Some(i) {
+                a.plan.github_bound = batch_permission(mut tx, s, s.projects[i], r, a.plan.github)?
+            }
+            let id = enqueue(mut tx, task, Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), status: "", node: r.node.clone(), prompt: words, tree: r.tree.clone(), publish: true, approved: free || !a.plan.github_bound.is_empty() })?
             let _ = run_sql(mut tx, "UPDATE runs SET plan = ? WHERE id = ?", [txt(std.json.encode(a.plan)), num(id)])?
             inventory_proposals(mut tx,r,id,a.plan.github)?
             // The publication turn has no diff. Use the author while its
@@ -404,7 +606,7 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
         let current = read_sql(mut tx, "SELECT stop, task FROM runs WHERE id = ? AND live = 1 AND publish = 1", [num(r.id)])?
         if current.is_empty() { return }
         finish(mut tx, r, reply)?
-        if num_at(current, 0, 0) > 0 { return }
+        if num_at(current, 0, 0) > 0 || is_verdict(plan.github) { return }
         if proposal_batch(plan.github) {
             if reply.status == DONE && plan.github.len() > DEED_LIMIT {
                 let note = queue_labels(mut tx, num_at(current,0,1), r, plan.github[DEED_LIMIT..plan.github.len()].to_vec())?
@@ -481,8 +683,12 @@ fn opened_pulls(output: str) -> Vec<str> {
     let found: Vec<str> = []
     // Without words around them, the addresses are all there is.
     let bare = true
-    for line in std.text.lines(output.trim()) { if pull_path(line.trim()).is_empty() { bare = false } }
     for line in std.text.lines(output.trim()) {
+        if line.starts_with(SUPERSEDES_LINE) { continue }
+        if pull_path(line.trim()).is_empty() { bare = false }
+    }
+    for line in std.text.lines(output.trim()) {
+        if line.starts_with(SUPERSEDES_LINE) { continue }
         let url = if line.starts_with(PULL_LINE) { line[PULL_LINE.len()..line.len()].trim() } else if bare { line.trim() } else { "" }
         if !pull_path(url).is_empty() && !found.contains(url) { found.push(url) }
     }
@@ -558,7 +764,13 @@ priv fn see_threads(dir: str, repo: str, d: Deed, mut s: Seen) needs { std.sys.P
     s.about = "${s.about}, on ${std.text.join(about, "; ")}"
 }
 
-priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = []) -> Seen needs { std.sys.Process } {
+priv fn grant_api(dir: str, args: Vec<str>, granted: bool, program: str) -> Reply needs { std.sys.Process } {
+    let argv = args.clone()
+    if granted { argv.push("--hostname"); argv.push("github.com") }
+    execute(gh_command(dir, argv, if program == "gh" { .None } else { .Some(["GH_HOST=other.invalid"]) }, program))
+}
+
+priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = [], granted: bool = false, program: str = "gh") -> Seen needs { std.sys.Process } {
     if d.act == "pull_request" { return Seen { problem: if title_fits(titles, d.title) { "" } else { wrong_title(d.title, titles) } } }
     if d.act == "issue" || d.act == "report" || d.act == "gh" || (d.act == "image" && d.number == 0) { return Seen {} }
     if d.act == "retry_job" { return see_retry(dir, repo, d, "gh") }
@@ -568,7 +780,7 @@ priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = []) -> Seen needs {
         if r.status != DONE { return Seen { problem: "Cannot find $at: ${gh_reason(r.output)}" } }
         return Seen { about: "${if d.at.is_empty() { "the default branch" } else { at }}, commit ${r.output}", sha: r.output.clone() }
     }
-    let known = gh(dir, ["api", "repos/$repo/issues/${d.number}"])
+    let known = grant_api(dir, ["api", "repos/$repo/issues/${d.number}"], granted, program)
     if known.status != DONE { return Seen { problem: "Cannot find #${d.number}: ${gh_reason(known.output)}" } }
     let bytes = std.bytes.of_str(known.output)
     let row = std.json.Cursor.new(bytes.view_of())
@@ -577,7 +789,8 @@ priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = []) -> Seen needs {
     if (one_of(["merge", "ready", "review", "resolve", "image"], d.act) || !d.base.is_empty()) && !pull { return Seen { problem: "#${d.number} is not a pull request." } }
     if pull && !titles.is_empty() && (d.act == "ready" || (d.act == "edit" && !d.title.trim().is_empty())) {
         // Only what tasks opened follows the rule. A release tool names its own pull requests.
-        let from = gh(dir, ["api", "repos/$repo/pulls/${d.number}", "--jq", ".head.ref"])
+        let from = grant_api(dir, ["api", "repos/$repo/pulls/${d.number}", "--jq", ".head.ref"], granted, program)
+        if granted && (from.status != DONE || from.output.trim().is_empty()) { return Seen { problem: "Cannot verify the pull request branch." } }
         let title = if d.act == "edit" { d.title.trim() } else { value(row, "title") }
         if from.output.starts_with(branch("")) && !title_fits(titles, title) { return Seen { problem: wrong_title(title, titles) } }
     }
@@ -603,6 +816,8 @@ priv fn wrong_title(title: str, titles: Vec<str>) -> str { "The title \"$title\"
 struct Request { update: DraftUpdate = DraftUpdate {}, seen: Vec<Seen> = [], question: str = "", problem: str = "", draft: DraftPlan = DraftPlan {} }
 
 fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    // Only the hub can build a verdict. It is deliberately absent from the agent action grammar.
+    if is_verdict(t.deeds) { return preview_verdict(t, copies[0].path, "gh") }
     let bad = deeds_problem(t.deeds)
     if !bad.is_empty() { return Request { problem: move bad } }
     let q = Request {}
@@ -615,6 +830,12 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Clock,
         let dir = if name.is_empty() { copies[0].path.clone() } else { "" }
         for b in t.also { if b.name == name { dir = b.dir.clone() } }
         if dir.is_empty() { return Request { problem: "This project has no other repository $name here." } }
+        if t.grant_run != 0 {
+            let repo = github_repo(dir)
+            if !outside_repo(repo) { return Request { problem: "Cannot verify the granted GitHub origin." } }
+            known.push((name.clone(), dir, repo))
+            continue
+        }
         let named = gh(dir, ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])
         if named.status != DONE { return Request { problem: "Cannot tell which GitHub repository ${if name.is_empty() { "this" } else { name.clone() }} is: ${gh_reason(named.output)}" } }
         known.push((name.clone(), dir, named.output.clone()))
@@ -636,7 +857,7 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Clock,
         let at = 0u64
         for n in 0..known.len() { if d.act != "pull_request" && known[n].0 == d.repo { at = n } }
         if d.act == "label_unlabelled" && d.at != known[at].2.lower() { return Request { problem: "The repository changed since the issue survey." } }
-        let s = see(known[at].1, known[at].2, d, t.titles)
+        let s = see(known[at].1, known[at].2, d, t.titles, t.grant_run != 0)
         if rabbit_request(d) && s.problem.is_empty() {
             if !s.pull { return Request { problem: "CodeRabbit review needs a pull request." } }
             let check = rabbit_check(known[at].1, known[at].2, d.number, "", "gh")
@@ -666,7 +887,7 @@ fn perform(home: str, t: Ticket, q: Request, copies: Vec<Part>) -> Reply needs {
     perform_with_gh(home, t, q, copies, "gh")
 }
 
-priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, program: str) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs } {
+priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, program: str, job: str = "") -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let rows: Vec<str> = []
     let images_sent: Vec<ImageReceipt> = []
     let opened = 0u64
@@ -674,9 +895,19 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
     let failed = false
     for i in 0..t.deeds.len() {
         let d = t.deeds[i]
+        if t.grant_run != 0 && !(still_granted(job, t, q, i) catch { e => {
+            rows.push("Cannot verify GitHub owner permission: ${bsqlite.error_text(e)}")
+            return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n") }
+        } }) {
+            rows.push("GitHub permission expired or target changed before ${deed_words(d)}. Remaining actions stopped.")
+            return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n") }
+        }
         if rabbit_request(d) && !q.seen[i].deferred.is_empty() {
             rows.push("Deferred CodeRabbit #${d.number}: ${q.seen[i].deferred}")
             continue
+        }
+        if !t.github_login.is_empty() && conversational_write(d) && verified_publisher(q.seen[i].dir, program) != t.github_login {
+            return Reply { status: DEED_FAILED, output: "Cannot confirm the approved GitHub account. Remaining actions stopped." }
         }
         let r = do_deed(home, t, q, i, copies, opened, program)
         if r.status == "Deferred" {
@@ -694,7 +925,13 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
             return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n"), images_sent: images_sent.clone() }
         }
         rows.push(match d.act {
-            "pull_request" => "$PULL_LINE${r.output.replace("\n", "\n$PULL_LINE")}"
+            "pull_request" => {
+                let lines: Vec<str> = []
+                for line in std.text.lines(r.output) {
+                    if line.starts_with(SUPERSEDES_LINE) { lines.push(line.clone()) } else { lines.push("$PULL_LINE$line") }
+                }
+                std.text.join(lines, "\n")
+            }
             "comment" => "Commented: ${r.output}"
             "issue" | "report" => "Opened an issue: ${r.output}"
             "image" => "Showed ${d.file}: ${r.output}"
@@ -705,6 +942,7 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
             "edit" => "Changed #${d.number}."
             "assign" => "Changed who is assigned to #${d.number}."
             "review" => "Asked ${std.text.join(d.people, ", ")} to review #${d.number}."
+            "verdict" => "$REVIEW_POSTED${r.output}"
             "resolve" => "Resolved the review threads on #${d.number}."
             "retry_job" => "Requested retry of job ${d.args[0]}. Check GitHub for its new attempt; a successful retry request is not a passed check."
             "gh" => "Ran gh ${shell_line(d.args)}${if r.output.is_empty() { "" } else { "\n${short_label(r.output, if reads_github([d.clone()]) { 20000 } else { 2000 })}" }}"
@@ -749,8 +987,8 @@ priv fn run_gh_action(cmd: std.sys.Command, checks: bool) -> Reply needs { std.s
     Reply { status: DEED_FAILED, output: if err.is_empty() { move body } else { move err } }
 }
 
-priv fn post_comment(dir: str, at: str, d: Deed, program: str) -> Reply needs { std.sys.Clock, std.sys.Process } {
-    let posted = execute(gh_command(dir, ["api", "$at/issues/${d.number}/comments", "-f", "body=${d.text}", "--jq", ".html_url"], .None, program))
+priv fn post_comment(dir: str, at: str, d: Deed, program: str, granted: bool = false) -> Reply needs { std.sys.Clock, std.sys.Process } {
+    let posted = grant_api(dir, ["api", "$at/issues/${d.number}/comments", "-f", "body=${d.text}", "--jq", ".html_url"], granted, program)
     posted.output = posted.output.trim()
     move posted
 }
@@ -807,8 +1045,8 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
     let dir = q.seen[i].dir.clone()
     let at = "repos/${q.seen[i].repo}"
     match d.act {
-        "pull_request" => if !t.drafts.is_empty() { send_update(home, t, copies, q.update) } else { publish(home, t, d.title, d.text, copies, d.base, q.draft) }
-        "comment" => if rabbit_request(d) { post_rabbit(home, q.seen[i], d, program) } else { post_comment(dir, at, d, program) }
+        "pull_request" => if !t.drafts.is_empty() { send_update(home, t, d.title, d.text, copies, q.update) } else { publish(home, t, d.title, d.text, copies, d.base, q.draft) }
+        "comment" => if rabbit_request(d) { post_rabbit(home, q.seen[i], d, program) } else { post_comment(dir, at, d, program, t.grant_run != 0) }
         "image" => post_image(copies[0].path, q.seen[i].repo, d, q.seen[i].sha, if d.number == 0 { opened } else { d.number })
         "issue" | "report" => gh(dir, ["api", "$at/issues", "-f", "title=${d.title}", "-f", "body=${d.text}", "--jq", ".html_url"])
         "ready" => gh(dir, ["pr", "ready", "${d.number}", "--repo", q.seen[i].repo.clone()])
@@ -825,7 +1063,7 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
             if !d.title.trim().is_empty() { args.push("-f"); args.push("title=${d.title.trim()}") }
             if !d.text.trim().is_empty() { args.push("-f"); args.push("body=${d.text}") }
             if !d.base.is_empty() { args.push("-f"); args.push("base=${d.base}") }
-            gh(dir, args)
+            grant_api(dir, args, t.grant_run != 0, program)
         }
         "assign" | "review" => {
             let args: Vec<str> = [if q.seen[i].pull { "pr" } else { "issue" }, "edit", "${d.number}", "--repo", q.seen[i].repo.clone()]
@@ -833,6 +1071,7 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
             if d.act == "assign" && !d.remove.is_empty() { args.push("--remove-assignee"); args.push(std.text.join(d.remove, ",")) }
             gh(dir, args)
         }
+        "verdict" => post_verdict(home, t, q.seen[i], program)
         "resolve" => {
             for id in q.seen[i].sha.split(" ") {
                 if !d.text.trim().is_empty() {
@@ -856,9 +1095,10 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
         "label" => {
             // The API would create a label that does not exist. These commands refuse it.
             let args: Vec<str> = [if q.seen[i].pull { "pr" } else { "issue" }, "edit", "${d.number}", "--repo", q.seen[i].repo.clone()]
+            if t.grant_run != 0 { args[4] = "github.com/${q.seen[i].repo}" }
             if !d.labels.is_empty() { args.push("--add-label"); args.push(std.text.join(d.labels, ",")) }
             if !d.remove.is_empty() { args.push("--remove-label"); args.push(std.text.join(d.remove, ",")) }
-            gh(dir, args)
+            execute(gh_command(dir, args, if program == "gh" { .None } else { .Some(["GH_HOST=other.invalid"]) }, program))
         }
         _ => gh(dir, ["api", "$at/git/refs", "-f", "ref=refs/tags/${d.tag}", "-f", "sha=${q.seen[i].sha}", "--jq", ".ref"])
     }
@@ -888,6 +1128,7 @@ test "GitHub requests are checked and shown in full" {
     }
     assert !read_plan("x\n```threadlane\n{\"ask\":\"Which?\",\"github\":[{\"act\":\"close\",\"number\":7}]}\n```", []).problem.is_empty()
     assert std.text.join(opened_pulls("Commented: https://github.com/a/b/pull/7\n${PULL_LINE}https://github.com/a/b/pull/8\n${PULL_LINE}https://github.com/a/c/pull/9"), " ") == "https://github.com/a/b/pull/8 https://github.com/a/c/pull/9"
+    assert std.text.join(opened_pulls("https://github.com/a/b/pull/7\n${SUPERSEDES_LINE}https://github.com/a/c/pull/9"), " ") == "https://github.com/a/b/pull/7"
     assert opened_pulls("https://github.com/a/b/pull/7\nhttps://github.com/a/c/pull/1\n").len() == 2 && opened_pulls("Commented: https://github.com/a/b/pull/7").is_empty()
 }
 
@@ -977,7 +1218,7 @@ test "a GitHub request ends the agent's run and waits, in every mode" {
                 assert review_outcome_words(s,task,asked.revision).contains("The remote worker is not a pinned SSH worker for this project")
             }
             let .Some(next) = read_ticket(s.live[0].dir) else { assert false; return }
-            assert next.publish && next.deeds.len() == 1 && next.deeds[0].text == "Hi" && next.tree == t.tree
+            assert next.publish && next.deeds.len() == 1 && next.deeds[0].text == "Hi\n\n${agent_footer(work, "")}" && next.tree == t.tree
             // Its question waits, although this project approves everything else.
             std.sys.Fs.make_dir_all("${s.live[0].dir}/.ask-1") ?? fail bsqlite.Error.Io
             assert save_projects("${s.live[0].dir}/.ask-1/question", "Do this on GitHub in a/b from mac?\n1. Comment")
@@ -1221,4 +1462,119 @@ test "gh diagnostic keeps network failures without URL credentials" {
     assert reason.contains(timeout) && !reason.contains("user") && !reason.contains("example") && !reason.contains("private") && !reason.contains("fragment")
     let multiple = gh_reason("request https://host/path?key=first redirected to https://host/path#second: i/o timeout")
     assert multiple.contains("i/o timeout") && !multiple.contains("first") && !multiple.contains("second")
+}
+
+test "owner settings admit an exact local batch and revocation stops effects" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-grants-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let dir = "$home/code"
+        let job = "$home/jobs/test"
+        std.sys.Fs.make_dir_all(job)?
+        assert execute(std.sys.argv_command(["git", "init", "-q", dir.clone()])).status == DONE
+        assert git(dir, ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
+        let fake = "$home/fake"
+        assert save_projects(fake, "#!/bin/sh\n[ \"$$GH_HOST\" = other.invalid ] || exit 9\necho \"$$*\" >> calls\necho '{\"title\":\"Old\",\"pull_request\":{}}' \n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", fake.clone()])).status == DONE
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, dir)?
+        set_mode(mut db, 1, 2)?
+        let task = add_task(mut db, 1, "Test", TASK, [])?
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", node: "Local", status: "" })?
+        let s = State { projects: [], home: home.clone() }
+        let _ = sync(mut db, mut s)?
+        act(mut db, mut s, .Go(.Approvals))?
+        assert s.view.github_targets == ["acme/repo"]
+        act(mut db, mut s, .GithubGrant(1, "acme/repo", "comment", true), "Phone")?
+        assert github_setting(s, 1, "acme/repo", "comment") == "Ask"
+        assert change_github(mut db, s, s.projects[0], "ACME/Repo", "labels", true)?
+        let _ = load_rules(mut db, mut s)?
+        assert github_setting(s, 1, "Acme/REPO", "labels") == "Allow"
+        assert change_github(mut db, s, s.projects[0], "Acme/Repo", "labels", false)?
+        let _ = load_rules(mut db, mut s)?
+        assert github_setting(s, 1, "acme/repo", "labels") == "Ask"
+        let author = s.projects[0].runs[0].clone()
+        let deeds: Vec<Deed> = [Deed { act: "comment", number: 7, text: "Thanks" }, Deed { act: "edit", number: 7, title: "New" }, Deed { act: "label", number: 7, labels: ["bug"] }]
+        assert batch_permission(mut db, s, s.projects[0], author, deeds)?.is_empty()
+        act(mut db, mut s, .GithubGrant(1, "acme/repo", "comment", true))?
+        assert github_setting(s, 1, "acme/repo", "comment") == "Allow"
+        assert batch_permission(mut db, s, s.projects[0], author, deeds)?.is_empty()
+        for scope in ["title", "labels"] {
+            assert approvals_command(mut db, mut s, ["approvals", "github", "ACME/Repo", scope.clone(), "allow"], dir)? == 0
+        }
+        assert approvals_command(mut db, mut s, ["approvals", "github"], dir)? == 0
+        assert !change_github(mut db, s, s.projects[0], "other/repo", "comment", true)?
+        hand_over(mut db, s, author, "$home/old", Reply { status: DONE, output: "" }, Answer { message: "", plan: Plan { github: deeds.clone() } })?
+        let _ = run_sql(mut db, "UPDATE runs SET job = ? WHERE publish = 1", [txt(job)])?
+        let _ = sync(mut db, mut s)?
+        let r = s.projects[0].runs[1].clone()
+        std.sys.Fs.make_dir_all("$job/.ask-1")?
+        assert save_projects("$job/ticket", "test") && save_projects("$job/.ask-1/question", "Write batch?")
+        set_mode(mut db, 1, 0)?
+        let _ = sync(mut db, mut s)?
+        watch(mut db, s, r, false)?
+        set_mode(mut db, 1, 2)?
+        let _ = sync(mut db, mut s)?
+        assert decisions(mut db, 1)?[0].provenance.contains("GitHub owner grant · acme/repo")
+        assert bound_repo(r) == "acme/repo"
+        let t = Ticket { node: "Local", agent: 0, prompt: "", grant_run: r.id, deeds: deeds_of(r) }
+        let linked = s.view.clone()
+        linked.github_remote = "Linked"
+        let restored = std.json.decode<View>(std.json.encode(linked)) ?? fail bsqlite.Error.Io
+        assert restored.github_targets == ["acme/repo"] && restored.github_remote == "Linked"
+        let wrong = Seen { dir: dir.clone(), repo: "upstream/repo" }
+        assert perform_with_gh(home, t, Request { seen: [wrong.clone(), wrong.clone(), wrong.clone()] }, [], fake, job).status == DEED_FAILED
+        assert !(std.sys.Fs.exists("$dir/calls") ?? true)
+        let seen = Seen { dir: dir.clone(), repo: "acme/repo" }
+        assert see(dir, "acme/repo", deeds[1], ["New"], true, fake).pull
+        let q = Request { seen: [seen.clone(), Seen { pull: true, ..seen.clone() }, seen.clone()] }
+        let sent = perform_with_gh(home, t, q, [], fake, job)
+        assert sent.status == DONE
+        let pull = Seen { pull: true, ..seen.clone() }
+        assert perform_with_gh(home, t, Request { seen: [seen.clone(), seen.clone(), pull] }, [], fake, job).status == DONE
+        let calls = (std.sys.Fs.read_text("$dir/calls") ?? "")
+        assert calls.contains("pr edit 7 --repo github.com/acme/repo")
+        assert calls.contains("api repos/acme/repo/issues/7 --hostname github.com")
+        assert calls.contains("api repos/acme/repo/pulls/7 --jq .head.ref --hostname github.com")
+        assert calls.contains("body=Thanks\n\n🤖 [Threadlane](https://wheregmis.github.io/threadlane/)")
+        assert calls.contains("title=New --hostname github.com")
+        assert calls.contains("issue edit 7 --repo github.com/acme/repo")
+        assert calls.contains("body=Thanks") && calls.contains("title=New") && calls.contains("--add-label bug")
+        act(mut db, mut s, .GithubGrant(1, "acme/repo", "labels", false))?
+        assert perform_with_gh(home, t, q, [], fake, job).status == DEED_FAILED
+        assert (std.sys.Fs.read_text("$dir/calls") ?? "") == calls
+        let extra = "$home/extra"
+        assert execute(std.sys.argv_command(["git", "init", "-q", extra.clone()])).status == DONE
+        assert git(extra, ["remote", "add", "origin", "https://github.com/acme/extra.git"]).status == DONE
+        assert link_folder(mut db, s.projects[0], extra)?.is_empty()
+        let _ = sync(mut db, mut s)?
+        act(mut db, mut s, .GithubGrant(1, "acme/extra", "comment", true))?
+        assert approvals_command(mut db, mut s, ["approvals", "github", "acme/extra", "title", "allow"], dir)? == 0
+        assert unlink_folder(mut db, s, s.projects[0], extra)?.is_empty()
+        let _ = sync(mut db, mut s)?
+        act(mut db, mut s, .Go(.Approvals))?
+        assert s.view.github_targets.contains("acme/extra")
+        assert !change_github(mut db, s, s.projects[0], "acme/extra", "labels", true)?
+        act(mut db, mut s, .GithubGrant(1, "acme/extra", "comment", false), "Linked client")?
+        assert github_setting(s, 1, "acme/extra", "comment") == "Allow"
+        act(mut db, mut s, .GithubGrant(1, "acme/extra", "comment", false))?
+        assert approvals_command(mut db, mut s, ["approvals", "github", "ACME/Extra", "title", "ask"], dir)? == 0
+        assert link_folder(mut db, s.projects[0], extra)?.is_empty()
+        let _ = sync(mut db, mut s)?
+        assert grant_targets(s, s.projects[0]).contains("acme/extra")
+        for scope in ["comment", "title"] { assert github_setting(s, 1, "acme/extra", scope) == "Ask" }
+        let next = add_task(mut db, 1, "Mixed", TASK, [])?
+        let id = enqueue(mut db, next, Run { task: 0, agent: "Codex", node: "Local", status: "" })?
+        let _ = sync(mut db, mut s)?
+        let index = run_in(s.projects[0], id) ?? fail bsqlite.Error.Io
+        hand_over(mut db, s, s.projects[0].runs[index], "$home/old2", Reply { status: DONE, output: "" }, Answer { message: "", plan: Plan { github: deeds.clone() } })?
+        let _ = sync(mut db, mut s)?
+        let pending = s.projects[0].runs[3]
+        assert pending.publish && !pending.approved
+        assert approvals_command(mut db, mut s, ["approvals", "github", "ACME/Repo", "labels", "allow"], dir)? == 0
+        let _ = sync(mut db, mut s)?
+        assert !s.projects[0].runs[3].approved
+    }
 }

@@ -15,6 +15,7 @@ LINUX = "threadlane-blood/T-48-linux"
 MAC = "threadlane-blood/T-48-mac"
 REPO = "fixture/repo"
 PULL = f"https://github.com/{REPO}/pull/1147"
+SUPERSEDES_LINE = "Superseded merged draft: "
 
 MOCK_SSH = """
 import os, shlex, sys
@@ -45,9 +46,12 @@ elif action == ["pr", "list"]:
     if (root / "error").exists():
         sys.exit("offline")
     row = json.loads(pull.read_text())
-    print(json.dumps([row] if row["headRefName"] == args[args.index("--head")+1] else []))
+    print(json.dumps([row] if row["state"] == "OPEN" and row["headRefName"] == args[args.index("--head")+1] else []))
+elif action == ["pr", "view"]:
+    row = json.loads(pull.read_text())
+    print(json.dumps(row))
 elif action == ["pr", "create"]:
-    assert args[args.index("--head") + 1] == "threadlane-blood/T-48-mac"
+    assert args[args.index("--head") + 1] in ("threadlane-blood/T-48-mac", "threadlane-blood/T-48-linux")
     assert "--draft" in args
     print("https://github.com/fixture/repo/pull/1174")
 else:
@@ -229,6 +233,41 @@ class Publication(unittest.TestCase):
         self.git("switch", "--detach", "-q", cwd=self.mac)
         self.attempt()
         self.assert_unchanged()
+
+    def merged_prior(self):
+        self.prior = dict(tree="T-48-mac", node="Local", url=PULL)
+        self.row = dict(url=PULL, headRefName=MAC, headRefOid=self.linux_sha,
+                        state="MERGED", baseRefName="main", isCrossRepository=False)
+        self.record()
+
+    def test_merged_prior_opens_a_new_draft_after_approval(self):
+        self.merged_prior()
+        self.assertEqual(self.attempt(answer="deny")["status"], "Declined")
+        self.assert_unchanged()
+        result = self.attempt(answer="allow")
+        self.assertEqual(result["status"], "Done")
+        self.assertIn("Open a new draft", self.question)
+        self.assertIn(f"{PULL} was merged", self.question)
+        self.assertEqual(result["output"].splitlines(), [
+            "https://github.com/fixture/repo/pull/1174",
+            f"{SUPERSEDES_LINE}{PULL}",
+        ])
+        self.assertEqual(self.remote_ref(MAC), self.head)
+        self.assertEqual(self.remote_ref(LINUX), self.linux_sha)
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_merged_prior_typed_request_opens_a_new_draft(self):
+        self.merged_prior()
+        result = self.attempt(typed=True, answer="allow")
+        self.assertEqual(result["status"], "Done")
+        self.assertIn("Open a new draft", self.question)
+        self.assertIn("Do this on GitHub", self.question)
+        self.assertEqual(result["output"].splitlines(), [
+            f"Draft pull request: https://github.com/fixture/repo/pull/1174",
+            f"{SUPERSEDES_LINE}{PULL}",
+        ])
+        self.assertEqual(self.remote_ref(MAC), self.head)
+        self.assertEqual(len(self.writes()), 1)
 
     def test_remote_moves_during_approval(self):
         def move():

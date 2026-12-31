@@ -48,6 +48,7 @@ const HELP: str = "Threadlane
   threadlane decline T-1 --decision ID [NOTE] Deny the request and optionally explain why
   threadlane approve T-1 --decision ID --always            Also allow this command or reading tool in this folder from now on
   threadlane approvals lead|plans|reviews|workers|news on|off  Configure automatic work for this project
+  threadlane approvals github [owner/repo comment|title|labels ask|allow]  Show or change Local GitHub permissions
   threadlane approvals default MODE          Set the mode for new projects in this space
   threadlane approvals ceiling MODE          Limit all projects in this space
   threadlane approvals [ask | start | trust | auto] Show or set what this folder's agents may do without asking
@@ -59,6 +60,7 @@ const HELP: str = "Threadlane
                                              Repeat a goal: 'weekdays 09:00', 'mon,thu 8:00', 'every 2h'
   threadlane routines                        List this folder's routines
   threadlane routine edit R-1 WHEN [TEXT]    Change when it runs, or what it does
+  threadlane routine preview R-1             Inspect current settings and Rust import conditions before resume
   threadlane routine run | pause | resume | remove | history R-1
   threadlane routine notify R-1 changes|all   Report changes only (default), or every result
   threadlane notes                           List what every agent in this folder is told
@@ -221,6 +223,17 @@ fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock,
     if from_agent() { return problem("An agent cannot use Threadlane's commands. Use the structured decision requests in your prompt to propose changes for the person to approve instead.") }
     if args[0] == "benchmark" { return problem("Run benchmark directly on the owned worker, without a linked-space or remote folder selector.") }
     if args[0] == "clis" && args.len() > 1 && args[1] == "accounts" { return account_command(base_dir(), real_path(std.os.env("HOME") ?? "/"), args) }
+    // A preview must never migrate a board, register machines or start the hub.
+    if args[0] == "routine" && args.len() > 1 && args[1] == "preview" {
+        if args.len() != 3 { return problem("Use threadlane routine preview R-ID.") }
+        let name = args[2].upper()
+        let id = std.json.decode<u64>(if name.starts_with("R-") { name[2..name.len()].clone() } else { name.clone() }) ?? 0
+        if id == 0 { return problem("Choose a routine by its R-ID.") }
+        let preview = routine_preview(base_dir(), id) catch { e => return problem("Cannot read the routine: ${bsqlite.error_text(e)}") }
+        if preview.is_empty() { return problem("There is no routine R-$id.") }
+        say(preview)
+        return 0u8
+    }
     let cwd = workspace()
     if args[0] == "space" { return space_command(root_dir(), args, cwd) }
     let s = State {}

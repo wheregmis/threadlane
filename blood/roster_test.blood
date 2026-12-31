@@ -178,7 +178,7 @@ test "a remote role waits for a yes and is never replaced or moved to the lead's
     }
 }
 
-priv fn pending_linux_plan(mut db: bsqlite.Database, mut s: State) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn pending_linux_plan(mut db: bsqlite.Database, mut s: State) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     mixed_board(mut db)?
     let id = add_task(mut db, 1, "Ask", CHAT, [])?
     let run = enqueue(mut db, id, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", prompt: "Delegate" })?

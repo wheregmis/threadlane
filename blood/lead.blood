@@ -38,11 +38,14 @@ const PLAN_LIMIT: u64 = 12
     pick: u64 = 0
     @std.Json(omit_empty) why: str = ""
     // Notes for the project to add, and the numbers of ones to retire.
+    @std.Json(omit_empty) report_threadlane_limitation: str = ""
     @std.Json(omit_empty) remember: Vec<str> = []
     @std.Json(omit_empty) forget: Vec<u64> = []
     // Longer notes, and rules that only a nightly tidying offers the person.
     @std.Json(omit_empty) pages: Vec<NotePage> = []
     @std.Json(omit_empty) suggest: Vec<str> = []
+    @std.Json(omit_empty) github_login: str = ""
+    @std.Json(omit_empty) github_bound: str = ""
     @std.Json(omit_empty) github: Vec<Deed> = []
     // The agent has more to do once its GitHub requests are done.
     resume: bool = false
@@ -140,7 +143,7 @@ fn read_plan(text: str, team: Vec<Member>) -> Answer {
         for n in t.after { if n == 0 || n > i { problem = "Task ${i + 1} in the plan waits for a task that does not come before it." } }
     }
     if !plan.github.is_empty() {
-        problem = if plan.tasks.is_empty() && plan.ask.trim().is_empty() { deeds_problem(plan.github) } else { "It mixes GitHub requests with a question or tasks." }
+        problem = if plan.tasks.is_empty() && plan.ask.trim().is_empty() { fresh_deeds_problem(plan.github) } else { "It mixes GitHub requests with a question or tasks." }
     }
     if problem.is_empty() { problem = preference_problem(plan) }
     if problem.is_empty() { problem = board_problem(plan, team) }

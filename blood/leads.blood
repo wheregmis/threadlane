@@ -179,6 +179,30 @@ fn chat_context(s: State, i: u64, r: Run) -> str needs { std.sys.Fs, std.sys.Env
     let who = crew(s, s.projects[i], r, starts)
     rows.push("Agents you can give tasks to: ${if who.names.is_empty() { "none" } else { std.text.join(who.names, ", ") }}. Choose one whose role in parentheses fits, and name it without its role. ${crew_notes(who)}")
     if starts { rows.push("Within approval limits, tasks you propose in answer to the person's own message start at once, and so do \"message\" and \"run\" in a board block. A plan with an agent that starts only after the person's yes waits for it as a whole. So propose them only when the person wants something done, and say how you split the work. If it is unclear what they want, ask first and leave the block out.") }
+    let p = s.projects[i]
+    if r.auto && root_of(p,r).prompt.starts_with(NEWS) && p.runs.any(|q| q.lead_wait && q.fact_lead == p.tasks[r.task].id) {
+        // The task asking about a PR may only be following another task's branch.
+        for pull in s.pulls {
+            if pull.follow || !is_open(pull) { continue }
+            let .Some(k) = spot(p,pull.task) else { continue }
+            if p.tasks[k].kind != TASK || away(p,k) > 0 { continue }
+            let .Some((repo,number)) = github_url(pull.url) else { continue }
+            if p.runs.any(|q| q.lead_wait && q.fact_lead == p.tasks[r.task].id && mentions_issue(q.question,repo,number,"pull")) {
+                rows.push("Registered task for ${pull.url}: ${tag(p,k)}. For an update, check whether that task can resume and request GitHub approval. This link grants no permission to publish.")
+            }
+        }
+        let copies: Vec<str> = []
+        for offset in 0..p.tasks.len() {
+            let k = p.tasks.len() - 1 - offset
+            let task = p.tasks[k]
+            if task.kind != TASK || away(p,k) > 0 || copies.len() >= 45 { continue }
+            let .Some(j) = last_work(p,k) else { continue }
+            let run = p.runs[j]
+            let tree = task_tree(p,k,run.node)
+            copies.push("${tag(p,k)} ${headline(task.text,100)} · ${state(p,k)} · base ${if task.base.is_empty() { "unknown" } else { task.base }} · ${run.node} · checkout ${if tree.is_empty() { "unconfirmed" } else { tree }}")
+        }
+        rows.push("Recent project checkouts at dispatch (board records only):\n${std.text.join(copies, "\n")}")
+    }
     let more = lead_context(s, i, r.task)
     if !more.is_empty() { rows.push(move more) }
     std.text.join(rows, "\n\n")
@@ -390,8 +414,8 @@ test "messages sent during an answer go in together after it, in the same sessio
         assert s.projects[0].tasks.len() == 1 && s.projects[0].runs.len() == 2
         let next = s.projects[0].runs[1].clone()
         assert next.status == NEXT && next.prompt == "As CSV\n\nAnd test it" && unread(next)
-        // Everywhere else it is part of the answer under way, not work of its own.
-        assert going(s).len() == 1 && topic(s.projects[0], 0) == "Add export" && latest(s.projects[0], 0) == RUNNING
+        assert going(s).is_empty() && sidebar_live(s).running[0]
+        assert topic(s.projects[0], 0) == "Add export" && latest(s.projects[0], 0) == RUNNING
         // It waits, also while the agent goes on by itself.
         assert !take_turns(mut db, s)?
         finish(mut db, first, Reply { status: DONE, output: "Reading", session: "s-1" })?

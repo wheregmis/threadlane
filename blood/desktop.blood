@@ -261,6 +261,11 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             if page == .Approvals || page == .History {
                 // Load the destination after sync, rather than letting the old page overwrite its history.
                 let _ = sync(mut db, mut s)?
+                if page == .Approvals {
+                    s.view.github_project = s.projects[i].id
+                    s.view.github_targets = []
+                    for repo in visible_targets(s, s.projects[i]) { s.view.github_targets.push(repo.clone()) }
+                }
                 s.view.decided = if page == .History { run_decisions(mut db, s.projects[i].id)? } else { decisions(mut db, s.projects[i].id)? }
                 return
             }
@@ -512,10 +517,10 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
         .Pause(id) => { if find_routine(s, id) is .Some(r) { pause_routine(mut db, r, !r.paused)? } }
         .Drop(id) => { drop_routine(mut db, id)?; s.view.routine_open = false; s.view.routine_edit = 0 }
         .After(id) => toggle_after(mut db, mut s, spot(s.projects[i], id) ?? return)?
-        .Answer(id, rev, path, ok) => { s.view.notice = if answer(mut db, id, rev, path, ok, "", source)? { "" } else { STALE_DECISION.clone() } }
+        .Answer(id, rev, path, ok) => { s.view.notice = if answer(mut db, id, rev, path, ok, "", source, "", s.home)? { "" } else { STALE_DECISION.clone() } }
         .Refuse(id, rev, path) => {
             if !s.view.why.trim().is_empty() {
-                if !answer(mut db, id, rev, path, false, s.view.why, source)? { s.view.notice = STALE_DECISION.clone(); return }
+                if !answer(mut db, id, rev, path, false, s.view.why, source, "", s.home)? { s.view.notice = STALE_DECISION.clone(); return }
                 s.view.notice = ""
                 s.view.why = ""
                 s.view.why_for = ""
@@ -542,6 +547,18 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
         .HoldAll(paused) => { for p in s.projects { set_paused(mut db, p.id, paused)? } }
         .Mode(m) => set_mode(mut db, s.projects[i].id, m)?
         .Switch(name) => { let _ = switch_agent(mut db, s, s.projects[i], name, s.projects[i].off.contains(name))? }
+        .Limitation(id, scope, draft, allow) => {
+            if source == "Desktop" && far_of(s.home).is_none() && s.projects[i].id == id {
+                change_limitation(mut db, id, scope, draft, allow)?
+                let _ = load_limitations(mut db, mut s)?
+            }
+        }
+        .GithubGrant(id, repo, action, allow) => {
+            if source == "Desktop" && far_of(s.home).is_none() && s.projects[i].id == id {
+                let _ = change_github(mut db, s, s.projects[i], repo, action, allow)?
+                let _ = load_rules(mut db, mut s)?
+            }
+        }
         .Forget(id) => { let _ = drop_rule(mut db, s.projects[i].id, id)? }
         .Always(id, rev, path) => {
             let n = project_of(s, id) ?? return
@@ -549,7 +566,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             if s.projects[n].runs[j].rev != rev { s.view.notice = STALE_DECISION.clone(); return }
             // The rule covers the question that was on screen, and only if it is still the open one.
             let question = s.projects[n].runs[j].question
-            if answer(mut db, id, rev, path, true, "", source, question)? { s.view.notice = ""; add_rule(mut db, s.projects[n].id, question)? }
+            if answer(mut db, id, rev, path, true, "", source, question, s.home)? { s.view.notice = ""; add_rule(mut db, s.projects[n].id, question)? }
             else { s.view.notice = STALE_DECISION.clone() }
         }
         .Reply(id, rev, text) => {
@@ -1017,6 +1034,29 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                     msg = q.msg.clone()
                 } else if !(msg is .Tick || msg is .Scan) { return }
             }
+            if inbox_route(msg) is .Some(route) {
+                let root = root_dir()
+                match route {
+                    .AllSpaces => show_decisions(mut state, root)
+                    .Find(query) => if state.decisions.showing { state.decisions.query = query.clone() }
+                    .Jump(key) => {
+                        let before = state.space.clone()
+                        jump_decision(mut db, mut state, root, key) catch { e => {
+                            state.view.notice = if e == .Usage { STALE_DECISION.clone() } else { "Space unavailable. Refresh All spaces and try again." }
+                            return
+                        } }
+                        if before != state.space {
+                            enter_space(root, state.space)
+                            state.links = links_dir()
+                        }
+                    }
+                }
+                return
+            }
+            if !answered && !decision_allowed(state, msg, root_dir()) {
+                state.view.notice = STALE_DECISION.clone()
+                return
+            }
             if msg is .Tick { check_models(mut state); read_review_batch_preview(mut state) }
             let waited = state.asked is .Some(_)
             if msg is .Scan { state.view.scanning = false }
@@ -1358,7 +1398,8 @@ test "desktop review waits for delayed GitHub pins without blocking input or dup
         assert git(repo, ["remote", "add", "origin", "https://github.com/acme/repo.git"]).status == DONE
         let head = "1111111111111111111111111111111111111111"
         let base = "2222222222222222222222222222222222222222"
-        assert save_projects("$home/gh", "#!/bin/sh\ni=0\nwhile [ ! -f release ]; do i=$$((i+1)); [ $$i -lt 300 ] || exit 1; sleep 0.01; done\necho '{\"headRefOid\":\"$head\",\"baseRefOid\":\"$base\"}'\n")
+        let refs = "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"$head\",\"headRef\":{\"target\":{\"oid\":\"$head\"}},\"baseRef\":{\"target\":{\"oid\":\"$base\"}}}}}}"
+        assert save_projects("$home/gh", "#!/bin/sh\ni=0\nwhile [ ! -f release ]; do i=$$((i+1)); [ $$i -lt 300 ] || exit 1; sleep 0.01; done\necho '$refs'\n")
         assert execute(std.sys.argv_command(["/bin/chmod", "700", "$home/gh"])).status == DONE
         let old = std.os.env("PATH") ?? ""
         defer set_env("PATH", old)
@@ -1391,7 +1432,7 @@ test "desktop review waits for delayed GitHub pins without blocking input or dup
         assert s.projects[0].task_draft == "New draft" && s.projects[0].tasks.len() == 1
         assert s.projects[0].tasks[0].base == "pull/7/$head/$base/acme/repo"
         let existing = s.projects[0].tasks[0].id
-        let got = Reply { status: DONE, output: "{\"headRefOid\":\"$head\",\"baseRefOid\":\"$base\"}" }
+        let got = Reply { status: DONE, output: refs.clone() }
         assert queue_pinned_review(mut db, mut s, 0, url, "", got)? == existing
         assert s.view.notice.contains("already pending")
         let _ = sync(mut db, mut s)?

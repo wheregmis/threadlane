@@ -33,9 +33,9 @@ fn handoff_link(mut db: bsqlite.Database,id: u64) -> LinkConfig needs { std.sys.
 
 // A bare reference belongs to this project. A qualified reference must
 // name this repository, including when it is a canonical issue URL.
-priv fn mentions_issue(text: str, repo: str, issue: u64) -> bool {
+fn mentions_issue(text: str, repo: str, issue: u64, kind: str = "issues") -> bool {
     let words = text.lower()
-    for mark in ["#$issue", "https://github.com/$repo/issues/$issue"] {
+    for mark in ["#$issue", "https://github.com/$repo/$kind/$issue"] {
         let parts = words.split(mark)
         for i in 1..parts.len() {
             let tail = parts[i]

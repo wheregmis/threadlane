@@ -355,7 +355,7 @@ test "a lead's changes are checked, shown and done" {
 }
 
 test "an agent comes back at its time, unless the person writes first or it never stops" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
