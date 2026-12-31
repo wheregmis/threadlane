@@ -22,10 +22,11 @@ fn record_task_verdict(mut db: bsqlite.Database, r: Run, reply: Reply) needs { s
     if rows.len()!=1 || r.role!="Reviewer" { return }
     let child=num_at(rows,0,0)
     let pin=text_at(rows,0,2)
-    if !pin.is_empty() {
-        let (_,_,head,_) = review_pin(pin) ?? return
+    if review_pin(pin) is .Some((_,_,head,_)) {
         if head!=reply.revision || !r.prompt.ends_with(VERDICT_FORM) || review_result(reply.output).is_empty() { return }
-    }
+    } else if local_review_pin(pin) is .Some((head,_)) {
+        if head!=reply.revision || review_result(reply.output).is_empty() { return }
+    } else { return }
     let owners=read_sql(mut db,"SELECT o.name,o.value,a.id,a.role,t.id FROM tasks t JOIN options o ON o.name='auto-review-outcome:' || t.id JOIN runs a ON a.task=t.id WHERE t.project=? AND t.gone=0 AND a.id=(SELECT MAX(id) FROM runs WHERE task=t.id AND publish=0)",[num(num_at(rows,0,1))])?
     let key=""
     let link=AutoReviewOutcome {}
@@ -33,7 +34,10 @@ fn record_task_verdict(mut db: bsqlite.Database, r: Run, reply: Reply) needs { s
         let found=std.json.decode<AutoReviewOutcome>(text_at(owners,i,1)) ?? continue
         if found.queued!=child { continue }
         if !key.is_empty() || found.run!=num_at(owners,i,2) || text_at(owners,i,3)==r.role || found.reviewer_run!=0 || found.author_digest.is_empty() || found.author_digest!=stored_review_author_digest(mut db,found.run)? { return }
-        if pin.is_empty() && !r.prompt.starts_with(review_source_line(num_at(owners,i,4),found.run)) { return }
+        if local_review_pin(pin) is .Some((_,tree)) {
+            let source=read_sql(mut db,"SELECT tree,node FROM runs WHERE id=?",[num(found.run)])?
+            if !r.prompt.starts_with(review_source_line(num_at(owners,i,4),found.run)) || text_at(source,0,0)!=tree || text_at(source,0,1)!=r.node { return }
+        }
         key=text_at(owners,i,0)
         link=move found
     }
@@ -65,7 +69,7 @@ fn retry_unqueued_reviews(mut db: bsqlite.Database, s: State) -> u64 needs { std
                 let saved=project.tasks[k].review_link ?? return 0u64
                 if !saved.required || saved.queued!=0 || saved.reviewer_run!=0 || saved.run!=author.id || saved.author_digest!=link.author_digest || saved.head!=link.head || saved.author_digest!=review_author_digest(author) || away(project,k)!=0 { return 0u64 }
                 let by=change_reviewer(current,author,author.changes) ?? return 0u64
-                let review=queue_change_review(mut tx,current,author,by)?
+                let review=queue_change_review(mut tx,current,author,by,saved.head)?
                 if review==0 { return 0u64 }
                 saved.queued=review
                 saved.reason="Queued after reviewer settings became eligible. Normal worker capacity limits apply."
@@ -135,6 +139,34 @@ fn review_phase(p: Project, k: u64) -> str {
     "In review · blocked"
 }
 
+// A local verdict and delivery of that verdict are different facts. Render
+// the exact linked review's receipt without falsely claiming GitHub approval.
+fn task_review_delivery(p: Project,k: u64) -> (str,str) {
+    let link=p.tasks[k].review_link ?? return ("","")
+    if !link.required || link.reviewer_run==0 || link.head.is_empty() || link.reviewed_head!=link.head { return ("","") }
+    let author=p.runs[last_work(p,k) ?? return ("","")]
+    if link.run!=author.id || link.author_digest!=review_author_digest(author) { return ("","") }
+    let child=spot(p,link.queued) ?? return ("","")
+    let by=p.runs[last_work(p,child) ?? return ("","")]
+    if by.id!=link.reviewer_run || by.status!=DONE || by.live || by.stop || by.role!="Reviewer" || by.delegated!="review" || !by.changes.is_empty() { return ("","") }
+    let verdict=if link.verdict=="Ready" { "Locally approved" } else if link.verdict=="Not ready" { "Local changes requested" } else { return ("","") }
+    let pin=p.tasks[child].base
+    if review_pin(pin).is_none() { return ("$verdict · not a GitHub review","") }
+    for n in 0..p.runs.len() {
+        let r=p.runs[p.runs.len()-1-n]
+        if r.task!=child || r.id<=by.id || !r.publish { continue }
+        let ds=deeds_of(r)
+        if !is_verdict(ds) || review_pin_text(ds[0])!=pin || ds[0].text!=by.output.trim() || ds[0].method!=review_result(by.output) { continue }
+        if r.live { return ("$verdict · ${if r.approved || r.status==RUNNING { "GitHub posting" } else if !r.request.is_empty() { "GitHub approval pending" } else { "GitHub posting queued for approval" }}","") }
+        if r.status==DONE && r.output.starts_with(REVIEW_POSTED) {
+            let url=r.output[REVIEW_POSTED.len()..r.output.len()].trim()
+            if review_link(ds[0],url) { return ("$verdict · GitHub review posted",url.clone()) }
+        }
+        return ("$verdict · GitHub review not posted (${r.status})","")
+    }
+    ("$verdict · GitHub review not posted","")
+}
+
 test "the review child can start while ordinary dependents wait for the exact verdict" {
     let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let link = AutoReviewOutcome { run:11, queued:2, head:head.clone(), required:true }
@@ -198,6 +230,7 @@ test "dogfood a reviewer cannot release a changed author receipt at the same run
         let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,changes=? WHERE id=?",[txt(DONE),txt("Original diff"),num(a)])?
         let rev=num_at(read_sql(mut db,"SELECT rev FROM runs WHERE id=?",[num(a)])?,0,0)
         let head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let _=run_sql(mut db,"UPDATE tasks SET base=? WHERE id=?",[txt("$LOCAL_REVIEW$head:T-1-author"),num(child)])?
         let key="auto-review-outcome:$task"
         set_option(mut db,key,std.json.encode(AutoReviewOutcome {run:a,rev,head:head.clone(),queued:child,author_digest:stored_review_author_digest(mut db,a)?,required:true}))?
         let by=Run {task:0,agent:"Codex",role:"Reviewer",delegated:"review",node:"Local",status:"",prompt:review_source_line(task,a)}

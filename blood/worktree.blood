@@ -200,8 +200,32 @@ fn review_pin(base: str) -> Option<(str, str, str, str)> {
     .Some((repo, p[1].clone(), p[2].clone(), p[3].clone()))
 }
 
+// This internal base is not a Git ref. Old workers reject its colon, rather
+// than interpreting the author branch as a mutable review target.
+const LOCAL_REVIEW: str = "review-local:"
+fn local_review_pin(pin: str) -> Option<(str,str)> {
+    let parts=pin.split(":")
+    if parts.len()!=3 || parts[0]!="review-local" || !valid_merge_oid(parts[1]) || !valid_label(parts[2]) { return .None }
+    .Some((parts[1].clone(),parts[2].clone()))
+}
+
+fn local_review_checkout(home: str,cwd: str,t: Ticket,stop: str) -> Reply needs {std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    let (head,author)=local_review_pin(t.base) ?? return workspace_problem("Invalid immutable local review pin.")
+    if t.delegated!="review" || t.existing || t.tree.is_empty() || t.tree==author || t.bases!=[author.clone()] || !t.also.is_empty() || !t.mapped.is_empty() || clean_revision(home,cwd,author)!=head { return workspace_problem("The original author worktree is missing, changed or dirty. Publish the exact commit or restore that worktree before review.") }
+    let baseline=git(cwd,["config","--get","branch.${branch(author)}.$REVIEW_BASE"])
+    if baseline.status!=DONE || !valid_merge_oid(baseline.output) || baseline.output==head || git(cwd,["merge-base","--is-ancestor",baseline.output.clone(),head.clone()]).status!=DONE { return workspace_problem("The author review baseline is missing or invalid. Publish the exact pull request to review it.") }
+    // Do not merge or refresh a branch when making a review copy. Both tips
+    // are exact local objects from the original repository's common Git dir.
+    let made=prepare(home,cwd,t.tree,[],head.clone(),"",stop,baseline.output.clone())
+    if made.status!=DONE { return made }
+    let actual=git(cwd,["config","--get","branch.${branch(t.tree)}.$REVIEW_BASE"])
+    if clean_revision(home,cwd,t.tree)!=head || clean_revision(home,cwd,author)!=head || actual.status!=DONE || actual.output!=baseline.output || git(cwd,["config","--get","branch.${branch(author)}.$REVIEW_BASE"]).output!=baseline.output { return workspace_problem("The original source or review checkout changed. No reviewer started.") }
+    made
+}
+
 fn worker_checkout(home: str, cwd: str, t: Ticket, prefix: Reply, stop: str = "") -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     if prepare_stopped(stop) { return stopped_prepare() }
+    if local_review_pin(t.base).is_some() { return local_review_checkout(home,cwd,t,stop) }
     if !t.base.starts_with("pull/") {
         if prefix.status != DONE { return Reply { status: DONE, output: "" } }
         return if t.existing { existing_copy(home, cwd, t.tree) } else { prepare(home, cwd, t.tree, t.bases, t.base, "", stop) }
@@ -305,8 +329,9 @@ priv fn commit_prepare(cwd: str, common: str, name: str, path: str, pending: str
 }
 
 /// Check out the task's own branch, reusing it on later runs. The output is the worktree root.
-fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str = "", stop: str = "") -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str = "", stop: str = "", review_baseline: str = "") -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let path = tree_path(home, tree)
+    if !review_baseline.is_empty() && (!valid_merge_oid(base) || !valid_merge_oid(review_baseline) || !bases.is_empty()) { return workspace_problem("Invalid immutable review commits.") }
     if !valid_label(tree) { return workspace_problem("Invalid task worktree name.") }
     let common = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
     if common.status != DONE { return workspace_problem("Cannot locate the shared Git repository.") }
@@ -336,7 +361,7 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str
     let known = git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/$name"])
     let _ = git(cwd, ["worktree", "prune"])
     let refreshed_origin = known.status == DONE || !base.starts_with("origin/") || fetch_branch(cwd, base)
-    let into = ""
+    let into = review_baseline.clone()
     let pull_start = ""
     if known.status != DONE && base.starts_with("pull/") {
         let spec=base[5..base.len()].clone()
@@ -355,11 +380,12 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str
             pull_start=parts[1].clone()
         }
     }
-    let named = if known.status != DONE && !base.is_empty() && base != "current" && !base.starts_with("origin/") && !base.starts_with("pull/") {
+    let named = if review_baseline.is_empty() && known.status != DONE && !base.is_empty() && base != "current" && !base.starts_with("origin/") && !base.starts_with("pull/") {
         named_start(cwd, base)
     } else { BaseStart { start: "" } }
     let from = if base.starts_with("origin/") { base.clone() } else if base.is_empty() { chosen_before(cwd, bases) } else { named.from.clone() }
     let picked = if known.status == DONE { BaseStart { start: "HEAD" } }
+        else if !review_baseline.is_empty() { BaseStart {start:base.clone()} }
         else if base == "current" { BaseStart { start: "HEAD", note: "Started from the checkout's current commit." } }
         else if base.is_empty() { usual_start(cwd, bases, from) }
         else if base.starts_with("pull/") { BaseStart { start: pull_start.clone() } }
@@ -386,8 +412,14 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str
     if created.status != DONE { return workspace_problem("Cannot verify the prepared worktree's commit.") }
     let receipt = PrepareReceipt { head: created.output.clone(), owned: if known.status == DONE { "" } else { created.output.clone() } }
     receipt.note = start_note
-    if known.status == DONE || (bases.is_empty() && start == "HEAD") {
-        return commit_prepare(cwd, common_dir, name, path, pending, receipt, stop)
+    if known.status == DONE { return commit_prepare(cwd, common_dir, name, path, pending, receipt, stop) }
+    if bases.is_empty() && start == "HEAD" {
+        // Even a repository without a remote has an immutable initial commit.
+        // Record it at creation, never infer it later from a mutable branch.
+        // Do not add the legacy cleanup ownership fallback (threadlane-base)
+        // to these copies; the explicit ownership marker remains mandatory.
+        receipt.review=created.output.clone()
+        return commit_prepare(cwd,common_dir,name,path,pending,receipt,stop)
     }
     if into.is_empty() { into = git(path, ["rev-parse", "HEAD"]).output }
     // Start from the work of the tasks this one waited for.
@@ -409,7 +441,7 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str, repo: str
     if local_publish_base(base) { receipt.publish = base.clone() }
     // The work it waited for may have taken in a newer main branch, which is not part of a review.
     let main = if from.is_empty() { trunk(path) } else { from.clone() }
-    let has = if base.starts_with("pull/") || main.is_empty() { "" } else { git(path, ["merge-base", "HEAD", main]).output }
+    let has = if !review_baseline.is_empty() || base.starts_with("pull/") || main.is_empty() { "" } else { git(path, ["merge-base", "HEAD", main]).output }
     if !has.is_empty() && git(path, ["merge-base", "--is-ancestor", into.clone(), has.clone()]).status == DONE { into = move has }
     receipt.review = into.clone()
     commit_prepare(cwd, common_dir, name, path, pending, receipt, stop)

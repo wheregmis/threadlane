@@ -65,7 +65,7 @@ priv fn worker_workspace(t: Ticket, vcs: VcsKind) -> WorkspaceMode {
     if remote_non_git(t, vcs) || (t.tree.is_empty() && t.workspace_mode.is_empty()) { return .ReadOnly }
     // Materialize the exact PR checkout even for advisory work. The agent
     // sandbox and checkpoint rules still use the read-only delegation.
-    if t.delegated == "review" && review_pin(t.base).is_some() { return .Worktree }
+    if t.delegated == "review" && (review_pin(t.base).is_some() || local_review_pin(t.base).is_some()) { return .Worktree }
     resolve_workspace_mode(t.workspace_mode, TASK, t.delegated, t.base, vcs)
 }
 
@@ -259,6 +259,9 @@ fn decode_ticket(raw: str) -> Option<Ticket> {
     if t.verified_until != 0 && (t.agent != CODEX || !t.session.is_empty() || t.publish || !t.delegated.is_empty() || !t.review) { return .None }
     if t.base.starts_with(REPAIR_BASE) {
         if !t.existing || t.session.is_empty() || review_pin(t.base[REPAIR_BASE.len()..t.base.len()].clone()).is_none() { return .None }
+    } else if t.base.starts_with(LOCAL_REVIEW) {
+        let (_,author)=local_review_pin(t.base) ?? return .None
+        if t.delegated!="review" || t.existing || t.bases!=[author.clone()] || t.tree==author || !t.also.is_empty() || !t.mapped.is_empty() { return .None }
     } else if !t.base.is_empty() && !valid_ref(t.base) && review_pin(t.base).is_none() { return .None }
     for base in t.bases { if !valid_label(base) { return .None } }
     // Another machine takes no folders from a hub, only its own workspace.
@@ -445,6 +448,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if t.existing && t.delegated=="work" && !(ws_mode is .Worktree) {
         return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"A delegated continuation requires the original Git worktree. No replacement was created."})) { 0u8 } else { 2u8 }
     }
+    if t.delegated=="review" && review_pin(t.base).is_none() && local_review_pin(t.base).is_none() {
+        return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"This review has no immutable author or pull-request commit. Publish or refresh the exact work before review."})) {0u8} else {2u8}
+    }
     if review_pin(t.base).is_some() && !current_review_pin(cwd,t.base) {
         return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"Refresh the pull request. Its current commits could not be verified."})) { 0u8 } else { 2u8 }
     }
@@ -508,6 +514,8 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             }
         }
     }
+    let original_review_base=if local_review_pin(t.base).is_some() { git(cwd,["config","--get","branch.${branch(t.tree)}.$REVIEW_BASE"]).output } else { "" }
+    if local_review_pin(t.base).is_some() && !valid_merge_oid(original_review_base) { return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"The immutable review baseline is missing."})) {0u8} else {2u8} }
     let parts = if root.is_empty() || (ws_mode is .InPlace) || (ws_mode is .Copy) { only(cwd, place) } else { parts_of(home, t, cwd, root) }
     // A run without a worktree copy reads/uses the linked folders directly.
     if root.is_empty() || (ws_mode is .InPlace) || (ws_mode is .Copy) { for b in t.also { parts.push(Part { name: b.name.clone(), cwd: b.dir.clone(), path: b.dir.clone() }) } }
@@ -645,6 +653,10 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if reply.status == DONE && review_pin(t.base) is .Some(pin) && ws_mode is .Worktree && !root.is_empty() {
         reply.revision = clean_revision(home,cwd,t.tree)
         if reply.revision != pin.2 { reply.status = "Review checkout changed" }
+    }
+    if reply.status==DONE && local_review_pin(t.base) is .Some((head,author)) {
+        reply.revision=clean_revision(home,cwd,t.tree)
+        if reply.revision!=head || clean_revision(home,cwd,author)!=head || git(cwd,["config","--get","branch.${branch(author)}.$REVIEW_BASE"]).output!=original_review_base || git(cwd,["config","--get","branch.${branch(t.tree)}.$REVIEW_BASE"]).output!=original_review_base { reply.status="Review checkout changed" }
     }
     // Review evidence names only a verified, clean single-worktree commit.
     if reply.status == DONE && (t.delegated == "review" || (!reply.changes.trim().is_empty() && !advisory(t.delegated))) && !t.tree.is_empty() && t.also.is_empty() && ws_mode is .Worktree {
