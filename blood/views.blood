@@ -714,6 +714,11 @@ fn pill(mut v: ui.View<Msg>, label: str, selected: bool, move msg: Msg, who: str
 }
 
 fn inbox(s: State, mut v: ui.View<Msg>) {
+    if s.desktop {
+        if s.decisions.showing { decision_list(s, mut v); return }
+        button(mut v, "all-spaces", "tray", "All spaces", .Secondary, inbox_message(.AllSpaces))
+        if s.decisions.focus is .Some(row) { focused_decision(s, row, mut v); return }
+    }
     let waiting = false
     for job in s.live { if !job.request.is_empty() { waiting = true } }
     for p in s.pulls { if needs_look(p) { waiting = true } }

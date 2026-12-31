@@ -666,7 +666,8 @@ fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
             if pull_busy(s, p.task) {
                 para(mut v, "busy", "Run in progress", face(mut v, 13.0, ui.FACE_REGULAR, SOFT))
             } else {
-                button(mut v, "fix", "", if p.follow { "Give this to an agent" } else { "Ask the agent to fix this" }, .Primary, pull_fix_click(s, p.task))
+                let fix = if s.decisions.focus.is_some() { Msg.FixPull(p.task, [p.clone()]) } else { pull_fix_click(s, p.task) }
+                button(mut v, "fix", "", if p.follow { "Give this to an agent" } else { "Ask the agent to fix this" }, .Primary, move fix)
             }
             button(mut v, "skip", "", "Dismiss", .Secondary, .SkipNews(dismiss_key(p)))
         }

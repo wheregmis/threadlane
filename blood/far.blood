@@ -349,6 +349,9 @@ fn mirror(name: str, owner: u64, once: bool) -> str needs { std.sys.Fs, std.sys.
             // The window goes on once everything it may now point at is here.
             if !p.done.is_empty() && !id.is_empty() { let _ = save_projects("$calls/$id.done", p.done) }
             if p.more { continue }
+            // A locked mirror may still be waiting for SSH. Only a complete reply proves freshness.
+            let ready: Vec<str> = [f.host.clone(), f.space.clone(), "${unix_now()}"]
+            let _ = save_projects("$home/mirror-ready", std.json.encode(ready))
             if once { child.abort(); return "" }
             for _ in 0..14u64 {
                 let waits = false

@@ -972,6 +972,41 @@ test "the iPhone settings sign in, show a code and shut a phone out" {
     }
 }
 
+test "All spaces Inbox shows the exact card on desktop and narrow windows and stays off phones" {
+    provide { ui.WindowHost } {
+        let h = Hand { s: State { desktop: true, space: MAIN, now: 1000, projects: [Project { id: 1, directory: "/shop" }] }, high: 760.0 }
+        navigate(mut h.s, .Inbox)
+        let row = DecisionRow { key: "exact", source: "local", space: "Desk", name: "Shop", project: 1, task: 231, machine: "Build", since: 940,
+            number: 1298, head: std.text.repeat("a", 40), action: "Update draft" }
+        for wide in [1240.0f32, 402.0f32] {
+            let sh = ui.Window.open(wide, h.high, "Threadlane", .Dark, .Headless)
+            defer sh.close()
+            let scene = ui.Scene.open<Msg>(4096, wide, h.high)
+            h.s.decisions = DecisionQueue {}
+            look(h, mut scene, mut sh)
+            assert find_label(scene, "All spaces", h.high).is_some()
+            h.s.decisions = DecisionQueue { showing: true, rows: [row.clone()], query: "T231 #1298 aaaaaaaa" }
+            look(h, mut scene, mut sh)
+            assert visible_copy(scene, "T-231 · #1298 · aaaaaaaaaa", wide, h.high)
+            assert visible_copy(scene, "Desk · Shop · Build", wide, h.high)
+            let .Some((x, y)) = find_label(scene, "Open decision", h.high) else { assert false; return }
+            send(mut h, mut scene, .Down { x, y })
+            send(mut h, mut scene, .Up { x, y })
+            assert h.sent.len() == 1 && inbox_route(h.sent[0]) is .Some(.Jump("exact"))
+            h.sent = []
+            h.s.decisions.query = "#129"
+            look(h, mut scene, mut sh)
+            assert find_label(scene, "Open decision", h.high).is_none()
+            h.s.desktop = false
+            h.s.spaces = [Space { name: MAIN, host: "Mac" }]
+            look(h, mut scene, mut sh)
+            assert find_label(scene, "All spaces", h.high).is_none()
+            h.s.desktop = true
+            h.s.spaces = []
+        }
+    }
+}
+
 test "Inbox scoped continuation and decline keep their worker at compact and wide sizes" {
     let sizes: Vec<(f32, f32)> = [(860.0, 580.0), (1240.0, 760.0)]
     for (w, high) in sizes {

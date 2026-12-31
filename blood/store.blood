@@ -494,7 +494,7 @@ fn load_machines(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys
 }
 
 /// Load what other processes, or this one, wrote since the last call.
-priv fn sync_board(mut tx: bsqlite.Database,mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+fn sync_board(mut tx: bsqlite.Database,mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let changed = load_followups(mut tx,mut s)?
 
     let rows = read_sql(mut tx, "SELECT id, directory, title, draft, task_draft, messages, decision FROM projects WHERE id > ? ORDER BY id", [num(s.seen_project)])?
@@ -634,7 +634,7 @@ fn spot(p: Project, id: u64) -> Option<u64> {
     .None
 }
 
-priv fn task_spot(s: State, id: u64) -> Option<(u64, u64)> {
+fn task_spot(s: State, id: u64) -> Option<(u64, u64)> {
     for n in 0..s.projects.len() { if spot(s.projects[n], id) is .Some(k) { return .Some((n, k)) } }
     .None
 }
