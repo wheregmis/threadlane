@@ -77,22 +77,40 @@ fn seat(mut db: bsqlite.Database, s: State, i: u64, j: u64) -> bool needs { std.
     } else {
         // What the agent asked to read, or has to correct, belongs to the session it is in.
         if r.due > unix_now().to_u64() || r.prompt.starts_with(READ_BACK) || r.prompt.starts_with(SENT_BACK) { return false }
-        if m is .Some(who) {
-            next.agent = who.agent.clone()
-            // A different provider cannot resume the old session. Route this
-            // new turn to the role's current machine before quota checks.
-            if next.agent != r.agent { next.node = placement_for(s,p.id,who.name,r.node.clone()) }
-            if limited(s, who.agent, next.node) { let other = other_seat(s, p, next); if !other.is_empty() { next.agent = move other } }
-        }
-        next.session = ""
+        // Resolve a usable existing session and its host before quota or backup checks.
         let all = turns_of(p, r.task, r.id)
+        let prior_session = ""
+        let prior_agent = ""
+        let prior_node = ""
         for n in 0..all.len() {
             let old = p.runs[all[all.len() - 1 - n]]
             if old.session.is_empty() { continue }
-            if old.agent == next.agent && old.node == next.node && !worn(p, r.task, old.session) { next.session = old.session.clone() }
+            if !worn(p, r.task, old.session) {
+                prior_session = old.session.clone()
+                prior_agent = old.agent.clone()
+                prior_node = old.node.clone()
+            }
             break
         }
-        if next.session.is_empty() && m.is_some() { next.node = placement_for(s,p.id,r.role,next.node.clone()) }
+        let target_agent = if m is .Some(who) { who.agent.clone() } else { r.agent.clone() }
+        next.agent = target_agent.clone()
+        next.session = ""
+        if !prior_session.is_empty() && prior_agent == target_agent && (m is .Some(_) || prior_node == r.node) {
+            // A valid session continues on the host that owns it.
+            next.session = prior_session.clone()
+            next.node = prior_node.clone()
+        } else if m is .Some(who) {
+            // No usable session: place the new turn on the role's current final machine.
+            next.node = placement_for(s, p.id, who.name, r.node.clone())
+        }
+        // Quota and backup availability are checked on the final machine, not a stale host.
+        if limited(s, next.agent, next.node) {
+            let other = other_seat(s, p, next)
+            if other.is_empty() { return false }
+            next.agent = move other
+            next.session = ""
+            if !prior_session.is_empty() && prior_agent == next.agent && prior_node == next.node { next.session = prior_session.clone() }
+        }
     }
     if next.agent != r.agent { next.model = if m is .Some(who) && who.agent == next.agent { who.model.clone() } else { "" } }
     if next.agent == r.agent && next.session == r.session && next.node == r.node { return false }
@@ -261,5 +279,79 @@ test "dogfood review same provider continuation preserves existing session host"
         assert !seat(mut db,s,0,j)?
         let _ = sync(mut db,mut s)?
         assert s.projects[0].runs[j].session=="existing-session" && s.projects[0].runs[j].node=="Local"
+    }
+}
+
+test "existing chat session keeps its host after role machine changes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: LEAD, agent: "OpenCode", model: "opencode-go/deepseek-v4.1-flash", mode: 3 })?.is_empty()
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('Office-Linux', '')", [])?
+        set_option(mut db, role_key(1, LEAD), "Office-Linux")?
+        set_option(mut db, "limit:OpenCode@Office-Linux", "9999999999")?
+        let task = add_task(mut db, 1, "Lead conversation", CHAT, [])?
+        let old = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", role: LEAD, model: "opencode-go/deepseek-v4.1-flash", status: "", node: "Local", session: "local-session", prompt: "Earlier" })?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE', output = 'Earlier answer' WHERE id = ?", [num(old)])?
+        let turn = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", role: LEAD, model: "opencode-go/deepseek-v4.1-flash", status: "", node: "Office-Linux", session: "local-session", prompt: "Next" })?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let j = run_in(s.projects[0], turn) ?? fail bsqlite.Error.Io
+        assert seat(mut db, s, 0, j)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs[j].node == "Local" && s.projects[0].runs[j].session == "local-session"
+        assert !seat(mut db, s, 0, j)?
+    }
+}
+
+test "no-session chat turn checks quota and backup on the final role machine" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/board/Office-Linux") ?? fail bsqlite.Error.Io
+        assert save_projects(stamp_path("/board/Office-Linux", "Office-Linux"), std.json.encode(["OpenCode", "Codex"].to_vec()))
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: LEAD, agent: "OpenCode", model: "opencode-go/deepseek-v4.1-flash", backup: "Codex", mode: 3 })?.is_empty()
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('Office-Linux', '')", [])?
+        set_option(mut db, role_key(1, LEAD), "Office-Linux")?
+        set_option(mut db, "limit:OpenCode@Office-Linux", "9999999999")?
+        let task = add_task(mut db, 1, "Lead conversation", CHAT, [])?
+        let turn = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", role: LEAD, model: "opencode-go/deepseek-v4.1-flash", status: "", node: "Local", session: "", prompt: "Start" })?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        s.links = "/board"
+        let j = run_in(s.projects[0], turn) ?? fail bsqlite.Error.Io
+        assert seat(mut db, s, 0, j)?
+        let _ = sync(mut db, mut s)?
+        let moved = s.projects[0].runs[j]
+        assert moved.agent == "Codex" && moved.node == "Office-Linux" && moved.session.is_empty()
+    }
+}
+
+test "no-session chat turn waits when backup is unavailable on final role machine" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/board/Office-Linux") ?? fail bsqlite.Error.Io
+        assert save_projects(stamp_path("/board/Office-Linux", "Office-Linux"), std.json.encode(["OpenCode"].to_vec()))
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: LEAD, agent: "OpenCode", model: "opencode-go/deepseek-v4.1-flash", backup: "Codex", mode: 3 })?.is_empty()
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('Office-Linux', '')", [])?
+        set_option(mut db, role_key(1, LEAD), "Office-Linux")?
+        set_option(mut db, "limit:OpenCode@Office-Linux", "9999999999")?
+        let task = add_task(mut db, 1, "Lead conversation", CHAT, [])?
+        let turn = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", role: LEAD, model: "opencode-go/deepseek-v4.1-flash", status: "", node: "Local", session: "", prompt: "Start" })?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        s.links = "/board"
+        let j = run_in(s.projects[0], turn) ?? fail bsqlite.Error.Io
+        assert !seat(mut db, s, 0, j)?
+        let _ = sync(mut db, mut s)?
+        let kept = s.projects[0].runs[j]
+        assert kept.agent == "OpenCode" && kept.node == "Local"
     }
 }

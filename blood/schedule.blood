@@ -155,6 +155,7 @@ fn new_routine(mut s: State, idea: u64) {
     let names = talkers(s)
     s.view.routine_who = if lead_of(s, p) is .Some(m) { m.name.clone() } else if names.contains(chosen(s)) { chosen(s) } else if names.is_empty() { "" } else { names[0].clone() }
     s.view.routine_model = ""
+    s.view.routine_machine_explicit = false
     let route = if find_member(s.team, s.view.routine_who) is .Some(m) { route_for(s, p.id, m.name) } else { "" }
     s.view.routine_node = if !route.is_empty() { route } else if s.target < s.nodes.len() { s.nodes[s.target].clone() } else { "Local" }
 }
@@ -170,8 +171,9 @@ fn edit_routine(mut s: State, id: u64) {
     s.view.routine_text = s.projects[s.project].tasks[k].text.clone()
     s.view.routine_time = timing_of(r.rule)
     s.view.routine_who = if r.role.is_empty() { r.agent.clone() } else { r.role.clone() }
+    s.view.routine_machine_explicit = routine_machine_pinned(s, r)
     // An edit shows the current role model and machine unless the routine has an explicit
-    // model pin for the same provider or a raw-provider binding.
+    // model pin for the same provider, a raw-provider binding, or an explicit machine choice.
     let .Some(member) = find_member(s.team, r.role) else {
         s.view.routine_model = r.model.clone()
         s.view.routine_node = r.node.clone()
@@ -183,6 +185,10 @@ fn edit_routine(mut s: State, id: u64) {
         return
     }
     s.view.routine_model = if r.agent == member.agent { r.model.clone() } else { "" }
+    if s.view.routine_machine_explicit {
+        s.view.routine_node = r.node.clone()
+        return
+    }
     let route = route_for(s, s.projects[s.project].id, member.name)
     s.view.routine_node = if route.is_empty() { r.node.clone() } else { route }
 }
@@ -208,11 +214,21 @@ fn save_routine(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.
     s.view.notice = model_problem(agent_index(who.agent), if model.is_empty() { who.model.clone() } else { model.clone() })
     if !s.view.notice.is_empty() { return }
     let r = Routine { id: s.view.routine_edit, project: s.projects[s.project].id, rule: rule.clone(), agent: who.agent.clone(), role: who.role.clone(), model: model.clone(), node: s.view.routine_node.clone() }
-    s.view.notice = if find_routine(s, r.id) is .Some(old) {
+    let editing = find_routine(s, r.id).is_some()
+    s.view.notice = if editing {
+        let .Some(old) = find_routine(s, r.id) else { return }
         r.task = old.task
         change_routine(mut db, s, r, s.view.routine_text)?
     } else { add_routine(mut db, r, s.view.routine_text)? }
-    if s.view.notice.is_empty() { s.view.routine_open = false; s.view.routine_edit = 0; s.view.routine_text = "" }
+    if s.view.notice.is_empty() {
+        let rid = if editing { r.id } else { num_at(read_sql(mut db, "SELECT id FROM routines WHERE project = ? ORDER BY id DESC LIMIT 1", [num(r.project)])?, 0, 0) }
+        // Store only an explicit person choice; inherited machines follow future role/project routes.
+        set_option(mut db, routine_machine_key(rid), if s.view.routine_machine_explicit { r.node.clone() } else { "" })?
+        s.view.routine_open = false
+        s.view.routine_edit = 0
+        s.view.routine_text = ""
+        s.view.routine_machine_explicit = false
+    }
 }
 
 // No time comes near this one, so paused routines stay behind all others.
@@ -441,7 +457,7 @@ priv fn who_words(s: State) -> str {
     let own = s.view.routine_model
     if find_routine(s, s.view.routine_edit) is .Some(old) && find_member(s.team, s.view.routine_who) is .Some(m) {
         let stale = routine_stale_words(s, old)
-        let route = route_for(s, s.projects[s.project].id, m.name)
+        let route = if s.view.routine_machine_explicit { s.view.routine_node.clone() } else { route_for(s, s.projects[s.project].id, m.name) }
         let where = if route.is_empty() { "" } else { " on ${worker_name(s, route)}" }
         if old.agent != m.agent && old.role == m.name {
             return "Saving switches this routine from ${old.agent} to ${m.agent}${where}${if own.is_empty() { " and uses the model in Team." } else { " and keeps the model in this dialog." }}${if stale.is_empty() { "" } else { "\n$stale" }}"

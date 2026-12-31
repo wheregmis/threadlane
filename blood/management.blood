@@ -131,13 +131,15 @@ priv fn managed_agent(team: Vec<Member>, old: Routine, m: Management) -> Routine
 priv fn routine_target(mut db: bsqlite.Database,team: Vec<Member>,project: u64,run: u64,m: Management) -> Routine needs { std.sys.Fs } fails { bsqlite.Error } {
     let old = management_routine(mut db,project,m.id)? ?? Routine { project,rule:"",agent:"",node:"" }
     let r = managed_agent(team,old,m)
+    let stored_machine = if m.id > 0 { text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?", [txt(routine_machine_key(m.id))])?,0,0) } else { "" }
+    let explicit_machine = m.id > 0 && !old.node.is_empty() && stored_machine == old.node
     let pinned = if r.role.is_empty() { "" } else { text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?", [txt(role_key(project,r.role))])?,0,0) }
     if pinned.is_empty() { pinned = text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?", [txt("machine:$project")])?,0,0) }
     if m.id == 0 {
         r.node = if pinned.is_empty() { text_at(read_sql(mut db,"SELECT node FROM runs WHERE id=?", [num(run)])?,0,0) } else { pinned }
         if r.node.is_empty() { r.node = "Local" }
-    } else if !r.role.is_empty() && !pinned.is_empty() {
-        // Rebinding a role follows that role's current machine without touching history or runs.
+    } else if !explicit_machine && !r.role.is_empty() && !pinned.is_empty() {
+        // Rebinding a role follows that role's current machine unless the person explicitly pinned one.
         r.node = pinned
     }
     move r

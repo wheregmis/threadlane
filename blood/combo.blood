@@ -105,19 +105,22 @@ fn pick_row(mut s: State, value: str, mut cmds: ui.Cmds<Msg>) {
         return
     }
     if s.view.menu.kind == RUNNER {
+        let old_who = s.view.routine_who.clone()
         // A model of the routine's own was for the one who had it.
-        if value != s.view.routine_who { s.view.routine_model = "" }
+        if value != old_who { s.view.routine_model = "" }
         s.view.routine_who = value.clone()
-        if s.project < s.projects.len() {
+        // Re-picking the same runner keeps an explicitly chosen machine. Changing the
+        // runner follows the new role's current placement and clears the explicit pin.
+        if value != old_who && s.project < s.projects.len() {
             if find_member(s.team, value.clone()) is .Some(m) {
                 let route = route_for(s, s.projects[s.project].id, m.name)
-                if !route.is_empty() { s.view.routine_node = route }
+                if !route.is_empty() { s.view.routine_node = route; s.view.routine_machine_explicit = false }
             }
         }
     }
     else if s.view.menu.kind == PR_PROJECT { s.view.pr_project=std.text.parse_u64(value) ?? 0 }
     else if s.view.menu.kind == JOINS { s.view.join_project = std.text.parse_u64(value) ?? 0; s.view.join_folder = "" }
-    else if s.view.menu.kind == PLACE { s.view.routine_node = value.clone() }
+    else if s.view.menu.kind == PLACE { s.view.routine_node = value.clone(); s.view.routine_machine_explicit = true }
     else if s.view.menu.kind == LEADER { s.view.project_lead = value.clone() }
     else if s.view.menu.kind == EFFORT { s.view.picks[s.view.agent] = with_effort(base_model(now), value) }
     else {

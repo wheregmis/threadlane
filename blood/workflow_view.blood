@@ -184,7 +184,9 @@ priv fn workflow_card(s: State, p: Project, w: WorkflowInstance, local: bool, mu
         }
         let review: Option<u64> = if w.review > 0 { spot(p, w.review) } else { .None }
         let status = if review is .Some(k) { state(p, k) } else { "Not requested" }
-        workflow_node(mut v, "review", WorkflowNode { number: "R", title: "Independent review", detail: workflow_actor_words(s.team, w.template.reviewer, s, p.id), status, open: if review is .Some(k) { .Some(Msg.Open(s.project, k)) } else { .None } })
+        let last_stage = w.template.stages[w.template.stages.len() - 1]
+        let review_node = workflow_stage_node(s.team, last_stage.agent, s, p.id)
+        workflow_node(mut v, "review", WorkflowNode { number: "R", title: "Independent review", detail: workflow_actor_words(s.team, w.template.reviewer, s, p.id, true, review_node), status, open: if review is .Some(k) { .Some(Msg.Open(s.project, k)) } else { .None } })
         workflow_arrow(mut v, "decision-arrow")
         workflow_node(mut v, "approval", WorkflowNode { number: "✓", title: "Your decision", detail: "Inspect evidence, open PR, approve any merge", status: "Manual" })
         if valid && review.is_some() {
@@ -256,7 +258,7 @@ priv fn workflow_editor(s: State, d: WorkflowDraft, mut v: ui.View<Msg>) {
                     }
                 }
                 workflow_agent_choices(s.team, mut v, stage.agent, "agent", i)
-                para(mut v, "stage-route$i", workflow_actor_words(s.team, stage.agent, s, d.project), meta(mut v))
+                para(mut v, "stage-route$i", workflow_actor_words(s.team, stage.agent, s, d.project, false, ""), meta(mut v))
                 workflow_field(mut v, "stage-instruction", WorkflowInput { hint: "Stage instructions", value: stage.instruction.clone(), field: "instruction", index: i })
                 if !stage.instruction.is_empty() { para(mut v, "instruction-preview", short_label(stage.instruction, 800), meta(mut v)) }
             }
@@ -267,7 +269,9 @@ priv fn workflow_editor(s: State, d: WorkflowDraft, mut v: ui.View<Msg>) {
             v.text("heading", "Independent review", strong(mut v))
             workflow_field(mut v, "reviewer", WorkflowInput { hint: "Reviewer agent or role", value: d.template.reviewer.clone(), field: "reviewer", index: 0 })
             workflow_agent_choices(s.team, mut v, d.template.reviewer, "reviewer", 0)
-            para(mut v, "reviewer-route", workflow_actor_words(s.team, d.template.reviewer, s, d.project), meta(mut v))
+            let last_stage = d.template.stages[d.template.stages.len() - 1]
+            let review_node = workflow_stage_node(s.team, last_stage.agent, s, d.project)
+            para(mut v, "reviewer-route", workflow_actor_words(s.team, d.template.reviewer, s, d.project, true, review_node), meta(mut v))
             para(mut v, "note", "Starts in a separate session after you inspect the preceding stage results.", meta(mut v))
         }
         workflow_arrow(mut v, "last-arrow")

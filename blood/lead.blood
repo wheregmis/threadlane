@@ -346,6 +346,10 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
     settle(mut db, r, dir, reply)?
 }
 
+priv fn decline_plan(mut tx: bsqlite.Database, run: u64, why: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = run_sql(mut tx, "UPDATE runs SET status = ?, live = 0, plan = '', output = ? WHERE id = ?", [txt(DECLINED), txt(why), num(run)])?
+}
+
 /// Turn an approved plan into queued tasks. The answer, the tasks and their runs land together, so it happens once.
 fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let only = only_of(said)
@@ -358,32 +362,60 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
         let made: Vec<u64> = []
         if ok {
             let plan = std.json.decode<Plan>(text_at(rows, 0, 0)) ?? Plan {}
-            // Recheck every selected assignment under the write lock, before creating even the first task.
+            // Recheck every selected effective assignment under the write lock, before creating even the first task.
             let team = load_team(mut tx)?
             let project = num_at(rows, 0, 4)
-            let off = std.json.decode<Vec<str>>(text_at(read_sql(mut tx,"SELECT off FROM projects WHERE id=?", [num(project)])?,0,0)) ?? []
-            let names: Vec<str> = []
+            let lead = Run { task: 0, agent: text_at(rows, 0, 2), role: text_at(rows, 0, 10), status: "", model: text_at(rows, 0, 5) }
+            let source_off = std.json.decode<Vec<str>>(text_at(read_sql(mut tx,"SELECT off FROM projects WHERE id=?", [num(project)])?,0,0)) ?? []
             for i in 0..plan.tasks.len() {
-                if only.is_empty() || only.contains(i + 1) { names.push(plan.tasks[i].agent.clone()) }
-            }
-            if said != "later" { for c in plan.board { names.push(c.agent.clone()) } }
-            for name in names {
-                if name.is_empty() { continue }
-                let .Some(by) = cast(team, name, "") else {
-                    let why = "The plan was not started because $name is no longer available. Ask for a new plan and review it again."
-                    let _ = run_sql(mut tx, "UPDATE runs SET status = ?, live = 0, plan = '', output = ? WHERE id = ?", [txt(DECLINED), txt(why), num(run)])?
+                if !only.is_empty() && !only.contains(i + 1) { continue }
+                let t = plan.tasks[i]
+                let by = if t.agent.is_empty() {
+                    let inherited = step_run(t.clone(), lead.clone(), team.clone())
+                    if inherited.role.is_empty() { inherited }
+                    else {
+                        let .Some(member) = find_member(team, inherited.role) else {
+                            decline_plan(mut tx, run, "The plan was not started because ${inherited.role} is no longer available. Ask for a new plan and review it again.")?
+                            return
+                        }
+                        // The role's current provider must also be enabled wherever this step runs.
+                        let .Some(casted) = cast(team, member.name, "") else {
+                            decline_plan(mut tx, run, "The plan was not started because ${member.name} is no longer available. Ask for a new plan and review it again.")?
+                            return
+                        }
+                        casted
+                    }
+                } else {
+                    let .Some(casted) = cast(team, t.agent, "") else {
+                        decline_plan(mut tx, run, "The plan was not started because ${t.agent} is no longer available. Ask for a new plan and review it again.")?
+                        return
+                    }
+                    casted
+                }
+                let dest = if !t.project.is_empty() && named_project(s, t.project) is .Some(n) { s.projects[n].id } else { project }
+                let off = if dest == project { source_off.clone() } else { std.json.decode<Vec<str>>(text_at(read_sql(mut tx,"SELECT off FROM projects WHERE id=?", [num(dest)])?,0,0)) ?? [] }
+                if off.contains(by.agent) || !by.role.is_empty() && off.contains(by.role) {
+                    let where = if dest == project { "this project" } else { "its destination project" }
+                    decline_plan(mut tx, run, "The plan was not started because ${run_name(by)} is switched off in $where. Ask for a new plan and review it again.")?
                     return
                 }
-                if off.contains(by.agent) || !by.role.is_empty() && off.contains(by.role) {
-                    let why = "The plan was not started because ${run_name(by)} is switched off in this project. Ask for a new plan and review it again."
-                    let _ = run_sql(mut tx, "UPDATE runs SET status = ?, live = 0, plan = '', output = ? WHERE id = ?", [txt(DECLINED), txt(why), num(run)])?
-                    return
+            }
+            if said != "later" {
+                for c in plan.board {
+                    if c.agent.is_empty() { continue }
+                    let .Some(by) = cast(team, c.agent, "") else {
+                        decline_plan(mut tx, run, "The plan was not started because ${c.agent} is no longer available. Ask for a new plan and review it again.")?
+                        return
+                    }
+                    if source_off.contains(by.agent) || !by.role.is_empty() && source_off.contains(by.role) {
+                        decline_plan(mut tx, run, "The plan was not started because ${run_name(by)} is switched off in this project. Ask for a new plan and review it again.")?
+                        return
+                    }
                 }
             }
             // A decision covers the machines shown when the plan was held, even across a hub restart.
             let current = State { projects: s.projects.clone(), team: team.clone() }
             let _ = load_options(mut tx, mut current)?
-            let lead = Run { task: 0, agent: text_at(rows, 0, 2), role: text_at(rows, 0, 10), status: "", model: text_at(rows, 0, 5) }
             let targets = plan_targets(current, project, plan, lead.clone())
             if targets != plan.targets {
                 plan.targets = move targets
@@ -821,4 +853,52 @@ test "routine and workflow built-ins choose named roles before falling back" {
     let bad = t.clone()
     bad.reviewer = "Fullstack Developer"
     assert !workflow_problem(bad, "Ship it", team).is_empty()
+}
+
+test "automatic plan targets mirror start-steps fallback while approved plans stay automatic" {
+    let team: Vec<Member> = [Member { name: LEAD, agent: "Codex", mode: 3 }]
+    let s = State { team, nodes: ["Local"], projects: [Project { id: 1, tasks: [Task { id: 1, text: "Hi", kind: CHAT }] }] }
+    let r = Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", prompt: "Go" }
+    let plan = Plan { tasks: [Step { title: "A" }] }
+    assert plan_targets(s.clone(), 1, plan.clone(), r.clone()) == [""]
+    assert automatic_plan_targets(s, 1, plan, r) == ["Local"]
+}
+
+test "approved plan rejects removed lead role and disabled destination role before creating children" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/code") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        add_project(mut db, "/other")?
+        assert save_member(mut db, [], Member { name: LEAD, agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free", mode: 3 })?.is_empty()
+        assert save_member(mut db, [], Member { name: "Fullstack Developer", agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free", mode: 3 })?.is_empty()
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        // Omitted agent inherits Lead.role; removing that role after approval must reject the whole plan.
+        let goal = add_task(mut db, 1, "Ship", GOAL, [])?
+        let first = enqueue(mut db, goal, Run { task: 0, agent: "OpenCode", role: LEAD, model: "opencode/deepseek-v4.1-flash-free", status: "", node: "Local", session: "lead", prompt: "Ship" })?
+        let plan = Plan { targets: [""], tasks: [Step { title: "Inherited" }] }
+        let _ = run_sql(mut db, "UPDATE runs SET request = '$PLAN_REQUEST', question = 'Start?', plan = ? WHERE id = ?", [txt(std.json.encode(plan)), num(first)])?
+        let _ = sync(mut db, mut s)?
+        assert drop_member(mut db, LEAD)?
+        assert fixture_answer(mut db, first, PLAN_REQUEST, true)?
+        deliver(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 1 && s.projects[0].runs[0].status == DECLINED
+        assert s.projects[0].runs[0].output.contains("Lead")
+        // A cross-project step is checked against the destination project's off list, not only the source.
+        let second = enqueue(mut db, goal, Run { task: 0, agent: "Codex", role: "", status: "", node: "Local", session: "lead2", prompt: "Ship elsewhere" })?
+        let cross = Plan { targets: [""], tasks: [Step { title: "Other build", agent: "Fullstack Developer", project: "other" }] }
+        let _ = run_sql(mut db, "UPDATE runs SET request = '$PLAN_REQUEST', question = 'Start?', plan = ? WHERE id = ?", [txt(std.json.encode(cross)), num(second)])?
+        let off: Vec<str> = ["Fullstack Developer".clone()]
+        let _ = run_sql(mut db, "UPDATE projects SET off = ? WHERE id = 2", [txt(std.json.encode(off))])?
+        let _ = sync(mut db, mut s)?
+        assert fixture_answer(mut db, second, PLAN_REQUEST, true)?
+        deliver(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 1 && s.projects[1].tasks.is_empty()
+        assert s.projects[0].runs[1].status == DECLINED && s.projects[0].runs[1].output.contains("switched off")
+    }
 }

@@ -91,8 +91,15 @@ fn workflow_text(t: WorkflowTemplate, goal: str, i: u64) -> str {
     "${t.name}: ${stage.title} (${i + 1}/${t.stages.len()})\n\nWorkflow template version ${t.version}. Goal:\n${goal.trim()}\n\nStage instructions:\n${stage.instruction.trim()}\n\nReport the actual result for the person to inspect before the next stage. Do not push, merge or publish as part of this stage."
 }
 
+/// The concrete machine a stage prefers before dispatch. Empty means automatic placement.
+fn workflow_stage_node(team: Vec<Member>, name: str, s: State, project: u64) -> str {
+    let .Some(by) = cast(team, name, "") else { return "" }
+    if by.role.is_empty() { placement_for(s, project, "", "Local") } else { route_for(s, project, by.role) }
+}
+
 /// Show a template actor with the exact Team provider/model and resolved machine it will use now.
-fn workflow_actor_words(team: Vec<Member>, name: str, s: State, project: u64) -> str {
+/// Raw-provider stages use the legacy Local fallback; raw-provider reviews inherit the preceding run's machine.
+fn workflow_actor_words(team: Vec<Member>, name: str, s: State, project: u64, review: bool = false, inherited_node: str = "") -> str {
     let .Some(by) = cast(team, name, "") else { return "$name (unknown agent)" }
     let model = if by.model.is_empty() { "" } else { model_words(by.model) }
     let who = if by.role.is_empty() {
@@ -100,18 +107,26 @@ fn workflow_actor_words(team: Vec<Member>, name: str, s: State, project: u64) ->
     } else {
         if model.is_empty() { "${by.role} (${by.agent})" } else { "${by.role} (${by.agent}, $model)" }
     }
-    let route = route_for(s, project, by.role)
-    let machine = if route.is_empty() { "automatic placement" } else { "on ${worker_name(s, route)}" }
+    let route = if by.role.is_empty() {
+        if review { inherited_node.clone() } else { placement_for(s, project, "", "Local") }
+    } else {
+        route_for(s, project, by.role)
+    }
+    let machine = if route.is_empty() {
+        if review && by.role.is_empty() { "on the preceding stage's machine" } else { "automatic placement" }
+    } else { "on ${worker_name(s, route)}" }
     "$who $machine"
 }
 
 fn workflow_preview(t: WorkflowTemplate, goal: str, team: Vec<Member> = [], s: State = State {}, project: u64 = 0) -> str {
     let rows: Vec<str> = ["${t.name} (template v${t.version})", "Goal: ${goal.trim()}"]
+    let last_node = ""
     for i in 0..t.stages.len() {
         let stage = t.stages[i]
         rows.push("${i + 1}. ${stage.title} — ${workflow_actor_words(team, stage.agent, s, project)}${if i == 0 { "" } else { ", after ${i}" }}\n   ${stage.instruction.trim()}")
+        last_node = workflow_stage_node(team, stage.agent, s, project)
     }
-    rows.push("Final review: ${workflow_actor_words(team, t.reviewer, s, project)}, in a separate session.\nInspect checks and review findings, open a pull request, and approve any merge yourself. Nothing starts or publishes from the template alone.")
+    rows.push("Final review: ${workflow_actor_words(team, t.reviewer, s, project, true, last_node)}, in a separate session.\nInspect checks and review findings, open a pull request, and approve any merge yourself. Nothing starts or publishes from the template alone.")
     std.text.join(rows, "\n")
 }
 
@@ -245,6 +260,20 @@ fn workflow_launch_problem(s: State, p: Project, w: WorkflowInstance, review: bo
     ""
 }
 
+priv fn workflow_dependency_target(p: Project, task_id: u64) -> (str, str) {
+    let .Some(k) = spot(p, task_id) else { return ("", "") }
+    let node = ""
+    for id in p.tasks[k].after {
+        let .Some(j) = spot(p, id) else { continue }
+        let .Some(n) = last_work(p, j) else { continue }
+        let earlier = p.runs[n]
+        if earlier.node.is_empty() || earlier.tree.is_empty() || earlier.tree == "*" { continue }
+        if !node.is_empty() && node != earlier.node { return ("", "Earlier work is on multiple machines. Merge those branches before creating new work.") }
+        node = earlier.node.clone()
+    }
+    (move node, "")
+}
+
 /// Re-read the record and board before queuing. A detached copy of the view
 /// selects the appropriate agent without changing the user's task/model picker.
 fn launch_workflow(mut db: bsqlite.Database, s: State, id: u64, project: u64, review: bool) -> (str, u64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
@@ -268,6 +297,12 @@ fn launch_workflow(mut db: bsqlite.Database, s: State, id: u64, project: u64, re
         // A named role follows its current project pin or project default. Only a raw provider
         // with no routing keeps the legacy Local default.
         let target = if actor.role.is_empty() { placement_for(fresh, p.id, "", "Local") } else { route_for(fresh, p.id, actor.role) }
+        let (dependency, conflict) = workflow_dependency_target(p.clone(), w.tasks[next])
+        if !conflict.is_empty() { return (conflict, 0) }
+        if !dependency.is_empty() && !target.is_empty() && target != dependency {
+            return ("Stage ${w.template.stages[next].title} targets ${worker_name(fresh, target)}, but the previous stage's work is on ${worker_name(fresh, dependency)}. Pin the stage role or project to that machine, or run the task there.", 0)
+        }
+        if target.is_empty() { target = dependency.clone() }
         fresh.task = .Some(k)
         start(mut db, mut fresh, target)?
         if !fresh.view.notice.is_empty() { return (fresh.view.notice.clone(), 0) }
@@ -551,13 +586,21 @@ test "workflow launch follows named role pins and keeps the reviewer separate on
         assert report.role == "Reporter" && report.agent == "OpenCode" && report.node == "Office-Linux"
         let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE', output = 'Verified', tree = 'T-1-b' WHERE task = ?", [num(w.tasks[1])])?
         let _ = sync(mut db, mut s)?
+        // Reviewer Local cannot inspect the Office-Linux worktree: reject before creating a stuck review.
+        let (wrong, review) = launch_workflow(mut db, s, w.tasks[0], 1, true)?
+        assert review == 0 && wrong.contains("assigned to Local") && wrong.contains("Office-Linux")
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 2 && s.projects[0].runs.len() == 2
+        // Once compatible, the same workflow review launches once on the role's machine.
+        set_option(mut db, role_key(1, "Reviewer"), "Office-Linux")?
+        let _ = sync(mut db, mut s)?
         let (wrong, review) = launch_workflow(mut db, s, w.tasks[0], 1, true)?
         assert wrong.is_empty() && review > 0
         let _ = sync(mut db, mut s)?
         let p = s.projects[0].clone()
         let checked = p.runs[2].clone()
         assert p.tasks[2].after == [w.tasks[1]] && checked.role == "Reviewer" && checked.agent == "Codex" && checked.model == "gpt-6-luna"
-        assert checked.node.is_empty() && route_for(s.clone(), 1, checked.role) == "Local"
+        assert checked.node == "Office-Linux"
         let (again, none) = launch_workflow(mut db, s, w.tasks[0], 1, true)?
         assert none == 0 && !again.is_empty()
         let _ = sync(mut db, mut s)?
@@ -591,5 +634,49 @@ test "workflow updates refuse started or historical work and leave its tasks unt
         let fine = Management { act: "workflow-update", id: fresh.tasks[0], revision: workflow_revision(mut db, 1, fresh.tasks[0])?, text: "Replacement", template: .Some(template) }
         assert management_check(mut db, s.team, 1, 0, fine)?.is_empty()
         assert workflow_revision(mut db, 1, fresh.tasks[0])?.len() > 0
+    }
+}
+
+test "workflow preview shows raw-provider stages on Local and reviews inherit the preceding machine" {
+    let t = software_workflow()
+    let s = State { nodes: ["Local", "Office-Linux"] }
+    let preview = workflow_preview(t, "Fix it", [], s, 1)
+    assert preview.contains("Build — Codex (raw provider) on Local")
+    assert preview.contains("Verify — Codex (raw provider) on Local")
+    assert preview.contains("Final review: Claude (raw provider) on Local")
+    let remote = State { nodes: ["Local", "Office-Linux"], options: [Choose { name: "machine:1", value: "Office-Linux" }] }
+    let shifted = workflow_preview(t, "Fix it", [], remote, 1)
+    assert shifted.contains("Build — Codex (raw provider) on Office-Linux")
+    assert shifted.contains("Final review: Claude (raw provider) on Office-Linux")
+}
+
+test "workflow next stage rejects a raw-provider Local fallback that conflicts with remote dependency" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: "Fullstack Developer", agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free", mode: 3 })?.is_empty()
+        set_option(mut db, role_key(1, "Fullstack Developer"), "Office-Linux")?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let t = WorkflowTemplate { version: WORKFLOW_VERSION, name: "Cross machine", reviewer: "Claude", stages: [
+            WorkflowStage { title: "Build", agent: "Fullstack Developer", instruction: "Build it" },
+            WorkflowStage { title: "Verify", agent: "Codex", instruction: "Verify it" },
+        ] }
+        let w = create_workflow(mut db, 1, t, "Ship")?
+        let (wrong, first) = launch_workflow(mut db, s, w.tasks[0], 1, false)?
+        assert wrong.is_empty() && first == w.tasks[0]
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE', output = 'Built', tree = 'T-1-a' WHERE task = ?", [num(w.tasks[0])])?
+        let _ = sync(mut db, mut s)?
+        let (wrong, second) = launch_workflow(mut db, s, w.tasks[0], 1, false)?
+        assert second == 0 && wrong.contains("Office-Linux") && wrong.contains("Local")
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 1 && workflow_next(s.projects[0], w) == 1
+        // A compatible project route for the second stage still queues normally.
+        set_option(mut db, "machine:1", "Office-Linux")?
+        let _ = sync(mut db, mut s)?
+        let (wrong, second) = launch_workflow(mut db, s, w.tasks[0], 1, false)?
+        assert wrong.is_empty() && second == w.tasks[1]
     }
 }

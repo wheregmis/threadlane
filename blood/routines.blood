@@ -174,15 +174,25 @@ fn insert_routine(mut db: bsqlite.Database, r: Routine, text: str, due: i64) -> 
     db.last_insert_rowid().to_u64()
 }
 
+/// Option storing the machine a person explicitly selected for a routine.
+fn routine_machine_key(id: u64) -> str { "routine-machine:$id" }
+
+/// Whether the saved machine is an explicit person choice rather than inherited role/project placement.
+fn routine_machine_pinned(s: State, r: Routine) -> bool {
+    if r.node.is_empty() { return false }
+    let stored = option_of(s, routine_machine_key(r.id))
+    !stored.is_empty() && stored == r.node
+}
+
 /// Resolve a role-bound routine to the role's current provider, model and machine.
-/// A routine with a role follows that role even after the member moves provider or machine.
-/// A routine without a role is an explicit raw-provider selection and stays as saved.
+/// A routine with a role follows that role even after the member moves provider or machine,
+/// unless the person explicitly pinned a machine for this routine.
 fn routine_resolved(s: State, r: Routine) -> (str, str, str) {
     if !r.role.is_empty() {
         if find_member(s.team, r.role) is .Some(m) {
             // Keep a routine's own model pin only while it still belongs to the same provider.
             let model = if r.agent == m.agent && !r.model.is_empty() { r.model.clone() } else { m.model.clone() }
-            let node = placement_for(s, r.project, m.name, r.node.clone())
+            let node = if routine_machine_pinned(s, r) { r.node.clone() } else { placement_for(s, r.project, m.name, r.node.clone()) }
             return (m.agent.clone(), model, node)
         }
     }
@@ -221,6 +231,7 @@ fn routine_binding_stale(s: State, r: Routine) -> bool {
     if r.role.is_empty() { return false }
     let .Some(m) = find_member(s.team, r.role) else { return true }
     if r.role != m.name || r.agent != m.agent { return true }
+    if routine_machine_pinned(s, r) { return false }
     placement_for(s, r.project, m.name, r.node.clone()) != r.node
 }
 
@@ -253,7 +264,8 @@ fn migrate_routine_bindings(mut db: bsqlite.Database, mut s: State) -> bool need
             // Empty model inherits the role's current model. A model pin survives only
             // while the provider stays the same; a provider change drops the old pin.
             updated.model = if r.agent == m.agent { r.model.clone() } else { "" }
-            updated.node = node
+            // An explicit machine selection survives sync; inherited placement follows the role.
+            updated.node = if routine_machine_pinned(s, r) { r.node.clone() } else { node }
             if updated.agent != r.agent || updated.role != r.role || updated.model != r.model || updated.node != r.node {
                 let _ = run_sql(mut db, "UPDATE routines SET agent = ?, role = ?, model = ?, node = ? WHERE id = ? AND agent = ? AND role = ? AND model = ? AND node = ?",
                     [txt(updated.agent), txt(updated.role), txt(updated.model), txt(updated.node), num(r.id), txt(r.agent), txt(r.role), txt(r.model), txt(r.node)])?
@@ -289,20 +301,26 @@ fn change_routine(mut db: bsqlite.Database, s: State, r: Routine, text: str) -> 
     let first = first_due(r.rule)
     let .Ok(next_due_at) = first else { return problem_of(first) }
     let tidy = tidy_rule(r.rule)
-    let old = find_routine(s, r.id) ?? Routine { project: 0, rule: "", agent: "", node: "" }
-    let same_rule = tidy == old.rule && old.due > 0
-    let due = if same_rule { old.due } else { next_due_at.to_u64() }
-    let next = if same_rule && !old.next.is_empty() { old.next.clone() } else { day_label(due.to_i64()) }
     let wrong = "This routine is gone."
     for p in s.projects {
         let .Some(k) = spot(p, r.task) else { continue }
         db.transaction_immediate { mut tx =>
             let current = text_at(read_sql(mut tx, "SELECT title FROM tasks WHERE id = ?", [num(p.tasks[k].id)])?, 0, 0)
+            // Read the schedule at the update point, not from the caller's earlier State snapshot.
+            // A concurrent poller may already have advanced this due occurrence.
+            let sched = read_sql(mut tx, "SELECT rule, due, next FROM routines WHERE id = ? AND project = ?", [num(r.id), num(p.id)])?
+            if sched.is_empty() { wrong = "This routine is gone."; return }
+            let current_rule = text_at(sched, 0, 0)
+            let current_due = num_at(sched, 0, 1)
+            let current_next = text_at(sched, 0, 2)
+            let same_rule = tidy == current_rule && current_due > 0
+            let due = if same_rule { current_due } else { next_due_at.to_u64() }
+            let next = if same_rule && !current_next.is_empty() { current_next.clone() } else { day_label(due.to_i64()) }
             // Editing only the agent or machine leaves the task and an active run untouched.
             if current != text.trim() { wrong = edit_task(mut tx, p, k, text)? } else { wrong = "" }
             if wrong.is_empty() {
-                let _ = run_sql(mut tx, "UPDATE routines SET rule = ?, agent = ?, role = ?, model = ?, node = ?, due = ?, next = ?, seen = CASE WHEN ? = 1 THEN seen ELSE '' END, idle = CASE WHEN ? = 1 THEN idle ELSE '' END WHERE id = ?",
-                    [txt(tidy), txt(r.agent), txt(r.role), txt(r.model), txt(r.node), num(due), txt(next), num(if same_rule { 1 } else { 0 }), num(if same_rule { 1 } else { 0 }), num(r.id)])?
+                let _ = run_sql(mut tx, "UPDATE routines SET rule = ?, agent = ?, role = ?, model = ?, node = ?, due = ?, next = ?, seen = CASE WHEN ? = 1 THEN seen ELSE '' END, idle = CASE WHEN ? = 1 THEN idle ELSE '' END WHERE id = ? AND project = ?",
+                    [txt(tidy), txt(r.agent), txt(r.role), txt(r.model), txt(r.node), num(due), txt(next), num(if same_rule { 1 } else { 0 }), num(if same_rule { 1 } else { 0 }), num(r.id), num(p.id)])?
             }
         }?
     }
@@ -499,6 +517,7 @@ fn drop_routine(mut db: bsqlite.Database, id: u64) needs { std.sys.Fs } fails { 
 
 fn remove_routine_rows(mut db: bsqlite.Database, id: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = run_sql(mut db, "DELETE FROM options WHERE name IN (SELECT 'rust-schedule:' || project || ':' || task FROM routines WHERE id = ?)", [num(id)])?
+    let _ = run_sql(mut db, "DELETE FROM options WHERE name = ?", [txt(routine_machine_key(id))])?
     let _ = run_sql(mut db, "DELETE FROM routines WHERE id = ?", [num(id)])?
 }
 
@@ -889,5 +908,87 @@ test "removed role blocked routine still respects explicit pause after rebind" {
         let _ = sync(mut db, mut s)?
         let paused = find_routine(s, id) ?? fail bsqlite.Error.Io
         assert s.projects[0].runs.is_empty() && paused.paused && paused.due == 1 && !paused.now
+    }
+}
+
+test "explicit routine machine survives sync and role route changes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/code") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: "Fullstack Developer", agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free", mode: 3 })?.is_empty()
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('Office-Linux', '')", [])?
+        set_option(mut db, role_key(1, "Fullstack Developer"), "Office-Linux")?
+        let id = insert_routine(mut db, Routine { project: 1, rule: "every 1h", agent: "OpenCode", role: "Fullstack Developer", model: "", node: "Local" }, "Report", 1)?
+        set_option(mut db, routine_machine_key(id), "Local")?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let pinned = find_routine(s, id) ?? fail bsqlite.Error.Io
+        assert pinned.node == "Local" && routine_machine_pinned(s.clone(), pinned.clone()) && routine_node(s.clone(), pinned.clone()) == "Local"
+        // Rebind the role without an explicit --on preserves the person's pinned machine.
+        assert obey(mut db, mut s, ["routine", "rebind", "R-$id", "Fullstack Developer"], "/code")? == 0u8
+        let _ = sync(mut db, mut s)?
+        let kept = find_routine(s, id) ?? fail bsqlite.Error.Io
+        assert kept.node == "Local" && routine_machine_pinned(s.clone(), kept.clone())
+        // A routine without an explicit machine follows the role's current route through sync.
+        let follows = insert_routine(mut db, Routine { project: 1, rule: "every 2h", agent: "OpenCode", role: "Fullstack Developer", model: "", node: "Local" }, "Follow", 1)?
+        let _ = sync(mut db, mut s)?
+        let moved = find_routine(s, follows) ?? fail bsqlite.Error.Io
+        assert moved.node == "Office-Linux" && !routine_machine_pinned(s.clone(), moved.clone())
+        // A CLI --on choice pins the selected machine again.
+        assert obey(mut db, mut s, ["routine", "edit", "R-$follows", "--on", "Local"], "/code")? == 0u8
+        let _ = sync(mut db, mut s)?
+        let chosen = find_routine(s, follows) ?? fail bsqlite.Error.Io
+        assert chosen.node == "Local" && routine_machine_pinned(s.clone(), chosen.clone())
+    }
+}
+
+test "routine edit rejects excess arguments before changing schedule" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/code") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: "Fullstack Developer", agent: "OpenCode", model: "opencode/deepseek-v4.1-flash-free", mode: 3 })?.is_empty()
+        let id = insert_routine(mut db, Routine { project: 1, rule: "every 1h", agent: "Codex", role: "", model: "", node: "Local" }, "Report", 1)?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        assert obey(mut db, mut s, ["routine", "edit", "R-$id", "every 2h", "New text", "extra"], "/code")? != 0u8
+        assert obey(mut db, mut s, ["routine", "rebind", "R-$id", "Fullstack Developer", "extra"], "/code")? != 0u8
+        let _ = sync(mut db, mut s)?
+        let kept = find_routine(s, id) ?? fail bsqlite.Error.Io
+        assert kept.rule == "every 1h" && kept.role.is_empty() && kept.agent == "Codex"
+    }
+}
+
+test "routine edit preserves a due occurrence already advanced by a concurrent poller" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/code") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let id = insert_routine(mut db, Routine { project: 1, rule: "every 1h", agent: "Codex", role: "", model: "", node: "Local" }, "Report", 1)?
+        let _ = run_sql(mut db, "UPDATE routines SET due = 1, next = 'Initial' WHERE id = ?", [num(id)])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        std.sys.Clock.sleep(std.time.seconds(10))
+        fire_routines(mut db, s)?
+        let after = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut after)?
+        let advanced = find_routine(after, id) ?? fail bsqlite.Error.Io
+        let old_due = advanced.due
+        let old_next = advanced.next.clone()
+        assert old_due > 1
+        // The caller still holds the pre-poller snapshot. Saving a binding must not restore due=1.
+        let edit = advanced.clone()
+        assert change_routine(mut db, s.clone(), edit, "Report")?.is_empty()
+        let latest = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut latest)?
+        let kept = find_routine(latest, id) ?? fail bsqlite.Error.Io
+        assert kept.due == old_due && kept.next == old_next
     }
 }

@@ -160,8 +160,19 @@ priv fn review(mut db: bsqlite.Database, mut s: State, i: u64, name: str, title:
         if agent_index(r.agent) == s.view.agent { r.model = picked(s) }
         r.node = ask.node.clone()
     } else {
-        // A named reviewer leaves placement empty so dispatch follows the role's current project pin.
-        r.node = ""
+        let pin = route_for(s, s.projects[i].id, r.role)
+        if !after.is_empty() {
+            // A dependent task review must read the author's worktree on its machine.
+            let host = ask.node.clone()
+            if !pin.is_empty() && !host.is_empty() && pin != host {
+                s.view.notice = "${run_name(r)} is assigned to ${worker_name(s, pin)}, but the work to review is on ${worker_name(s, host)}. Pin the reviewer role to that machine or request the review there."
+                return 0
+            }
+            r.node = if host.is_empty() { pin.clone() } else { host }
+        } else {
+            // A portable PR review leaves placement empty so dispatch follows the role's current pin.
+            r.node = ""
+        }
     }
     r.tree = "*"
     r.prompt = "${ask.prompt}\n\n$REVIEW_FORM"
@@ -431,5 +442,35 @@ test "portable PR reviews wait for their role worker and dispatch once" {
             assert save_projects("${made.output}/change", "unrelated")
             assert worker_checkout(home, worker, t, prefix).status == NO_START
         }
+    }
+}
+
+test "named-role task review rejects a machine conflict before queueing" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: "Reviewer", agent: "Codex", model: "gpt-6-luna", mode: 3 })?.is_empty()
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('Office-Linux', '')", [])?
+        set_option(mut db, role_key(1, "Reviewer"), "Local")?
+        let task = add_task(mut db, 1, "Build export", TASK, [])?
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", status: "", node: "Office-Linux", prompt: "Build", tree: "T-1-a" })?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE', output = 'Built', session = 's-1' WHERE task = ?", [num(task)])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        assert review_task(mut db, mut s, 0, 0, "Reviewer")? == 0
+        assert s.view.notice.contains("assigned to Local") && s.view.notice.contains("Office-Linux")
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 1 && s.projects[0].runs.len() == 1
+        set_option(mut db, role_key(1, "Reviewer"), "Office-Linux")?
+        let _ = sync(mut db, mut s)?
+        let id = review_task(mut db, mut s, 0, 0, "Reviewer")?
+        assert id > 0
+        let _ = sync(mut db, mut s)?
+        let p = s.projects[0].clone()
+        assert p.tasks[1].id == id && p.tasks[1].after == [task]
+        let review = p.runs[1]
+        assert review.role == "Reviewer" && review.agent == "Codex" && review.node == "Office-Linux"
     }
 }

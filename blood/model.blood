@@ -202,6 +202,8 @@ namespace threadlane
     // Only a routine with a model of its own has one here. Otherwise its agent's counts.
     routine_model: str = ""
     routine_node: str = ""
+    // Whether the person explicitly chose the routine's machine, rather than inheriting a role/project route.
+    routine_machine_explicit: bool = false
     routine_open: bool = false
     // The dialog that adds a computer: what is typed, the computers in the SSH settings, and how far it is.
     join_open: bool = false

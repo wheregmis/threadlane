@@ -97,6 +97,15 @@ fn plan_targets(s: State, project: u64, plan: Plan, lead: Run = Run { task: 0, a
     move targets
 }
 
+/// Targets for plans that start without a separate decision: show the same fallback
+/// machine that start_steps will assign when no role or project route wins.
+fn automatic_plan_targets(s: State, project: u64, plan: Plan, lead: Run) -> Vec<str> {
+    let targets = plan_targets(s, project, plan, lead.clone())
+    let out: Vec<str> = []
+    for node in targets { out.push(if node.is_empty() { lead.node.clone() } else { node.clone() }) }
+    move out
+}
+
 /// The question that covers a plan's tasks and its changes to the board.
 fn whole_question(p: Project, plan: Plan, r: Run, s: State) -> str {
     let targets = plan.targets.map(|node| if node.is_empty() { "Automatic (compatible machine)" } else { worker_name(s, node) })
