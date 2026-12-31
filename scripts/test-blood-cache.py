@@ -279,6 +279,60 @@ time.sleep(30)
                 try: os.kill(child, signal.SIGKILL)
                 except ProcessLookupError: pass
 
+    def test_scratch_cleanup_waits_for_lingering_descendant(self):
+        root = self.root / "owned"
+        evidence = self.root / "descendant"
+        self.blood.write_text("""#!/usr/bin/env python3
+import os, subprocess, sys
+from pathlib import Path
+if sys.argv[1:3] == ["cache", "prune"]: sys.exit(0)
+db = Path(sys.argv[2])
+db.mkdir()
+lease = (db.parent / ".lease").stat()
+for fd in range(3, 128):
+    try: st = os.fstat(fd)
+    except OSError: continue
+    if (st.st_dev, st.st_ino) == (lease.st_dev, lease.st_ino):
+        child = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(30)"],
+            pass_fds=(fd,), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        Path(os.environ["DESCENDANT"]).write_text(str(child.pid) + chr(10) + str(db))
+        sys.exit(0)
+sys.exit(9)
+""", encoding="utf-8")
+        env = dict(self.env, DESCENDANT=str(evidence))
+        child = None
+        try:
+            result = cli("run", "--root", str(root), "--scratch-db", "--", "blood", "test", env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            pid, db = evidence.read_text().splitlines()
+            child = int(pid)
+            run = Path(db).parent
+            self.assertTrue(run.exists(), "successful compiler return must not remove a descendant's live store")
+            old = time.time() - blood_cache.SCRATCH_MAX_AGE - 60
+            os.utime(run, (old, old))
+            result = cli("run", "--root", str(root), "--", "true", env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(run.exists())
+            os.kill(child, signal.SIGTERM)
+            with (run / ".lease").open("r+") as lease:
+                deadline = time.monotonic() + 8
+                while True:
+                    try:
+                        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.02)
+            child = None
+            result = cli("run", "--root", str(root), "--", "true", env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(run.exists())
+        finally:
+            if child is not None:
+                try: os.kill(child, signal.SIGKILL)
+                except ProcessLookupError: pass
+
     def test_failure_evidence_and_exit_are_preserved(self):
         root = self.root / "owned"
         evidence = self.root / "evidence.txt"

@@ -1416,8 +1416,9 @@ only by Threadlane's own cleanup, not by this cache helper.
 For isolated compiler validation, run from the Blood package:
 `python3 -B ../scripts/blood_cache.py run --scratch-db -- blood test ...`.
 This creates one private compiler database under the managed cache, removes it after
-the command exits (including failure or forwarded interruption), and recognizes stale
-owned stores on a later run without touching active or unknown entries. Do not use a
+the command exits (including failure or forwarded interruption) and its compiler lease
+has closed. A live orphan or lingering compiler descendant retains that lease; stale
+owned stores are reclaimed on later runs without touching active or unknown entries. Do not use a
 new raw temporary `--db` directory for each check. Direct agent sessions also receive
 a default cache budget when no explicit budget is configured; they keep their chosen
 cache paths and explicit environment policy.
