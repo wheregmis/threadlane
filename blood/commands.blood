@@ -996,7 +996,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     }
     s.project = at.project
     s.task = .Some(k)
-    if n != (if verb == "queue" || verb == "withdraw" || verb == "run" || verb == "reply" || verb == "edit" || verb == "assign" || ((verb == "decline" || verb == "review") && n == 3) { 3 } else { 2 }) { return problem(usage) }
+    if n != (if verb == "publish" && n == 4 { 4 } else if verb == "queue" || verb == "withdraw" || verb == "run" || verb == "reply" || verb == "edit" || verb == "assign" || ((verb == "decline" || verb == "review") && n == 3) { 3 } else { 2 }) { return problem(usage) }
     let task = p.tasks[k].id
     if verb == "queue" {
         let j = last ?? return problem("No run to follow.")
@@ -1182,7 +1182,10 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
                 say(if p.tasks[k].kind == RECOVERY_TASK { "Decision recorded." } else { "Answered. T-${p.tasks[k].id} continues." })
                 return if ensure_hub(s.home) { 0u8 } else { problem("The hub could not start.") }
             }
-        } else { publish_run(mut db, mut s, at.project, x)? }
+        } else {
+            let wording = if n == 4 { Deed { act: "pull_request", title: args[2].trim(), text: args[3].trim() } } else { Deed {} }
+            publish_run(mut db, mut s, at.project, x, .Some(wording))?
+        }
     }
     if !s.view.notice.is_empty() { return problem(s.view.notice) }
     if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }

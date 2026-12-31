@@ -74,19 +74,27 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64, source: str = "Des
     if queue(mut db, mut s, i, r.task, run)? { s.view.follow = ""; s.view.review = Review {}; drop_pictures(mut s) }
 }
 
-fn publish_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn publish_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64, cli: Option<Deed> = .None) needs { std.sys.Fs } fails { bsqlite.Error } {
     let r = s.projects[i].runs[j].clone()
     if r.tree.is_empty() || r.changes.is_empty() { return }
     let run = Run { task: r.task, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), tree: r.tree.clone(), publish: true }
-    if prior_drafts(s.projects[i].runs, run).is_empty() {
-        let words = manual_draft(s.view.follow, s.projects[i].tasks[r.task].id)
+    // The new run has no database id yet. Include all earlier publication attempts.
+    if prior_drafts(s.projects[i].runs, Run { id: std.u64.MAX, ..run.clone() }).is_empty() {
+        let words = cli.clone() ?? manual_draft(s.view.follow, s.projects[i].tasks[r.task].id)
         if !draft_wording(words.title, words.text) {
+            if cli.is_some() {
+                s.view.notice = "Supply public wording with threadlane publish T-${s.projects[i].tasks[r.task].id} \"TITLE\" \"SUMMARY\". Mark unfinished work clearly."
+                return
+            }
             s.view.notice = "In the follow-up box enter PR T-${s.projects[i].tasks[r.task].id} on its own line, then your title, then a public summary on the next line. Mark unfinished work clearly. Click Open draft pull request again."
             return
         }
         run.plan = std.json.encode(Plan { github: [words] })
+    } else if cli is .Some(d) && !d.act.is_empty() {
+        s.view.notice = "An update keeps the existing wording. Use threadlane publish T-${s.projects[i].tasks[r.task].id}."
+        return
     }
-    if queue(mut db, mut s, i, r.task, run)? && !run.plan.is_empty() { s.view.follow = "" }
+    if queue(mut db, mut s, i, r.task, run)? && !run.plan.is_empty() && cli.is_none() { s.view.follow = "" }
 }
 
 fn manual_draft(input: str, task: u64) -> Deed {
@@ -95,7 +103,6 @@ fn manual_draft(input: str, task: u64) -> Deed {
     let summary: Vec<str> = []
     for n in 2..lines.len() { summary.push(lines[n].clone()) }
     Deed { act: "pull_request", title: lines[1].trim(), text: std.text.join(summary, "\n").trim() }
-
 }
 
 /// `pressed` is false for the command, which an agent could run too, so only the project's rules decide there.
