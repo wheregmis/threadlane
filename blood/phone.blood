@@ -551,9 +551,14 @@ test "a phone takes in the Mac's board, and a press is done there" {
 test "the keyboard closes on an empty return key and gives its room to the page" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Net.Live, ui.WindowHost } {
         let (s, db) = open_copy(Tie {})?
-        s.projects = [Project { id: 1, directory: "/code/shop" }]
-        s.spaces = [Space { name: MAIN, waiting: 0, host: THE_MAC, trouble: "" }]
-        s.view.page = .Chat
+        s.projects=[Project {id:1,directory:"/fictional/shop",tasks:[Task {id:1,text:"Discuss retries",kind:CHAT},Task {id:2,text:"Check retry tests",goal:1}],runs:[
+            Run {id:1,task:0,agent:"Codex",role:LEAD,status:DONE,node:"Local",at:1,prompt:"Please check the retries.",output:"I delegated the retry tests.",plan:std.json.encode(Plan {made:[2]})},
+            Run {id:2,task:1,agent:"Codex",status:RUNNING,node:"Local",live:true,prompt:"Check retry tests"}
+        ]}]
+        s.spaces=[Space {name:MAIN,host:THE_MAC}]
+        s.team=[Member {name:LEAD,agent:"Codex"}]
+        on(mut s,.Go(.Chat),mut ui.Cmds.new<Msg>())
+        assert chosen(s)==LEAD
         let p = Phone { a: Hands { s }, surf: ui.ios.Surface.new<Msg>(4096, .Dark), db, tie: Tie {} }
         defer close_phone(move p)
         let sh = ui.Window.open(402.0, 573.0, "Threadlane", .Dark, .Headless)
@@ -569,11 +574,18 @@ test "the keyboard closes on an empty return key and gives its room to the page"
         let _ = p.surf.window.step_host_with(p.a.s, mut sh, draw)
         assert p.a.s.typing && empty_field(p.surf.window) && p.surf.window.control(tabs).is_none()
         // With words in it, the key sends them.
-        p.a.s.projects[0].draft = "Hello"
+        let draft="Hello Lead.\nKeep the second line for review."
+        p.a.s.projects[0].draft=draft.clone()
         p.surf.window.invalidate()
-        let _ = p.surf.window.step_host_with(p.a.s, mut sh, draw)
-        assert !empty_field(p.surf.window)
+        let _=p.surf.window.step_host_with(p.a.s,mut sh,draw)
+        assert !empty_field(p.surf.window) && chosen(p.a.s)==LEAD
+        let foot=chat_column().child("composer").child("foot")
+        for id in [foot.child("who").child("open").child("action"),foot.child("Send").child("action")] {
+            assert p.surf.window.control(id).is_some()
+            let r=p.surf.window.rect_of(id)??fail bsqlite.Error.Corrupt
+            assert r.x>=0.0 && r.x+r.w<=402.0 && r.y>=0.0 && r.y+r.h<=573.0
+        }
         close_keys(mut p)
-        assert !in_field(p.surf.window)
+        assert !in_field(p.surf.window) && p.a.s.projects[0].draft==draft
     }
 }

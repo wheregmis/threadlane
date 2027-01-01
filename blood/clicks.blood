@@ -547,6 +547,69 @@ test "Chat opens at its newest message, follows new words, and leaves a reader a
     }
 }
 
+test "compact project chat keeps handoff actions and composer reachable on desktop and connected phone" {
+    provide {ui.WindowHost} {
+        let sizes:Vec<(f32,f32)>=[(1240.0,760.0),(860.0,760.0),(390.0,844.0)]
+        for (wide,high) in sizes {
+            let s=State {now:1000000,space:MAIN,spaces:[Space {name:MAIN,host:"your Mac"}],projects:[Project {id:1,directory:"/fictional/shop",tasks:[Task {id:1,text:"Discuss retries",kind:CHAT},Task {id:2,text:"Check retry tests",goal:1}],runs:[
+                Run {id:40,task:0,agent:"Codex",role:"Lead",model:"gpt-6#high",node:"Local",status:DONE,at:999900,prompt:"Please check retries.",output:"I delegated the retry tests.",plan:std.json.encode(Plan {made:[2]})},
+                Run {id:41,task:1,agent:"Codex",node:"Local",status:RUNNING,live:true,since:999950,prompt:"Check retry tests"}
+            ]}],team:[Member {name:"Lead",agent:"Codex",model:"gpt-6#high"}]}
+            on(mut s,.Go(.Chat),mut ui.Cmds.new<Msg>())
+            let h=Hand {s,high}
+            let sh=ui.Window.open(wide,high,"Threadlane",.Dark,.Headless)
+            defer sh.close()
+            let scene=ui.Scene.open<Msg>(4096,wide,high)
+            look(h,mut scene,mut sh)
+            keep_latest(mut h.s,mut scene)
+            look(h,mut scene,mut sh)
+            if wide<600.0 {
+                assert visible_copy(scene,"You: Please check retries.",wide,high)
+                assert visible_copy(scene,"Codex · gpt-6, high effort · Local",wide,high)
+                assert visible_copy(scene,"Next message on Local",wide,high)
+            }
+            for label in ["To","Send","T-2","Stop all tasks from this message"] {
+                let (x,y)=find_label(scene,label,high)??{assert false;(0.0,0.0)}
+                assert x>0.0 && x<wide && y>0.0 && y<high
+            }
+            let (x,y)=find_label(scene,"T-2",high)??{assert false;(0.0,0.0)}
+            send(mut h,mut scene,.Down {x,y})
+            send(mut h,mut scene,.Up {x,y})
+            assert h.sent.any(|msg| msg is .Open(0,1))
+            h.sent.clear()
+            let (x,y)=find_label(scene,"Stop all tasks from this message",high)??{assert false;(0.0,0.0)}
+            send(mut h,mut scene,.Down {x,y})
+            send(mut h,mut scene,.Up {x,y})
+            assert h.sent.any(|msg| msg is .StopAll(40))
+        }
+    }
+}
+
+test "connected phone keeps an older chat position with multiline draft and new reply" {
+    provide {ui.WindowHost} {
+        let s=State {space:MAIN,spaces:[Space {name:MAIN,host:"your Mac"}],typing:true,projects:[Project {id:1,directory:"/fictional/shop",draft:"Please check the tests.\nKeep this draft.",tasks:[Task {id:1,text:"Retries",kind:CHAT}]}]}
+        for n in 0..20u64 {s.projects[0].runs.push(Run {id:n+1,task:0,agent:"Codex",status:DONE,prompt:"Question $n",output:"Answer $n"})}
+        let draft=s.projects[0].draft.clone()
+        let sh=ui.Window.open(402.0,573.0,"Threadlane",.Dark,.Headless)
+        defer sh.close()
+        let scene=ui.Scene.open<Msg>(4096,402.0,573.0)
+        let at=chat_column().child("talk").child("thread")
+        let now=0u64
+        on(mut s,.Go(.Chat),mut ui.Cmds.new<Msg>())
+        play(mut s,mut scene,mut sh,mut now,.Move {x:200.0,y:220.0})
+        let end=scene.scroll_of(at)
+        assert end>500.0
+        for _ in 0..3u64 {play(mut s,mut scene,mut sh,mut now,.Wheel {x:200.0,y:220.0,dy:-60.0})}
+        let read=scene.scroll_of(at)
+        assert s.view.back && read<end-50.0
+        s.projects[0].runs.push(Run {id:21,task:0,agent:"Codex",status:DONE,prompt:"And one more",output:"Ready for review."})
+        on(mut s,.Tick,mut ui.Cmds.new<Msg>())
+        play(mut s,mut scene,mut sh,mut now,.Move {x:200.0,y:220.0})
+        assert s.view.back && s.new_reply && scene.scroll_of(at)==read && s.projects[0].draft==draft
+        assert find_label(scene,"Send",573.0).is_some() && find_label(scene,"To",573.0).is_some()
+    }
+}
+
 test "a long conversation starts with its newest messages, and earlier ones come in above the words on screen" {
     provide { ui.WindowHost } {
         let s = State { projects: [Project { directory: "/code", tasks: [Task { id: 1, text: "Hi", kind: CHAT }] }] }
