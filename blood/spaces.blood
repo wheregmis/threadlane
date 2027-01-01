@@ -146,6 +146,11 @@ fn export_space(root: str, name: str, file: str) -> str needs { std.sys.Fs, std.
     let ran = hub_running(home)
     if !stop_hub(home) { return "The hub of $name did not stop." }
     defer { if ran { let _ = start_hub(root, name) } }
+    // A detached verifier sync can outlive the hub. Serialize the entire
+    // export with its attempted-before-send transaction, not just the read.
+    let held=std.sys.Fs.try_lock_path("$home/verifier-sync.lock") ?? return BUSY_SPACE
+    let .Some(lock)=move held else {return BUSY_SPACE}
+    defer lock.release()
     if !(at_ease(home) ?? return "Cannot read the space $name.") { return BUSY_SPACE }
     let args: Vec<str> = ["-czf", file.clone(), "-C", home.clone(), "threadlane.db"]
     for x in ["threadlane.db-wal", "memory"] { if std.sys.Fs.exists("$home/$x") ?? false { args.push(x.clone()) } }
@@ -212,7 +217,17 @@ fn delete_space(root: str, name: str) -> str needs { std.sys.Fs, std.sys.Clock, 
     if name == MAIN { return "The first space cannot be deleted. Delete its projects instead." }
     let home = space_home(root, name)
     if !stop_hub(home) { return "The hub of $name did not stop." }
-    if far_of(home) is .None && !(at_ease(home) ?? return "Cannot read the space $name.") { let _ = start_hub(root, name); return BUSY_SPACE }
+    if far_of(home) is .None {
+        let held=std.sys.Fs.try_lock_path("$home/verifier-sync.lock") ?? {let _=start_hub(root,name);return BUSY_SPACE}
+        let .Some(lock)=move held else {let _=start_hub(root,name);return BUSY_SPACE}
+        defer lock.release()
+        if !(at_ease(home) ?? return "Cannot read the space $name.") { let _ = start_hub(root, name); return BUSY_SPACE }
+        return remove_space_home(root,name,home)
+    }
+    remove_space_home(root,name,home)
+}
+
+priv fn remove_space_home(root:str,name:str,home:str) -> str needs {std.sys.Fs} {
     if (std.sys.Fs.read_text("$root/space") ?? "") == name { let _ = save_projects("$root/space", MAIN) }
     std.sys.Fs.remove_tree(home) ?? return "Cannot delete $home."
     ""
@@ -379,6 +394,10 @@ test "spaces keep boards apart, and one can move to another computer" {
         assert !at_ease(space_home(root,"Work"))? && export_space(root,"Work","$root/a.tlspace")==BUSY_SPACE
         let _=db.exec("UPDATE workflow_owner_check_authorization SET acknowledged_at=3")?
         assert at_ease(space_home(root,"Work"))?
+        let held=std.sys.Fs.try_lock_path("${space_home(root,"Work")}/verifier-sync.lock")?
+        let .Some(lock)=move held else {fail bsqlite.Error.Corrupt}
+        assert export_space(root,"Work","$root/a.tlspace")==BUSY_SPACE
+        lock.release()
         // A completed rejected author is eligible on its source board but
         // its copied checkout/session must never be auto-resumed.
         set_mode(mut db,1,3)?
