@@ -20,7 +20,7 @@ const UPDATE_KEY: str = "RWSDk5EwwaixrUQu9MK9dROF9fgaROspv2Fa6HGOtxM9iSYk4uAed7w
 }
 
 /// What the last check or install found, kept in a file because another process does the work.
-@derive(std.Json) struct Upgrade { version: str = "", problem: str = "", checked: bool = false, installed: bool = false }
+@derive(std.Json) struct Upgrade { version: str = "", problem: str = "", checked: bool = false, installed: bool = false, warning: str = "" }
 
 /// The three numbers of a version, or none. The version becomes part of an address and a file name.
 fn version_parts(text: str) -> Vec<u64> {
@@ -99,6 +99,80 @@ fn newest_release(dir: str) -> Result<Manifest, str> needs { std.sys.Fs, std.sys
     .Ok(move m)
 }
 
+// A signature can be valid yet identify a different application to macOS.
+// Keep the normal OS trust boundary: never re-sign a downloaded app or relax
+// a designated requirement to preserve old privacy grants.
+const MAC_BUNDLE_ID: str = "dev.threadlane.blood"
+const ADHOC_UPDATE_WARNING: str = "This build is ad-hoc signed. macOS permissions may need approval again after an update."
+const SIGNING_CHANGE: str = "The update has a different macOS signing identity. Your current app was kept. Install a release signed with the same identity, or explicitly choose a new signing channel."
+
+struct MacUpdateIdentity {
+    id: str = "",
+    team: str = "",
+    adhoc: bool = false,
+    requirement: str = "",
+}
+
+priv fn mac_identity_probe(args:Vec<str>) -> Reply needs {std.sys.Process} {
+    let cmd=std.sys.argv_command(args)
+    cmd.stdout=.Capture
+    cmd.stderr=.Capture
+    execute(cmd)
+}
+
+priv fn mac_update_identity(app:str) -> Option<MacUpdateIdentity> needs {std.sys.Process} {
+    if execute(std.sys.argv_command(["/usr/bin/codesign","--verify","--deep","--strict",app.clone()])).status!=DONE {return .None}
+    let plist=mac_identity_probe(["/usr/bin/plutil","-extract","CFBundleIdentifier","raw","-o","-","$app/Contents/Info.plist"])
+    let info=mac_identity_probe(["/usr/bin/codesign","--display","--verbose=2",app.clone()])
+    let req=mac_identity_probe(["/usr/bin/codesign","--display","-r-",app.clone()])
+    if plist.status!=DONE || info.status!=DONE || req.status!=DONE {return .None}
+    let id=MacUpdateIdentity {id:plist.output.trim()}
+    let signed_id=""
+    let signed=false
+    for line in info.output.lines() {
+        if line.starts_with("Identifier=") {signed_id=line[11..line.len()].trim()}
+        if line.starts_with("TeamIdentifier=") {id.team=line[15..line.len()].trim()}
+        if line=="Signature=adhoc" {id.adhoc=true;signed=true}
+        if line.starts_with("Signature size=") {signed=true}
+    }
+    for line in req.output.lines() {
+        if line.starts_with("designated => ") {id.requirement=line[14..line.len()].trim()}
+    }
+    if !signed || id.id.is_empty() || signed_id!=id.id || id.team.is_empty() || (!id.adhoc && id.requirement.is_empty()) {return .None}
+    .Some(move id)
+}
+
+priv fn mac_signing_team(team:str) -> bool {
+    if team.len()!=10 {return false}
+    for c in team.chars() {if !(c>='A' && c<='Z' || c>='0' && c<='9') {return false}}
+    true
+}
+
+priv fn mac_update_identity_problem(old:MacUpdateIdentity,fresh:MacUpdateIdentity) -> str {
+    if old.id!=MAC_BUNDLE_ID || fresh.id!=old.id {return "The new app has a different bundle identifier. Nothing was installed."}
+    // Hash-bound ad-hoc builds can't satisfy one another. Continue to support
+    // that release channel, including an explicit migration to certificate signing.
+    if !fresh.adhoc && !mac_signing_team(fresh.team) {return SIGNING_CHANGE.clone()}
+    if old.adhoc {return ""}
+    if fresh.adhoc || !mac_signing_team(old.team) || old.team!=fresh.team || old.requirement.is_empty() || fresh.requirement.is_empty() {return SIGNING_CHANGE.clone()}
+    ""
+}
+
+priv fn satisfies_mac_requirement(app:str,requirement:str) -> bool needs {std.sys.Process} {
+    !requirement.is_empty() && execute(std.sys.argv_command(["/usr/bin/codesign","--verify","--strict","-R=$requirement",app.clone()])).status==DONE
+}
+
+priv fn mac_update_problem(app:str,fresh:str) -> str needs {std.sys.Process} {
+    let old=mac_update_identity(app) ?? return "Cannot verify the installed app's macOS signature. Nothing was installed."
+    let incoming=mac_update_identity(fresh) ?? return "Cannot verify the new app's macOS signature. Nothing was installed."
+    let problem=mac_update_identity_problem(old,incoming)
+    if !problem.is_empty() {return problem}
+    let apple="anchor apple generic and identifier \"$MAC_BUNDLE_ID\""
+    if !incoming.adhoc && !satisfies_mac_requirement(fresh,apple) {return SIGNING_CHANGE.clone()}
+    if !old.adhoc && (!satisfies_mac_requirement(app,apple) || !satisfies_mac_requirement(fresh,old.requirement) || !satisfies_mac_requirement(app,incoming.requirement)) {return SIGNING_CHANGE.clone()}
+    ""
+}
+
 /// Replace the app with the release, if it is newer than this program.
 fn replace_app(app: str, dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     let m = newest_release(dir)?
@@ -122,7 +196,8 @@ fn replace_app(app: str, dir: str) -> Result<str, str> needs { std.sys.Fs, std.s
     }
     if execute(std.sys.argv_command(["/usr/bin/ditto", "-x", "-k", zip.clone(), "$dir/new"])).status != DONE { return .Err("Cannot unpack version ${m.version}.") }
     let fresh = "$dir/new/Threadlane.app"
-    if execute(std.sys.argv_command(["/usr/bin/codesign", "--verify", "--strict", fresh.clone()])).status != DONE { return .Err("The new app is damaged, so nothing was installed.") }
+    let identity_problem=mac_update_problem(app,fresh)
+    if !identity_problem.is_empty() {return .Err(identity_problem)}
     std.sys.Fs.exchange(fresh, app) ?? return .Err("Cannot replace $app.")
     .Ok(m.version.clone())
 }
@@ -142,6 +217,7 @@ fn update(home: str, install: bool) -> Upgrade needs { std.sys.Fs, std.sys.Proce
     else if !private_folder(dir) { found.problem = "Cannot write beside $app. Install Threadlane in a folder of your own." }
     else {
         defer std.sys.Fs.remove_tree(dir) ?? {}
+        if on_mac() && mac_update_identity(app) is .Some(identity) && identity.adhoc {found.warning=ADHOC_UPDATE_WARNING.clone()}
         if install {
             match replace_app(app, dir) {
                 .Ok(v) => { found.installed = !v.is_empty(); found.version = v.clone() }
@@ -190,4 +266,62 @@ test "only a higher version is newer" {
     assert newer("0.2.0", "0.1.9") && newer("0.1.10", "0.1.9") && newer("1.0.0", "0.9.9")
     assert !newer("0.1.0", "0.1.0") && !newer("0.1.0", "0.2.0")
     for bad in ["", "1.2", "1.2.3.4", "1.2.x", "../../x", "1.2.-3", "v1.2.3", "1..3"] { assert !newer(bad, "0.0.1") }
+}
+
+test "macOS update identity refuses downgrade and mismatched bundle or team" {
+    let old=MacUpdateIdentity {id:MAC_BUNDLE_ID,team:"ABCDE12345",requirement:"identifier \"dev.threadlane.blood\" and anchor apple generic"}
+    let adhoc=MacUpdateIdentity {id:MAC_BUNDLE_ID,team:"not set",adhoc:true}
+    assert !mac_update_identity_problem(old,adhoc).is_empty()
+    assert mac_update_identity_problem(adhoc,old).is_empty()
+    assert mac_update_identity_problem(adhoc,adhoc).is_empty()
+    assert mac_update_identity_problem(old,old).is_empty()
+    assert !mac_update_identity_problem(old,MacUpdateIdentity {team:"ABCDE12346",..old.clone()}).is_empty()
+    assert !mac_update_identity_problem(adhoc,MacUpdateIdentity {id:"dev.other.app",..adhoc.clone()}).is_empty()
+    assert !mac_update_identity_problem(old,MacUpdateIdentity {team:"not set",..old.clone()}).is_empty()
+    assert !mac_update_identity_problem(old,MacUpdateIdentity {requirement:"",..old.clone()}).is_empty()
+}
+
+priv fn fixture_mac_update_app(root:str,name:str,id:str,version:str) -> str needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let app="$root/$name.app"
+    std.sys.Fs.make_dir_all("$app/Contents/MacOS")?
+    let _=std.sys.Fs.copy_file_with("/usr/bin/true","$app/Contents/MacOS/fixture",std.sys.CopyOptions {})?
+    assert save_projects("$app/Contents/Info.plist","<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>$id</string><key>CFBundleExecutable</key><string>fixture</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>$version</string></dict></plist>")
+    assert execute(std.sys.argv_command(["/usr/bin/codesign","--force","--sign","-",app.clone()])).status==DONE
+    move app
+}
+
+test "native macOS update checks real signatures and never accepts a changed bundle" {
+    provide {std.sys.Host} {
+        if !on_mac() {return}
+        let tmp=std.test.TempDir.with_prefix("threadlane-update-identity-")?
+        defer tmp.close_quiet()
+        let old=fixture_mac_update_app(tmp.path(),"Old",MAC_BUNDLE_ID,"1")?
+        let fresh=fixture_mac_update_app(tmp.path(),"Fresh",MAC_BUNDLE_ID,"2")?
+        let other=fixture_mac_update_app(tmp.path(),"Other","dev.other.app","2")?
+        let actual=mac_update_identity(old)
+        if actual.is_none() {
+            let probes:Vec<Vec<str>>=[["/usr/bin/codesign","--verify","--deep","--strict",old.clone()],["/usr/bin/plutil","-extract","CFBundleIdentifier","raw","-o","-","$old/Contents/Info.plist"],["/usr/bin/codesign","--display","--verbose=2",old.clone()],["/usr/bin/codesign","--display","-r-",old.clone()]]
+            for args in probes {
+                let got=mac_identity_probe(args)
+                std.sys.Stdio.eprintln("fixture identity probe ${got.status}: ${got.output}")
+            }
+        }
+        assert actual.is_some()
+        if actual is .Some(identity) {assert identity.adhoc}
+        assert mac_update_problem(old,fresh).is_empty()
+        assert !mac_update_problem(old,other).is_empty()
+        assert satisfies_mac_requirement(old,"identifier \"dev.threadlane.blood\"")
+        assert !satisfies_mac_requirement(other,"identifier \"dev.threadlane.blood\"")
+        // A real system-signed app exercises the requirement evaluation without
+        // touching any of the user's identities, keychains or privacy settings.
+        let calculator="/System/Applications/Calculator.app"
+        let signed=mac_update_identity(calculator)
+        assert signed.is_some()
+        if signed is .Some(identity) {
+            assert !identity.adhoc && !identity.requirement.is_empty() && satisfies_mac_requirement(calculator,identity.requirement)
+            assert !satisfies_mac_requirement(old,identity.requirement)
+        }
+        assert save_projects("$fresh/Contents/Info.plist","tampered")
+        assert !mac_update_problem(old,fresh).is_empty()
+    }
 }

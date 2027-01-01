@@ -990,7 +990,7 @@ priv fn ask_line(s: State, job: Live, mut v: ui.View<Msg>) {
 fn upgrade_words(s: State) -> str {
     if s.upgrading { return if s.upgrade.version.is_empty() { "Checking…" } else { "Installing version ${s.upgrade.version}…" } }
     if !s.upgrade.problem.is_empty() { return s.upgrade.problem.clone() }
-    if !s.upgrade.version.is_empty() { return "Version ${s.upgrade.version} is available. Running agents continue while Threadlane restarts." }
+    if !s.upgrade.version.is_empty() { return "Version ${s.upgrade.version} is available. Running agents continue while Threadlane restarts.${if s.upgrade.warning.is_empty() {""} else {" ${s.upgrade.warning}"}}" }
     if s.upgrade.checked { "This is the newest version." } else { "Updates are checked against the project's signature before they are installed." }
 }
 

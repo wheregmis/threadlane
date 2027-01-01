@@ -47,6 +47,8 @@ Set the default and maximum autonomy in **Settings → Agent autonomy**, or chan
 
 For Apple silicon Macs with macOS 15 or later, and Linux with glibc 2.38 or later on x86_64 or arm64:
 
+Install `minisign` first (`brew install minisign` on macOS, or `sudo apt install minisign` on Ubuntu/Debian). The standalone installer verifies the release signature before installing.
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/wheregmis/threadlane/main/blood/install.sh | sh
 ```

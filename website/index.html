@@ -25,12 +25,13 @@
       <h1><span class="wordmark"><svg viewBox="0 0 80 72" aria-hidden="true"><path d="M7 9H73M7 32H55M7 55H37M46 9V66"/></svg>THREADLANE</span></h1>
       <p class="pitch">run your coding agents as <a class="tag" href="#team">one team</a> <br>on <a class="tag" href="#machines">your own machines</a>. each task gets <a class="tag" href="#team">its own worktree</a>. <br>nothing reaches GitHub until <a class="tag" href="#approve">you approve</a> it.</p>
       <p class="quiet"><strong>bring your own agents.</strong> Codex, Claude Code, OpenCode or Antigravity, with the logins you already have.</p>
+      <p class="quiet">Terminal install requires <code>minisign</code> first: <code>brew install minisign</code> on macOS or <code>sudo apt install minisign</code> on Ubuntu/Debian.</p>
       <div data-tabs>
         <div class="tabs" role="tablist" aria-label="Install from a terminal or with an agent">
           <button role="tab" id="t-term" aria-controls="p-term" aria-selected="true">terminal</button><button role="tab" id="t-agent" aria-controls="p-agent" aria-selected="false" tabindex="-1">agent</button>
         </div>
         <div class="copybox" role="tabpanel" id="p-term" aria-labelledby="t-term"><code>curl -fsSL <em>https://raw.githubusercontent.com/<wbr>wheregmis/threadlane/<wbr>main/blood/<wbr>install.sh</em> | sh</code><button class="copy" type="button">copy</button></div>
-        <div class="copybox" role="tabpanel" id="p-agent" aria-labelledby="t-agent" hidden><code>Install Threadlane from <em>https://github.com/wheregmis/threadlane</em> and read its guide.</code><button class="copy" type="button">copy</button></div>
+        <div class="copybox" role="tabpanel" id="p-agent" aria-labelledby="t-agent" hidden><code>Install minisign, then install Threadlane from <em>https://github.com/wheregmis/threadlane</em> and read its guide.</code><button class="copy" type="button">copy</button></div>
       </div>
       <p class="actions"><a class="button" href="https://github.com/wheregmis/threadlane/releases/latest">Download Threadlane</a><a class="out" href="https://github.com/wheregmis/threadlane">Star on GitHub</a></p>
     </header>

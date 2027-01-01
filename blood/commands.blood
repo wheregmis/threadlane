@@ -51,6 +51,7 @@ priv fn update_command(mut s: State, move args: Vec<str>) -> u8
     say(if found.installed { "Version ${found.version} is installed. Quit and open Threadlane to use it." }
         else if found.version.is_empty() { "Version $VERSION is the newest." }
         else { "Version ${found.version} is available. Install it with threadlane update." })
+    if !found.warning.is_empty() && !found.version.is_empty() {say(found.warning)}
     0u8
 }
 

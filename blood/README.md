@@ -118,11 +118,65 @@ at login, updates and all shortcuts.
 `blood/install.sh` installs the latest release in `~/Applications` and links the
 terminal command as `threadlane` in `~/.local/bin`. The Rust app uses the same names, so
 the script stops and says what to remove if it finds that one. **Settings** in the app, or `threadlane update`, looks for a new
-version and installs it. Both check the project's signature. `install.sh` only
-compares the download with the checksum in the same GitHub release, because
-systems have no built-in tool for this kind of signature, so use the app or
-`threadlane update` once it is installed. The hub
+version and installs it. Both check the project's detached manifest signature
+and the archive checksum before installing. The standalone `install.sh`
+requires the `minisign` CLI (`brew install minisign` on macOS or install the
+`minisign` package on Linux); it refuses missing or invalid release signatures.
+The in-app updater verifies the pinned key itself and needs no extra tool. The hub
 restarts with it, and running agents continue.
+
+### macOS signing and permissions across updates
+
+The bundle identifier stays `dev.threadlane.blood`. The current public macOS
+release channel uses ad-hoc signing: its designated requirement is bound to
+that executable's hash, so macOS can ask again for privacy or notification
+permissions after an update. The project's signed release manifest protects
+archive integrity, but does not provide an Apple signing identity. See Apple's
+[TN3127: Inside Code Signing: Requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/).
+
+The installer and app updater verify the old and incoming app signatures and
+bundle identifiers before replacing anything. For a certificate-signed app,
+both versions must satisfy each other's designated requirements and use the
+same signing team; a release with an ad-hoc or different identity is refused.
+Existing ad-hoc installations can still update, with a warning that macOS may
+ask again. Switching signing channels can require a new, ordinary OS approval.
+
+For a personal Mac with an existing Apple Development or Developer ID
+Application identity, there are two explicit local options:
+
+- Build a reviewed release checkout with `SIGN="<your existing identity>" scripts/bundle-blood.sh`.
+- Stage an official release archive after verifying its detached manifest
+  signature and checksum (requires `minisign` and Python 3):
+  `CURRENT=/Applications/Threadlane.app SIGN="<your existing identity>" scripts/sign-local-macos-release.sh 0.2.7 "$HOME/Threadlane-personal.app"`.
+
+The second command signs only the verified staged archive using your existing
+keychain identity, signs the nested helper first, checks the result, and never
+installs it. Choose an unused output path in a folder you own that is not writable
+by other users. The verified private staging bundle is published by an atomic
+exclusive rename; an existing output is never replaced. `CURRENT` is optional; when provided, an existing signed app and
+the staged build must satisfy each other's designated requirements before the
+staged output is made available. Review the old and staged designated requirements using
+`codesign --display -r- /path/to/Threadlane.app`. Quit Threadlane and use the
+normal macOS installation procedure to explicitly choose the signed app. Use
+that same signing identity/team on every later release. For certificate-signed
+local installations, the in-app updater refuses today's ad-hoc public release;
+stage each later release with your identity rather than silently changing it.
+Neither command imports certificates, modifies the keychain's trust settings,
+removes quarantine, resets permissions or bypasses macOS approval.
+
+For public distribution, configure a dedicated **Developer ID Application**
+identity belonging to the release team's stable Apple team. Use an ephemeral
+CI keychain and secured certificate credentials, sign the nested executable
+and app with hardened runtime (`--options runtime`) and secure timestamp
+(`--timestamp`), submit the signed archive to Apple's notary service, staple
+and assess the app, then pack the final signed/stapled app and sign its release
+manifest. Do not use an Apple Development identity for public notarization.
+Apple's [notarization guide](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+explains these requirements. Current release CI has no Developer ID/notary
+credential configuration; enabling that distribution channel requires the
+release owner to provide valid credentials. Keep credentials outside the
+source and artifacts; never fall back silently to ad hoc once a signed public
+channel is configured.
 
 On Linux with glibc 2.38 or later, such as Ubuntu 24.04, on x86_64 or arm64, the same
 `install.sh` puts one program in `~/.local/bin`, with the command `threadlane`: the window, the worker,

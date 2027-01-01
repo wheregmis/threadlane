@@ -38,16 +38,43 @@ fi
 mkdir -p "$into" "$bin"
 # Beside the program, so that the last step is a rename on one disk.
 tmp=$(mktemp -d "$into/.threadlane-install.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
-trap 'exit 1' INT TERM
+installed=no
+cleanup() {
+  # If the old app was moved aside, it is the only known-good copy until
+  # installation completes. Never let an EXIT/signal trap delete it.
+  backup="$tmp/old/$name"
+  if [ "$installed" = no ] && [ -e "$backup" ]; then
+    if [ ! -e "$apps/$name" ] && [ ! -L "$apps/$name" ]; then
+      mv -n "$backup" "$apps/" || true
+    fi
+    if [ -e "$backup" ]; then
+      echo "install.sh: the previous app is preserved at $backup; inspect it before retrying." >&2
+      return
+    fi
+  fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
 
-archive=Threadlane packed=$name program=threadlane
+command -v minisign >/dev/null 2>&1 || die "minisign is required to verify the project's release signature"
+update_key='RWSDk5EwwaixrUQu9MK9dROF9fgaROspv2Fa6HGOtxM9iSYk4uAed7wM'
+archive=Threadlane packed=$name program=threadlane manifest=threadlane-release.json
 field() { sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" "$tmp/release"; }
 curl -fsSL -o "$tmp/release" "${THREADLANE_RELEASES:-$releases/latest/download}/threadlane-release.json" 2>/dev/null || {
   # Version 0.2.0 and earlier have only the old names.
   curl -fsSL -o "$tmp/release" "${THREADLANE_RELEASES:-$releases/latest/download}/threadlane-blood-update.json" || die "cannot find a release"
-  archive=Threadlane-Blood packed=$was program=threadlane-blood
+  archive=Threadlane-Blood packed=$was program=threadlane-blood manifest=threadlane-blood-update.json
 }
+# The legacy filename is supported only with its own valid detached signature.
+# A present but invalid new manifest never falls back to an older channel.
+curl -fsSL -o "$tmp/release.sig" "${THREADLANE_RELEASES:-$releases/latest/download}/$manifest.sig" || die "cannot find the release signature"
+if [ "$key" = macos_arm64 ]; then
+  /usr/bin/base64 -D -i "$tmp/release.sig" -o "$tmp/release.minisig" || die "cannot decode the release signature"
+else
+  base64 -d "$tmp/release.sig" > "$tmp/release.minisig" || die "cannot decode the release signature"
+fi
+minisign -Vm "$tmp/release" -x "$tmp/release.minisig" -P "$update_key" || die "the release signature is invalid; nothing was installed"
 version=$(field version)
 want=$(field "$key")
 case "$version" in *[!0-9.]* | "") die "the release has no valid version" ;; esac
@@ -89,7 +116,52 @@ LAUNCHER
 fi
 
 ditto -x -k "$tmp/package" "$tmp/new"
-codesign --verify --strict "$tmp/new/$packed" || die "the app is damaged"
+# A cryptographically valid signature can still describe a different app to
+# macOS. Never silently replace an identity-signed installation with ad hoc or
+# mismatched code. Ad hoc is deliberately retained for the existing release channel.
+check_app_identity() {
+  path=$1
+  [ -d "$path" ] && [ ! -L "$path" ] || die "app path is not a regular bundle directory; nothing was installed"
+  /usr/bin/codesign --verify --deep --strict "$path" || die "cannot verify the app signature; nothing was installed"
+  bundle=$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$path/Contents/Info.plist") || die "cannot read the app bundle identifier"
+  [ "$bundle" = dev.threadlane.blood ] || die "the app has a different bundle identifier; nothing was installed"
+  info=$(/usr/bin/codesign --display --verbose=2 "$path" 2>&1) || die "cannot inspect the app signature"
+  identifier=$(printf '%s\n' "$info" | sed -n 's/^Identifier=//p')
+  [ "$identifier" = "$bundle" ] || die "the signed identifier does not match the bundle"
+  team=$(printf '%s\n' "$info" | sed -n 's/^TeamIdentifier=//p')
+  [ -n "$team" ] || die "cannot identify the signing team"
+  if printf '%s\n' "$info" | grep -qx 'Signature=adhoc'; then adhoc=yes; requirement=""
+  else
+    printf '%s\n' "$info" | grep -q '^Signature size=' || die "cannot identify the code signature"
+    adhoc=no
+    printf '%s\n' "$team" | grep -Eq '^[A-Z0-9]{10}$' || die "the app has no stable Apple signing team; nothing was installed"
+    /usr/bin/codesign --verify --strict '-R=anchor apple generic and identifier "dev.threadlane.blood"' "$path" >/dev/null 2>&1 || die "cannot verify the Apple signing identity; nothing was installed"
+    requirements=$(/usr/bin/codesign --display -r- "$path" 2>&1) || die "cannot read the designated requirement"
+    requirement=$(printf '%s\n' "$requirements" | sed -n 's/^designated => //p')
+    [ -n "$requirement" ] || die "cannot read the designated requirement"
+  fi
+}
+new="$tmp/new/$packed"
+check_app_identity "$new"
+new_adhoc=$adhoc new_team=$team new_requirement=$requirement
+if [ -e "$apps/$name" ] && [ -e "$apps/$was" ]; then
+  die "both Threadlane app names exist; inspect and choose which installation to keep before updating"
+fi
+old="$apps/$name"
+[ -e "$old" ] || old="$apps/$was"
+if [ -e "$old" ]; then
+  check_app_identity "$old"
+  if [ "$adhoc" = no ]; then
+    mismatch="the update has a different macOS signing identity; your current app was kept. Install a release signed with the same identity, or explicitly choose a new signing channel"
+    [ "$new_adhoc" = no ] && [ "$team" = "$new_team" ] || die "$mismatch"
+    /usr/bin/codesign --verify --strict "-R=$requirement" "$new" >/dev/null 2>&1 || die "$mismatch"
+    /usr/bin/codesign --verify --strict "-R=$new_requirement" "$old" >/dev/null 2>&1 || die "$mismatch"
+  else
+    echo "Warning: the existing app is ad-hoc signed; macOS permissions may need approval again after this update." >&2
+  fi
+elif [ "$new_adhoc" = yes ]; then
+  echo "Warning: this app is ad-hoc signed; macOS permissions may need approval again after future updates." >&2
+fi
 # In the space Main, because the one shown last can be on another computer.
 if [ -e "$apps/$was" ]; then
   "$tmp/new/$packed/Contents/MacOS/threadlane" -s Main hub stop || die "Threadlane's hub does not stop. Run this again later"
@@ -101,8 +173,14 @@ if [ -e "$apps/$was" ]; then
     sleep 1
   done
 fi
-if [ -e "$apps/$name" ]; then mv "$apps/$name" "$tmp/old"; fi
-mv "$tmp/new/$packed" "$apps/$name" || { [ ! -e "$tmp/old" ] || mv "$tmp/old" "$apps/$name"; die "cannot install into $apps"; }
+# Rename within the private stage first, then move into the parent directory.
+# This keeps the basename fixed and -n refuses a concurrently recreated app.
+mkdir "$tmp/staged" "$tmp/old"
+mv "$tmp/new/$packed" "$tmp/staged/$name" || die "cannot stage the app"
+if [ -e "$apps/$name" ]; then mv "$apps/$name" "$tmp/old/" || die "cannot preserve the current app"; fi
+mv -n "$tmp/staged/$name" "$apps/" || die "cannot install into $apps"
+[ ! -e "$tmp/staged/$name" ] || die "another app appeared at the destination; the old app was preserved"
+/usr/bin/codesign --verify --deep --strict "$apps/$name" || die "installed app signature verification failed"
 ln -sfn "$apps/$name/Contents/MacOS/threadlane" "$bin/threadlane"
 # Other computers start it over SSH by this name.
 ln -sfn "$apps/$name/Contents/MacOS/threadlane" "$bin/threadlane-blood"
@@ -112,4 +190,5 @@ if [ -e "$apps/$was" ]; then
   "$bin/threadlane" -s Main hub start
   rm -rf "${apps:?}/$was"
 fi
+installed=yes
 echo "Installed $apps/$name and $bin/threadlane"

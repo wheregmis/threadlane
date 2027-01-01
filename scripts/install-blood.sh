@@ -13,24 +13,27 @@ trap '"$bin/threadlane" hub stop >/dev/null 2>&1 || true; rm -rf "$root"' EXIT
 trap 'exit 1' HUP INT TERM
 mkdir -p "$bin" "$root/release"
 fail() { echo "install-blood.sh: $*" >&2; exit 1; }
+. scripts/fixture-release-signing.sh
+fixture_signer "$root"
 sum() { openssl dgst -sha256 -r "$from/$1"-[0-9]*-* | cut -d' ' -f1; }
 manifest() {
   s=$(sum "$1")
   printf '{"version": "%s", "macos_arm64": "%s", "linux_x86_64": "%s", "linux_arm64": "%s"}\n' "$version" "$s" "$s" "$s" > "$root/release/$2"
+  fixture_sign_manifest "$root/release/$2"
 }
 version=$(blood/threadlane --version)
 
 # The Rust app's command is not replaced.
 printf '#!/bin/sh\necho threadlane 0.1.84\n' > "$bin/threadlane"
 chmod +x "$bin/threadlane"
-if sh blood/install.sh 2>"$root/said"; then fail "replaced the Rust app's command"; fi
+if sh "$fixture_install" 2>"$root/said"; then fail "replaced the Rust app's command"; fi
 grep -q "Rust version" "$root/said" || fail "did not name the Rust app"
 rm "$bin/threadlane"
 
 # A release from before the new name.
 cp "$from"/Threadlane-Blood-* "$root/release/"
 manifest Threadlane-Blood threadlane-blood-update.json
-sh blood/install.sh
+sh "$fixture_install"
 [ "$("$bin/threadlane" --version)" = "$version" ] || fail "an old release does not install"
 
 # Back to what version 0.2.0 left behind, with a hub that runs.
@@ -47,7 +50,7 @@ fi
 
 cp "$from"/Threadlane-[0-9]* "$root/release/"
 manifest Threadlane threadlane-release.json
-sh blood/install.sh
+sh "$fixture_install"
 for command in threadlane threadlane-blood; do [ "$("$bin/$command" --version)" = "$version" ] || fail "$command does not start"; done
 "$bin/threadlane" -C "$PWD" tasks | grep "Stays on the board"
 if [ "$(uname -s)" = Darwin ]; then
