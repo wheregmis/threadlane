@@ -6,6 +6,13 @@ fn short_label(value: str, limit: u64) -> str {
     "${value[0..end]}…"
 }
 
+// Keep state()/review_phase()/finished() authoritative for workflow gates.
+// Only the task window reconciles the verified terminal GitHub observation.
+fn task_display_status(s:State,p:Project,k:u64,status:str)->str {
+    if status.starts_with("In review · ") && s.merged_review_tasks.contains(p.tasks[k].id) {return "Merged"}
+    status
+}
+
 /// A task that never ran has no status of its own, so it must not read as waiting for a machine.
 fn state(p: Project, k: u64) -> str {
     // A goal is not done while tasks from its plan are.
@@ -54,7 +61,7 @@ fn column(status: str) -> u64 {
     if status == "In review" || status.starts_with("In review · ") { return 4 }
     match status {
         "Running" | "Declining" => 1u64
-        "Done" | "Checked, no change" => 3
+        "Done" | "Merged" | "Checked, no change" => 3
         "Queued" | "Approved" | "Not started" => 0
         "Waiting on you" => 2
         _ => 0
@@ -65,7 +72,7 @@ fn column(status: str) -> u64 {
 /// neutral lifecycle states are not failures.
 fn failed_status(status: str) -> bool {
     if status.is_empty() || status.starts_with("In review") { return false }
-    !one_of([DONE, QUEUED, NEXT, RUNNING, WAITING, APPROVED, DECLINING, STOPPED, DECLINED, CANCELLED, "Not started", "Checked, no change", CHECK_FACT, NEED_FACT, "Waiting for Lead"], status)
+    !one_of([DONE, QUEUED, NEXT, RUNNING, WAITING, APPROVED, DECLINING, STOPPED, DECLINED, CANCELLED, "Not started", "Merged", "Checked, no change", CHECK_FACT, NEED_FACT, "Waiting for Lead"], status)
 }
 
 /// Whether a task's live run actually waits for the person, not for the Lead or a worker.
@@ -160,6 +167,9 @@ priv fn machine_line(mut v: ui.View<Msg>, machine: str) {
 priv fn start_detail(p: Project, k: u64, status: str) -> str {
     if p.tasks[k].gone > 0 { return "Archived or set aside" }
     if last_run(p,k) is .Some(j) && p.runs[j].stop && p.runs[j].waiting==STOP_UNCONFIRMED {return STOP_UNCONFIRMED.clone()}
+    if status=="Merged" {
+        return "GitHub confirms the task-owned PR merged. The independent review record is stale or unverified; dependent tasks still wait for review."
+    }
     let (review,_) = task_review_delivery(p,k)
     if !review.is_empty() { return review }
     if status=="In review · blocked" && p.tasks[k].review_link is .Some(link) && link.queued==0 && link.reason.contains("Waiting for an exact published pull request") { return "Waiting for an exact published PR on the Reviewer’s worker" }
@@ -222,7 +232,7 @@ priv fn task_displays(p: Project, now: i64, s: State) -> Vec<TaskDisplay> {
         let j = last[k]
         if j == p.runs.len() { out.push(TaskDisplay { status: "Not started", workflow: if workflow.lookup(p.tasks[k].id) is .Some(w) { w.clone() } else { "" }, dependency: start_detail(p, k, "Not started") }); continue }
         let usual = if statuses[k] == p.runs.len() { QUEUED } else { task_outcome(p,p.runs[statuses[k]]) }
-        let status = if p.tasks[k].kind == GOAL && usual == DONE && children.contains(p.tasks[k].id) { RUNNING } else { usual }
+        let status = if p.tasks[k].kind == GOAL && usual == DONE && children.contains(p.tasks[k].id) { RUNNING } else { task_display_status(s,p,k,usual) }
         let r = p.runs[j]
         let info = TaskDisplay { status: status.clone(), lane: task_lane(s, p, k, status), workflow: if workflow.lookup(p.tasks[k].id) is .Some(w) { w.clone() } else { "" }, dependency: start_detail(p, k, status), recovery: short_label(recovery_summary(s,p,k),160), when: if !r.live && column(status) != 1 { ago(now, r.at) } else { "" } }
         // A scheduled follow-up does not own the displayed status or its machine.
@@ -265,7 +275,7 @@ fn ended_ago(p: Project, k: u64, now: i64) -> str {
 }
 
 fn task_row(p: Project, k: u64, now: i64, mut v: ui.View<Msg>, tight: bool, s: State) {
-    let status = state(p, k)
+    let status = task_display_status(s,p,k,state(p,k))
     let workflow = workflow_labels(p, project_workflows(s, p.id))
     let info = TaskDisplay { status: status.clone(), lane: task_lane(s, p, k, status), workflow: if workflow.lookup(p.tasks[k].id) is .Some(w) { w.clone() } else { "" }, dependency: start_detail(p, k, status), recovery: short_label(recovery_summary(s,p,k),160), when: ended_ago(p, k, now) }
     if last_run(p, k) is .Some(j) {
@@ -475,7 +485,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 } else { button(mut v, "back", "chevron.left", "Tasks", .Secondary, .Go(.Tasks)) }
                 let quiet = muted(mut v)
                 v.text("id", tag(p, k), quiet)
-                chip(mut v, "state", if away(p, k) == LATER { "Later" } else if away(p, k) > 0 { "Archived" } else { state(p, k) })
+                chip(mut v, "state", if away(p, k) == LATER { "Later" } else if away(p, k) > 0 { "Archived" } else { task_display_status(s,p,k,state(p,k)) })
                 if !phone(mut v) { task_tools(s, k, running, mut v) }
             }
             if phone(mut v) && !running {
@@ -495,7 +505,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 v.describe_heading()
             } else { task_editor(s, mut v) }
             if away(p, k) == 0 {
-                let detail = start_detail(p, k, state(p, k))
+                let detail = start_detail(p,k,task_display_status(s,p,k,state(p,k)))
                 if !detail.is_empty() { para(mut v, "start-state", detail, meta(mut v)) }
                 let (_,receipt)=task_review_delivery(p,k)
                 if !receipt.is_empty() { button_sized(mut v,"github-review","","Open posted GitHub review",.Secondary,.Fill,.Link(receipt)) }
@@ -504,7 +514,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 }
                 for w in project_workflows(s, p.id) { if w.tasks.contains(p.tasks[k].id) { button(mut v, "workflow", "", "Inspect workflow W-${w.tasks[0]}", .Secondary, .Go(.Workflows)); break } }
             }
-            if p.tasks[k].review_link is .Some(link) && review_phase(p,k)=="In review · blocked" && !link.reason.is_empty() {
+            if p.tasks[k].review_link is .Some(link) && task_display_status(s,p,k,review_phase(p,k))=="In review · blocked" && !link.reason.is_empty() {
                 para(mut v,"review-blocker",if link.head.is_empty() { "The author commit is unverified. Inspect the exact checkout or request a pinned pull request review; an unrelated verdict will not release work." } else { link.reason.clone() },meta(mut v))
             }
             if p.tasks[k].review_link is .Some(link) && spot(p,link.queued) is .Some(at) && at!=k && away(p,at)!=DELETED {
