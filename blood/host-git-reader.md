@@ -138,3 +138,8 @@ Verifier approvals and unresolved attempts belong only to their original board.
 Exporting or deleting that Space waits until its verification is settled and
 acknowledged. Imported and recovered copies receive no verifier authorization;
 the original board remains responsible for any outstanding station attempt.
+
+Mac resolves only the fixed /Applications/Xcode.app Git alias to a canonical
+Xcode.app or numeric Xcode_<version>.app Developer executable. Both the
+exec literal and Developer read scope use that same canonical path; an
+unsupported target is refused rather than using PATH or xcode-select.
