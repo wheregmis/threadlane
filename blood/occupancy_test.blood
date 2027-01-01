@@ -15,7 +15,7 @@ priv fn claimed_run(mut db: bsqlite.Database, node: str, job: str) needs { std.s
     let task = add_task(mut db, 1, "Add export", TASK, [])?
     assert enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", prompt: "go", node: node.clone(), approved: true })? == 1
     std.sys.Fs.make_dir_all(job) ?? fail bsqlite.Error.Io
-    assert save_projects("$job/ticket", "{}")
+    assert save_projects("$job/ticket", std.json.encode(Ticket {node:node.clone(),agent:CODEX,review:true,prompt:"go",retry_mode:.Some(0)}))
     let _ = run_sql(mut db, "UPDATE runs SET job = ? WHERE id = 1", [txt(job)])?
 }
 
@@ -109,7 +109,7 @@ test "a remote worker that holds a run is not shown as running until its agent s
         let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('office', '')", [])?
         claimed_run(mut db, "office", job)?
         let _ = run_sql(mut db, "UPDATE runs SET status = '$APPROVED' WHERE id = 1", [])?
-        let q = Exchange { node: "office", id: ".job-1", ticket: std.json.encode(Ticket { node: "office", agent: 0, prompt: "go", review: true }) }
+        let q = Exchange { node: "office", id: ".job-1", ticket: std.json.encode(Ticket { node: "office", agent: 0, prompt: "go", review: true,retry_mode:.Some(0) }) }
         let cfg = Station { node: "office", workspace: "/code" }
         let agents: Vec<str> = ["Codex"]
         // The other computer claimed it and has no free slot.

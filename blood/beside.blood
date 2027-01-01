@@ -415,7 +415,7 @@ test "remote linked mapping is all or none and preserves worktrees across discon
         assert linked_route_problem(s,s.projects[0],"office").is_empty()
         let packed = mapped_parts(s,s.projects[0],"office")
         assert packed.problem.is_empty() && packed.rows.len() == 2 && packed.also.is_empty()
-        let t = Ticket {node:"office",agent:0,prompt:"work",review:true,place:"app-map",tree:"T-1-linked",mapped:packed.rows.clone()}
+        let t = Ticket {node:"office",agent:0,prompt:"work",review:true,place:"app-map",tree:"T-1-linked",mapped:packed.rows.clone(),retry_mode:.Some(0)}
         let wire = std.json.encode(t)
         assert !wire.contains(app) && !wire.contains(api) && !wire.contains(target) && t.also.is_empty()
         let cfg = Station {node:"office",workspace:"",projects:[Checkout {name:"app-map",dir:target.clone()},Checkout {name:"api-map",dir:linked.clone()}]}

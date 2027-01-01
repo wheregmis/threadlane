@@ -745,6 +745,16 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     // Look before reading the result: a worker saves its result first and only then lets go.
     let gone = r.node == "Local" && abandoned(dir)
     let raw = std.sys.Fs.read_text("$dir/result") ?? ""
+    // Old hub versions never wrote relay-attempted. Its absence is not proof
+    // of no delivery, and an unclaimed synthetic result cannot settle a legacy
+    // SSH reservation. A real relay receipt first persists the claimed marker.
+    if s.ssh.contains(r.node) && legacy_spool(dir,r.node) &&
+        (raw.is_empty() || !(std.sys.Fs.exists("$dir/claimed")??false) || !legacy_result_valid(raw)) {
+        if r.stop && !(std.sys.Fs.exists("$dir/stop")??true) {let _=save_projects("$dir/stop","")}
+        let note=if r.stop {STOP_UNCONFIRMED.clone()} else {LEGACY_SPOOL_HOLD.clone()}
+        if r.waiting!=note {let _=run_sql(mut db,"UPDATE runs SET waiting=? WHERE id=? AND live=1 AND job=? AND tries=?",[txt(note),num(r.id),txt(dir),num(r.tries)])?}
+        return
+    }
     if !raw.is_empty() {
         let .Some(claim) = result_guard(s.home, r, dir) else { return }
         defer claim.release()

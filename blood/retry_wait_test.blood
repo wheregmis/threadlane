@@ -441,3 +441,39 @@ test "typed wait resumed preflight requires an earlier exact started-source rece
         assert retried.tries==2 && retried.session=="older-session" && std.json.encode(saved.source ?? fail bsqlite.Error.Corrupt)==std.json.encode(proof)
     }
 }
+
+test "legacy SSH reservations survive hub restart and synthetic local stop until exact remote receipt" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,std.sys.Env.Test,std.sys.Process.Test} {
+        let dir="/links/office/.job-legacy"
+        std.sys.Fs.make_dir_all(dir)?;std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _=run_sql(mut db,"INSERT INTO machines(node,pool) VALUES('office','')",[])?
+        add_project(mut db,"/code")?
+        let task=add_task(mut db,1,"Legacy remote",TASK,[])?
+        let id=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"office",status:"",prompt:"Go",tree:"T-1-legacy"})?
+        let raw=std.json.encode(Ticket {node:"office",agent:CODEX,tree:"T-1-legacy",review:true,prompt:"Go"})
+        assert save_projects("$dir/ticket",raw)
+        let _=run_sql(mut db,"UPDATE runs SET job=?,status='$APPROVED' WHERE id=?",[txt(dir),num(id)])?
+        let s=State {projects:[],home:"/board",links:"/links"}
+        hub_step(mut db,mut s)?
+        assert s.projects[0].runs[0].live && s.projects[0].runs[0].job==dir && s.projects[0].runs[0].waiting==LEGACY_SPOOL_HOLD
+        // An earlier local reject is not a verified remote terminal.
+        assert save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"Legacy local synthetic refusal"}))
+        assert stop_run(mut db,id)?
+        let restart=State {projects:[],home:"/board",links:"/links"}
+        hub_step(mut db,mut restart)?
+        std.sys.Clock.sleep(std.time.seconds(31))
+        hub_step(mut db,mut restart)?
+        assert restart.projects[0].runs[0].live && restart.projects[0].runs[0].job==dir && restart.projects[0].runs[0].waiting==STOP_UNCONFIRMED
+        assert std.sys.Fs.exists("$dir/stop")??false
+        assert std.sys.Fs.read_text("$dir/ticket")?==raw
+        assert taken(restart,"office","")==1 && !(std.sys.Fs.exists("$dir/claimed")??true)
+        // Positive worker receipt, as persisted by the exact probe callback.
+        let q=request_for(dir,"office",".job-legacy") ?? fail bsqlite.Error.Corrupt
+        let actual=Update {node:"office",id:q.id.clone(),legacy_digest:q.legacy_digest.clone(),legacy_state:"result",result:std.json.encode(Reply {status:STOPPED,output:"Original worker confirmed stop."})}
+        assert receive_legacy_update(dir,q,actual)
+        hub_step(mut db,mut restart)?
+        assert !restart.projects[0].runs[0].live && restart.projects[0].runs[0].status==STOPPED && taken(restart,"office","")==0
+    }
+}
