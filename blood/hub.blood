@@ -1610,6 +1610,11 @@ test "hub claim serializes preexisting queued Chat tasks across workers" {
         assert chat_claim_admission(mut db,1,a,one)?
         assert !chat_claim_admission(mut db,1,b,two)?
         let s=State {projects:[],home:"/board"}
+        let _=sync(mut db,mut s)?
+        // When reseating the oldest turn, the later queued route is not
+        // historical context. A fresh composer still sees the latest route.
+        assert chat_prior_node(s.projects[0],"","Codex",one)==""
+        assert chat_prior_node(s.projects[0],"","Codex",0)=="office"
         hub_step(mut db,mut s)?
         let i=run_in(s.projects[0],one) ?? fail bsqlite.Error.Io
         let j=run_in(s.projects[0],two) ?? fail bsqlite.Error.Io
