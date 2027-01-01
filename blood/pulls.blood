@@ -729,7 +729,7 @@ test "a terminal owned PR moves the task display to Merged without releasing req
         find_pulls(mut db)?
         let pull=Pull {task,url:url.clone(),state:"MERGED",words:"Merged"}
         store_pull(mut db,pull)?
-        let pr=GithubPull {number:7,url:url.clone(),state:"MERGED",headRefOid:head.clone(),baseRefOid:base.clone(),baseRefName:"main",headRefName:branch(tree),headRepository:"acme/repo",isCrossRepository:false,meta_at:unix_now()}
+        let pr=GithubPull {number:7,url:url.clone(),state:"MERGED",headRefOid:head.clone(),baseRefOid:base,baseRefName:"main",headRefName:branch(tree),headRepository:"acme/repo",isCrossRepository:false,meta_at:unix_now()}
         std.sys.Fs.make_dir_all(cache_dir(home))?
         assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo:"acme/repo",rows:[pr.clone()]}))
         let s=State {home:home.clone(),projects:[]}
