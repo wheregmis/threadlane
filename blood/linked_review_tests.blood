@@ -450,7 +450,7 @@ test "cross-worker published author manual exact PR review links once and resolv
         let _=sync(mut db,mut s)?
         assert option_of(s,"auto-review-outcome:$task")==legacy_json && option_of(s,"retired-public-review:$task:${rv.id}").is_empty()
         let _=run_sql(mut db,"UPDATE runs SET live=0,status=? WHERE id=?",[txt(DECLINED),num(old_post)])?
-        let fresh_post=enqueue(mut db,fresh_id,Run {task:0,agent:"Codex",node:"Local",status:"",publish:true})?
+        let fresh_post=enqueue(mut db,fresh_id,Run {task:0,agent:"Codex",node:"Local",status:"",publish:true},.Next)?
         assert fresh_post>0
         let prior_with_publication=legacy_json.replace("\"publication_review\":0","\"publication_review\":$fresh_id")
         set_option(mut db,"auto-review-outcome:$task",prior_with_publication)?
