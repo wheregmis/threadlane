@@ -743,7 +743,7 @@ test "remote receipt initial delivery cannot create proof from stale or revoked 
             let author_id=enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"Office-Linux",tree:"T-$task-copy"})?
             let _=sync(mut db,mut s)?
             let author=s.projects[0].runs[run_in(s.projects[0],author_id)??fail bsqlite.Error.Corrupt]
-            hand_over(mut db,s,author,"$home/old",Reply {status:DONE,output:""},Answer {plan:Plan {github:[Deed {act:"issue",title:"Bug $k",text:"Detail"}]}})?
+            hand_over(mut db,s,author,"$home/old",Reply {status:DONE,output:""},Answer {message:"",plan:Plan {github:[Deed {act:"issue",title:"Bug $k",text:"Detail"}]}})?
             let publish_id=num_at(read_sql(mut db,"SELECT id FROM runs WHERE task=? AND publish=1 AND live=1",[num(task)])?,0,0)
             let job="$home/jobs/test-$k"
             std.sys.Fs.make_dir_all(job.clone())?
