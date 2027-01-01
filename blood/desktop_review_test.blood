@@ -209,6 +209,21 @@ test "desktop workspace PR review and fix wait for live exact admission without 
         while s.pending_review.is_some() && std.sys.Clock.now()-began<5000000000 {let _=poll_review(mut db,mut s,mut child,mut out)?}
         assert s.pending_review.is_none() && s.projects[0].tasks.is_empty() && s.view.notice.contains("merged")
         assert save_projects("$repo/response",fake_live_pin("acme/repo",7,"OPEN",head,head,base,base,"feature",false))
+        // The same visible Reviewer name is not proof of the same provider,
+        // model or route. A delayed exact result must not substitute any of them.
+        for change in [0,1,2] {
+            let at=std.sys.Clock.now()
+            act(mut db,mut s,.PrWork(1,url.clone(),head.clone(),base.clone(),false))?
+            assert s.pending_review.is_some()
+            if change==0 {let _=run_sql(mut db,"UPDATE team SET agent='Claude' WHERE name='Reviewer'",[])?}
+            if change==1 {let _=run_sql(mut db,"UPDATE team SET model='different-model' WHERE name='Reviewer'",[])?}
+            if change==2 {set_option(mut db,role_key(1,"Reviewer"),"Other-worker")?}
+            while s.pending_review.is_some() && std.sys.Clock.now()-at<5000000000 {let _=poll_review(mut db,mut s,mut child,mut out)?}
+            assert s.pending_review.is_none() && s.projects[0].tasks.is_empty() && s.view.notice.contains("agent changed")
+            let _=run_sql(mut db,"UPDATE team SET agent='Codex',model='' WHERE name='Reviewer'",[])?
+            set_option(mut db,role_key(1,"Reviewer"),"")?
+            let _=sync(mut db,mut s)?
+        }
         for fix in [true,true,false,false] {
             let at=std.sys.Clock.now()
             act(mut db,mut s,.PrWork(1,url.clone(),head.clone(),base.clone(),fix))?
