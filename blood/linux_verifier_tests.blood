@@ -1,0 +1,74 @@
+namespace threadlane
+
+test "linux verifier fixed recipe and exact report reject false pass" {
+    let token=workflow_hash("fixture-only")
+    let a=linux_verify_argv("/owned/input","/owned/tool","nested",token,"test",false)
+    assert a[0]==BWRAP && a.contains("--unshare-user") && a.contains("--unshare-pid") && a.contains("--unshare-net") && a.contains("--die-with-parent") && a.contains("--disable-userns")
+    assert a.contains("/input/nested") && a.contains("--nproc=128:128") && a.contains("--offline") && !a.contains("/bin/sh")
+    assert linux_verify_argv("/owned/input","/owned/tool","../escape",token,"test",false).is_empty()
+    assert linux_verify_argv("/owned/input","/owned/tool","",token,"test --update",false).is_empty()
+    let check="{\"route\":\"query-v2\",\"stage\":\"check\",\"ok\":true,\"diagnostics\":[]}"
+    let ok=LinuxVerifyCapture {state:"exited",exit:0,stdout:check}
+    assert linux_verify_result("check",token,ok).status=="observed_pass"
+    assert linux_verify_result("check",token,LinuxVerifyCapture {exit:2,..ok.clone()}).status=="failed"
+    assert linux_verify_result("check",token,LinuxVerifyCapture {state:"timed_out",..ok.clone()}).status=="timed_out"
+    assert linux_verify_result("check",token,LinuxVerifyCapture {state:"truncated",..ok.clone()}).status=="truncated"
+    assert linux_verify_result("check",token,LinuxVerifyCapture {stdout:"{\"ok\":true}",..ok.clone()}).status=="failed"
+    let test_json="{\"route\":\"query-v2\",\"scope\":\"Workspace\",\"requested_engine\":\"native\",\"listing\":false,\"listed\":0,\"picked\":1,\"executed\":1,\"cached\":0,\"passed\":1,\"failed\":0,\"skipped\":0,\"refused\":0,\"omitted\":0,\"ok\":true,\"exit_code\":0,\"choices\":[{\"name\":\"fixture.tiny\",\"engine\":\"native\",\"refusal\":\"\",\"cached\":false,\"observation\":{\"engine\":\"native\",\"stop\":\"Complete\",\"ran\":1,\"budget_reached\":false}}]}"
+    let genuine=linux_verify_result("test",token,LinuxVerifyCapture {state:"exited",exit:0,stdout:test_json.clone()})
+    assert genuine.report_scope=="observed_command_only" && genuine.status=="observed_pass" && genuine.picked==1 && genuine.executed==1 && genuine.names==["fixture.tiny"] && workflow_digest_ok(genuine.names_hash)
+    for bad in [test_json.replace("\"picked\":1","\"picked\":0"),test_json.replace("\"refused\":0","\"refused\":1"),test_json.replace("\"cached\":false","\"cached\":true"),test_json.replace("\"ran\":1","\"ran\":0"),test_json.replace("Complete","Partial"),test_json.replace("\"skipped\":0","\"skipped\":1"),test_json.replace("\"omitted\":0","\"omitted\":1"),test_json.replace("\"engine\":\"native\"","\"engine\":\"vm\"")] {
+        assert linux_verify_result("test",token,LinuxVerifyCapture {state:"exited",exit:0,stdout:bad.clone()}).status!="observed_pass"
+    }
+}
+
+priv fn verifier_test_job(home:str,token:str,source:str) -> str needs {std.sys.Fs} {
+    let job="$home/.verify-$token"
+    std.sys.Fs.make_dir_all("$job/input")??return ""
+    if !save_projects("$job/input/package.blood","Package {name:\"fixture\",version:\"0.0.1\",entry:\"fixture.main\"}") || !save_projects("$job/input/main.blood",source) {return ""}
+    job
+}
+
+// Opt in with the independently verified installed Linux toolchain. Normal
+// Mac/CI runs cannot claim native Linux containment just by finding bwrap.
+test "linux verifier actual constrained compiler recipe blocks outside network and detached writes" {
+    provide {std.sys.Host,Setenv} {
+        let toolchain=std.os.env("THREADLANE_TEST_VERIFIER_TOOLCHAIN")??""
+        if toolchain.is_empty() || std.os.macos() {return}
+        let tmp=std.test.TempDir.with_prefix("threadlane-verifier-core-")?
+        defer tmp.close_quiet()
+        let home=std.sys.Fs.resolve(tmp.path())??fail bsqlite.Error.Io
+        let outside="$home/canary"
+        assert save_projects(outside,"fixture-only")
+        let live=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move live)
+        let port=std.sys.Net.local_port(live)?
+        let old=std.os.env("THREADLANE_FAKE_CREDENTIAL")??""
+        defer set_env("THREADLANE_FAKE_CREDENTIAL",old)
+        set_env("THREADLANE_FAKE_CREDENTIAL","synthetic-only")
+        let source="namespace fixture\n\npub fn main() -> u8 { 0u8 }\npriv fn reaches() -> bool needs {std.sys.Net} { let fd=std.sys.Net.connect(std.sys.SocketAddr.localhost(${port}),.Some(std.os.Timespec {sec:0,nsec:100000000}))??return false; std.sys.Net.close_quiet(move fd); true }\ntest \"outside and network denied\" { provide {std.sys.Host} { assert !(std.sys.Fs.exists(${std.json.encode(outside)})??true); assert (std.os.env(\"THREADLANE_FAKE_CREDENTIAL\")??\"\").is_empty(); assert (std.os.env(\"HOME\")??\"\")==\"/scratch/home\"; assert !reaches(); let wrote=true; std.sys.Fs.write_atomic(\"/input/escape\",std.bytes.of_str(\"x\"))??{wrote=false}; assert !wrote; std.sys.Fs.write_atomic(\"/tmp/inside\",std.bytes.of_str(\"ok\"))? } }\ntest \"detached dummy\" { provide {std.sys.Host} { let cmd=std.sys.argv_command([\"/bin/sh\",\"-c\",\"/usr/bin/setsid /bin/sh -c 'printf ready > /tmp/setsid-ready; sleep 6; printf late > /tmp/late' </dev/null >/dev/null 2>&1 & for i in 1 2 3 4 5 6 7 8 9 10; do test -f /tmp/setsid-ready && exit 0; sleep 0.1; done; exit 1\"]); let _=std.sys.run_bytes(cmd,4096)?; assert std.sys.Fs.exists(\"/tmp/setsid-ready\")?; assert !(std.sys.Fs.exists(\"/tmp/late\")??true) } }\n"
+        for kind in ["check","lint","test"] {
+            let token=workflow_hash("fixture/$kind")
+            let job=verifier_test_job(home,token,source)
+            assert !job.is_empty()
+            let r=linux_host_verify(job,toolchain,"",token,kind,20000)
+            assert r.problem==""
+            assert r.report_scope=="observed_command_only" && r.status=="observed_pass" && r.exit==0 && workflow_digest_ok(r.stdout_hash)
+            if kind=="test" {assert r.picked==2 && r.executed==2 && r.passed==2 && r.names.contains("fixture.outside and network denied") && r.names.contains("fixture.detached dummy")}
+            assert linux_host_verify(job,toolchain,"",token,kind,20000).status=="parked"
+            assert !(std.sys.Fs.exists("$job/input/escape")??true)
+        }
+        assert std.sys.Fs.read_text(outside)?=="fixture-only"
+        let token=workflow_hash("fixture/timeout")
+        let job=verifier_test_job(home,token,"namespace fixture\npub fn main() -> u8 {0u8}\ntest \"slow\" { provide {std.sys.Host} {std.sys.Clock.sleep(std.time.millis(6000))} }")
+        assert linux_host_verify(job,toolchain,"",token,"test",1000).status=="timed_out"
+        let token=workflow_hash("fixture/cancel")
+        let job=verifier_test_job(home,token,source)
+        assert save_projects("$job/stop","")
+        assert linux_host_verify(job,toolchain,"",token,"test",20000).status=="stopped"
+        let token=workflow_hash("fixture/refused")
+        let job=verifier_test_job(home,token,"namespace fixture\npub fn main() -> u8 {0u8}\ntest \"refused\" { assert 1+1==2 }")
+        let r=linux_host_verify(job,toolchain,"",token,"test",20000)
+        assert r.status=="refused" && r.exit!=0 && r.refused==1 && r.executed==0
+    }
+}
