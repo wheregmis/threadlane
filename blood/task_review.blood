@@ -19,19 +19,17 @@ fn stored_review_author_digest(mut db: bsqlite.Database, id: u64) -> str needs {
 // runs keep their read-only delegation marker empty; their exact pin/head and
 // link binding supply the same identity checks.
 priv fn exact_linked_reviewer(p: Project, link: AutoReviewOutcome, child: u64, by: Run) -> bool {
-    if child >= p.tasks.len() || p.tasks[child].id != link.queued || by.role != "Reviewer" { return false }
-    if by.delegated == "review" { return true }
-    if !by.delegated.is_empty() || !by.prompt.ends_with(VERDICT_FORM) { return false }
-    let (_,_,head,_) = review_pin(p.tasks[child].base) ?? return false
-    head == link.head
+    if child >= p.tasks.len() || p.tasks[child].id != link.queued || by.role != "Reviewer" || by.id<=link.run { return false }
+    if review_pin(p.tasks[child].base) is .Some((_,_,head,_)) {
+        return head==link.head && p.tasks[child].base==link.public_pin && by.id==link.public_run && (by.delegated.is_empty() || by.delegated=="review") && by.prompt.ends_with(VERDICT_FORM)
+    }
+    by.delegated=="review"
 }
 priv fn exact_public_reviewer(p: Project, link: AutoReviewOutcome, child: u64, by: Run) -> bool {
-    if child >= p.tasks.len() || by.role != "Reviewer" { return false }
-    if by.delegated == "review" { return true }
-    if !by.delegated.is_empty() || !by.prompt.ends_with(VERDICT_FORM) { return false }
+    if child >= p.tasks.len() || by.role != "Reviewer" || by.id<=link.run || (!by.delegated.is_empty() && by.delegated!="review") || !by.prompt.ends_with(VERDICT_FORM) { return false }
     let (_,_,head,_) = review_pin(p.tasks[child].base) ?? return false
     let id=p.tasks[child].id
-    head == link.head && (id == link.queued || id == link.publication_review)
+    head==link.head && ((id==link.queued && p.tasks[child].base==link.public_pin && by.id==link.public_run) || (id==link.publication_review && p.tasks[child].base==link.publication_pin && by.id==link.publication_run))
 }
 
 // Persist evidence in the same transaction as completion. A late reply cannot
@@ -45,7 +43,6 @@ fn record_task_verdict(mut db: bsqlite.Database, r: Run, reply: Reply, verified_
     let pin=text_at(rows,0,2)
     if review_pin(pin) is .Some((_,_,head,_)) {
         if !verified_pr || head!=reply.revision || !r.prompt.ends_with(VERDICT_FORM) || review_result(reply.output).is_empty() { return }
-        if r.delegated.is_empty() { let _=link_pinned_review_task(mut db,num_at(rows,0,1),pin,child)? }
     } else if local_review_pin(pin) is .Some((head,_,_)) {
         if r.delegated!="review" || head!=reply.revision || review_result(reply.output).is_empty() { return }
     } else { return }
@@ -55,7 +52,12 @@ fn record_task_verdict(mut db: bsqlite.Database, r: Run, reply: Reply, verified_
     for i in 0..owners.len() {
         let found=std.json.decode<AutoReviewOutcome>(text_at(owners,i,1)) ?? continue
         if found.queued!=child { continue }
-        if !key.is_empty() || found.run!=num_at(owners,i,2) || text_at(owners,i,3)==r.role || found.reviewer_run!=0 || found.author_digest.is_empty() || found.author_digest!=stored_review_author_digest(mut db,found.run)? { return }
+        if !key.is_empty() || found.run!=num_at(owners,i,2) || r.id<=found.run || text_at(owners,i,3)==r.role || found.reviewer_run!=0 || found.author_digest.is_empty() || found.author_digest!=stored_review_author_digest(mut db,found.run)? { return }
+        if review_pin(pin) is .Some((repo,number,_,_)) {
+            if found.public_pin!=pin || found.public_run!=r.id {return}
+            let linked=read_sql(mut db,"SELECT p.task,p.state FROM pulls p JOIN tasks t ON t.id=p.task JOIN projects q ON q.id=t.project WHERE lower(p.url)=? AND p.follow=0 AND t.gone=0 AND q.gone=0",[txt("https://github.com/$repo/pull/$number")])?
+            if linked.len()!=1 || num_at(linked,0,0)!=num_at(owners,i,4) || text_at(linked,0,1)!="OPEN" {return}
+        }
         if local_review_pin(pin) is .Some((_,tree,proof)) {
             let source=read_sql(mut db,"SELECT tree,node FROM runs WHERE id=?",[num(found.run)])?
             if !r.prompt.starts_with(review_source_line(num_at(owners,i,4),found.run)) || text_at(source,0,0)!=tree || text_at(source,0,1)!=r.node || found.proof.base!=proof.base || found.proof.identity!=proof.identity { return }
@@ -496,11 +498,11 @@ test "a signed later PR review receipt does not erase the original local verdict
     let author=Run {id:1,task:0,agent:"Codex",node:"Local",tree:"author",status:DONE,changes:"file"}
     let local=Run {id:2,task:1,agent:"Codex",role:"Reviewer",node:"Local",delegated:"review",status:DONE,output:"Ready\nChecks: local fixture passed\nGood."}
     let verdict="Not ready\nChecks: PR fixture failed\nfile:7 different base exposes regression"
-    let by=Run {id:3,task:2,agent:"Codex",role:"Reviewer",node:"Local",delegated:"review",status:DONE,output:verdict.clone()}
+    let by=Run {id:3,task:2,agent:"Codex",role:"Reviewer",node:"Local",delegated:"review",status:DONE,output:verdict.clone(),prompt:VERDICT_FORM.clone()}
     let footer="$AGENT_FOOTER [Threadlane](https://threadlane.dev) Reviewer" // synthetic trusted signature
     let ds=Deed {act:"verdict",to:"acme/repo",number:7,at:head.clone(),base:proof.base.clone(),method:"Changes requested",text:signed_body(verdict,footer,false),tag:permission_digest(footer)}
     assert review_attribution_ok(ds)
-    let link=AutoReviewOutcome {run:1,queued:2,publication_review:3,head:head.clone(),reviewed_head:head.clone(),reviewer_run:2,required:true,verdict:"Ready",author_digest:review_author_digest(author),proof:proof.clone()}
+    let link=AutoReviewOutcome {run:1,queued:2,publication_review:3,publication_pin:review_pin_text(ds),publication_run:3,head:head.clone(),reviewed_head:head.clone(),reviewer_run:2,required:true,verdict:"Ready",author_digest:review_author_digest(author),proof:proof.clone()}
     let receipt="https://github.com/acme/repo/pull/7#pullrequestreview-9"
     let p=Project {tasks:[Task {id:1,review_link:.Some(link)},Task {id:2,base:local_review_pin_text(head,"author",proof)},Task {id:3,base:review_pin_text(ds)}],runs:[author,local,by,Run {id:4,task:2,agent:"Codex",node:"Local",publish:true,status:DONE,output:"$REVIEW_POSTED$receipt",plan:std.json.encode(Plan {github:[ds.clone()]})}]}
     let (words,url)=task_review_delivery(p,0)

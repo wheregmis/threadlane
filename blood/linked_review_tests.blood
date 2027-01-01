@@ -361,18 +361,34 @@ test "cross-worker published author manual exact PR review links once and resolv
         assert saved.required && saved.queued==0 && saved.head==head && saved.run==author.id && saved.reason.contains("exact published pull request")
         let url="https://github.com/acme/repo/pull/7"
         let pin="pull/7/$head/$base/acme/repo"
-        let _=run_sql(mut db,"INSERT INTO pulls(task,url,state) VALUES(?,?,'OPEN')",[num(task),txt(url)])?
+        let live=ReviewLive {repo:"acme/repo",number:7,url:url.clone(),state:"OPEN",head_branch:branch(author.tree),head:head.clone(),base:base.clone(),cross_repo:false}
         // Using Review on the current published pull request creates the exact
         // pinned review task and links it to this author's skipped attempt.
         let ask=Run {task:0,agent:"",status:"",prompt:"Pull request acme/repo#7 is pinned to head $head and target $base in this folder."}
-        let review_id=review(mut db,mut s,0,"Reviewer","Review acme/repo#7",ask,pin,[])?
+        let review_id=review(mut db,mut s,0,"Reviewer","Review acme/repo#7",ask,pin,[],.None,Run {task:0,agent:"",status:""},"",.Some(live.clone()))?
         assert review_id>0
+        let _=sync(mut db,mut s)?
+        assert !link_pinned_review_task(mut db,s,1,pin,review_id,live)? // absent owner
+        let _=run_sql(mut db,"INSERT INTO pulls(task,url,state) VALUES(?,?,'OPEN')",[num(task),txt(url)])?
+        assert !link_pinned_review_task(mut db,s,1,pin,review_id,live)? // no publication receipt
+        let sent=enqueue(mut db,task,Run {task:0,agent:author.agent.clone(),node:author.node.clone(),tree:author.tree.clone(),publish:true,status:""})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,output=? WHERE id=?",[txt(DONE),txt("$PULL_LINE$url"),num(sent)])?
+        for bad in [ReviewLive {cross_repo:true,..live.clone()},ReviewLive {state:"MERGED",..live.clone()},ReviewLive {head_branch:"foreign",..live.clone()},ReviewLive {base:head.clone(),..live.clone()},ReviewLive {head:base.clone(),..live.clone()},ReviewLive {repo:"other/repo",..live.clone()}] {assert !link_pinned_review_task(mut db,s,1,pin,review_id,bad)?}
+        let _=run_sql(mut db,"UPDATE pulls SET state='MERGED' WHERE task=?",[num(task)])?
+        assert !link_pinned_review_task(mut db,s,1,pin,review_id,live)?
+        let _=run_sql(mut db,"UPDATE pulls SET state='OPEN' WHERE task=?",[num(task)])?
+        add_project(mut db,"/other")?
+        let foreign=add_task(mut db,2,"Other owner",TASK,[])?
+        let _=run_sql(mut db,"INSERT INTO pulls(task,url,state) VALUES(?,?,'OPEN')",[num(foreign),txt(url)])?
+        assert !link_pinned_review_task(mut db,s,1,pin,review_id,live)?
+        let _=run_sql(mut db,"DELETE FROM pulls WHERE task=?",[num(foreign)])?
+        assert link_pinned_review_task(mut db,s,1,pin,review_id,live)?
         let _=sync(mut db,mut s)?
         let p=s.projects[0].clone()
         let rk=spot(p,review_id) ?? fail bsqlite.Error.Corrupt
         assert p.tasks.len()==3 && p.tasks[rk].after.is_empty()
         let linked=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
-        assert linked.queued==review_id && linked.required && state(p,0)=="In review · queued"
+        assert linked.queued==review_id && linked.required && linked.public_pin==pin && linked.public_run>author.id && state(p,0)=="In review · queued"
         assert unmet(p,rk).is_empty() && unmet(p,spot(p,dependent) ?? fail bsqlite.Error.Io)=="T-$task"
         // Repeat Review on the same exact head deduplicates the current attempt.
         let again=review(mut db,mut s,0,"Reviewer","Review acme/repo#7",Run {task:0,agent:"",status:"",prompt:"Pull request acme/repo#7 is pinned."},pin,[])?
@@ -386,6 +402,17 @@ test "cross-worker published author manual exact PR review links once and resolv
         let _=sync(mut db,mut s)?
         assert !finished(s.projects[0],0) && unmet(s.projects[0],spot(s.projects[0],dependent) ?? fail bsqlite.Error.Io)=="T-$task"
         assert (std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? AutoReviewOutcome {}).reviewer_run==0
+        // Even the exact text cannot resolve an owner whose current publication
+        // disappeared, closed, or whose immutable reviewed base changed.
+        let good=Reply {status:DONE,revision:head.clone(),output:"Ready\nChecks: fixture passed\nVerified."}
+        let _=run_sql(mut db,"UPDATE pulls SET state='MERGED' WHERE task=?",[num(task)])?
+        record_task_verdict(mut db,rv,good,true)?
+        let _=run_sql(mut db,"UPDATE pulls SET state='OPEN' WHERE task=?",[num(task)])?
+        let _=run_sql(mut db,"UPDATE tasks SET base=? WHERE id=?",[txt("pull/7/$head/$head/acme/repo"),num(review_id)])?
+        record_task_verdict(mut db,rv,good,true)?
+        let _=run_sql(mut db,"UPDATE tasks SET base=? WHERE id=?",[txt(pin),num(review_id)])?
+        let _=sync(mut db,mut s)?
+        assert !finished(s.projects[0],0)
         // The exact head's genuine final verdict resolves the proper author task only.
         record_task_verdict(mut db,rv,Reply {status:DONE,revision:head.clone(),output:"Ready\nChecks: fixture passed\nVerified."},true)?
         let _=sync(mut db,mut s)?
@@ -395,7 +422,7 @@ test "cross-worker published author manual exact PR review links once and resolv
         assert task_review_delivery(s.projects[0],0).0.contains("Locally approved")
         // A wrong head or another author's checkpoint can never attach to this outcome.
         let wrong="cccccccccccccccccccccccccccccccccccccccc"
-        assert !link_pinned_review_task(mut db,1,"pull/7/$wrong/$base/acme/repo",review_id)?
+        assert !link_pinned_review_task(mut db,s,1,"pull/7/$wrong/$base/acme/repo",review_id,live)?
         assert (std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? AutoReviewOutcome {}).verdict=="Ready"
     }
 }
@@ -418,7 +445,7 @@ test "manual exact PR review for a skipped cross-worker author creates owner pub
         defer set_env("PATH",oldpath)
         set_env("PATH","$home:/usr/bin:/bin")
         assert save_projects("$home/login","owner\n")
-        assert save_projects("$home/pin",fake_live_pin("acme/repo",7,"OPEN",head,head,head,base,"feature",false))
+        assert save_projects("$home/pin",fake_live_pin("acme/repo",7,"OPEN",head,head,head,base,branch("T-1-author"),false))
         assert save_projects("$home/gh","#!/bin/sh\ncase \"$$*\" in\n'api --hostname github.com user --jq '*) cat '$home/login';;\n*'api graphql'*) cat '$home/pin';;\n*) exit 9;;\nesac\n")
         assert execute(std.sys.argv_command(["/bin/chmod","700","$home/gh"])).status==DONE
         let db=open_store(home)?
@@ -440,7 +467,10 @@ test "manual exact PR review for a skipped cross-worker author creates owner pub
         let _=sync(mut db,mut s)?
         assert state(s.projects[0],0)=="In review · blocked"
         let _=run_sql(mut db,"INSERT INTO pulls(task,url,state) VALUES(?,?,'OPEN')",[num(task),txt(url)])?
-        let review_id=review(mut db,mut s,0,"Reviewer","Review acme/repo#7",Run {task:0,agent:"",status:"",prompt:"Pull request acme/repo#7 is pinned to head $head and target $base in this folder."},pin,[])?
+        let sent=enqueue(mut db,task,Run {task:0,agent:author.agent.clone(),node:author.node.clone(),tree:author.tree.clone(),publish:true,status:""})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,output=? WHERE id=?",[txt(DONE),txt("$PULL_LINE$url"),num(sent)])?
+        let live=ReviewLive {repo:"acme/repo",number:7,url:url.clone(),state:"OPEN",head_branch:branch(author.tree),head:head.clone(),base:base.clone(),cross_repo:false}
+        let review_id=review(mut db,mut s,0,"Reviewer","Review acme/repo#7",Run {task:0,agent:"",status:"",prompt:"Pull request acme/repo#7 is pinned to head $head and target $base in this folder."},pin,[],.None,Run {task:0,agent:"",status:""},"",.Some(live.clone()))?
         assert review_id>0
         let _=sync(mut db,mut s)?
         let linked=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt

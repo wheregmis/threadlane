@@ -176,7 +176,7 @@ priv fn story(raw: str, a: u64) -> str {
     if plain.is_empty() { "It ended before it said anything." } else { std.text.join(plain, "\n") }
 }
 
-fn unpack(mut reply: Reply, a: u64) {
+fn unpack(mut reply: Reply, a: u64, require_terminal:bool=false, terminal_file:Option<str>=.None) {
     let body = ""
     let final_body = ""
     let legacy_body = ""
@@ -272,10 +272,15 @@ fn unpack(mut reply: Reply, a: u64) {
         else if explicit_final {
             body = ""
             no_terminal = reply.error.is_empty() && reply.status == DONE
-        } else if !legacy_body.is_empty() { body = move legacy_body }
-        else if explicit_commentary {
+        } else if explicit_commentary || require_terminal {
             body = ""
             no_terminal = reply.error.is_empty() && reply.status == DONE
+        } else if !legacy_body.is_empty() { body = move legacy_body }
+        if reply.status==DONE && terminal_file is .Some(text) {
+            // The fresh CLI receipt is a terminal source. Contradictory
+            // explicit terminal events or invalid/empty receipts are not.
+            if text.trim().is_empty() || (explicit_final && text.trim()!=body.trim()) {body="";no_terminal=true}
+            else {body=text.trim();no_terminal=false}
         }
     }
     // A structured stream with commentary but no terminal message never
@@ -288,6 +293,28 @@ fn unpack(mut reply: Reply, a: u64) {
     else if no_terminal { reply.output = "" }
     else { reply.output = story(reply.output, a) }
     reply.output = short_label(reply.output, 65536)
+}
+
+// This directory is created privately for one invocation, outside its
+// checkout. Never use a predictable file left by an interrupted prior turn.
+priv fn codex_receipt_dir(path:str) -> str needs {std.sys.Fs} {
+    let meta=std.sys.Fs.lstat(path) ?? return ""
+    if !(meta.kind is .Dir) || meta.mode & 0o077u16!=0 || meta.dev==0 || meta.inode==0 {return ""}
+    "${meta.dev}:${meta.inode}"
+}
+priv fn codex_terminal_file(folder:str,identity:str) -> Option<str> needs {std.sys.Fs} {
+    if identity.is_empty() || codex_receipt_dir(folder)!=identity {return .Some("")}
+    let path="$folder/terminal"
+    let before=try std.sys.Fs.lstat(path)
+    if before is .Err(_) {return if std.sys.Fs.exists(path)??true {.Some("")} else {.None}}
+    let meta=std.sys.Fs.lstat(path) ?? return .Some("")
+    if !(meta.kind is .File) || meta.nlink!=1 || meta.len==0 || meta.len>65536 {return .Some("")}
+    let raw=std.sys.Fs.read_regular_bounded_nofollow(path,65536) ?? return .Some("")
+    let text=raw.to_str() ?? return .Some("")
+    let after=std.sys.Fs.lstat(path) ?? return .Some("")
+    if codex_receipt_dir(folder)!=identity || meta.dev!=after.dev || meta.inode!=after.inode || meta.changed.ns!=after.changed.ns || meta.len!=after.len || raw.len()!=meta.len {return .Some("")}
+    for c in text.chars() {if c==0 {return .Some("")}}
+    .Some(text)
 }
 
 const INVALID_TICKET: str = "Invalid task ticket. No agent was launched. Continue again from the original task under its existing permissions."
@@ -651,7 +678,12 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     } else { "" }
     if !note.is_empty() { t.prompt = "$note${t.prompt}" }
     let codex_last_message = t.agent == CODEX && !(t.agent_spec is .Some(spec) && !spec.builtin)
-    let cmd = turn(t, settings, place, open, write_also, if codex_last_message { "$dir/last-message" } else { "" })
+    let receipt=if codex_last_message {.Some(std.test.TempDir.new_in(real_path(dir),"answer-") ?? return 2u8)} else {.None}
+    let receipt_folder=if receipt is .Some(tmp) {tmp.path().clone()} else {""}
+    defer {if move receipt is .Some(tmp) {tmp.close_quiet()}}
+    let receipt_identity=if receipt_folder.is_empty() {""} else {codex_receipt_dir(receipt_folder)}
+    if codex_last_message && (receipt_identity.is_empty() || (try std.sys.Fs.lstat("$receipt_folder/terminal")) is .Ok(_) || (std.sys.Fs.exists("$receipt_folder/terminal")??true)) {return 2u8}
+    let cmd = turn(t, settings, place, open, write_also, if codex_last_message { "$receipt_folder/terminal" } else { "" })
     if !observer_program.is_empty() {
         let args:Vec<str>=[observer_program.clone()]
         for a in cmd.args {args.push(a.clone())}
@@ -718,16 +750,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             supervise(cmd, dir, t.agent, limit)
         }
     }
-    let last_message_file = if codex_last_message { "$dir/last-message" } else { "" }
-    let had_last_message = !last_message_file.is_empty() && (std.sys.Fs.exists(last_message_file) ?? false)
-    let last_message_text = if had_last_message { std.sys.Fs.read_text(last_message_file) ?? "" } else { "" }
+    let terminal=if codex_last_message {codex_terminal_file(receipt_folder,receipt_identity)} else {.None}
     if t.agent_spec is .Some(spec) && !spec.builtin { unpack_custom(mut reply, spec) }
-    else { unpack(mut reply, t.agent) }
-    if !last_message_file.is_empty() { std.sys.Fs.remove(last_message_file) ?? {} }
-    if had_last_message && reply.status == DONE {
-        let final = last_message_text.trim()
-        reply.output = if final.is_empty() { "" } else { short_label(final, 65536) }
-    }
+    else { unpack(mut reply,t.agent,t.delegated=="review" || review_pin(t.base).is_some() || local_review_pin(t.base).is_some(),terminal) }
     if !is_custom { record_refusal(base_dir(), t, selected, mut reply) }
     if !is_custom && (!reply.windows.is_empty() || (t.agent == CODEX && selected.name.is_empty() && (workspace_empty(reply) || successful_turn(reply)))) {
         if !reply.windows.is_empty() { reply.quota_at = unix_now() }
@@ -1194,6 +1219,51 @@ test "Codex commentary stays separate from the final answer and verdict" {
     let asked = turn(Ticket { agent: CODEX, node: "Local", prompt: "review" }, "", "/code", [], [], "$$dir/last-message")
     assert asked.args.contains("--output-last-message") && asked.args.contains("$$dir/last-message")
     assert asked.args[asked.args.len() - 1] == "review"
+}
+
+test "Codex fresh terminal receipt never accepts stale aliases or mixed phase-less commentary" {
+    let legacy="{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Ready\\nChecks: fake\\nOld progress.\"}}"
+    let commentary="{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"phase\":\"commentary\",\"text\":\"Checking now.\"}}"
+    let final="Ready\nChecks: real fixture\nDone."
+    let explicit="{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"phase\":\"final_answer\",\"text\":\"Ready\\nChecks: real fixture\\nDone.\"}}"
+    for text in ["$legacy\n$commentary","$commentary\n$legacy",legacy.clone()] {
+        let r=Reply {status:DONE,output:text.clone()}
+        unpack(mut r,CODEX,true)
+        assert r.output.is_empty() && review_result(r.output).is_empty()
+    }
+    let mixed=Reply {status:DONE,output:"$commentary\n$legacy"}
+    unpack(mut mixed,CODEX)
+    assert mixed.output.is_empty()
+    let conflict=Reply {status:DONE,output:explicit.clone()}
+    unpack(mut conflict,CODEX,true,.Some("Not ready\nChecks: forged\na.blood:1 No."))
+    assert conflict.output.is_empty()
+    let valid=Reply {status:DONE,output:explicit.clone()}
+    unpack(mut valid,CODEX,true,.Some(final.clone()))
+    assert valid.output==final
+    provide {std.sys.Host} {
+        let root=std.test.TempDir.with_prefix("threadlane-terminal-")?
+        defer root.close_quiet()
+        let path=root.path().clone()
+        assert save_projects("$path/last-message","Ready\nChecks: stale\nWrong.")
+        let receipt=std.test.TempDir.new_in(path,"answer-")?
+        defer receipt.close_quiet()
+        let folder=receipt.path().clone()
+        let identity=codex_receipt_dir(folder)
+        assert !identity.is_empty() && codex_terminal_file(folder,identity).is_none()
+        assert execute(std.sys.argv_command(["/bin/ln","-s","$path/last-message","$folder/terminal"])).status==DONE
+        assert codex_terminal_file(folder,identity)==.Some("")
+        std.sys.Fs.remove("$folder/terminal")?
+        assert save_projects("$folder/terminal",final)
+        assert codex_terminal_file(folder,identity)==.Some(final.clone())
+        assert codex_terminal_file(folder,"wrong identity")==.Some("")
+        let result=Reply {status:DONE,output:legacy.clone()}
+        unpack(mut result,CODEX,true,codex_terminal_file(folder,identity))
+        assert result.output==final && review_result(result.output)=="Approved"
+        let big=""
+        for _ in 0..65537 {big.push("a")}
+        assert save_projects("$folder/terminal",big)
+        assert codex_terminal_file(folder,identity)==.Some("")
+    }
 }
 
 test "native event streams return the session and final text" {
