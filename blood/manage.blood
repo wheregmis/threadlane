@@ -326,6 +326,7 @@ test "a lead's changes are checked, shown and done" {
         add_project(mut db, "/api")?
         let done = add_task(mut db, 1, "Old export", TASK, [])?
         let open = add_task(mut db, 1, "New export", TASK, [])?
+        set_option(mut db,"model:Codex","gpt-6")?
         let chat = add_task(mut db, 1, "Tidy up", CHAT, [])?
         let s = State { projects: [], home: "/board" }
         let _ = enqueue(mut db, chat, Run { task: 0, agent: "Codex", status: "", node: "mac", prompt: "Tidy up" })?
@@ -342,12 +343,12 @@ test "a lead's changes are checked, shown and done" {
         hub_step(mut db, mut s)?
         assert s.projects[0].runs[1].output == "Done.\n\nArchived T-$done.\nT-99 is not a task of this project." && away(s.projects[0], 0) == ARCHIVED
         // Starting work asks once, and hands a goal to another project.
-        let _ = enqueue(mut db, chat, Run { task: 0, agent: "Codex", status: "", node: "mac", session: "s-1", prompt: "Go" })?
+        let _ = enqueue(mut db, chat, Run { task: 0, agent: "Codex", model: "gpt-6", status: "", node: "mac", session: "s-1", prompt: "Go" })?
         hub_step(mut db, mut s)?
         let id = s.projects[0].runs[2].id
         assert save_projects("${s.projects[0].runs[2].job}/result", std.json.encode(told_test("Go.\n```threadlane\n{\"tasks\":[{\"title\":\"Ship API\",\"project\":\"API\"}],\"board\":[{\"act\":\"run\",\"task\":$open,\"agent\":\"Codex\"}]}\n```")))
         hub_step(mut db, mut s)?
-        assert s.live[0].question.contains("Ship API (Codex, as a goal for API)") && s.live[0].question.contains("- Run T-$open \"New export\" with Codex")
+        assert s.live[0].question.contains("Ship API (Codex, gpt-6, as a goal for API)") && s.live[0].question.contains("- Run T-$open \"New export\" with Codex")
         assert fixture_answer(mut db, id, PLAN_REQUEST, true)?
         hub_step(mut db, mut s)?
         assert s.projects[1].tasks.len() == 1 && s.projects[1].tasks[0].text == "Ship API" && s.projects[1].tasks[0].kind == GOAL && s.projects[1].tasks[0].goal == chat && s.projects[0].runs[2].output.ends_with("Started T-$open with Codex.")

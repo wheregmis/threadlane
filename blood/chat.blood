@@ -59,24 +59,64 @@ fn meet(mut s: State, keep: bool) {
 
 /// The model for a message from the window: the team member's own, or the default of a plain CLI.
 /// Not `picked`, which may hold a choice made for a task.
-fn talk_model(s: State) -> str { if find_member(s.team, s.view.role) is .Some(m) { m.model.clone() } else { "" } }
-
-// A conversation stays on its originating worker unless the person explicitly picks another machine.
-// Only a new conversation uses the configured placement, falling back to Local for a stable session.
-fn chat_machine(s: State) -> str { chat_placement(s).0 }
-
-fn chat_placement(s: State) -> (str, str) {
-    if !s.view.route_default { return (s.nodes[s.target].clone(), "run choice") }
-    let p = s.projects[s.project]
-    let prior = conversation_node(p, s.view.role, AGENTS[s.view.agent])
-    if !prior.is_empty() { return (prior, "existing conversation") }
-    fresh_chat(p, role_home_of(s, p.id, s.view.role), s)
+fn talk_model(s: State) -> str {
+    let agent = if !s.view.role.is_empty() && find_member(s.team, s.view.role) is .Some(m) { m.agent.clone() } else { AGENTS[s.view.agent].clone() }
+    chat_role_model(s, s.view.role, agent)
 }
 
-fn conversation_node(p: Project, role: str, agent: str) -> str {
+// A project has one persistent conversation. Its runtime sessions are internal:
+// the next message continues the last matching session, or starts a fresh one
+// in the same timeline when the current role, provider, model or machine differs.
+fn chat_machine(s: State) -> str { chat_placement(s).0 }
+
+/// The active Chat task that new messages join. Archived, deleted, later and
+/// empty taken-back histories are never reused or brought back.
+fn chat_task(p: Project) -> Option<u64> {
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if !r.node.is_empty() && (!role.is_empty() || r.agent == agent) && r.role == role && !r.publish && in_talk(p, r) { return r.node.clone() }
+        if r.task >= p.tasks.len() || p.tasks[r.task].kind != CHAT || away(p, r.task) != 0 || r.publish || taken_back(r) { continue }
+        return .Some(r.task)
+    }
+    for n in 0..p.tasks.len() {
+        let k = p.tasks.len() - 1 - n
+        if p.tasks[k].kind == CHAT && away(p, k) == 0 { return .Some(k) }
+    }
+    .None
+}
+
+/// The machine the next message uses from the current selection. A role pin
+/// or project default wins over an old session host; without either, the
+/// existing conversation keeps its worker, else a fresh one uses Local.
+fn chat_desired_node(s: State, p: Project, role: str, agent: str) -> (str, str) {
+    if !s.view.route_default && s.target < s.nodes.len() { return (s.nodes[s.target].clone(), "run choice") }
+    let pin = role_home_of(s, p.id, role)
+    if !pin.is_empty() { return (pin, "role assignment") }
+    let home = home_of(s, p.id)
+    if !home.is_empty() { return (home, "project default") }
+    let prior = conversation_node(p, role, agent)
+    if !prior.is_empty() { return (prior, "existing conversation") }
+    ("Local", "local fallback")
+}
+
+fn chat_placement(s: State) -> (str, str) {
+    let p = s.projects[s.project]
+    let role = s.view.role.clone()
+    let agent = if !role.is_empty() && find_member(s.team, role) is .Some(m) { m.agent.clone() } else { AGENTS[s.view.agent].clone() }
+    let model = talk_model(s)
+    let (node, base) = chat_desired_node(s, p, role, agent)
+    if base != "run choice" && !compatible_chat_session(s, p, role, agent, model, node, 0).is_empty() { return (node, "existing conversation") }
+    (node, base)
+}
+
+fn conversation_node(p: Project, role: str, agent: str) -> str { chat_prior_node(p, role, agent, 0) }
+
+fn chat_prior_node(p: Project, role: str, agent: str, but: u64) -> str {
+    for n in 0..p.runs.len() {
+        let r = p.runs[p.runs.len() - 1 - n]
+        // Reseating an existing turn must never take the route of a later
+        // queued turn. A fresh composer (but == 0) still sees the latest.
+        if (but > 0 && r.id >= but) || r.publish || !in_talk(p, r) { continue }
+        if !r.node.is_empty() && (!role.is_empty() || r.agent == agent) && r.role == role { return r.node.clone() }
     }
     ""
 }
@@ -87,16 +127,15 @@ fn fresh_chat(p: Project, pin: str, s: State) -> (str, str) {
     if home.is_empty() { ("Local", "local fallback") } else { (home, "project default") }
 }
 
-/// The conversation with whoever is chosen, on the chosen machine. A member keeps it on another CLI too.
+/// The conversation the composer sends to: an open question's task, or the
+/// project's persistent active Chat task. Never a hidden or other project's task.
 fn talk_with(s: State) -> Option<u64> {
     let p = s.projects[s.project]
-    // This looks through the same runs, so once is enough.
-    let machine = chat_machine(s)
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.node == machine && (!r.role.is_empty() || r.agent == AGENTS[s.view.agent]) && r.role == s.view.role && p.tasks[r.task].kind == CHAT && away(p, r.task) == 0 { return .Some(r.task) }
+        if in_talk(p, r) && r.live && r.request == ASK_REQUEST { return .Some(r.task) }
     }
-    .None
+    chat_task(p)
 }
 
 priv fn in_talk(p: Project, r: Run) -> bool { r.task < p.tasks.len() && p.tasks[r.task].kind == CHAT && away(p, r.task) == 0 && !taken_back(r) }
@@ -226,17 +265,14 @@ priv fn message_box(s: State, mut v: ui.View<Msg>) {
     }
     let asked = send is .ChatReply(_, _)
     let small = narrow(mut v)
-    let fresh: Option<u64> = if k is .Some(at) && !active(s, at) { .Some(p.tasks[at].id) } else { .None }
     let box = framed(mut v, 10.0)
     v.col("composer", ui.Box { style: box, gap: 6.0 }) { mut v =>
         let (node, reason) = chat_placement(s)
         let station=worker_name(s,node)
-        let route=if reason=="existing conversation" {"Continuing"} else if reason=="run choice" {"Selected machine"} else {"New conversation"}
-        let hint=if reason=="existing conversation" && fresh.is_some() {" · New chat uses current placement"} else {""}
+        let route=if reason=="existing conversation" {"Continuing"} else if reason=="run choice" {"Selected machine"} else {"Next message"}
         v.row("route",ui.Box {align:.Center,gap:6.0}) {mut v =>
             para(mut v,"destination","$route · $station",meta(mut v))
-            v.describe_label("Next message on $station · $reason$hint")
-            if small && fresh is .Some(id) {button(mut v,"fresh","plus","New chat",.Quiet,.PutAway(id,ARCHIVED))}
+            v.describe_label("Next message on $station · $reason")
         }
         waiting_pictures(s, text_room(mut v, CHAT_WIDE, 20.0), mut v)
         // Keep the editable line in view even when a paste spans many screens.
@@ -254,7 +290,6 @@ priv fn message_box(s: State, mut v: ui.View<Msg>) {
         v.row("foot", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             who_menu(s, mut v)
             push(mut v)
-            if !small && fresh is .Some(id) { button(mut v, "fresh", "plus", "New chat", .Quiet, .PutAway(id, ARCHIVED)) }
             // The phone's photos cannot be chosen yet.
             if phone(mut v) {} else if small { icon_button(mut v, "attach", "Attach", "photo", .Quiet, .AddPics) } else { button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics) }
             button(mut v, "Send", "arrow.up", "Send", .Primary, send.clone())

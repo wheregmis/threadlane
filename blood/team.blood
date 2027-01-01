@@ -315,7 +315,7 @@ priv fn member_fields(s: State, mut v: ui.View<Msg>) {
         let agent = AGENTS[s.view.agent]
         let prior = conversation_node(p, m.name, agent)
         let target = fresh_chat(p, pin, s).0
-        let note = if !prior.is_empty() && prior != target { " · Current chat stays on ${worker_name(s, prior)}. Choose New chat after saving." } else { "" }
+        let note = if !prior.is_empty() && prior != target { " · Next Chat message uses ${worker_name(s, target)}." } else { "" }
         setting(mut v, "machine", "Machine", "${project_name(p)} · Fresh chat: ${worker_name(s, target)} · ${machine_label(s, p.id, pin, agent)}$note") { mut v => tray(mut v) { mut v =>
         pill(mut v, "Project default", pin.is_empty(), .MemberMachine(""))
         for node in s.nodes {
