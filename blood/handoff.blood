@@ -1033,6 +1033,16 @@ test "only an explicitly linked unused routine template is projected out of acti
         let _=run_sql(mut db,"UPDATE routine_links SET config=? WHERE routine=?",[txt(std.json.encode(wrong_evidence)),num(id)])?
         let _=sync(mut db,mut s)?
         assert s.reusable_template_tasks.is_empty()
+        // Even an internally consistent saved fingerprint cannot claim a
+        // different current routine task or substitute a different stage ID.
+        let forged=valid.clone()
+        let e=forged.evidence ?? fail bsqlite.Error.Io
+        e.workflow.stages[1].id=standalone.tasks[1]
+        forged.target=hash_of(std.json.encode(e.workflow))
+        forged.evidence=.Some(e)
+        let _=run_sql(mut db,"UPDATE routine_links SET config=? WHERE routine=?",[txt(std.json.encode(forged)),num(id)])?
+        let _=sync(mut db,mut s)?
+        assert s.reusable_template_tasks.is_empty()
         // A durable pre-semantic link has the exact historical seven-field
         // source and target revision. Stale for execution, valid for display.
         let legacy=valid.clone()
