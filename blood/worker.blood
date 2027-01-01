@@ -678,7 +678,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     } else { "" }
     if !note.is_empty() { t.prompt = "$note${t.prompt}" }
     let codex_last_message = t.agent == CODEX && !(t.agent_spec is .Some(spec) && !spec.builtin)
-    let receipt=if codex_last_message {.Some(std.test.TempDir.new_in(real_path(dir),"answer-") ?? return 2u8)} else {.None}
+    let receipt:Option<std.test.TempDir>=if codex_last_message {.Some(std.test.TempDir.new_in(real_path(dir),"answer-") ?? return 2u8)} else {.None}
     let receipt_folder=if receipt is .Some(tmp) {tmp.path().clone()} else {""}
     defer {if move receipt is .Some(tmp) {tmp.close_quiet()}}
     let receipt_identity=if receipt_folder.is_empty() {""} else {codex_receipt_dir(receipt_folder)}
