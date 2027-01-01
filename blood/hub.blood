@@ -878,16 +878,19 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     let delegated = r.request.is_empty() && !r.delegated.is_empty() && job.question.starts_with("Start ${agent_words(r.agent, r.model)} on ${r.node} in a worktree of ") && project_of(s, r.id) is .Some(i) && delegated_start_allowed(s,s.projects[i],r)
     let format_start = !job.request.is_empty() && format_launch_allowed(mut db,r,job.question)?
     let auto_start = r.approved && r.delegated.is_empty()
-    let auto_publish = r.publish && auto_start
     let publish_ok = if r.publish && !job.request.is_empty() { publish_question_allowed(mut db, s, r, job.question)? } else { false }
-    // A revoked or expired receipt stops remaining remote actions immediately
-    // instead of parking a hidden recheck question for the owner.
-    if !r.stop && r.publish && auto_publish && !job.request.is_empty() && job.question.starts_with(RECHECK_PREFIX) && !publish_ok {
-        let note = "GitHub permission expired, revoked or action changed. Remaining actions stopped."
-        let answer = "deny\n$note"
-        if !(std.sys.Fs.exists("${job.request}/answer") ?? false) { let _ = save_projects("${job.request}/answer", answer.clone()) }
-        let _ = run_sql(mut db, "INSERT INTO decisions(run, request, question, answer, delivered, at, auto, source, scope) SELECT id, ?, ?, ?, 1, ?, 1, ?, 'This GitHub batch only' FROM runs WHERE id = ? AND live = 1 AND stop = 0 AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.run = runs.id AND d.request = ?)",
-            [txt(job.request.clone()), txt(job.question.clone()), txt(answer.clone()), num(unix_now().to_u64()), txt(GRANT_SOURCE.clone()), num(r.id), txt(job.request.clone())])?
+    // A remote receipt recheck is a protocol exchange, not a new owner
+    // question. Journal the exact answer once even after approved is spent.
+    // Delivery rechecks live authority under the same lock as revocation.
+    if r.publish && !job.request.is_empty() && is_receipt_recheck(job.question) {
+        if r.stop { return }
+        db.transaction_immediate { mut tx =>
+            let answer=if publish_ok {"allow"} else {GITHUB_RECHECK_DENIED.clone()}
+            let made=run_sql(mut tx,"INSERT INTO decisions(run,request,question,answer,at,auto,source,scope) SELECT id,?,?,?, ?,1,?,'This GitHub batch only' FROM runs WHERE id=? AND rev=? AND publish=1 AND live=1 AND stop=0 AND job=? AND request=? AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.run=runs.id AND d.request=?)",[txt(job.request.clone()),txt(job.question.clone()),txt(answer),num(unix_now().to_u64()),txt(GRANT_SOURCE.clone()),num(r.id),num(r.rev),txt(dir),txt(r.request.clone()),txt(job.request.clone())])?
+            if made==1 {
+                let _=run_sql(mut tx,"UPDATE runs SET approved=0,request='',question='',status='$APPROVED' WHERE id=?",[num(r.id)])?
+            }
+        }?
         return
     }
     if !r.stop && option_of(s, "credit-run") != "${r.id}" && !job.request.is_empty() && (covered || delegated || format_start || (if r.publish { publish_ok } else { auto_start })) {
@@ -935,10 +938,52 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         [txt(status), txt(job.request), txt(job.question), num(r.id), txt(dir), txt(r.request), txt(r.question)])?
 }
 
+const GITHUB_RECHECK_DENIED:str="deny\nGitHub permission expired, revoked or action changed. Remaining actions stopped."
+
+// Use the durable decision journal so the answer is never a second grant.
+// Recheck the exact live run, current rules and receipt just before writing
+// to its worker question. An already-written answer is historical evidence.
+priv fn deliver_github_recheck(mut db:bsqlite.Database,s:State,id:u64,run_id:u64,path:str,question:str) needs {std.sys.Fs,std.sys.Process,std.sys.Clock} fails {bsqlite.Error} {
+    db.transaction_immediate {mut tx =>
+        let rows=read_sql(mut tx,"SELECT answer FROM decisions WHERE id=? AND run=? AND request=? AND question=? AND delivered=0",[num(id),num(run_id),txt(path),txt(question)])?
+        if rows.len()!=1 {return}
+        let current=State {home:s.home.clone(),links:s.links.clone(),projects:[]}
+        let _=sync(mut tx,mut current,true)?
+        let pi=project_of(current,run_id) ?? {let _=run_sql(mut tx,"UPDATE decisions SET delivered=2 WHERE id=?",[num(id)])?;return}
+        let ri=run_in(current.projects[pi],run_id) ?? {let _=run_sql(mut tx,"UPDATE decisions SET delivered=2 WHERE id=?",[num(id)])?;return}
+        let run=current.projects[pi].runs[ri]
+        // The queued request must still belong to this exact publish job.
+        if !run.publish || run.job.is_empty() || (std.path.parent(path)??"")!=run.job || !(std.path.file_name(path)??"").starts_with(".ask-") || !(std.sys.Fs.exists(path)??false) || (std.sys.Fs.read_text("$path/question")??"")!=question {
+            let _=run_sql(mut tx,"UPDATE decisions SET delivered=2 WHERE id=?",[num(id)])?
+            return
+        }
+        let recorded=std.sys.Fs.read_text("$path/answer")??""
+        if valid_answer(recorded) {
+            let _=run_sql(mut tx,"UPDATE decisions SET delivered=1,answer=? WHERE id=?",[txt(recorded),num(id)])?
+            return
+        }
+        if !run.live || run.stop || !run.request.is_empty() || (std.sys.Fs.exists("$path/answer")??true) {
+            let _=run_sql(mut tx,"UPDATE decisions SET delivered=2 WHERE id=?",[num(id)])?
+            return
+        }
+        let allowed=text_at(rows,0,0)=="allow" && publish_question_allowed(mut tx,current,run,question)?
+        let answer=if allowed {"allow"} else {GITHUB_RECHECK_DENIED.clone()}
+        if !save_projects("$path/answer",answer) {return}
+        let _=run_sql(mut tx,"UPDATE decisions SET delivered=1,answer=? WHERE id=?",[txt(answer),num(id)])?
+    }?
+}
+
 fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
     let rows = db.query("SELECT id, request, answer, run, question, source FROM decisions WHERE delivered = 0 ORDER BY id")?
     for i in 0..rows.len() {
         let path = text_at(rows, i, 1)
+        let question=text_at(rows,i,4)
+        let id=num_at(rows,i,0)
+        let run_id=num_at(rows,i,3)
+        if is_receipt_recheck(question) && !read_sql(mut db,"SELECT 1 FROM runs WHERE id=? AND publish=1",[num(run_id)])?.is_empty() {
+            deliver_github_recheck(mut db,s,id,run_id,path,question)?
+            continue
+        }
         if text_at(rows,i,5) == PERMISSION_SOURCE {
             deliver_permission(mut db,s.home,num_at(rows,i,0),num_at(rows,i,3),path)?
             continue
@@ -970,7 +1015,6 @@ fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock
             }?
             continue
         }
-        let run_id=num_at(rows,i,3)
         if project_of(s,run_id) is .Some(pi) && run_in(s.projects[pi],run_id) is .Some(ri) && retry_launch_question(s.projects[pi].runs[ri],text_at(rows,i,4)) {
             db.transaction_immediate {mut tx =>
                 let id=num_at(rows,i,0)

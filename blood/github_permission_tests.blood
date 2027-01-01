@@ -595,29 +595,105 @@ test "remote receipt is scoped expiring and hub recheck denies revoked authority
         assert publish_question_allowed(mut db, s, live, "Do this on GitHub in acme/repo from Office-Linux?\n1. Open an issue")?
         assert !publish_question_allowed(mut db, s, live, "Read something else")?
         assert !publish_question_allowed(mut db, s, live, "${recheck}tampered")?
-        // Simulate a remote ask waiting on the hub: revoked current policy must deny it.
+        // Reproduce the remote publish protocol, not just its pure predicate:
+        // initial batch answer consumes approved, then the worker asks for
+        // the exact per-effect recheck. Polling twice must not duplicate it.
         assert save_projects("$job/ticket", "test")
-        let ask = "$job/.ask-1"
+        let batch="$job/.ask-batch"
+        std.sys.Fs.make_dir_all(batch.clone())?
+        assert save_projects("$batch/question","Do this on GitHub in acme/repo from Office-Linux?\n1. Open an issue")
+        watch(mut db,s,live,false)?
+        deliver(mut db,s)?
+        assert (std.sys.Fs.read_text("$batch/answer")??"")=="allow"
+        let _=sync(mut db,mut s)?
+        let consumed=s.projects[0].runs[1].clone()
+        assert !consumed.approved && consumed.request.is_empty()
+        assert !publish_question_allowed(mut db,s,consumed,"Do this on GitHub in acme/repo from Office-Linux?\n1. Open an issue")?
+        assert publish_question_allowed(mut db,s,consumed,recheck)?
+        let ask="$job/.ask-effect"
         std.sys.Fs.make_dir_all(ask.clone())?
-        assert save_projects("$ask/question", recheck)
-        assert change_github(mut db, s, s.projects[0], "acme/repo", "issue", false)?
-        let _ = load_rules(mut db, mut s)?
-        watch(mut db, s, live, false)?
-        assert (std.sys.Fs.read_text("$ask/answer") ?? "").starts_with("deny\nGitHub permission")
-        assert read_sql(mut db, "SELECT id FROM decisions WHERE run = ? AND answer = 'allow'", [num(live.id)])?.is_empty()
-        // Re-granting alone does not revive the revoked receipt; a new receipt is required.
-        assert change_github(mut db, s, s.projects[0], "acme/repo", "issue", true)?
-        let _ = load_rules(mut db, mut s)?
-        assert (load_receipt(mut db, live.id)?) is .None
-        assert !publish_question_allowed(mut db, s, live, recheck)?
-        let renewed = GithubReceipt { nonce: "fresh", expires: unix_now().to_u64() + RECEIPT_TTL, ..rc.clone() }
-        save_receipt(mut db, renewed.clone())?
-        let ask2 = "$job/.ask-2"
-        std.sys.Fs.make_dir_all(ask2.clone())?
-        assert save_projects("$ask2/question", receipt_recheck_question(0, renewed.clone()))
-        watch(mut db, s, live, false)?
-        deliver(mut db, s)?
-        assert (std.sys.Fs.read_text("$ask2/answer") ?? "") == "allow"
+        assert save_projects("$ask/question",recheck)
+        watch(mut db,s,consumed,false)?
+        watch(mut db,s,consumed,false)?
+        assert num_at(read_sql(mut db,"SELECT COUNT(*) FROM decisions WHERE run=? AND request=?",[num(live.id),txt(ask.clone())])?,0,0)==1
+        deliver(mut db,s)?
+        assert (std.sys.Fs.read_text("$ask/answer")??"")=="allow"
+        let _=sync(mut db,mut s)?
+        assert !s.projects[0].runs[1].approved && s.projects[0].runs[1].request.is_empty()
+        // Malformed, wrong nonce/digest, out-of-range and mismatched receipt
+        // questions never become owner cards, even with standing scope rules.
+        let bads=[RECHECK_PREFIX.trim(),"${RECHECK_PREFIX}0 bogus ${rc.nonce}","${recheck}tampered",receipt_recheck_question(1,rc.clone())]
+        for k in 0..bads.len() {
+            let bad="$job/.ask-bad-$k"
+            std.sys.Fs.make_dir_all(bad.clone())?
+            assert save_projects("$bad/question",bads[k])
+            let current=s.projects[0].runs[1].clone()
+            watch(mut db,s,current,false)?
+            deliver(mut db,s)?
+            let _=sync(mut db,mut s)?
+            assert (std.sys.Fs.read_text("$bad/answer")??"").starts_with("deny\nGitHub permission")
+            assert s.projects[0].runs[1].request.is_empty()
+        }
+        // A changed stored receipt alone is not the exact bound ticket.
+        let renewed=GithubReceipt {nonce:"fresh",expires:unix_now().to_u64()+RECEIPT_TTL,..rc.clone()}
+        save_receipt(mut db,renewed.clone())?
+        assert !publish_question_allowed(mut db,s,s.projects[0].runs[1],receipt_recheck_question(0,renewed.clone()))?
+        let plan=std.json.decode<Plan>(consumed.plan) ?? fail bsqlite.Error.Corrupt
+        // Expiry with matching durable and bound receipts must still deny.
+        let expired_rc=GithubReceipt {expires:1,..rc.clone()}
+        save_receipt(mut db,expired_rc.clone())?
+        let _=run_sql(mut db,"UPDATE runs SET plan=? WHERE id=?",[txt(std.json.encode(Plan {github_receipt:.Some(expired_rc.clone()),..plan.clone()})),num(live.id)])?
+        let _=sync(mut db,mut s)?
+        let ex="$job/.ask-expired"
+        std.sys.Fs.make_dir_all(ex.clone())?
+        assert save_projects("$ex/question",receipt_recheck_question(0,expired_rc))
+        watch(mut db,s,s.projects[0].runs[1],false)?
+        deliver(mut db,s)?
+        let _=sync(mut db,mut s)?
+        assert (std.sys.Fs.read_text("$ex/answer")??"").starts_with("deny\nGitHub permission") && s.projects[0].runs[1].request.is_empty()
+        // A manually approved run with no exact bound receipt cannot use an
+        // internal recheck, even if the repository has a standing rule.
+        set_option(mut db,receipt_key(live.id),"")?
+        let _=run_sql(mut db,"UPDATE runs SET plan=?,approved=1 WHERE id=?",[txt(std.json.encode(Plan {github_receipt:.None,..plan.clone()})),num(live.id)])?
+        let _=sync(mut db,mut s)?
+        let manual="$job/.ask-manual"
+        std.sys.Fs.make_dir_all(manual.clone())?
+        assert save_projects("$manual/question",recheck)
+        watch(mut db,s,s.projects[0].runs[1],false)?
+        deliver(mut db,s)?
+        let _=sync(mut db,mut s)?
+        assert (std.sys.Fs.read_text("$manual/answer")??"").starts_with("deny\nGitHub permission") && s.projects[0].runs[1].request.is_empty()
+        // Restore the exact synthetic receipt to test a real delivery-time
+        // revocation between hub watch and answer file. Deliberately pass
+        // stale in-memory policy into deliver; it must reload under lock.
+        save_receipt(mut db,rc.clone())?
+        let _=run_sql(mut db,"UPDATE runs SET plan=? WHERE id=?",[txt(std.json.encode(plan)),num(live.id)])?
+        let _=sync(mut db,mut s)?
+        let revoked="$job/.ask-revoke"
+        std.sys.Fs.make_dir_all(revoked.clone())?
+        assert save_projects("$revoked/question",recheck)
+        watch(mut db,s,s.projects[0].runs[1],false)?
+        assert text_at(read_sql(mut db,"SELECT answer FROM decisions WHERE run=? AND request=? AND delivered=0",[num(live.id),txt(revoked.clone())])?,0,0)=="allow"
+        assert change_github(mut db,s,s.projects[0],"acme/repo","issue",false)?
+        deliver(mut db,s)?
+        assert (std.sys.Fs.read_text("$revoked/answer")??"").starts_with("deny\nGitHub permission")
+        assert text_at(read_sql(mut db,"SELECT answer FROM decisions WHERE run=? AND request=? AND delivered=1",[num(live.id),txt(revoked.clone())])?,0,0).starts_with("deny\nGitHub permission")
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].runs[1].request.is_empty()
+        // Regranting the rule must not revive the revoked receipt.
+        assert change_github(mut db,s,s.projects[0],"acme/repo","issue",true)?
+        let _=sync(mut db,mut s)?
+        assert (load_receipt(mut db,live.id)?) is .None
+        assert !publish_question_allowed(mut db,s,s.projects[0].runs[1],recheck)?
+        let after="$job/.ask-after-revoke"
+        std.sys.Fs.make_dir_all(after.clone())?
+        assert save_projects("$after/question",recheck)
+        watch(mut db,s,s.projects[0].runs[1],false)?
+        deliver(mut db,s)?
+        assert (std.sys.Fs.read_text("$after/answer")??"").starts_with("deny\nGitHub permission")
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].runs[1].request.is_empty()
+        assert num_at(read_sql(mut db,"SELECT COUNT(*) FROM decisions WHERE run=? AND answer='allow' AND delivered=1",[num(live.id)])?,0,0)==2
     }
 }
 

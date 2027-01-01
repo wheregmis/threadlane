@@ -130,16 +130,22 @@ fn receipt_effect_ok(mut db: bsqlite.Database, s: State, p: Project, r: Run, ind
 /// per-effect hub recheck. Everything else stays a manual owner question.
 fn publish_question_allowed(mut db: bsqlite.Database, s: State, r: Run, question: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if !r.publish { return r.approved && r.delegated.is_empty() }
-    if read_only_github_request(r) { return true }
-    if !r.approved || !r.delegated.is_empty() || !r.live || r.stop { return false }
+    if !r.delegated.is_empty() || !r.live || r.stop { return false }
     let .Some(k) = project_of(s, r.id) else { return false }
     let p = s.projects[k]
-    if question.starts_with(RECHECK_PREFIX) {
+    if is_receipt_recheck(question) {
+        // approved is the one-shot batch launch bit. A remote effect uses
+        // its own exact receipt after that bit has been consumed; a manual
+        // launch or read-only request cannot substitute for the receipt.
+        if r.node == "Local" { return false }
         let .Some((index, digest, nonce)) = receipt_recheck_index(question) else { return false }
         let .Some(rc) = load_receipt(mut db, r.id)? else { return false }
-        if rc.digest != digest || rc.nonce != nonce { return false }
+        let .Some(bound) = bound_receipt(r) else { return false }
+        if rc.digest != digest || rc.nonce != nonce || std.json.encode(rc) != std.json.encode(bound) || question != receipt_recheck_question(index,rc) { return false }
         return receipt_effect_ok(mut db, s, p, r, index)?
     }
+    if !r.approved { return false }
+    if read_only_github_request(r) { return true }
     if reviewer_selected(s,p,r) { return false }
     if !question.starts_with("Do this on GitHub in ") || !question.contains(" from ${r.node}?") { return false }
     let .Some(rc) = load_receipt(mut db, r.id)? else {
@@ -221,6 +227,10 @@ fn receipt_local_ok(t: Ticket, q: Request, i: u64) -> bool needs { std.sys.Clock
     if scope == "ready" && !ticket_owns_branch(t, q.seen[i].branch) { return false }
     true
 }
+
+// Reserve the protocol marker even when malformed (e.g. missing index).
+// It is not a user-facing question and cannot use generic approval rules.
+fn is_receipt_recheck(question:str) -> bool { question.starts_with(RECHECK_PREFIX.trim()) }
 
 fn receipt_recheck_question(i: u64, rc: GithubReceipt) -> str { "${RECHECK_PREFIX}${i} ${rc.digest} ${rc.nonce}" }
 
