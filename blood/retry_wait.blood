@@ -106,6 +106,7 @@ fn retry_wait_value(mut db: bsqlite.Database,r: Run) -> str needs {std.sys.Fs} f
 
 fn retry_hold(s: State,p: Project,r: Run) -> str {
     if r.tries==0 {return ""}
+    if !option_of(s,"judge-launch:${r.id}").is_empty() {return "Report-format launch authority is separate. Review the original task; no automatic retry."}
     let held=std.json.decode<RetryWait>(option_of(s,retry_wait_key(r.id))) ?? return "Previous retry has no exact execution evidence. Review and resume explicitly."
     if !retry_matches(r,held) {return "The original retry scope changed. Review and resume explicitly."}
     if held.policy!=retry_scope_current(s,p,r,r.session) {return "The original retry approval mode or tool scope changed. Review and resume explicitly."}

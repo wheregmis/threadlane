@@ -115,6 +115,9 @@ fn postpone(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply) 
     // A duplicate of an already-discarded result no longer has a ticket.
     // Check exact claim first, rather than trying to parse its missing file.
     if !postpone_current(mut db,r)? {return true}
+    // A report-format continuation has its own revocable launch receipt.
+    // Never turn that narrow consent into an ordinary retry approval.
+    if !read_sql(mut db,"SELECT 1 FROM options WHERE name=?",[txt("judge-launch:${r.id}")])?.is_empty() {return false}
     let preflight=reply.status==ACCOUNT_WAIT && !reply.limit && reply.session.is_empty()
     let session=if reply.session.is_empty() {r.session.clone()} else {reply.session.clone()}
     let pi=project_of(s,r.id) ?? return false
@@ -135,7 +138,7 @@ fn postpone(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply) 
     if !reply.limit && !preflight {for _ in 0..r.tries {wait*=4}}
     let due=unix_now().to_u64()+wait
     let kept=db.transaction_immediate {mut tx =>
-        if !postpone_current(mut tx,r)? {return false}
+        if !postpone_current(mut tx,r)? || !read_sql(mut tx,"SELECT 1 FROM options WHERE name=?",[txt("judge-launch:${r.id}")])?.is_empty() {return false}
         let source: Option<RetrySource>=if preflight {.None} else {reply.retry_source.clone()}
         if r.tries>0 {
             let prior=std.json.decode<RetryWait>(retry_wait_value(mut tx,r)?) ?? return false

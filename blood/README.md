@@ -493,7 +493,7 @@ before starting. Older workers reject the retry marker. Glitches back off at
 30, 120 and 480 seconds (at most three retries); account/quota waits respect
 the provider's stated wait and stop after at most 48 retries. A default model,
 OpenCode or another unverifiable CLI login, missing/replaced/dirty checkout,
-changed policy or exhausted retry budget leaves the work retained for explicit
+changed policy, a separate report-format launch receipt or exhausted retry budget leaves the work retained for explicit
 review. No automatic backup resumes it. The Lead also cannot replay a held
 retry or uncertain stopped/disconnected claim. Start it directly from its task
 after reviewing prior effects. These checks grant no permission to push, merge,

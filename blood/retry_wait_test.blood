@@ -278,6 +278,9 @@ test "typed wait prelaunch retry receipt binds exact role prompt plan and bounde
         let preflight=Reply {status:ACCOUNT_WAIT,output:"No account launched",wait:1}
         assert !postpone(mut db,s,original,dir,preflight)?
         assert save_projects("$dir/ticket",std.json.encode(Ticket {node:"Local",agent:CLAUDE,model:"opus",tree:original.tree.clone(),review:true,prompt:"Original instruction",retry_mode:.Some(retry_mode_for(s,s.projects[0],original))}))
+        set_option(mut db,"judge-launch:$id","separate-format-receipt")?
+        assert !postpone(mut db,s,original,dir,preflight)?
+        set_option(mut db,"judge-launch:$id","")?
         assert postpone(mut db,s,original,dir,preflight)?
         assert postpone(mut db,s,original,dir,preflight)?
         let _=sync(mut db,mut s)?
@@ -419,7 +422,11 @@ test "typed wait resumed preflight requires an earlier exact started-source rece
         let preflight=Reply {status:ACCOUNT_WAIT,output:"No launch",wait:60}
         assert !postpone(mut db,s,before,dir,preflight)?
         let proof=RetrySource {head:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",proof:ReviewProof {base:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",identity:"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},account:42,scope:retry_scope("Claude","opus","Local","older-session"),effective:"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
-        assert postpone(mut db,s,before,dir,Reply {status:"Failed (exit 1)",output:"Exact started session",session:"older-session",limit:true,wait:60,retry_source:.Some(proof.clone())})?
+        let started=Reply {status:"Failed (exit 1)",output:"Exact started session",session:"older-session",limit:true,wait:60,retry_source:.Some(proof.clone())}
+        set_option(mut db,"judge-launch:$id","separate-format-receipt")?
+        assert !postpone(mut db,s,before,dir,started)?
+        set_option(mut db,"judge-launch:$id","")?
+        assert postpone(mut db,s,before,dir,started)?
         let _=sync(mut db,mut s)?
         let held=s.projects[0].runs[0]
         let next="/board/jobs/.job-native-pinned"
