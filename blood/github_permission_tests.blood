@@ -753,6 +753,7 @@ test "remote receipt initial delivery cannot create proof from stale or revoked 
             let rc=bound_receipt(r)??fail bsqlite.Error.Corrupt
             let first="$job/.ask-initial"
             std.sys.Fs.make_dir_all(first.clone())?
+            assert save_projects("$job/ticket","test")
             assert save_projects("$first/question","Do this on GitHub in acme/repo from Office-Linux?\n1. Open an issue")
             watch(mut db,s,r,false)?
             assert text_at(read_sql(mut db,"SELECT answer FROM decisions WHERE run=? AND request=? AND delivered=0",[num(publish_id),txt(first.clone())])?,0,0)=="allow"
