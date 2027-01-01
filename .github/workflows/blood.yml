@@ -58,7 +58,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-19 pkg-config libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
-            libharfbuzz-dev libfontconfig-dev libfreetype-dev fonts-noto-core bubblewrap openssh-server sqlite3
+            libharfbuzz-dev libfontconfig-dev libfreetype-dev fonts-noto-core bubblewrap openssh-server sqlite3 \
+            libvulkan1 mesa-vulkan-drivers vulkan-tools
+          # Headless UI fixtures still exercise the real wgpu renderer. Hosted
+          # Ubuntu runners have no physical GPU; use Mesa's CPU Vulkan adapter
+          # on both architectures and prove it is available before compiling.
+          icd=$(dpkg -L mesa-vulkan-drivers | grep '/lvp_icd[^/]*\.json$')
+          test -f "$icd"
+          runtime="$RUNNER_TEMP/threadlane-runtime"
+          install -d -m 700 "$runtime"
+          export VK_DRIVER_FILES="$icd" XDG_RUNTIME_DIR="$runtime"
+          vulkaninfo --summary > "$RUNNER_TEMP/threadlane-vulkan.txt"
+          cat "$RUNNER_TEMP/threadlane-vulkan.txt"
+          grep -Eq 'deviceType[[:space:]]*=[[:space:]]*PHYSICAL_DEVICE_TYPE_CPU' "$RUNNER_TEMP/threadlane-vulkan.txt"
+          printf 'VK_DRIVER_FILES=%s\nXDG_RUNTIME_DIR=%s\n' "$VK_DRIVER_FILES" "$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
           # The test of what agents may write needs bubblewrap, which Ubuntu does not let start by default.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           echo "BLOOD_CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
