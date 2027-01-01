@@ -320,6 +320,15 @@ fn sweep_later(mode: str) needs { std.sys.Process } {
     let _ = detached(std.sys.argv_command([exe.clone(), "--copies", mode.clone()]))
 }
 
+/// Whether the latest finished author result still has remaining objectives to continue.
+/// Keeps the button's original eligibility in both the desktop and phone toolbars.
+fn continue_button_available(s: State, k: u64) -> bool {
+    if s.project >= s.projects.len() { return false }
+    let p = s.projects[s.project]
+    if k >= p.tasks.len() || away(p, k) > 0 || !s.view.rewrite.is_empty() { return false }
+    continue_source(p, k, std.json.decode<ContinueState>(option_of(s, continue_key(p.tasks[k].id))) ?? ContinueState {}).is_some()
+}
+
 /// What can be done with the open task itself, at the end of its top line.
 fn task_tools(s: State, k: u64, running: bool, mut v: ui.View<Msg>) {
     if running { return }
@@ -332,7 +341,7 @@ fn task_tools(s: State, k: u64, running: bool, mut v: ui.View<Msg>) {
         button(mut v, "restore", "", if later { "Move to tasks" } else { "Restore" }, .Secondary, .PutAway(id, 0))
         if later { button(mut v, "archive", "archivebox", "Archive", .Quiet, .PutAway(id, ARCHIVED)) } else { button(mut v, "delete", "", "Delete", .Quiet, .PutAway(id, DELETED)) }
     } else if s.view.rewrite.is_empty() {
-        if continue_source(s.projects[s.project],k,std.json.decode<ContinueState>(option_of(s,continue_key(id))) ?? ContinueState {}).is_some() { button(mut v, "continue", "", "Continue remaining objectives", .Secondary, .ContinueTask(id)) }
+        if !phone(mut v) && continue_button_available(s, k) { button(mut v, "continue", "", "Continue remaining objectives", .Secondary, .ContinueTask(id)) }
         review_buttons(s, k, mut v)
         button(mut v, "edit", if small { "" } else { "pencil" }, "Edit", .Quiet, .Rewrite)
         if last_run(s.projects[s.project], k).is_none() { button(mut v, "later", "", "Later", .Quiet, .PutAway(id, LATER)) }
