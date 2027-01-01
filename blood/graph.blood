@@ -10,36 +10,36 @@ const STEP_GAP: f32 = 44.0
 @derive(Copy) priv struct Place { task: u64, x: f32, y: f32 }
 
 /// The tasks a task starts after that are still on the board.
-priv fn waits_for(p: Project, k: u64) -> Vec<u64> {
+priv fn waits_for(p: Project, k: u64, templates:Vec<u64> = []) -> Vec<u64> {
     let out: Vec<u64> = []
     if k >= p.tasks.len() { return move out }
-    for id in p.tasks[k].after { if spot(p, id) is .Some(other) { if other != k && away(p, other) == 0 && p.tasks[other].kind != CHAT { out.push(other) } } }
+    for id in p.tasks[k].after { if spot(p, id) is .Some(other) { if other != k && away(p, other) == 0 && p.tasks[other].kind != CHAT && !templates.contains(p.tasks[other].id) { out.push(other) } } }
     move out
 }
 
 /// Places every linked task below all tasks it waits for, and near the first of them. A step with more tasks than
 /// `across` continues on the next line. Also gives the height and how many tasks have no links.
-priv fn arrange(p: Project, across: u64) -> (Vec<Place>, f32, u64) {
+priv fn arrange(p: Project, across: u64, templates:Vec<u64> = []) -> (Vec<Place>, f32, u64) {
     let count = p.tasks.len()
     let depth = Vec.filled<u64>(count, 0)
     let linked = Vec.filled<bool>(count, false)
     let loose = 0u64
     let deepest = 0u64
     for k in 0..count {
-        if p.tasks[k].kind == CHAT || away(p, k) > 0 { continue }
-        for other in waits_for(p, k) { linked[k] = true; linked[other] = true }
+        if p.tasks[k].kind == CHAT || away(p, k) > 0 || templates.contains(p.tasks[k].id) { continue }
+        for other in waits_for(p, k,templates) { linked[k] = true; linked[other] = true }
     }
     // Each round settles one more step. The number of tasks ends it even if they wait for each other.
     for _ in 0..count {
         let moved = false
         for k in 0..count {
-            if p.tasks[k].kind == CHAT || away(p, k) > 0 { continue }
-            for other in waits_for(p, k) { if depth[k] <= depth[other] && depth[other] + 1 < count { depth[k] = depth[other] + 1; moved = true } }
+            if p.tasks[k].kind == CHAT || away(p, k) > 0 || templates.contains(p.tasks[k].id) { continue }
+            for other in waits_for(p, k,templates) { if depth[k] <= depth[other] && depth[other] + 1 < count { depth[k] = depth[other] + 1; moved = true } }
         }
         if !moved { break }
     }
     for k in 0..count {
-        if p.tasks[k].kind == CHAT || away(p, k) > 0 { continue }
+        if p.tasks[k].kind == CHAT || away(p, k) > 0 || templates.contains(p.tasks[k].id) { continue }
         if !linked[k] { loose += 1 } else if depth[k] > deepest { deepest = depth[k] }
     }
     let out: Vec<Place> = []
@@ -50,7 +50,7 @@ priv fn arrange(p: Project, across: u64) -> (Vec<Place>, f32, u64) {
             if !linked[k] || depth[k] != step { continue }
             let x: f32 = 0.0
             let found = false
-            for other in waits_for(p, k) { for at in out { if at.task == other && !found { x = at.x; found = true } } }
+            for other in waits_for(p, k,templates) { for at in out { if at.task == other && !found { x = at.x; found = true } } }
             row.push((x, k))
         }
         if row.is_empty() { continue }
@@ -65,16 +65,16 @@ priv fn arrange(p: Project, across: u64) -> (Vec<Place>, f32, u64) {
 }
 
 /// What waits for what in a project, read from top to bottom.
-fn graph(p: Project, mut v: ui.View<Msg>) {
+fn graph(p: Project, mut v: ui.View<Msg>,templates:Vec<u64> = []) {
     let fits = ((v.width() - 277.0 + NODE_GAP) / (NODE_W + NODE_GAP)).to_u64()
-    let (places, high, loose) = arrange(p, if fits == 0 { 1 } else { fits })
+    let (places, high, loose) = arrange(p, if fits == 0 { 1 } else { fits },templates)
     if places.is_empty() {
         nothing(mut v, "arrow.triangle.branch", "No task waits for another", "Open a task and choose what it starts after. The order shows up here.") { mut _v => }
         return
     }
     let lines: Vec<(f32, f32, f32, f32, ui.Color)> = []
     for at in places {
-        for other in waits_for(p, at.task) {
+        for other in waits_for(p, at.task,templates) {
             let ink = rgb(v, if finished(p, other) { GREEN } else { FAINT })
             for from in places { if from.task == other { lines.push((from.x + NODE_W / 2.0, from.y + NODE_H, at.x + NODE_W / 2.0, at.y - 2.0, ink)) } }
         }
@@ -101,7 +101,7 @@ fn graph(p: Project, mut v: ui.View<Msg>) {
                     if places[n].x > 0.0 { continue }
                     if n > 0 { v.spacer("gap$n", .Fixed(1.0), .Fixed(places[n].y - below)) }
                     below = places[n].y + NODE_H
-                    v.row("row$n", ui.Box { gap: NODE_GAP }) { mut v => for at in places { if at.y == places[n].y { node(p, at.task, mut v) } } }
+                    v.row("row$n", ui.Box { gap: NODE_GAP }) { mut v => for at in places { if at.y == places[n].y { node(p, at.task, mut v,templates) } } }
                 }
             }
         }
@@ -110,11 +110,11 @@ fn graph(p: Project, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn node(p: Project, k: u64, mut v: ui.View<Msg>) {
+priv fn node(p: Project, k: u64, mut v: ui.View<Msg>,templates:Vec<u64> = []) {
     let status = state(p, k)
     let (symbol, color) = tone(status)
     let st = ui.Style { bg: .Some(rgb(v, SHEET)), hover_bg: .Some(rgb(v, HOVER)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 9.0, pad: ui.Insets.xy(11.0, 0.0) }
-    let need = waits_for(p, k)
+    let need = waits_for(p, k,templates)
     let names: Vec<str> = []
     for other in need { names.push(tag(p, other)) }
     press(mut v, "node$k", "${tag(p, k)}, ${headline(p.tasks[k].text, 90)}, $status${if names.is_empty() { "" } else { ", after ${std.text.join(names, ", ")}" }}", 0u8, ui.Box { w: .Fixed(NODE_W), h: .Fixed(NODE_H), align: .Center, gap: 9.0 }, st, .Task(k)) { mut v =>
@@ -126,6 +126,14 @@ priv fn node(p: Project, k: u64, mut v: ui.View<Msg>) {
             v.text("id", "${tag(p, k)} · ${short_label(status, 20)}", quiet)
         }
     }
+}
+
+test "task graph omits only the projected reusable template and retains standalone dependency edges" {
+    let p=Project {tasks:[Task {id:1,kind:GOAL},Task {id:2},Task {id:3,after:[2]},Task {id:4},Task {id:5,after:[4]}]}
+    let (places,_,loose)=arrange(p,4,[2,3])
+    assert places.len()==2 && places[0].task==3 && places[1].task==4 && loose==1
+    assert waits_for(p,4,[2,3])==[3u64]
+    assert arrange(p,4).0.len()==4
 }
 
 test "the graph puts a task below what it waits for, wraps wide steps and survives a circle" {

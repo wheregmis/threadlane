@@ -243,6 +243,8 @@ struct State {
     review_busy: bool = false
     review_history: Vec<str> = []
     intake: Vec<Choose> = []
+    // Derived from explicit durable bindings, for task presentation only.
+    reusable_template_tasks: Vec<u64> = []
     link_review: Option<LinkReview> = .None
     followups: Vec<Followup> = []
     sleep: SleepWatch = SleepWatch {}
@@ -328,6 +330,8 @@ struct State {
     memories: Vec<RoleMemory> = []
     notes: Vec<Note> = []
     pulls: Vec<Pull> = []
+    // Presentation only: exact terminal PR observations, never review authority.
+    merged_review_tasks: Vec<u64> = []
     // The open pull requests of every project, for their page.
     opens: Vec<OpenRepo> = []
     merge_rules: Vec<MergeRuleRow> = []

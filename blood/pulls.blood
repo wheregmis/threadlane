@@ -609,6 +609,74 @@ fn pulls_of(s: State, task: u64) -> Vec<Pull> {
     move out
 }
 
+// Exact terminal merge observation is a presentation fact, not a reviewer
+// verdict or permission to release dependencies. Pull rows retain only state;
+// require the hub's authenticated metadata cache for the same terminal PR.
+priv fn merged_review_observation(p:Project,k:u64,found:Vec<Pull>,pr:GithubPull,repo:str)->bool {
+    if k>=p.tasks.len() || p.gone_as!=0 || away(p,k)!=0 || p.tasks[k].kind!=TASK || p.tasks[k].workflow_stage.is_some() || p.runs.any(|r| r.task==k && r.live) {return false}
+    let task=p.tasks[k].id
+    let link=p.tasks[k].review_link ?? return false
+    let phase=review_phase(p,k)
+    if !link.required || link.author_digest.is_empty() || !one_of(["In review · stale","In review · blocked"],phase) || link.verdict=="Not ready" {return false}
+    // A stale parent record must not conceal an actual live Reviewer child.
+    for child in [link.queued,link.publication_review] {
+        if child>0 && spot(p,child) is .Some(at) && p.runs.any(|r| r.task==at && r.live) {return false}
+    }
+    let owned=found.filter(|x| x.task==task && !x.url.is_empty() && !x.follow)
+    if owned.len()!=1 || owned[0].state!="MERGED" || owned[0].url!=pr.url || found.any(|x| x.url==pr.url && !x.follow && x.task!=task) {return false}
+    let (actual,number)=github_url(pr.url)??return false
+    // GitHub's MERGED state for a PR is terminal. A previous complete
+    // metadata reading of that exact terminal head remains useful even
+    // though normal polling no longer revisits closed pull requests.
+    if actual!=repo || number!=pr.number || pr.state!="MERGED" || pr.meta_at<=0 || !pr.meta_problem.is_empty() || pr.isCrossRepository || pr.headRepository.lower()!=repo || !valid_merge_oid(pr.headRefOid) || !valid_merge_oid(pr.baseRefOid) || !valid_ref(pr.baseRefName) {return false}
+    let author=review_owner(p,k,pr)??return false
+    if author.stop || author.live || author.status!=DONE || unfinished(author) || advisory(author.delegated) || !valid_label(author.tree) || branch(author.tree)!=pr.headRefName {return false}
+    // An older local review may legitimately predate the merged public head
+    // (e.g. an external base merge). Do not mark that review Ready. Only
+    // display the terminal owned PR, provided no newer unpublished change
+    // or unfinished work remains. A current exact review-source digest/head
+    // independently resolves ambiguity about a newer author turn.
+    let exact=link.run==author.id && link.author_digest==review_author_digest(author) && link.head==pr.headRefOid
+    let sent=0u64
+    for run in p.runs {if run.task==k && wants_draft(run) && !run.live && !run.stop && run.status==DONE && same_copy(run,author) && opened_pulls(run.output).contains(pr.url) && run.id>sent {sent=run.id}}
+    if sent==0 {return false}
+    // A newer failed/stopped publication is unresolved, even when the
+    // author later performed a no-change retest of the same worktree.
+    if p.runs.any(|run| run.task==k && run.publish && run.id>sent && (run.stop || run.status!=DONE || unfinished(run))) {return false}
+    // No failed/stopped/newer unfinished author turn between publication and
+    // a final no-change retest. The usual unpushed detector also compares
+    // the most recent saved work diff with what was published.
+    if p.runs.any(|run| run.task==k && !run.publish && run.id>sent && (run.stop || run.status!=DONE || unfinished(run))) {return false}
+    // A current exact source on one copy says nothing about a different
+    // newer copy's unpublished changes. Do not hide that separate work.
+    if p.runs.any(|run| run.task==k && !run.publish && run.id>sent && !run.changes.is_empty() && !advisory(run.delegated) && !same_copy(run,author)) {return false}
+    if !exact {
+        let published=""
+        for run in p.runs {if run.task==k && !run.publish && run.id<sent && same_copy(run,author) && !run.changes.is_empty() && !advisory(run.delegated) {published=run.changes.clone()}}
+        for run in p.runs {if run.task==k && !run.publish && run.id>sent && !run.changes.is_empty() && !advisory(run.delegated) && run.changes!=published {return false}}
+    }
+    true
+}
+
+priv fn merged_review_observations(s:State,found:Vec<Pull>)->Vec<u64> needs {std.sys.Fs} {
+    let out:Vec<u64>=[]
+    let caches:Map<str,GithubCache>=Map.new<str,GithubCache>()
+    for pull in found {
+        if pull.follow || pull.state!="MERGED" || pull.url.is_empty() {continue}
+        let (repo,number)=github_url(pull.url)??continue
+        for p in s.projects {
+            let k=spot(p,pull.task)??continue
+            if away(p,k)!=0 || p.tasks[k].review_link.is_none() || review_phase(p,k).is_empty() {break}
+            if caches.lookup(repo).is_none() {let _=caches.insert(repo.clone(),github_cached(s.home,repo))}
+            let c=caches.lookup(repo)??break
+            let pr=cached_pr(c,number)??break
+            if merged_review_observation(p,k,found,pr,repo) && !out.contains(pull.task) {out.push(pull.task)}
+            break
+        }
+    }
+    out
+}
+
 fn load_pulls(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query("SELECT task, url, state, words, news, follow, seen FROM pulls ORDER BY task, url")?
     let found: Vec<Pull> = []
@@ -628,9 +696,114 @@ fn load_pulls(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs
     }
     found.retain(|x| !x.url.is_empty())
     for x in left { found.push(x.clone()) }
-    if std.json.encode(found) == std.json.encode(s.pulls) { return false }
-    s.pulls = move found
-    true
+    let merged=merged_review_observations(s,found)
+    let changed=std.json.encode(found)!=std.json.encode(s.pulls) || merged!=s.merged_review_tasks
+    if changed {s.pulls=move found;s.merged_review_tasks=move merged}
+    changed
+}
+
+test "a terminal owned PR moves the task display to Merged without releasing required review" {
+    provide {std.sys.Host} {
+        let temp=std.test.TempDir.with_prefix("threadlane-merged-display-")?
+        defer temp.close_quiet()
+        let home=temp.path().clone()
+        let db=open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"$home/repo")?
+        let task=add_task(mut db,1,"Author",TASK,[])?
+        let child=add_task(mut db,1,"Dependent",TASK,[task])?
+        let tree="T-$task-copy"
+        let a=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Worker",status:"",tree:tree.clone()})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,changes=? WHERE id=?",[txt(DONE),txt("Original patch"),num(a)])?
+        let head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let base="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let later="cccccccccccccccccccccccccccccccccccccccc"
+        let url="https://github.com/acme/repo/pull/7"
+        let repo="acme/repo"
+        let link=AutoReviewOutcome {run:a,head:head.clone(),required:true,author_digest:stored_review_author_digest(mut db,a)?,reason:"Waiting for an exact published pull request"}
+        let link_key="auto-review-outcome:$task"
+        let saved=std.json.encode(link)
+        set_option(mut db,link_key,saved)?
+        let published=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Worker",status:"",tree:tree.clone(),publish:true})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,output=? WHERE id=?",[txt(DONE),txt("$PULL_LINE$url"),num(published)])?
+        find_pulls(mut db)?
+        let pull=Pull {task,url:url.clone(),state:"MERGED",words:"Merged"}
+        store_pull(mut db,pull)?
+        let pr=GithubPull {number:7,url:url.clone(),state:"MERGED",headRefOid:head.clone(),baseRefOid:base,baseRefName:"main",headRefName:branch(tree),headRepository:"acme/repo",isCrossRepository:false,meta_at:unix_now()}
+        std.sys.Fs.make_dir_all(cache_dir(home))?
+        assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo:"acme/repo",rows:[pr.clone()]}))
+        let s=State {home:home.clone(),projects:[]}
+        let _=sync(mut db,mut s)?
+        let p=s.projects[0]
+        let k=spot(p,task)??fail bsqlite.Error.Corrupt
+        let j=spot(p,child)??fail bsqlite.Error.Corrupt
+        assert s.merged_review_tasks==[task] && review_phase(p,k)=="In review · blocked"
+        assert state(p,k)=="In review · blocked" && !finished(p,k) && unmet(p,j)=="T-$task"
+        let info=task_displays(p,unix_now(),s)[k]
+        assert info.status=="Merged" && info.lane==3 && info.dependency.contains("stale or unverified") && info.dependency.contains("still wait for review")
+        // Actual native scene, not just a computed badge: the board and
+        // selected task both render the reconciled label and honest detail.
+        let shown=s.clone()
+        shown.desktop=true;shown.space=MAIN;shown.spaces=[Space {name:MAIN}];shown.view.page=.Tasks;shown.task=.None
+        let scene=ui.Scene.open<Msg>(4096,1600.0,1100.0)
+        let sh=ui.Window.headless(.Dark)
+        let _=scene.step_with(shown,mut sh,ui.OutlineText {},draw)
+        assert find_label(scene,"T-$task, Author, Merged",1100.0).is_some()
+        shown.task=.Some(k)
+        scene.invalidate();let _=scene.step_with(shown,mut sh,ui.OutlineText {},draw)
+        assert visible_copy(scene,"GitHub confirms the task-owned PR merged.",1600.0,1100.0)
+        let crossed=p.clone()
+        crossed.runs.push(Run {id:published+1,task:k,agent:"Codex",node:"Other worker",tree:"T-$task-other",status:DONE,changes:"Unpublished separate-copy work"})
+        let returned=Run {id:published+2,task:k,agent:"Codex",node:"Worker",tree:tree.clone(),status:DONE,changes:"Original patch"}
+        crossed.tasks[k].review_link=.Some(AutoReviewOutcome {run:returned.id,author_digest:review_author_digest(returned),..link.clone()})
+        crossed.runs.push(returned)
+        assert !merged_review_observation(crossed,k,[pull.clone()],pr,repo)
+        // An externally updated exact public head may have an old local
+        // review link. This is terminal PR display only, not a new verdict.
+        assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo:"acme/repo",rows:[GithubPull {headRefOid:later.clone(),..pr.clone()}]}))
+        let _=sync(mut db,mut s)?
+        assert s.merged_review_tasks==[task] && !finished(s.projects[0],k)
+        assert option_of(s,link_key)==saved
+        // Unknown/partial metadata, a closed-not-merged or open PR, changed
+        // ownership and malformed head cannot establish the observation.
+        for bad in [GithubPull {state:"CLOSED",..pr.clone()},GithubPull {state:"OPEN",..pr.clone()},GithubPull {headRefOid:"",..pr.clone()},GithubPull {meta_at:0,..pr.clone()},GithubPull {meta_problem:"stale",..pr.clone()},GithubPull {headRefName:"unrelated",..pr.clone()},GithubPull {headRepository:"other/repo",..pr.clone()},GithubPull {isCrossRepository:true,..pr.clone()}] {
+            assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo:"acme/repo",rows:[bad.clone()]}))
+            let _=sync(mut db,mut s)?
+            assert s.merged_review_tasks.is_empty() && task_displays(s.projects[0],unix_now(),s)[k].status=="In review · blocked"
+        }
+        assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo:"acme/repo",rows:[GithubPull {headRefOid:later.clone(),..pr.clone()}]}))
+        let _=sync(mut db,mut s)?
+        let actual=GithubPull {headRefOid:later.clone(),..pr.clone()}
+        assert !merged_review_observation(s.projects[0],k,[pull.clone(),Pull {task,url:"https://github.com/acme/repo/pull/8",state:"MERGED"}],actual,repo)
+        assert !merged_review_observation(s.projects[0],k,[pull.clone(),Pull {task:child,url:url.clone(),state:"MERGED"}],actual,repo)
+        assert !merged_review_observation(s.projects[0],k,[Pull {state:"CLOSED",..pull.clone()}],actual,repo)
+        assert !merged_review_observation(s.projects[0],k,[Pull {follow:true,..pull.clone()}],actual,repo)
+        let rejected=s.projects[0].clone()
+        rejected.tasks[k].review_link=.Some(AutoReviewOutcome {verdict:"Not ready",..link.clone()})
+        assert !merged_review_observation(rejected,k,[pull.clone()],actual,repo)
+        let reviewing=s.projects[0].clone()
+        reviewing.tasks[k].review_link=.Some(AutoReviewOutcome {queued:child,..link.clone()})
+        reviewing.runs.push(Run {id:999,task:j,agent:"Codex",role:"Reviewer",delegated:"review",status:RUNNING,live:true})
+        assert !merged_review_observation(reviewing,k,[pull.clone()],actual,repo)
+        // A newer live or changed author turn wins. A completed no-change
+        // retest of the same copy does not pretend its old review was Ready.
+        let newer=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Worker",status:"",tree:tree.clone()})?
+        let _=sync(mut db,mut s)?
+        assert s.merged_review_tasks.is_empty()
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,changes=? WHERE id=?",[txt(DONE),txt("New unpublished patch"),num(newer)])?
+        let _=sync(mut db,mut s)?
+        assert s.merged_review_tasks.is_empty()
+        let _=run_sql(mut db,"UPDATE runs SET changes='' WHERE id=?",[num(newer)])?
+        let _=sync(mut db,mut s)?
+        assert s.merged_review_tasks==[task] && !finished(s.projects[0],k) && unmet(s.projects[0],j)=="T-$task"
+        assert option_of(s,link_key)==saved
+        let failed_pub=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Worker",status:"",tree:tree.clone(),publish:true})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=? WHERE id=?",[txt("Failed (exit 1)"),num(failed_pub)])?
+        let retest=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Worker",status:"",tree:tree.clone()})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=? WHERE id=?",[txt(DONE),num(retest)])?
+        let _=sync(mut db,mut s)?
+        assert s.merged_review_tasks.is_empty() && !finished(s.projects[0],k)
+    }
 }
 
 fn news_text(p: Pull) -> str {
