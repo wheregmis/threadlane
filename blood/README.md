@@ -879,18 +879,49 @@ stages:
     instruction: Check the inherited work and report any failures.
 ```
 
-The YAML reader rejects unknown/duplicate fields, aliases, anchors, explicit
-tags, directives and multi-document files. This is a template format, not a
-shell/scheduler/permissions language: triggers, graph dependencies, model
-or machine overrides, retries and approval policies are not version 1
-fields. Stage agents use the project's existing Team roles and normal
+Version 2 serializes the bounded parallel inspection graph. It uses the same
+top-level fields and adds only `after` (a sequence containing exactly one
+earlier zero-based stage index, omitted at the root) and `observe: true`
+for read-only observation leaves. Writers form one chain; at least two
+observation leaves depend on its final writer. A separate existing
+`Reviewer` Team role is the only join. Example:
+
+```yaml
+version: 2
+name: Parallel inspection
+reviewer: Reviewer
+stages:
+  - title: Build
+    agent: Codex
+    instruction: Implement the goal and run relevant tests.
+  - title: Inspect behavior
+    agent: Codex
+    instruction: Review behavior without changing files.
+    after: [0]
+    observe: true
+  - title: Inspect regressions
+    agent: Codex
+    instruction: Look for regressions without changing files.
+    after: [0]
+    observe: true
+```
+
+The graph needs an existing independent Reviewer role and Codex providers or
+roles for its read-only observations. The YAML reader rejects unknown/duplicate
+fields, aliases, anchors, explicit tags, directives and multi-document files.
+This is a template format, not a shell/scheduler/permissions language: triggers,
+arbitrary conditions, model or machine overrides, retries and approval policies
+are unsupported in both versions. Version 1 still rejects graph dependencies.
+Stage agents use the project's existing Team roles and normal
 approval/placement rules. The goal and template are copied into the board
 at creation, so later repository edits never change an existing workflow.
 Invalid templates are rejected before creating tasks. Use a registered
 project and a regular UTF-8 template file of at most 64 KiB.
 
-Each stage depends on the preceding task and `start` only queues the next
-unfinished stage, using the stage's named agent or team role, on Local.
+For version 1 each stage depends on the preceding task. Version 2 uses the
+explicit validated graph edges; see [parallel inspection workflows](workflow-graph.md).
+`start` queues only an eligible unfinished stage using its named agent or team
+role, with existing placement rules.
 Normal project approvals and worker restrictions still apply. The separate
 review uses the existing review action on the last stage's worktree (including
 the inherited changes). An edited or archived stage, a project pinned to

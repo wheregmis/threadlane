@@ -1446,3 +1446,35 @@ test "Inbox shows normal title and summary inputs when evidence is insufficient"
         assert sent.publish && deeds_of(sent).len() == 1 && deeds_of(sent)[0].title == "Describe export changes" && deeds_of(sent)[0].text == "Summarizes the verified work."
     }
 }
+
+test "workflow YAML v2 card exposes export on its local board and hides it on linked boards" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test,ui.WindowHost} {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        set_mode(mut db,1,0)?
+        assert save_member(mut db,[],Member {name:"Reviewer",agent:"Claude",mode:0})?.is_empty()
+        let graph=WorkflowTemplate {version:2,name:"Parallel inspection",reviewer:"Reviewer",stages:[
+            WorkflowStage {title:"Build",agent:"Codex",instruction:"Implement"},
+            WorkflowStage {title:"Observe behavior",agent:"Codex",instruction:"Inspect",after:[0],observe:.Some(true)},
+            WorkflowStage {title:"Observe regressions",agent:"Codex",instruction:"Inspect",after:[0],observe:.Some(true)}
+        ]}
+        let _=create_workflow(mut db,1,graph,"Goal")?
+        let s=State {home:"/board",projects:[]}
+        let _=sync(mut db,mut s)?
+        s.view.page=.Workflows
+        let h=Hand {s,high:1400.0}
+        let sh=ui.Window.open(1240.0,h.high,"Threadlane",.Dark,.Headless)
+        defer sh.close()
+        let scene=ui.Scene.open<Msg>(4096,1240.0,h.high)
+        look(h,mut scene,mut sh)
+        assert find_label(scene,"Export YAML",h.high).is_some()
+        assert h.s.projects[0].tasks.len()==3 && h.s.projects[0].runs.is_empty()
+        h.s.space="Remote"
+        h.s.spaces=[Space {name:"Remote",host:"test-peer"}]
+        look(h,mut scene,mut sh)
+        assert find_label(scene,"Export YAML",h.high).is_none()
+        assert h.s.projects[0].runs.is_empty()
+    }
+}
