@@ -731,7 +731,7 @@ test "evidence policy defaults to hosted per project, reserves schema 43 and mig
         assert save_merge_rule(mut db,0,APPROVED_QUEUE)?.is_empty()
         assert save_merge_rule(mut db,1,APPROVED_QUEUE)?.is_empty()
         assert save_merge_rule(mut db,2,APPROVED_QUEUE)?.is_empty()
-        assert SCHEMA_VERSION == 43
+        assert SCHEMA_VERSION == 44
         assert num_at(db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('merge_evidence_policy','merge_local_evidence','merge_local_verdicts')")?,0,0)==3
         assert merge_evidence_mode(mut db,1)?==EVIDENCE_HOSTED && merge_evidence_mode(mut db,2)?==EVIDENCE_HOSTED
         let before1 = consent_stamp(mut db,1)?
@@ -1068,7 +1068,7 @@ test "schema 43 repairs every absent table family without losing board data" {
             }
             let reopened = open_store(home)?
             defer bsqlite.Database.close(move reopened)
-            assert num_at(reopened.query("PRAGMA user_version")?,0,0)==43
+            assert num_at(reopened.query("PRAGMA user_version")?,0,0)==SCHEMA_VERSION
             assert role_tables_present(mut reopened)? && limitation_tables_present(mut reopened)? && permission_table_present(mut reopened)? && merge_evidence_tables_present(mut reopened)?
             assert num_at(reopened.query("SELECT COUNT(*) FROM projects")?,0,0)==1
             assert num_at(reopened.query("SELECT COUNT(*) FROM merge_rules WHERE project=1")?,0,0)==1

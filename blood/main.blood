@@ -9,6 +9,8 @@ pub fn main() -> u8 {
         let pressed = ""
         if args.len() == 2 && args[0] == "--pressed" { pressed = args[1].clone(); args = [] }
         // A dedicated trusted verifier never loads provider or agent setups.
+        if args.len()==1 && args[0]=="--verify-hub-sync" {return verifier_hub_sync()}
+        if args.len()==2 && args[0]=="--verify-preflight" {provide {std.os.Libc} {return verifier_preflight_stdio(args[1])}}
         if args.len()==2 && args[0]=="--verify-stdio" {provide {std.os.Libc} {return verifier_stdio(args[1])}}
         if args.len()==3 && args[0]=="--verify-job" {provide {std.os.Libc} {return verifier_job(args[1],args[2])}}
         if args.is_empty() || !args[0].starts_with("--claude-") { adopt_setups(!args.is_empty() && listed(["--threadlane-worker", "--relay-job", "--serve", "--limits", "--models", "--sync-models", "--clis", "--update-cli", "--sign-in"], args[0])) }

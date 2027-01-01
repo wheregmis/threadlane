@@ -1,0 +1,115 @@
+namespace threadlane
+
+// A read-only preflight on the separately enrolled strict SSH account. No
+// job, approval, command runner, provider, or user-selected raw path here.
+@derive(std.Json) struct VerifyPrepare {
+    version: u64 = RELAY_VERSION
+    node: str
+    place: str
+    nonce: str
+    project: u64
+    workflow: u64
+    stage: u64
+    task: u64
+    run: u64
+    definition: str
+    receipt: str
+    identity: str
+    source_start: str
+    source_checkout: str
+    base: str
+    head: str
+    package_scope: str
+    build: str
+    issued: i64
+    expires: i64
+}
+
+@derive(std.Json) struct VerifyPrepared {
+    version: u64 = RELAY_VERSION
+    node: str
+    nonce: str
+    digest: str
+    state: str
+    repo: str = ""
+    tree: str = ""
+    source_snapshot: str = ""
+    admin: str = ""
+    reader_profile: str = ""
+    toolchain_profile: str = ""
+    clang_hash: str = ""
+    build: str = ""
+}
+
+fn verifier_prepare_shape(q:VerifyPrepare) -> bool {
+    q.version==RELAY_VERSION && ssh_label(q.node) && valid_label(q.place) && workflow_digest_ok(q.nonce) &&
+    q.project>0 && q.workflow>0 && q.stage<WORKFLOW_STAGES && q.task>0 && q.run>0 &&
+    workflow_digest_ok(q.definition) && workflow_digest_ok(q.receipt) && workflow_digest_ok(q.identity) &&
+    valid_merge_oid(q.source_start) && valid_label(q.source_checkout) && valid_merge_oid(q.base) && valid_merge_oid(q.head) &&
+    (q.package_scope=="root" || q.package_scope=="blood") && valid_merge_oid(q.build) &&
+    q.issued>0 && q.expires>q.issued && q.expires<=253402300799 && q.expires-q.issued<=300
+}
+
+fn verifier_prepared_shape(q:VerifyPrepare,r:VerifyPrepared) -> bool {
+    if !verifier_prepare_shape(q) || r.version!=RELAY_VERSION || r.node!=q.node || r.nonce!=q.nonce ||
+        r.digest!=workflow_hash(std.json.encode(q)) || r.build!=q.build {return false}
+    if r.state=="ready" {
+        return outside_repo(r.repo) && valid_merge_oid(r.tree) && workflow_digest_ok(r.source_snapshot) &&
+            workflow_digest_ok(r.admin) && workflow_digest_ok(r.reader_profile) && workflow_digest_ok(r.toolchain_profile) && workflow_digest_ok(r.clang_hash)
+    }
+    (r.state=="busy" || r.state=="unavailable") && r.repo.is_empty() && r.tree.is_empty() &&
+        r.source_snapshot.is_empty() && r.admin.is_empty() && r.reader_profile.is_empty() &&
+        r.toolchain_profile.is_empty() && r.clang_hash.is_empty()
+}
+
+fn verifier_preflight(q:VerifyPrepare,cfg:Station,p:VerifyProvision,home:str) -> Option<VerifyPrepared> needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc} {
+    let now=unix_now()
+    if !verifier_prepare_shape(q) || cfg.node!=q.node || p.node!=q.node || p.build!=q.build ||
+        now<q.issued || now>=q.expires {return .None}
+    let reply=VerifyPrepared {node:q.node.clone(),nonce:q.nonce.clone(),digest:workflow_hash(std.json.encode(q)),state:"unavailable",build:p.build.clone()}
+    // Explicit provision creates these private directories; read-only
+    // preflight cannot silently allocate or activate an unconfigured station.
+    if !verifier_station_dirs(home) {return .Some(move reply)}
+    let root="$home/.threadlane-verifier-jobs"
+    let lock=std.sys.Fs.try_lock_path("$root/supervisor.lock") ?? return .Some(move reply)
+    let .Some(held)=move lock else {reply.state="busy";return .Some(move reply)}
+    defer held.release()
+    if !verifier_station_slot(root) {reply.state="busy";return .Some(move reply)}
+    let proof=ReviewProof {base:q.base.clone(),identity:q.identity.clone()}
+    let until=std.sys.Clock.now()+HOST_GIT_DEADLINE
+    let quiet=false
+    let (tree,repo)=verifier_capture_source(cfg,home,"$home/.threadlane-verifier-empty",p.reader,q.place,q.source_checkout,q.source_start,q.head,proof,until,mut quiet) ?? return .Some(move reply)
+    if unix_now()>=q.expires {return .Some(move reply)}
+    // Fixed scope and exact committed manifest, not a caller filesystem path.
+    let prefix=if q.package_scope=="root" {""} else {"blood/"}
+    let has_package=tree.files.any(|e| e.path=="${prefix}package.blood")
+    let has_workspace=tree.files.any(|e| e.path=="${prefix}workspace.blood")
+    if has_package==has_workspace || (q.package_scope!="root" && has_workspace) {return .Some(move reply)}
+    reply.state="ready"
+    reply.repo=repo
+    reply.tree=tree.tree.clone()
+    reply.source_snapshot=tree.source_snapshot.clone()
+    reply.admin=tree.admin.clone()
+    reply.reader_profile=verifier_reader_profile(p.reader)
+    reply.toolchain_profile=verifier_toolchain_profile(p.clang_hash,p.provision)
+    reply.clang_hash=p.clang_hash.clone()
+    .Some(move reply)
+}
+
+fn verifier_preflight_stdio(node:str) -> u8 needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Stdio,std.os.Libc} {
+    if from_agent() || !ssh_label(node) {return 2u8}
+    let home=std.os.env("HOME") ?? return 2u8
+    let p=verifier_read_provision(home,node,WORKER_BUILD) ?? return NOT_SET_UP
+    let cfg=read_station(home,node) ?? return NOT_SET_UP
+    let buf=std.bytes.Bytes.new()
+    loop {
+        if (std.sys.Stdio.read_in(mut buf) ?? return 2u8)==0 {return 2u8}
+        if buf.len()>VERIFY_FRAME_BYTES {return 2u8}
+        if buf.byte(buf.len()-1)==10 {break}
+    }
+    let q=std.json.decode<VerifyPrepare>(buf.to_str() ?? return 2u8) ?? return 2u8
+    let r=verifier_preflight(q,cfg,p,home) ?? return 2u8
+    let frame=std.bytes.of_str("${std.json.encode(r)}\n")
+    std.sys.Stdio.write_out_no_sigpipe(frame.view_of()) ?? return 2u8
+    0u8
+}

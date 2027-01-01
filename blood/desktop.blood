@@ -1145,6 +1145,9 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
     let paste = false
     let spun = 0u64
     // The helper that signs in or shows a code, and what it said.
+    let verifier_lookup: Option<std.sys.IoChild> = .None
+    let verifier_buf=std.bytes.Bytes.new()
+    defer stop_review_lookup(move verifier_lookup)
     let lookup: Option<std.sys.IoChild> = .None
     let pins = std.bytes.Bytes.new()
     defer stop_review_lookup(move lookup)
@@ -1206,7 +1209,11 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 state.view.notice = STALE_DECISION.clone()
                 return
             }
-            if msg is .Tick { check_models(mut state); read_review_batch_preview(mut state) }
+            if msg is .Tick {
+                check_models(mut state)
+                read_review_batch_preview(mut state)
+                verifier_preview_tick(mut db,mut state,mut verifier_lookup,mut verifier_buf) catch {e => state.view.notice=bsqlite.error_text(e)}
+            }
             let waited = state.asked is .Some(_)
             if msg is .Scan { state.view.scanning = false }
             state.view.save_error = false
@@ -1217,6 +1224,22 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             }
             // Linking a folder starts with choosing it, which only this window can show.
             let away = far_of(state.home)
+            // These native window actions deliberately never enter act(),
+            // generic Option, a linked Wish or the phone action channel.
+            if msg is .VerifyStage(id,stage,scope) {
+                if away.is_none() {verifier_preview_open(mut db,mut state,id,stage,scope,mut verifier_lookup,mut verifier_buf) catch {e=>state.view.notice=bsqlite.error_text(e)}}
+                return
+            }
+            if msg is .VerifyConfirm(nonce) {
+                if away.is_none() {verifier_confirm_native(mut db,mut state,nonce) catch {e=>state.view.notice=bsqlite.error_text(e)}}
+                return
+            }
+            if msg is .VerifyDismiss {verifier_preview_clear(mut state,mut verifier_lookup,mut verifier_buf);state.view.notice="";return}
+            if msg is .VerifyCancel(nonce) {
+                if away.is_none() {verifier_cancel_native(mut db,mut state,nonce) catch {e=>state.view.notice=bsqlite.error_text(e)}}
+                return
+            }
+            if msg is .Go(_) || msg is .Pick(_) || msg is .Space(_) || msg is .WorkflowNew(_) {verifier_preview_clear(mut state,mut verifier_lookup,mut verifier_buf)}
             if msg is .SyncModels && away is .Some(_) { state.sync_until[state.view.agent] = std.sys.Clock.now() + MODEL_WAIT }
             if away.is_none() && msg is .WorkflowStep(action,id) && (action.starts_with("review-link:") || action.starts_with("enable-link:") || action == "cancel-link") {
                 let repo = github_repo(state.projects[state.project].directory)
@@ -1230,6 +1253,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 state.view.save_error = true
                 state.view.notice = bsqlite.error_text(e)
             } } }
+            if msg is .Tick {verifier_rows(mut db,mut state) catch {e=>state.view.notice=bsqlite.error_text(e)}}
             if msg is .Tick || msg is .ReviewLink(_) || msg is .ReviewNews(_, _) {
                 if poll_review(mut db, mut state, mut lookup, mut pins) catch { e => { state.view.notice = bsqlite.error_text(e); false } } { let _ = ensure_hub(state.home) }
             }

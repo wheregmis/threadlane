@@ -147,5 +147,5 @@ fn host_check_db_current(mut db:bsqlite.Database,p:HostCheckProfile) -> bool nee
     let state=State {}
     let _=load_options(mut db,mut state)?
     let endpoint=option_of(state,"ssh-endpoint:${source.input.node}")
-    dir==p.directory && std.json.encode(source)==std.json.encode(p.source) && !cloud_machine(state,source.input.node) && !endpoint.is_empty() && endpoint_valid(endpoint) && workflow_hash(endpoint)==p.endpoint_hash
+    dir==p.directory && std.json.encode(source)==std.json.encode(p.source) && !read_sql(mut db,"SELECT node FROM machines WHERE node=? AND pool=''",[txt(source.input.node)])?.is_empty() && !cloud_machine(state,source.input.node) && !endpoint.is_empty() && endpoint_valid(endpoint) && workflow_hash(endpoint)==p.endpoint_hash
 }

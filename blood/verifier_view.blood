@@ -1,0 +1,105 @@
+namespace threadlane
+
+priv fn verifier_scope_words(scope:str) -> str {
+    if scope=="root" {"Root project (workspace or package)"} else {"Blood member only"}
+}
+
+priv fn verifier_short_commit(head:str) -> str {if head.len()>=12 {head[0..12].clone()} else {head.clone()}}
+
+priv fn verifier_state_words(r:VerifierRow) -> str {
+    match r.state {
+        "approved" => "Approved · waiting for the verifier"
+        "claimed" => match r.remote {
+            "running" => "Running fixed checks on the station"
+            "starting" => "Starting the exact station attempt"
+            "busy" => "Station busy · no new attempt will be sent"
+            "blocked" => "Station refused to start · cancel to reconcile"
+            "unknown" => "Waiting for the station · outcome unknown"
+            _ => "Waiting for exact station evidence"
+        }
+        "cancel-requested" => "Cancellation requested · waiting for verified station outcome"
+        "observed" => "Observed command results · independent review still required"
+        "stale-observation" => "Observed result is stale · not a current check"
+        "canceled" | "revoked" => "Canceled"
+        "expired" => "Preview expired before start"
+        "stale" => "Source or station changed before start"
+        "timed-out" => "Stopped at the verifier time limit"
+        "limited" => "Stopped at the verifier output limit"
+        "refused" => "Exact verification was refused"
+        _ => "Verification outcome unavailable"
+    }
+}
+
+fn verifier_active_row(r:VerifierRow) -> bool {
+    one_of(["approved","claimed","cancel-requested"],r.state) || r.needs_ack
+}
+
+fn verifier_visible_in_card(r:VerifierRow,p:Project,workflows:Vec<WorkflowInstance>,cards:bool) -> bool {
+    cards && r.project==p.id && p.gone_as==0 && workflows.any(|w| w.tasks[0]==r.workflow && r.stage<w.tasks.len() && workflow_matches(p,w))
+}
+
+// Archived/edited/removed source cannot make an attempted remote job's
+// exact cancel disappear. Only this native board's owner sees these rows.
+fn verifier_global_status(mut v:ui.View<Msg>,s:State,p:Project,workflows:Vec<WorkflowInstance>,cards:bool) {
+    for r in s.verifications {
+        if !verifier_active_row(r) || verifier_visible_in_card(r,p,workflows,cards) {continue}
+        let name="Project ${r.project}"
+        for other in s.projects {if other.id==r.project {name=project_name(other);break}}
+        v.col("verification-active-${r.nonce}",ui.Box {w:.Fill,gap:5.0,style:framed(mut v,8.0)}) {mut v =>
+            para(mut v,"name","$name · ${worker_name(s,r.node)} · ${verifier_short_commit(r.head)}",strong(mut v))
+            para(mut v,"state",verifier_state_words(r),body(mut v))
+            if r.state=="approved" || r.state=="claimed" {button(mut v,"cancel","","Cancel verification",.Quiet,.VerifyCancel(r.nonce.clone()))}
+        }
+    }
+}
+
+fn verifier_workflow_stage(mut v:ui.View<Msg>,s:State,p:Project,w:WorkflowInstance,stage:u64) {
+    let id=w.tasks[0]
+    let current=current_workflow_receipt(p,w,stage)
+    let rows=s.verifications.filter(|r| r.workflow==id && r.stage==stage)
+    let active=rows.any(|r| verifier_active_row(r))
+    let latest=if !rows.is_empty() {rows[0].clone()} else {VerifierRow {nonce:"",project:0,workflow:0,stage:0,run:0,node:"",head:"",package_scope:"root",state:"",remote:"",acknowledged:true}}
+    if rows.is_empty() {
+        let r=current ?? return
+        if !ssh_label(r.input.node) || cloud_machine(s,r.input.node) || guest_of(s,r.input.node)>0 {return}
+    }
+    v.col("verification$stage",ui.Box {w:.Fill,gap:6.0,style:framed(mut v,8.0)}) {mut v =>
+        if !rows.is_empty() {
+            para(mut v,"state",verifier_state_words(latest),body(mut v))
+            para(mut v,"pin","${worker_name(s,latest.node)} · ${verifier_short_commit(latest.head)} · ${verifier_scope_words(latest.package_scope)}",meta(mut v))
+            if current is .Some(r) {if latest.run!=r.input.run {para(mut v,"old","Evidence belongs to an earlier source.",meta(mut v))}}
+            if latest.observation is .Some(o) {
+                for c in o.commands {
+                    let words=if c.kind=="test" {"Native tests · reported ${c.executed}/${c.picked} executed · exit ${c.exit}"} else {"${c.kind} · exit ${c.exit}"}
+                    para(mut v,c.kind,words,meta(mut v))
+                }
+                para(mut v,"scope","Observed output is not a review verdict or an automatic approval.",meta(mut v))
+            }
+            if latest.needs_ack {para(mut v,"ack","Waiting for the station to acknowledge the exact terminal result.",meta(mut v))}
+            if latest.state=="approved" || latest.state=="claimed" {
+                button(mut v,"stop","","Cancel verification",.Quiet,.VerifyCancel(latest.nonce.clone()))
+            }
+        }
+        if s.verification_pending is .Some(pending) && pending.request.workflow==id && pending.request.stage==stage {
+            para(mut v,"preparing","Checking exact committed source and station profile…",meta(mut v))
+            button(mut v,"dismiss","","Cancel preview",.Quiet,.VerifyDismiss)
+        } else if s.verification_preview is .Some(preview) && preview.profile.source.input.workflow==id && preview.profile.source.input.stage==stage {
+            let source=preview.profile.source
+            para(mut v,"confirm","Verify ${preview.profile.repo} at ${verifier_short_commit(source.head)} on ${worker_name(s,source.input.node)}?",strong(mut v))
+            para(mut v,"recipe","${verifier_scope_words(preview.profile.package_scope)} · fixed check, lint and native tests · up to 15 minutes.",body(mut v))
+            para(mut v,"review","Review still required; this cannot approve or merge changes.",meta(mut v))
+            v.row("buttons",ui.Box {gap:8.0}) {mut v =>
+                button(mut v,"approve","","Start verification",.Accent,.VerifyConfirm(preview.nonce.clone()))
+                button(mut v,"cancel","","Cancel",.Quiet,.VerifyDismiss)
+            }
+        } else if !active && current.is_some() {
+            let r=current ?? return
+            if ssh_label(r.input.node) && r.input.node!="Local" && guest_of(s,r.input.node)==0 && !cloud_machine(s,r.input.node) {
+                v.row("prepare",ui.Box {gap:8.0}) {mut v =>
+                    button(mut v,"root","","Verify root project",.Secondary,.VerifyStage(id,stage,"root"))
+                    button(mut v,"member","","Blood member only",.Quiet,.VerifyStage(id,stage,"blood"))
+                }
+            }
+        }
+    }
+}

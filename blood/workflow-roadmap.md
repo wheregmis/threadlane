@@ -114,20 +114,26 @@ An exact quiescent observed terminal can be acknowledged in the private
 fixture: a durable tombstone precedes removal of the known command snapshots;
 corrupt, unacknowledged or unknown journals block new station attempts. The
 held spool retains up to 128 attempt tombstones and refuses rather than reuses
-a spent nonce. There is no owner-facing activation or production table
-migration here. The separate enrolled SSH supervisor route requires a
+a spent nonce. Schema 44 stores the one owner-confirmed attempt and its exact terminal/ACK;
+no historical approval is inferred on migration. The native local Workflows
+window can prepare a read-only exact preview from an enrolled SSH station,
+then explicitly confirm one fixed recipe. Linked/phone/CLI/generic actions
+cannot allocate owner approval. Background native hub sync reconciles the
+exact request and ACK before another claim. The separate enrolled SSH supervisor route requires a
 protected explicit station provision, exact worker build, and durable
 request/hashed single-use random child capability. It does not load agent
 setups. Its async poll/cancel/ack contract keeps an abandoned claim unknown;
-only a quiescent actual supervisor terminal may be reconciled. Native desktop
-owner consent, profile preflight and hub dispatch are still separate work.
+only a quiescent actual supervisor terminal may be reconciled. The native window owns its nonserialized preview and shows source, station,
+scope, command observations and cancellation/unknown without altering the
+normal review action. No new action grant or automatic verdict.
 
 The practical initial trust model is a trusted Mac hub and explicitly
 enrolled Linux station with a trusted supervisory UID, protected provisioned
 native reader/compiler profile and isolated job processes. It is not a
-defense against a malicious unconfined process sharing that UID. Before any
-runtime activation, establish a real native owner opt-in and authenticated
-SSH ingress, actual supervisor admission/interlock, bounded durable claim
+defense against a malicious unconfined process sharing that UID. Before live activation, explicitly provision and verify the enrolled
+station/hub with protected tool pins and test actual owner action and strict
+SSH; source-only native owner opt-in and dedicated ingress are not a live
+installation. Preserve bounded durable claim
 and tombstone retention, cancellation/timeout/whole-job quiescence and
 recovery across restart. No blind process kills or automatic replay after
 lost evidence. Per-process/time/output limits are not adversarial aggregate

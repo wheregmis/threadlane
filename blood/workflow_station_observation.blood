@@ -88,28 +88,36 @@ priv fn verifier_observation_shape(o:VerifyObservation,f:VerifyFrame) -> bool {
     true
 }
 
-priv fn verifier_manifest(r:VerifyRequest,cfg:Station,home:str,empty:str,t:HostGitLinuxTools,until:u64) -> Option<HostGitTree> needs {std.sys.Fs,std.sys.Process,std.os.Libc,std.sys.Clock} {
-    if cfg.node!=r.node || verifier_reader_profile(t)!=r.reader_profile {return .None}
+// Shared confined source capture for trusted preflight and exact executor.
+// No path or command from a verifier frame can become an arbitrary Git read.
+priv fn verifier_capture_source(cfg:Station,home:str,empty:str,t:HostGitLinuxTools,place:str,checkout:str,start:str,head:str,proof:ReviewProof,until:u64,mut quiet:bool) -> Option<(HostGitTree,str)> needs {std.sys.Fs,std.sys.Process,std.os.Libc,std.sys.Clock} {
+    quiet=true // no reader process invoked yet
     let count=0u64
-    for p in cfg.projects {if p.name==r.place {count+=1}}
+    for p in cfg.projects {if p.name==place {count+=1}}
     if count!=1 {return .None}
-    let repo=place_dir(cfg,r.place)
+    let repo=place_dir(cfg,place)
     let root=std.sys.Fs.resolve(repo) ?? return .None
     let budget=host_git_budget()
+    defer {quiet=budget.reader_quiet}
     if budget.until>until {budget.until=until}
-    let proof=ReviewProof {base:r.base.clone(),identity:r.identity.clone()}
-    let manifest=host_git_station_capture(home,root,r.source_checkout,r.source_start,r.head,proof,empty,mut budget,.Some(t.clone())) ?? return .None
-    if manifest.head!=r.head || manifest.tree!=r.tree || manifest.admin!=r.admin || manifest.source_snapshot!=r.source_snapshot {return .None}
-    // Same source identity is necessary but not a substitute for verifying
-    // the named repository. Confined read only; no remote network contact.
-    let reader=HostGitReader {root:root.clone(),common:"$root/.git",work:tree_path(home,r.source_checkout),empty:empty.clone(),linux_tools:.Some(t.clone())}
+    let manifest=host_git_station_capture(home,root,checkout,start,head,proof,empty,mut budget,.Some(t.clone())) ?? return .None
+    let reader=HostGitReader {root:root.clone(),common:"$root/.git",work:tree_path(home,checkout),empty:empty.clone(),linux_tools:.Some(t.clone())}
     let main=HostGitReader {work:root.clone(),..reader.clone()}
     let origin=host_git_words(main,mut budget,"origin")
-    match parse_forge_url(origin) {
-        .GitHub {repo:slug,host:_} => {if slug!=r.repo.lower() {return .None}}
+    let slug=match parse_forge_url(origin) {
+        .GitHub {repo:name,host:_} => name.clone()
         _ => return .None
     }
-    if host_git_config_snapshot(reader,mut budget)!=manifest.source_snapshot || host_git_admin_snapshot(reader)!=manifest.admin {return .None}
+    if !outside_repo(slug) || host_git_config_snapshot(reader,mut budget)!=manifest.source_snapshot || host_git_admin_snapshot(reader)!=manifest.admin {return .None}
+    .Some((manifest,slug))
+}
+
+priv fn verifier_manifest(r:VerifyRequest,cfg:Station,home:str,empty:str,t:HostGitLinuxTools,until:u64,mut quiet:bool) -> Option<HostGitTree> needs {std.sys.Fs,std.sys.Process,std.os.Libc,std.sys.Clock} {
+    quiet=true // prelaunch shape checks only
+    if cfg.node!=r.node || verifier_reader_profile(t)!=r.reader_profile {return .None}
+    let proof=ReviewProof {base:r.base.clone(),identity:r.identity.clone()}
+    let (manifest,slug)=verifier_capture_source(cfg,home,empty,t,r.place,r.source_checkout,r.source_start,r.head,proof,until,mut quiet) ?? return .None
+    if slug!=r.repo.lower() || manifest.head!=r.head || manifest.tree!=r.tree || manifest.admin!=r.admin || manifest.source_snapshot!=r.source_snapshot {return .None}
     .Some(manifest)
 }
 
@@ -332,7 +340,8 @@ priv fn verifier_run_claimed(q:Exchange,cfg:Station,home:str,root:str,empty:str,
     let stop="$job/stop"
     if !verifier_path_missing(stop) {return VerifyExecution {state:"canceled"}}
     let until=std.sys.Clock.now()+r.seconds*1000000000
-    let manifest=verifier_manifest(r,cfg,home,empty,t,until) ?? return unknown
+    let quiet=false
+    let manifest=verifier_manifest(r,cfg,home,empty,t,until,mut quiet) ?? return if quiet {VerifyExecution {state:"refused"}} else {unknown}
     let commands:Vec<VerifyCommandObservation>=[]
     for kind in ["check","lint","test"] {
         if !verifier_path_missing(stop) {return VerifyExecution {state:"canceled"}}
@@ -363,7 +372,7 @@ priv fn verifier_run_claimed(q:Exchange,cfg:Station,home:str,root:str,empty:str,
             stdout_hash:got.stdout_hash.clone(),stderr_hash:got.stderr_hash.clone(),picked:got.picked,executed:got.executed,passed:got.passed,names_hash:got.names_hash.clone()})
     }
     if !verifier_path_missing(stop) {return VerifyExecution {state:"canceled"}}
-    if verifier_manifest(r,cfg,home,empty,t,until).is_none() || std.sys.Clock.now()>=until ||
+    if verifier_manifest(r,cfg,home,empty,t,until,mut quiet).is_none() || std.sys.Clock.now()>=until ||
         r.clang_hash!=verifier_clang_hash() || !linux_verify_toolchain(toolchain) {return unknown}
     if !verifier_path_missing(stop) {return VerifyExecution {state:"canceled"}}
     let o=VerifyObservation {nonce:r.nonce.clone(),digest:f.digest.clone(),head:manifest.head.clone(),tree:manifest.tree.clone(),

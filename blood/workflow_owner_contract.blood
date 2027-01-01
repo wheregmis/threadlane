@@ -8,7 +8,7 @@ namespace threadlane
 // identity; generic relay's unauthorized response cannot prove quiescence.
 const OWNER_PREVIEW_TTL: u64 = 300
 const OWNER_CLAIM_TTL: u64 = 900
-const OWNER_CHECK_TABLE: str = "CREATE TABLE workflow_owner_check_authorization(
+const OWNER_CHECK_TABLE: str = "CREATE TABLE IF NOT EXISTS workflow_owner_check_authorization(
  nonce TEXT PRIMARY KEY,
  profile TEXT NOT NULL,
  source_run INTEGER NOT NULL,
@@ -22,7 +22,10 @@ const OWNER_CHECK_TABLE: str = "CREATE TABLE workflow_owner_check_authorization(
  attempted_at INTEGER NOT NULL DEFAULT 0,
  terminal_at INTEGER NOT NULL DEFAULT 0,
  observation TEXT NOT NULL DEFAULT '',
- terminal TEXT NOT NULL DEFAULT ''
+ terminal TEXT NOT NULL DEFAULT '',
+ acknowledged_at INTEGER NOT NULL DEFAULT 0,
+ last_remote TEXT NOT NULL DEFAULT '',
+ checked_at INTEGER NOT NULL DEFAULT 0
 )"
 
 @derive(std.Json) priv struct OwnerCheckPreview {
@@ -84,7 +87,7 @@ priv fn owner_claim(mut db:bsqlite.Database,p:HostCheckProfile,nonce:str,now:u64
         if rows.len()!=1 {return false}
         let raw=std.json.encode(owner_verify_request(p,nonce,num_at(rows,0,2),num_at(rows,0,3)))
         if raw!=text_at(rows,0,0) || workflow_hash(raw)!=text_at(rows,0,1) {return false}
-        run_sql(mut tx,"UPDATE workflow_owner_check_authorization SET state='claimed',claimed_at=?,deadline=? WHERE nonce=? AND profile=? AND state='approved' AND approved_at<=? AND expires_at>? AND NOT EXISTS(SELECT 1 FROM workflow_owner_check_authorization WHERE state IN('claimed','cancel-requested'))",[num(now),num(now+OWNER_CLAIM_TTL),txt(nonce),txt(std.json.encode(p)),num(now),num(now)])?==1
+        run_sql(mut tx,"UPDATE workflow_owner_check_authorization SET state='claimed',claimed_at=?,deadline=? WHERE nonce=? AND profile=? AND state='approved' AND approved_at<=? AND expires_at>? AND NOT EXISTS(SELECT 1 FROM workflow_owner_check_authorization WHERE state IN('claimed','cancel-requested') OR (terminal<>'' AND acknowledged_at=0))",[num(now),num(now+OWNER_CLAIM_TTL),txt(nonce),txt(std.json.encode(p)),num(now),num(now)])?==1
     }?
 }
 
@@ -168,6 +171,29 @@ priv fn owner_record_terminal(mut db:bsqlite.Database,p:HostCheckProfile,nonce:s
         let observation=if reply.observation is .Some(o) {std.json.encode(o)} else {""}
         run_sql(mut tx,"UPDATE workflow_owner_check_authorization SET state=?,terminal_at=?,observation=?,terminal=? WHERE nonce=? AND profile=? AND digest=? AND state=? AND terminal=''",[txt(terminal),num(now),txt(observation),txt(std.json.encode(end)),txt(nonce),txt(std.json.encode(p)),txt(f.digest),txt(state)])?==1
     }?
+}
+
+fn owner_mark_ack(mut db:bsqlite.Database,p:HostCheckProfile,nonce:str,reply:VerifyDedicatedReply,now:u64) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    if reply.state!="acknowledged" || !workflow_digest_ok(nonce) || now==0 {return false}
+    db.transaction_immediate {mut tx =>
+        let rows=read_sql(mut tx,"SELECT request,digest,terminal,terminal_at FROM workflow_owner_check_authorization WHERE nonce=? AND profile=? AND terminal<>'' AND acknowledged_at=0",[txt(nonce),txt(std.json.encode(p))])?
+        if rows.len()!=1 || now<num_at(rows,0,3) {return false}
+        let request=std.json.decode<VerifyRequest>(text_at(rows,0,0)) ?? return false
+        let q=Exchange {node:request.node.clone(),id:"$VERIFIER_ID$nonce",verifier:.Some(VerifyFrame {op:"ack",digest:text_at(rows,0,1),request})}
+        let end=reply.terminal ?? return false
+        if !verifier_dedicated_shape(q,reply) || std.json.encode(end)!=text_at(rows,0,2) {return false}
+        run_sql(mut tx,"UPDATE workflow_owner_check_authorization SET acknowledged_at=? WHERE nonce=? AND profile=? AND terminal=? AND acknowledged_at=0",[num(now),txt(nonce),txt(std.json.encode(p)),txt(std.json.encode(end))])?==1
+    }?
+}
+
+fn owner_mark_remote(mut db:bsqlite.Database,nonce:str,state:str,now:u64) needs {std.sys.Fs} fails {bsqlite.Error} {
+    if !workflow_digest_ok(nonce) || !one_of(["starting","running","cancel-requested","busy","unknown","blocked"],state) {return}
+    let _=run_sql(mut db,"UPDATE workflow_owner_check_authorization SET last_remote=?,checked_at=? WHERE nonce=? AND state IN('claimed','cancel-requested')",[txt(state),num(now),txt(nonce)])?
+}
+
+fn owner_abandon_unsent(mut db:bsqlite.Database,nonce:str,now:u64,state:str) needs {std.sys.Fs} fails {bsqlite.Error} {
+    if !workflow_digest_ok(nonce) || !one_of(["expired","stale"],state) {return}
+    let _=run_sql(mut db,"UPDATE workflow_owner_check_authorization SET state=?,terminal_at=? WHERE nonce=? AND state IN('approved','claimed') AND attempted_at=0",[txt(state),num(now),txt(nonce)])?
 }
 
 priv fn owner_state(mut db:bsqlite.Database,nonce:str) -> str needs {std.sys.Fs} fails {bsqlite.Error} {

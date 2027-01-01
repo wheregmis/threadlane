@@ -16,7 +16,7 @@ const HOST_GIT_POLICY: str = "(version 1)\n(deny default)\n(allow process-exec (
 struct HostGitReader { root:str, common:str, work:str, empty:str, linux_tools:Option<HostGitLinuxTools>=.None }
 struct HostGitEntry { path:str, oid:str, executable:bool, bytes:Vec<u8> }
 struct HostGitTree { head:str, tree:str, files:Vec<HostGitEntry>, total:u64=0, entries:u64=0, admin:str="", source_snapshot:str="" }
-struct HostGitBudget { until:u64, commands:u64=0, bytes:u64=0, reason:str="" }
+struct HostGitBudget { until:u64, commands:u64=0, bytes:u64=0, reason:str="", reader_quiet:bool=true }
 
 priv fn host_git_budget() -> HostGitBudget needs {std.sys.Clock} {HostGitBudget {until:std.sys.Clock.now()+HOST_GIT_DEADLINE}}
 
@@ -90,9 +90,15 @@ priv fn host_git_read(r:HostGitReader,mut budget:HostGitBudget,kind:str,oid:str=
     std.sys.timeout(mut cmd,if remain<30000000000 {remain} else {30000000000})
     let left=HOST_GIT_CAPTURE_BYTES-budget.bytes
     budget.commands+=1
+    // False before process invocation, true only after a completed guarded
+    // synchronous exit. Missing result, timeout, truncation or guard mismatch
+    // never permits a quiescent source refusal.
+    let was_quiet=budget.reader_quiet
+    budget.reader_quiet=false
     let result=std.sys.run_bytes(cmd,if left<HOST_GIT_OUTPUT {left} else {HOST_GIT_OUTPUT}) ?? {budget.reason="Confined Git command could not finish. No source accepted.";return .None}
     let stderr=std.bytes.to_str(result.stderr.view_of()) ?? "invalid"
     let expected=if std.os.linux() {HOST_GIT_LINUX_MARKER} else {""}
+    if was_quiet && !result.timed_out && !result.truncated && stderr==expected && result.status is .Code {code:_} {budget.reader_quiet=true}
     if !host_git_budget_result(mut budget,std.sys.Clock.now(),result.stdout.len()+result.stderr.len(),result.timed_out || result.truncated) || !(result.status is .Code {code:0}) || stderr!=expected {return .None}
     .Some(result.stdout.view_of().to_vec())
 }
