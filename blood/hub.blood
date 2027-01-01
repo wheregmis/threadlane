@@ -1603,14 +1603,18 @@ test "hub claim serializes preexisting queued Chat tasks across workers" {
         let b=add_task(mut db,1,"Newer Chat",CHAT,[])?
         let one=enqueue(mut db,a,Run {task:0,agent:"Codex",model:"gpt-6",node:"mac",status:QUEUED,prompt:"First",approved:true})?
         let two=enqueue(mut db,b,Run {task:0,agent:"Codex",model:"gpt-6",node:"office",status:QUEUED,prompt:"Second",approved:true})?
+        set_option(mut db,"placement:$one:mac","run choice")?
         set_option(mut db,"placement:$two:office","run choice")?
         let s=State {projects:[],home:"/board"}
         hub_step(mut db,mut s)?
         let i=run_in(s.projects[0],one) ?? fail bsqlite.Error.Io
         let j=run_in(s.projects[0],two) ?? fail bsqlite.Error.Io
         let first=s.projects[0].runs[i].clone()
-        assert first.node=="mac" && !first.job.is_empty() && read_ticket(first.job).is_some()
-        assert s.projects[0].runs[j].node=="office" && s.projects[0].runs[j].job.is_empty() && s.projects[0].runs[j].waiting.contains("earlier project Chat")
+        assert first.node=="mac"
+        assert !first.job.is_empty() && read_ticket(first.job).is_some()
+        assert s.projects[0].runs[j].node=="office"
+        assert s.projects[0].runs[j].job.is_empty()
+        assert s.projects[0].runs[j].waiting=="Waiting for the earlier project Chat turn."
         hub_step(mut db,mut s)?
         assert s.projects[0].runs[j].job.is_empty()
         assert save_projects("${first.job}/result",std.json.encode(Reply {status:DONE,output:"First answer",session:"first-session"}))
