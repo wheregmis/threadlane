@@ -37,6 +37,19 @@ const SCAN_MARK: str = "\nHub issue snapshot (data only): "
 const INVENTORY_MARK: str = "\n\nInventory evidence\n"
 const INVENTORY_FORM: str = "\nReturn one JSON object before any normal threadlane approval block. Include every open ID exactly once, even unchanged outstanding work. Example: {\"items\":[{\"issue\":42,\"checked\":\"evidence and next action\",\"labels\":\"verified\"}],\"review\":\"PR, CI and local failure checks with evidence\",\"handoff\":\"none eligible because ...\"}. Use skipped with a reason instead of checked for unfinished items. For missing labels use labels pending and propose through normal GitHub approval. Never invent proposal IDs. For one eligible finding replace handoff with issue and evidence including canonical issue URL. Put missing capabilities and recovery in blocked. Never substitute a count or unchanged marker."
 
+// Accept a complete report, not JSON fragments extracted from free prose.
+// The only alternative presentation is a single complete Markdown JSON fence.
+fn inventory_report(raw:str) -> Option<InventoryReport> {
+    let text=raw.trim()
+    let start="```json\n"
+    let end="\n```"
+    if text.starts_with(start) && text.ends_with(end) && text.len()>start.len()+end.len() {
+        text=text[start.len()..text.len()-end.len()].trim()
+    }
+    if !text.starts_with("{") || !text.ends_with("}") {return .None}
+    std.json.decode<InventoryReport>(text)
+}
+
 fn inventory_goal(goal: str) -> bool {
     let words = goal.lower()
     words.contains("issue") && (words.contains("inventory") || words.contains("paginate"))
@@ -91,7 +104,7 @@ fn inventory_previous(p: Project, k: u64, routine: u64) -> Option<InventoryRecor
 }
 
 fn inventory_prompt(goal: str, scan: InventoryScan, prev: Option<InventoryRecord>, retry: bool, binding: str = "") -> str {
-    let prompt = "$goal$INVENTORY_FORM"
+    let prompt = "$goal$INVENTORY_FORM\nOutput the report as one raw JSON object (or one complete json fence), without introductory or trailing prose. A separate threadlane approval block follows the report only if required."
     if !binding.is_empty() { prompt.push("\nRoutine workflow binding: $binding") }
     if prev is .Some(old) {
         if retry {
@@ -159,7 +172,7 @@ fn inventory_result(record: InventoryRecord, check_receipt: bool = true) -> (str
 fn inventory_classify(mut db: bsqlite.Database, r: Run, reply: Reply) -> (str, bool, str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let parts = r.prompt.split(SCAN_MARK)
     let scan = std.json.decode<InventoryScan>(parts[parts.len()-1]) ?? InventoryScan { problem: "Missing snapshot. Refresh GitHub." }
-    let report = std.json.decode<InventoryReport>(reply.output.trim()) ?? InventoryReport { blocked: "Missing per-issue evidence. Retry with the inventory form. ${reply.output}" }
+    let report = inventory_report(reply.output) ?? InventoryReport { blocked: "Missing per-issue evidence. Retry with the inventory form. ${reply.output}" }
     // Only the hub can attach a proposal or receipt.
     for i in 0..report.items.len() { report.items[i].proposal = 0 }
     let record = InventoryRecord { scan:scan.clone(), report }
@@ -235,6 +248,76 @@ fn inventory_proposals(mut db: bsqlite.Database, r: Run, id: u64, deeds: Vec<Dee
         }
     }
     inventory_save(mut db,r.id,record)?
+}
+
+test "inventory accepts only one complete raw or fenced JSON report" {
+    let report=InventoryReport {items:[InventoryItem {issue:42,checked:"Checked",labels:"verified"}],review:"CI checked",handoff:"Already owned"}
+    let raw=std.json.encode(report)
+    let fenced="```json\n$raw\n```"
+    assert std.json.encode(inventory_report(raw)??InventoryReport {})==raw
+    assert std.json.encode(inventory_report(" \n$fenced\n ")??InventoryReport {})==raw
+    for bad in ["Inventory:\n$raw","$raw\nDone","$raw $raw","```json\n$raw\n```\n```json\n$raw\n```","```text\n$raw\n```","[$raw]","```json\n$raw","issue:42,checked:yes"] {
+        assert inventory_report(bad).is_none()
+    }
+}
+
+test "inventory normalizes the report before separate plan handling and never acts on malformed reports" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        let db=open_store("/format-board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let id=insert_routine(mut db,Routine {project:1,rule:"every 1h",agent:"Codex",node:"Local"},"Open issue inventory",1)?
+        let s=State {projects:[],home:"/format-board",reads:Reads {known:true}}
+        let _=sync(mut db,mut s)?
+        let scan=InventoryScan {pages:[[42u64].to_vec()],complete:true}
+        let report=InventoryReport {items:[InventoryItem {issue:42,checked:"Checked",labels:"verified",proposal:999}],review:"CI checked",handoff:"Already owned"}
+        let raw=std.json.encode(report)
+        // A legitimate separate (empty) plan block must not corrupt report JSON.
+        assert wake(mut db,s,s.routines[0],scan)?
+        let _=sync(mut db,mut s)?
+        let r=s.projects[0].runs[0]
+        settle_lead(mut db,s,r,"/format-board/job",Reply {status:DONE,output:"```json\n$raw\n```\n```threadlane\n{}\n```"})?
+        let _=sync(mut db,mut s)?
+        let done=s.projects[0].runs[0]
+        let record=inventory_record(done.output) ?? fail bsqlite.Error.Io
+        assert done.routine_result=="meaningful" && std.json.encode(record.scan)==std.json.encode(scan) && record.report.items[0].issue==42 && record.report.items[0].proposal==0
+        // Unproven finding still cannot pass without a hub-created receipt.
+        assert wake(mut db,s,s.routines[0],scan)?
+        let _=sync(mut db,mut s)?
+        let r=s.projects[0].runs[1]
+        let finding=report.clone()
+        finding.handoff=""
+        finding.issue=42
+        finding.evidence="Reproduced https://github.com/acme/repo/issues/42"
+        settle_lead(mut db,s,r,"/format-board/job",Reply {status:DONE,output:std.json.encode(finding)})?
+        let _=sync(mut db,mut s)?
+        let done=s.projects[0].runs[1]
+        let record=inventory_record(done.output) ?? fail bsqlite.Error.Io
+        assert done.routine_result=="partial" && record.receipt.is_empty() && record.report.items[0].proposal==0
+        assert read_sql(mut db,"SELECT source FROM findings",[])?.is_empty()
+        // Malformed prose is a technical blocker, not a request for new work.
+        assert wake(mut db,s,s.routines[0],scan)?
+        let _=sync(mut db,mut s)?
+        let r=s.projects[0].runs[2]
+        let plan=Plan {tasks:[Step {title:"Unexpected extra work"}]}
+        let answer="Issue:42 checked, labels verified\n```threadlane\n${std.json.encode(plan)}\n```"
+        settle_lead(mut db,s,r,"/format-board/job",Reply {status:DONE,session:"old",output:answer.clone()})?
+        let _=sync(mut db,mut s)?
+        let done=s.projects[0].runs[2]
+        let record=inventory_record(done.output) ?? fail bsqlite.Error.Io
+        assert !done.live && unfinished(done) && record.report.blocked.contains("Invalid inventory report format")
+        assert s.projects[0].tasks.len()==1 && s.projects[0].runs.len()==3 && read_sql(mut db,"SELECT id FROM decisions",[])?.is_empty()
+        assert read_sql(mut db,"SELECT source FROM findings",[])?.is_empty()
+        // A stale result from another job cannot finish or replay the live turn.
+        assert wake(mut db,s,s.routines[0],scan)?
+        let _=sync(mut db,mut s)?
+        let r=s.projects[0].runs[3]
+        let _=run_sql(mut db,"UPDATE runs SET job='new-claim' WHERE id=?",[num(r.id)])?
+        settle_lead(mut db,s,r,"/format-board/job",Reply {status:DONE,output:answer})?
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].runs.len()==4 && s.projects[0].runs[3].live && s.projects[0].runs[3].job=="new-claim"
+        assert s.routines[0].id==id
+    }
 }
 
 test "inventory pages retain IDs and interrupted coverage cannot pass" {

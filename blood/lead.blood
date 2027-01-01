@@ -237,7 +237,7 @@ fn plan_rows(question: str) -> (Vec<Vec<str>>, Vec<str>) {
 }
 
 priv fn interrupted_inventory(message: str, reason: str) -> str {
-    let report = std.json.decode<InventoryReport>(message.trim()) ?? InventoryReport {}
+    let report = inventory_report(message) ?? InventoryReport {}
     report.blocked = "$reason ${report.blocked}".trim()
     std.json.encode(report)
 }
@@ -252,6 +252,28 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
     if reply.status == DONE {
         let a = read_plan(reply.output, s.team)
         if night { only_notes(mut a) }
+        if r.routine>0 && r.prompt.contains(INVENTORY_FORM) {
+            // A valid, separately requested read can gather the missing facts;
+            // an explicit owner-only question keeps its existing consent path.
+            // Otherwise the report comes before any plan or publication.
+            let gathering=a.problem.is_empty() && reads_github(a.plan.github)
+            let owner=a.problem.is_empty() && a.plan.owner && !a.plan.interactive && just_asks(a.plan)
+            if !gathering && !owner {
+                let report=inventory_report(a.message)
+                if report is .Some(value) {
+                    a.message=std.json.encode(value)
+                    if a.problem.is_empty() {reply.output=a.message.clone()}
+                } else {
+                    // A formatting error is not evidence, a new owner's
+                    // decision, or authority to replay this provider launch.
+                    // Keep the actual output and the exact hub scan; the next
+                    // normal survey may retry. No actions from this turn land.
+                    reply.output=std.json.encode(InventoryReport {blocked:"Missing per-issue evidence. Invalid inventory report format; no actions were queued. ${reply.output}"})
+                    settle(mut db,r,dir,reply)?
+                    return
+                }
+            }
+        }
         if a.problem.is_empty() {
             let current = s.clone()
             if project_of(s,r.id) is .Some(index) {
