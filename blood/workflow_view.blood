@@ -118,7 +118,10 @@ fn workflows_page(s: State, mut v: ui.View<Msg>) {
             v.describe_heading()
             para(mut v, "about", if local { "Reusable stages, separate reviews, and your approval before shipping." } else { "Linked board · open on its own computer to create or run workflows." }, muted(mut v))
         }
-        if local && p.gone_as == 0 { button(mut v, "new", "plus", "New workflow", .Accent, .WorkflowNew(0)) }
+        if local && p.gone_as == 0 {
+            button(mut v,"import","square.and.arrow.down","Import template",.Secondary,.WorkflowStep("import-template",0))
+            button(mut v, "new", "plus", "New workflow", .Accent, .WorkflowNew(0))
+        }
     }
     if rows.is_empty() {
         nothing(mut v, "checklist", "Run work in repeatable stages", "Agents build, verify and review, and you make the final decision. Start with the software template and choose your own agents.") { mut v =>
@@ -141,10 +144,18 @@ priv fn workflow_card(s: State, p: Project, w: WorkflowInstance, local: bool, mu
                 para(mut v, "title", w.template.name, strong(mut v))
                 para(mut v, "meta", "W-$id · Template v${w.template.version} · ${next}/${w.tasks.len()} stages ended", meta(mut v))
             }
-            if local && p.gone_as == 0 { button(mut v, "copy", "", "Reuse template", .Quiet, .WorkflowNew(id)) }
+            if local && p.gone_as == 0 {
+                button(mut v,"export","square.and.arrow.up","Export YAML",.Quiet,.WorkflowStep("export-template",id))
+                button(mut v, "copy", "", "Reuse template", .Quiet, .WorkflowNew(id))
+            }
         }
         para(mut v, "goal", short_label(w.goal, 180), body(mut v))
         if local {
+            if valid && w.template.version==1 && p.gone_as==0 {
+                para(mut v,"automatic-state",workflow_auto_words(s,w),meta(mut v))
+                button(mut v,"automatic-toggle","",if workflow_auto_enabled(s,w) {"Turn automatic progression off"} else {"Enable automatic progression"},.Secondary,.Option(workflow_auto_key(id),if workflow_auto_enabled(s,w) {"off"} else {"on:${workflow_definition(p,w)}"}))
+                para(mut v,"automatic-scope","Starts later stages only after an exact completion receipt; not a test-pass verdict. First stage, independent review and publication are manual. Normal approvals apply.",meta(mut v))
+            }
             let saved = valid && !workflow_started(p,w)
             if valid {
                 for line in s.intake {

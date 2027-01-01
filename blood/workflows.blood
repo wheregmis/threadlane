@@ -82,7 +82,8 @@ priv fn read_workflow(path: str, cwd: str, team: Vec<Member> = []) -> Result<Wor
     let file = if path.starts_with("/") { path.clone() } else { "$cwd/$path" }
     let raw = std.sys.Fs.read_regular_bounded_nofollow(file, WORKFLOW_BYTES) ?? return .Err("Cannot read the workflow as a regular file of at most $WORKFLOW_BYTES bytes.")
     let data = std.bytes.to_str(raw.view_of()) ?? return .Err("The workflow is not UTF-8.")
-    let template = std.json.decode<WorkflowTemplate>(data) ?? return .Err("The workflow is not valid template JSON.")
+    if workflow_yaml_path(file) {return read_workflow_yaml(data)}
+    let template = std.json.decode<WorkflowTemplate>(data) ?? return .Err("The workflow is not valid template JSON. Use a .yaml or .yml filename for YAML.")
     .Ok(move template)
 }
 
@@ -375,8 +376,24 @@ fn launch_workflow(mut db: bsqlite.Database, s: State, id: u64, project: u64, re
 
 fn workflow_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
-    let usage = "Use: threadlane workflow template | preview TEMPLATE GOAL | create TEMPLATE GOAL | status W-ID | start W-ID | review W-ID"
-    if args.len() == 2 && args[1] == "template" { say(std.json.encode(software_workflow_for(s.team))); return 0u8 }
+    let usage = "Use: threadlane workflow template [json|yaml] | preview TEMPLATE GOAL | create TEMPLATE GOAL | export W-ID [json|yaml] | status W-ID | start W-ID | review W-ID"
+    if (args.len()==2 || args.len()==3) && args[1]=="template" {
+        let format=if args.len()==3 {args[2].clone()} else {"json"}
+        let t=software_workflow_for(s.team)
+        if format=="json" {say(std.json.encode(t));return 0u8}
+        if format!="yaml" {return problem(usage)}
+        match workflow_template_yaml(t) {.Ok(raw)=>{say(raw);return 0u8},.Err(e)=>return problem(e)}
+    }
+    if (args.len()==3 || args.len()==4) && args[1]=="export" {
+        let format=if args.len()==4 {args[3].clone()} else {"json"}
+        if format!="json" && format!="yaml" {return problem(usage)}
+        let id=workflow_id(args[2])
+        let w=get_workflow(mut db,id)? ?? return problem("There is no workflow ${args[2]}.")
+        if w.tasks.is_empty() || w.tasks[0]!=id {return problem("The workflow record is invalid.")}
+        // Export the pinned template only, regardless of later stage results.
+        if format=="json" {say(std.json.encode(w.template));return 0u8}
+        match workflow_template_yaml(w.template) {.Ok(raw)=>{say(raw);return 0u8},.Err(e)=>return problem(e)}
+    }
     if args.len() == 4 && (args[1] == "create" || args[1] == "preview") {
         let template = match read_workflow(args[2], cwd, s.team) { .Ok(t) => move t, .Err(e) => return problem(e) }
         let wrong = workflow_problem(template, args[3], s.team)

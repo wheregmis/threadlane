@@ -120,7 +120,7 @@ priv fn host_check_report(kind:str,raw:str) -> (bool,u64,u64,u64,str,str) {
     (good && names.len()==d.picked && !d.target.is_empty(),d.picked,d.executed,d.passed,d.target.clone(),workflow_hash(std.json.encode([d.target.clone(),std.json.encode(names)].to_vec())))
 }
 
-fn host_check_result(kind:str,raw:str,code:i64,timed_out:bool,truncated:bool) -> HostCheckResult {
+priv fn host_check_result(kind:str,raw:str,code:i64,timed_out:bool,truncated:bool) -> HostCheckResult {
     let (ok,picked,executed,passed,target,selection_hash)=host_check_report(kind,raw)
     HostCheckResult {kind:kind.clone(),exit:code,hash:workflow_hash(raw),bytes:raw.len(),timeout:timed_out,truncated,valid:ok && code==0 && !timed_out && !truncated && raw.len()<=HOST_CHECK_BYTES,picked,executed,passed,target,selection_hash}
 }

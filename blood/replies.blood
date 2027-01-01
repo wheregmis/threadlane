@@ -88,6 +88,7 @@ fn ask_text(plan: Plan) -> str {
 /// Store what a task's or a chat's agent answered. A question holds the task. Suggested tasks do not.
 fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if settle_workflow_stage(mut db,s,r,dir,reply)? {return}
+    if settle_review_correction(mut db,s,r,dir,reply)? {return}
     // A manually queued, repository-pinned review has the same read-only boundary
     // as an automatic reviewer, without acquiring the automatic verdict identity.
     let pin=text_at(read_sql(mut db,"SELECT t.base FROM tasks t JOIN runs r ON r.task=t.id WHERE r.id=?",[num(r.id)])?,0,0)

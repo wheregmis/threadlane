@@ -291,7 +291,7 @@ fn review_changes(mut db: bsqlite.Database, s: State, r: Run, reply: Reply) -> b
 
 // Synthetic board-only tests supply explicit worker evidence. Actual Git
 // proof production/verification is covered independently by native Git tests.
-fn fixture_review_proof() -> ReviewProof { ReviewProof {base:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",identity:"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"} }
+priv fn fixture_review_proof() -> ReviewProof { ReviewProof {base:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",identity:"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"} }
 
 test "every automatic feature says what it does" {
     assert AUTO_FEATURES.len() == AUTO_LABELS.len()

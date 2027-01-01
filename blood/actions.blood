@@ -1972,7 +1972,7 @@ test "CodeRabbit edited 3540 second cooldown isolates two independent writes" {
         let before = Deed { act: "comment", number: 6, text: "Ordinary before." }
         let bot = Deed { act: "comment", number: 7, text: "@coderabbitai review" }
         let after = Deed { act: "comment", number: 8, text: "Ordinary after." }
-        let t = Ticket { node: "fixture", agent: 0, prompt: "", deeds: [before.clone(), bot.clone(), after.clone()] }
+        let t = Ticket { node: "fixture", agent: 0, prompt: "", deeds: [before, bot.clone(), after] }
         let copies: Vec<Part> = [Part { cwd: dir.clone(), path: dir.clone() }]
         let active = "${std.json.encode(latest)}\n${std.json.encode(older)}\n"
         assert save_projects("$dir/quota", active)

@@ -122,12 +122,12 @@ fn start_hub(root: str, name: str) -> bool needs { std.sys.Fs, std.sys.Process }
 priv fn at_ease(home: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let db = open_store(home)?
     defer bsqlite.Database.close(move db)
-    if num_at(db.query("SELECT COUNT(*) FROM runs WHERE live = 1")?, 0, 0) != 0 { return false }
+    if num_at(db.query("SELECT COUNT(*) FROM runs WHERE live = 1")?, 0, 0) != 0 || verifier_sync_due(mut db)? { return false }
     for q in merge_records(mut db)? { if merge_active(q) { return false } }
     true
 }
 
-const BUSY_SPACE: str = "Agents still run or wait there, or a merge is queued. Answer, stop or cancel them first."
+const BUSY_SPACE: str = "Agents or verifications still run or wait there, or a merge is queued. Answer, stop or cancel them first."
 
 priv fn tar(args: Vec<str>) -> Reply needs { std.sys.Process } {
     // Only this account can read what it writes.
@@ -146,6 +146,11 @@ fn export_space(root: str, name: str, file: str) -> str needs { std.sys.Fs, std.
     let ran = hub_running(home)
     if !stop_hub(home) { return "The hub of $name did not stop." }
     defer { if ran { let _ = start_hub(root, name) } }
+    // A detached verifier sync can outlive the hub. Serialize the entire
+    // export with its attempted-before-send transaction, not just the read.
+    let held=std.sys.Fs.try_lock_path("$home/verifier-sync.lock") ?? return BUSY_SPACE
+    let .Some(lock)=move held else {return BUSY_SPACE}
+    defer lock.release()
     if !(at_ease(home) ?? return "Cannot read the space $name.") { return BUSY_SPACE }
     let args: Vec<str> = ["-czf", file.clone(), "-C", home.clone(), "threadlane.db"]
     for x in ["threadlane.db-wal", "memory"] { if std.sys.Fs.exists("$home/$x") ?? false { args.push(x.clone()) } }
@@ -196,12 +201,14 @@ priv fn settle_import(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fail
     db.transaction_immediate { mut tx =>
         // Imported spaces keep history and ordinary exported rules, but
         // a new space must not inherit another board's live merge or handoff authority.
-        for sql in ["DELETE FROM machines", "DELETE FROM merge_queue", "DELETE FROM followups",
+        for sql in ["DELETE FROM machines", "DELETE FROM merge_queue", "DELETE FROM followups", "DELETE FROM workflow_owner_check_authorization",
             "DELETE FROM merge_rules", "DELETE FROM merge_trust", "DELETE FROM merge_evidence_policy", "DELETE FROM merge_local_evidence", "DELETE FROM merge_local_verdicts", "DELETE FROM limitation_grants", "UPDATE routines SET paused = 1",
             "UPDATE runs SET live = 0, status = '$STOPPED', request = '', question = '', waiting = '', job = '' WHERE live = 1"] { let _ = tx.exec(sql)? }
         // A role-only rule was confirmed for the original board, not a copy.
         forget_imported_comments(mut tx,0,"","")?
         retire_restored_handoffs(mut tx)?
+        retire_copied_review_corrections(mut tx)?
+        let _=tx.exec("DELETE FROM options WHERE name LIKE 'auto-workflow:%'")?
     }?
     ""
 }
@@ -210,7 +217,17 @@ fn delete_space(root: str, name: str) -> str needs { std.sys.Fs, std.sys.Clock, 
     if name == MAIN { return "The first space cannot be deleted. Delete its projects instead." }
     let home = space_home(root, name)
     if !stop_hub(home) { return "The hub of $name did not stop." }
-    if far_of(home) is .None && !(at_ease(home) ?? return "Cannot read the space $name.") { let _ = start_hub(root, name); return BUSY_SPACE }
+    if far_of(home) is .None {
+        let held=std.sys.Fs.try_lock_path("$home/verifier-sync.lock") ?? {let _=start_hub(root,name);return BUSY_SPACE}
+        let .Some(lock)=move held else {let _=start_hub(root,name);return BUSY_SPACE}
+        defer lock.release()
+        if !(at_ease(home) ?? return "Cannot read the space $name.") { let _ = start_hub(root, name); return BUSY_SPACE }
+        return remove_space_home(root,name,home)
+    }
+    remove_space_home(root,name,home)
+}
+
+priv fn remove_space_home(root:str,name:str,home:str) -> str needs {std.sys.Fs} {
     if (std.sys.Fs.read_text("$root/space") ?? "") == name { let _ = save_projects("$root/space", MAIN) }
     std.sys.Fs.remove_tree(home) ?? return "Cannot delete $home."
     ""
@@ -367,7 +384,40 @@ test "spaces keep boards apart, and one can move to another computer" {
         assert space_holds(space_home(root, "Work"))? == "1 project, 1 task with its results"
         let run = enqueue(mut db, id, Run { task: 0, agent: "Codex", status: "", prompt: "Go" })?
         assert run > 0 && export_space(root, "Work", "$root/a.tlspace") == BUSY_SPACE
-        let _ = run_sql(mut db, "UPDATE runs SET live = 0", [])?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, session='origin-session',tree='origin-tree'", [])?
+        set_option(mut db,correction_key(run),"private fixture correction")?
+        // A verifier journal is board-local authority, even when its
+        // frozen endpoint remains reachable after machine removal.
+        let _=db.exec("INSERT INTO workflow_owner_check_authorization(nonce,profile,source_run,request,digest,approved_at,expires_at,state,attempted_at) VALUES('fixture','{}',1,'{}','digest',1,2,'claimed',1)")?
+        assert !at_ease(space_home(root,"Work"))? && export_space(root,"Work","$root/a.tlspace")==BUSY_SPACE
+        let _=db.exec("UPDATE workflow_owner_check_authorization SET state='observed',terminal='{}'")?
+        assert !at_ease(space_home(root,"Work"))? && export_space(root,"Work","$root/a.tlspace")==BUSY_SPACE
+        let _=db.exec("UPDATE workflow_owner_check_authorization SET acknowledged_at=3")?
+        assert at_ease(space_home(root,"Work"))?
+        let held=std.sys.Fs.try_lock_path("${space_home(root,"Work")}/verifier-sync.lock")?
+        let .Some(lock)=move held else {fail bsqlite.Error.Corrupt}
+        assert export_space(root,"Work","$root/a.tlspace")==BUSY_SPACE
+        lock.release()
+        // A completed rejected author is eligible on its source board but
+        // its copied checkout/session must never be auto-resumed.
+        set_mode(mut db,1,3)?
+        assert save_member(mut db,[],Member {name:"Reviewer",agent:"Codex",mode:3})?.is_empty()
+        let _=db.exec("UPDATE runs SET status='Done',node='Local',changes='Original rejected diff' WHERE id=$run")?
+        let source=State {home:space_home(root,"Work"),projects:[]}
+        let _=sync(mut db,mut source)?
+        let author=source.projects[0].runs[run_in(source.projects[0],run) ?? fail bsqlite.Error.Corrupt]
+        let head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let proof=fixture_review_proof()
+        let cast=change_reviewer(source,author,author.changes) ?? fail bsqlite.Error.Corrupt
+        let rejected=queue_change_review(mut db,source,author,cast,head,proof)?
+        save_review_outcome(mut db,source.projects[0],author,head,"Queued",rejected,true,true,proof)?
+        let _=sync(mut db,mut source)?
+        let by=source.projects[0].runs[last_work(source.projects[0],spot(source.projects[0],rejected) ?? fail bsqlite.Error.Corrupt) ?? fail bsqlite.Error.Corrupt]
+        let feedback="Not ready\nChecks: fixture failed\nfile:1 Correct original code."
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,output=? WHERE id=?",[txt(DONE),txt(feedback),num(by.id)])?
+        record_task_verdict(mut db,by,Reply {status:DONE,revision:head,output:feedback})?
+        let _=sync(mut db,mut source)?
+        assert !finished(source.projects[0],0)
         // An archive preserves ordinary rules and audit records, not new
         // board-specific merge/reviewer authority or unconsumed handoff grants.
         assert save_merge_rule(mut db,0,REVIEWED_MERGE)?.is_empty()
@@ -380,6 +430,9 @@ test "spaces keep boards apart, and one can move to another computer" {
         let _ = db.exec("INSERT INTO rules(project,text) VALUES(1,'ordinary exported rule')")?
         let _ = run_sql(mut db,"INSERT INTO rules(project,text) VALUES(1,?)",[txt(imported_comment_key("acme/repo",Member {name:"Engineer"}))])?
         let _ = db.exec("INSERT INTO routine_links VALUES(1,'old binding')")?
+        let auto_key=workflow_auto_key(id)
+        let auto_grant=std.json.encode(WorkflowAuto {workflow:id,project:1,definition:workflow_hash("fixture definition")})
+        set_option(mut db,auto_key,auto_grant)?
         let _ = db.exec("INSERT INTO findings(project,issue,source,binding,queued,child) VALUES(1,42,1,'pending receipt',0,0),(1,43,2,'queued receipt',7,8)")?
         // The folder leads to its space, and otherwise the last one shown counts.
         assert pick_space(root, "", "/code/web/src") == .Some("Work") && pick_space(root, "", "/code/website") == .Some(MAIN) && pick_space(root, "wORK", "/") == .Some("Work")
@@ -390,11 +443,43 @@ test "spaces keep boards apart, and one can move to another computer" {
         let copy = open_store(space_home(root, "Client"))?
         defer bsqlite.Database.close(move copy)
         assert text_at(copy.query("SELECT title FROM tasks")?, 0, 0) == "Secret plan" && copy.query("SELECT node FROM machines")?.is_empty()
+        assert copy.query("SELECT nonce FROM workflow_owner_check_authorization")?.is_empty() && db.query("SELECT nonce FROM workflow_owner_check_authorization")?.len()==1
+        assert text_at(read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt("review-correction-retired:$run")])?,0,0)=="1" && read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt("review-correction-retired:$run")])?.is_empty()
+        assert read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(correction_key(run))])?.is_empty() && read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(correction_key(run))])?.len()==1
+        let copied=State {home:space_home(root,"Client"),projects:[]}
+        let _=sync(mut copy,mut copied)?
+        // Generic linked or raw desktop options are not the typed review
+        // reducer and cannot revive a copied source or forge its verdict.
+        let retired_key="review-correction-retired:$run"
+        let outcome_key="auto-review-outcome:$id"
+        let original_outcome=option_of(copied,outcome_key)
+        for source in ["Linked client","Desktop"] {
+            act(mut copy,mut copied,.Option(retired_key.clone(),""),source)?
+            act(mut copy,mut copied,.Option(correction_key(run),"forged"),source)?
+            act(mut copy,mut copied,.Option("review-correction-history:$id","forged"),source)?
+            act(mut copy,mut copied,.Option(outcome_key.clone(),""),source)?
+            act(mut copy,mut copied,.Option(workflow_input_key(run),"forged"),source)?
+            act(mut copy,mut copied,.Option(workflow_receipt_key(run),"forged"),source)?
+            act(mut copy,mut copied,.Option("workflow-enrolled:$id","forged"),source)?
+        }
+        let _=sync(mut copy,mut copied)?
+        assert option_of(copied,retired_key)=="1" && option_of(copied,outcome_key)==original_outcome && option_of(copied,correction_key(run)).is_empty()
+        assert option_of(copied,"review-correction-history:$id").is_empty() && option_of(copied,workflow_input_key(run)).is_empty() && option_of(copied,workflow_receipt_key(run)).is_empty() && option_of(copied,"workflow-enrolled:$id").is_empty()
+        assert !finished(copied.projects[0],0) && retry_rejected_reviews(mut copy,copied)?==0
+        assert num_at(copy.query("SELECT COUNT(*) FROM runs WHERE live=1")?,0,0)==0
+        let _=sync(mut copy,mut copied)?
+        let retired=copied.projects[0].tasks[0].review_link ?? fail bsqlite.Error.Corrupt
+        assert retired.required && retired.verdict=="Not ready" && retired.reason.contains("original board")
+        assert retry_rejected_reviews(mut db,source)?==1
+        // Only this disposable fixture cleanup; no source work executed.
+        let _=db.exec("UPDATE runs SET live=0,status='$STOPPED' WHERE live=1")?
         assert copy.query("SELECT project FROM merge_rules")?.is_empty() && copy.query("SELECT reviewer FROM merge_trust")?.is_empty()
         assert copy.query("SELECT project FROM merge_evidence_policy")?.is_empty() && copy.query("SELECT id FROM merge_local_evidence")?.is_empty() && copy.query("SELECT id FROM merge_local_verdicts")?.is_empty()
         assert !reviewed_enabled(mut copy,1)? && effective_merge_rule(stored_rules(mut copy)?,1)==APPROVED_QUEUE
         assert num_at(db.query("SELECT COUNT(*) FROM merge_evidence_policy")?,0,0)==1 && num_at(db.query("SELECT COUNT(*) FROM merge_local_evidence")?,0,0)==1 && num_at(db.query("SELECT COUNT(*) FROM merge_local_verdicts")?,0,0)==1
         assert copy.query("SELECT routine FROM routine_links")?.is_empty()
+        assert read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(auto_key)])?.is_empty()
+        assert text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(auto_key)])?,0,0)==auto_grant
         assert text_at(copy.query("SELECT binding FROM retired_findings")?,0,0)=="pending receipt"
         assert text_at(copy.query("SELECT binding FROM findings")?,0,0)=="queued receipt"
         assert text_at(copy.query("SELECT result FROM merge_history")?,0,0)=="recorded"

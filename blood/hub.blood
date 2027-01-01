@@ -262,6 +262,7 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
     if agent >= AGENTS.len() { return Choice { reason: "Unknown agent ${r.agent}" } }
     if !r.publish && find_member(s.team, r.role) is .Some(m) && m.most > 0 && taken(s, "", r.role) >= m.most { return Choice { reason: "${m.name} already has ${m.most} run${if m.most == 1 { "" } else { "s" }}" } }
     let p = s.projects[i]
+    if local_correction(s,r) is .Some(c) {let hold=local_correction_hold(s,p,r,c);if !hold.is_empty() {return Choice {reason:hold}}} else if r.prompt.starts_with(LOCAL_CORRECTION_PREFIX) {return Choice {reason:"Local correction receipt is missing. No agent started."}}
     if r.delegated=="review" && review_pin(p.tasks[r.task].base).is_none() {
         let (head,tree,proof)=local_review_pin(p.tasks[r.task].base) ?? return Choice {reason:"Review has no immutable author commit. Publish or refresh the exact work first."}
         if p.tasks[r.task].after.len()!=1 || !p.others.is_empty() { return Choice {reason:"Local review requires one original author worktree."} }
@@ -432,7 +433,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             // Fresh workflow attempts never reuse a prior stage worktree.
             if !r.publish && !advisory(r.delegated) && p.tasks[r.task].workflow_stage.is_some() && p.runs[j].tree=="*" {r.tree=tree_name(p.tasks[r.task].id,dir)}
             let (flow_input,flow_problem)=workflow_dispatch_input(s,p,r,r.tree,dir)
-            if flow_input.is_some() && p.runs[j].tree!="*" {flow_problem="Exact workflow attempt cannot reuse an earlier branch or session. Start a fresh stage."}
+            if flow_input is .Some(input) && input.repair.is_none() && p.runs[j].tree!="*" {flow_problem="Exact workflow attempt cannot reuse an earlier branch or session. Start a fresh stage."}
             if !flow_problem.is_empty() {
                 std.sys.Fs.remove_tree(dir) ?? {}
                 let _=run_sql(mut db,"UPDATE runs SET waiting=? WHERE id=? AND live=1 AND job=''",[txt(flow_problem),num(r.id)])?
@@ -601,7 +602,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             if flow_input.is_some() {
                 prompt.push("\nExact workflow stage: return terminal work and verification evidence only. Do not propose GitHub, management, schedule, or other actions in a threadlane block. If such action is needed, report the blocker for a separate ordinary task.")
             }
-            let ticket = Ticket { grant_run: if r.node == "Local" && grant_receipt is .None && !bound_repo(r).is_empty() { r.id } else { 0 }, github_receipt: grant_receipt, access: access_rules(s, agent_index(r.agent)), review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: task_subject(r.tree), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), verified_until: pick.verified_until, revision: pick.revision.clone(), existing: !pick.revision.is_empty() || (!r.publish && (r.prompt.starts_with(HANDOFF_SCOPE) || (r.delegated=="work" && delegated_continue_marker(r.prompt,r.tree)))), publish: r.publish, github_login: planned_publisher(r), deeds: deeds_of(r), base: if flow_input is .Some(input) {workflow_marker(input)} else {base_of(p, r.task)}, workflow_input:flow_input, titles: title_prefixes(s, p.id), also, mapped:mapped.rows.clone(), model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf, owner_at: if born > 0 { born.to_u64() } else { 0 }, sandbox: sandbox_for(s, p.id, !r.delegated.is_empty()), agent_id: spec_id, agent_spec: resolved_spec, workspace_mode: workspace_mode_of(s, p.id) }
+            let ticket = Ticket { grant_run: if r.node == "Local" && grant_receipt is .None && !bound_repo(r).is_empty() { r.id } else { 0 }, github_receipt: grant_receipt, access: access_rules(s, agent_index(r.agent)), review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: task_subject(r.tree), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), verified_until: pick.verified_until, revision: pick.revision.clone(), existing: !pick.revision.is_empty() || (!r.publish && (r.prompt.starts_with(HANDOFF_SCOPE) || (r.delegated=="work" && delegated_continue_marker(r.prompt,r.tree)))), publish: r.publish, github_login: planned_publisher(r), deeds: deeds_of(r), base: if flow_input is .Some(input) {workflow_marker(input)} else {base_of(p, r.task)}, workflow_input:flow_input.clone(), titles: title_prefixes(s, p.id), also, mapped:mapped.rows.clone(), model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf, owner_at: if born > 0 { born.to_u64() } else { 0 }, sandbox: sandbox_for(s, p.id, !r.delegated.is_empty()), agent_id: spec_id, agent_spec: resolved_spec, workspace_mode: workspace_mode_of(s, p.id) }
             let drafts = if wants_draft(r) { prior_drafts(p.runs, r) } else { [] }
             // Same-checkout linked publications retain the per-repository publisher.
             if (ticket.also.is_empty() && ticket.mapped.is_empty()) || drafts.any(|x| x.node != r.node || x.tree != r.tree) || ticket.deeds.any(|d| d.replace > 0) {
@@ -615,6 +616,12 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                     ticket.base = if fields.len() == 3 { "$REPAIR_BASE${fields[1]}" } else { REPAIR_BASE.clone() }
                     ticket.existing = true
                 }
+            }
+            if local_correction(s,r) is .Some(c) {
+                ticket.base=if flow_input is .Some(input) && input.repair.is_some() {workflow_marker(input)} else {"$REPAIR_BASE${local_review_pin_text(c.head,c.tree,c.proof)}"}
+                ticket.existing=true
+                ticket.revision=""
+                ticket.verified_until=0
             }
             let encoded=std.json.encode(ticket)
             let err = if decode_ticket(encoded).is_none() { INVALID_TICKET.clone() }
@@ -956,6 +963,7 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     }
     drain_findings(mut db,s)?
     let _ = sync(mut db,mut s)?
+    if drain_workflow_auto(mut db,s)? { let _ = sync(mut db,mut s)? }
     if deliver_followups(mut db, s)? { let _ = sync(mut db, mut s)? }
     report_goals(mut db, s)?
     let _ = sync(mut db, mut s)?
@@ -980,6 +988,8 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     if s.supervised == 0 || s.sleep.last < s.supervised || s.sleep.last - s.supervised >= 60000000000 {
         s.supervised = s.sleep.last
         if retry_unqueued_reviews(mut db,s)?>0 { let _=sync(mut db,mut s)? }
+        if retry_rejected_reviews(mut db,s)?>0 {let _=sync(mut db,mut s)?}
+        if retry_invalid_reviews(mut db,s)?>0 {let _=sync(mut db,mut s)?}
         supervise_stalls(mut db, s)?
         let _ = sync(mut db, mut s)?
     }

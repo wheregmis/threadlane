@@ -200,6 +200,9 @@ const REPAIR_BASE: str = "repair:"
 fn repair_checkout(home: str, cwd: str, t: Ticket) -> bool needs { std.sys.Fs, std.sys.Process } {
     if !t.base.starts_with(REPAIR_BASE) { return false }
     let pin = t.base[REPAIR_BASE.len()..t.base.len()].clone()
+    if local_review_pin(pin) is .Some((head,tree,proof)) {
+        return t.existing && !t.session.is_empty() && t.tree==tree && t.delegated.is_empty() && !t.publish && t.deeds.is_empty() && t.also.is_empty() && t.mapped.is_empty() && local_source_matches(home,cwd,tree,head,proof)
+    }
     let (repo,_,head,_) = review_pin(pin) ?? return false
     if !t.existing || t.session.is_empty() || !t.also.is_empty() || github_repo(cwd).lower() != repo || clean_revision(home,cwd,t.tree) != head { return false }
     current_review_pin(cwd,pin,t.tree)

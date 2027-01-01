@@ -10,8 +10,9 @@ const HELP: str = "Threadlane
                                              Add a task for this folder
   threadlane goal TEXT AGENT [--on MACHINE]  Give a goal to a lead. Auto can start an eligible plan
   threadlane chat TEXT AGENT [--on MACHINE]  Talk to the lead about this folder. It can also change and start tasks
-  threadlane workflow template | preview TEMPLATE GOAL | create TEMPLATE GOAL
-                                             Reuse a staged workflow (TEMPLATE is software or a JSON file)
+  threadlane workflow template [json|yaml] | preview TEMPLATE GOAL | create TEMPLATE GOAL
+                                             Reuse a staged workflow (TEMPLATE is software, JSON or YAML)
+  threadlane workflow export W-1 [json|yaml]  Export the pinned template only
   threadlane workflow status | start | review W-1
                                              Inspect, start the next stage, or request the final review
   threadlane tasks [--all]                   List this folder's tasks, or also those in the archive
@@ -240,7 +241,7 @@ fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock,
         return 0u8
     }
     if args[0] == "import" && args.len() >= 4 && one_of(["--preview-rules","--confirm-rule"],args[3]) {
-        return import_rules_command(args.clone(),workspace(),base_dir()) catch { _ => problem("Cannot compare or confirm rules safely. Check the Rust snapshot and current Blood board; nothing was granted.") }
+        return import_rules_command(args,workspace(),base_dir()) catch { e => problem("Cannot compare or confirm rules safely (${bsqlite.error_text(e)}). Check the Rust snapshot and current Blood board; nothing was granted.") }
     }
     let cwd = workspace()
     if args[0] == "space" { return space_command(root_dir(), args, cwd) }

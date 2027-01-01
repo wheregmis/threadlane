@@ -765,8 +765,11 @@ results, or use the terminal with the same workflow records.
 
 ```sh
 threadlane workflow template > workflow.json
-threadlane workflow preview workflow.json "Add CSV export"
-threadlane workflow create workflow.json "Add CSV export"
+threadlane workflow template yaml > workflow.yaml
+threadlane workflow preview workflow.yaml "Add CSV export"
+threadlane workflow create workflow.yaml "Add CSV export"
+# Export the pinned template only, not the goal or task results.
+threadlane workflow export W-1 yaml > reusable.yaml
 threadlane workflow status W-1
 threadlane workflow start W-1
 # Inspect the build result before the next start. Use the existing task UI or CLI.
@@ -777,12 +780,43 @@ threadlane workflow status W-1
 ```
 
 Replace W-1 with the identifier printed by create. Use `software` instead
-of a JSON filename to use the built-in template. The file has a version (1),
-a name, up to 12 ordered stages (title, instruction and agent), and a reviewer.
-The goal and template are copied into the board at creation, so a later edit
-does not change an existing workflow. Invalid templates are rejected before
-creating tasks. Use a registered project and a regular UTF-8 template file
-of at most 16 KiB.
+of a template filename to use the built-in template. JSON remains supported;
+`.yaml` and `.yml` files use the pinned pure Blood YAML parser. In the project's
+Workflows tab, **Import template** opens a JSON/YAML file in the existing
+visual editor. Enter a new goal and create explicitly; the import itself
+never creates tasks or starts agents. **Export YAML** writes only the pinned
+template to a new file (existing files are never overwritten). The exported
+file is suitable for version control. Neither export includes the goal,
+results, credentials, routines, policy or board state.
+
+Version 1 has exactly `version: 1`, `name`, `reviewer` and `stages` (up to
+64 ordered entries, each with `title`, `instruction` and `agent`). Ordinary
+strings and multiline literal/folded YAML instructions are supported. Quote
+values that YAML would treat as numbers, booleans or null. For example:
+
+```yaml
+version: 1
+name: Release checks
+reviewer: Claude
+stages:
+  - title: Build
+    agent: Codex
+    instruction: |-
+      Implement the goal and run relevant tests.
+  - title: Verify
+    agent: Codex
+    instruction: Check the inherited work and report any failures.
+```
+
+The YAML reader rejects unknown/duplicate fields, aliases, anchors, explicit
+tags, directives and multi-document files. This is a template format, not a
+shell/scheduler/permissions language: triggers, graph dependencies, model
+or machine overrides, retries and approval policies are not version 1
+fields. Stage agents use the project's existing Team roles and normal
+approval/placement rules. The goal and template are copied into the board
+at creation, so later repository edits never change an existing workflow.
+Invalid templates are rejected before creating tasks. Use a registered
+project and a regular UTF-8 template file of at most 64 KiB.
 
 Each stage depends on the preceding task and `start` only queues the next
 unfinished stage, using the stage's named agent or team role, on Local.
@@ -792,15 +826,19 @@ the inherited changes). An edited or archived stage, a project pinned to
 another computer, or a rerun of a predecessor that invalidates an existing
 downstream worktree stops progression. Create a new workflow in that case.
 
-This is a **human-stepped foundation**, not a CI or merge gate. A completed
-agent run does not prove tests passed or that a review is clean; inspect the
-evidence before advancing. Fixes, re-review, PR creation, CI and merge remain
-the existing explicit Threadlane actions and GitHub changes still ask.
-Nothing launches when previewing or creating; no workflow automatically
-advances, pushes, merges, or deploys. The workflow is local to this board;
-the desktop shows its tasks, stage timeline and dependency graph. Linked
-boards are read-only on the Workflows page; open the board on its own computer
-to edit or advance its workflows. There is not yet an automatic workflow runner.
+The owning desktop can opt a single unchanged, linear v1 workflow into
+**automatic progression**. Start its first stage yourself. The hub waits for
+an exact current completion receipt before queueing the next untouched stage,
+and retains its durable wait state across restarts. A receipt pins the inherited
+checkout; it is not proof that tests passed or a review is clean. A paused
+project or unavailable worker waits; failed, partial or withdrawn attempts
+require manual retry. Changed workflow definitions require fresh authorization.
+Normal run approvals, worker placement, capacity and quota gates still apply.
+Final independent review, publication, merge and release remain manual. Turning
+automation off prevents new queue entries, not those already queued. Imported
+or recovered copies cannot inherit an automatic progression grant. Nothing
+launches when previewing or creating; linked boards remain read-only on the
+Workflows page; open the board on its owning desktop to opt in.
 
 ## Agent-managed project settings
 

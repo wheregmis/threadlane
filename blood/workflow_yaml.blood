@@ -1,0 +1,239 @@
+namespace threadlane
+
+// YAML is just a second serialization of WorkflowTemplate, not an execution
+// language. The first-party pure parser is pinned with Blood 0.0.28. Version
+// 1 deliberately admits only the existing ordered stage engine's fields.
+priv fn workflow_yaml_options() -> yaml.Options {
+    yaml.Options { max_depth:8, max_nodes:1024, max_alias_expansions:0, max_decoded_bytes:WORKFLOW_BYTES,
+        max_input_bytes:WORKFLOW_BYTES, allow_duplicate_keys:false, validate_aliases:true }
+}
+
+priv fn workflow_yaml_text(doc:yaml.Doc,id:yaml.NodeId) -> Option<str> {
+    if !(doc.kind(id) is .Scalar) {return .None}
+    // Do not coerce YAML null, booleans or numbers into instructions/roles.
+    // Quoting such words is the normal YAML way to keep them as strings.
+    if doc.scalar_style(id) is .Plain {
+        if doc.is_null(id) || doc.as_bool(id).is_some() || doc.as_i64(id).is_some() || doc.as_u64(id).is_some() || doc.as_f64(id).is_some() {return .None}
+    }
+    let text=doc.as_str(id) ?? return .None
+    for c in text.chars() {
+        if c<' ' && c!='\n' && c!='\r' && c!='\t' {return .None}
+    }
+    .Some(text)
+}
+
+priv fn workflow_yaml_map(doc:yaml.Doc,id:yaml.NodeId,keys:Vec<str>) -> bool {
+    if !(doc.kind(id) is .Map) || doc.pair_count(id)!=keys.len() {return false}
+    let seen:Vec<str>=[]
+    for i in 0..keys.len() {
+        let key=doc.at(id,i*2) ?? return false
+        let text=workflow_yaml_text(doc,key) ?? return false
+        if !keys.contains(text) || seen.contains(text) {return false}
+        seen.push(text)
+    }
+    true
+}
+
+priv fn workflow_yaml_field(doc:yaml.Doc,id:yaml.NodeId,key:str) -> Option<str> {
+    let field=doc.get(id,key) ?? return .None
+    workflow_yaml_text(doc,field)
+}
+
+fn read_workflow_yaml(data:str) -> Result<WorkflowTemplate,str> {
+    if data.len()>WORKFLOW_BYTES {return .Err("Workflow YAML exceeds $WORKFLOW_BYTES bytes.")}
+    // Directives can affect parsing even without attaching a tag to a node.
+    // They are not part of the versioned workflow schema.
+    for line in data.lines() {if line.starts_with("%") || line.starts_with("\u{feff}%") {return .Err("YAML directives are not supported in workflow templates.")}}
+    let doc=match try yaml.parse_with(data,workflow_yaml_options()) {
+        .Ok(value)=>move value
+        .Err(err)=>return .Err("Invalid workflow YAML at line ${err.line}, column ${err.col}. Check syntax, duplicate keys, document count and size limits.")
+    }
+    if doc.doc_count()!=1 {return .Err("A workflow YAML file must contain exactly one document.")}
+    // Inspect the complete tape before looking up a key: no aliases (even
+    // unused/cyclic), anchors, explicit tags, merge keys or custom types.
+    for i in 0..doc.node_count() {
+        let id=yaml.NodeId {idx:i.to_u32()}
+        if doc.kind(id) is .Alias || doc.anchor(id).is_some() || doc.tag(id).is_some() {return .Err("YAML anchors, aliases and explicit tags are not supported in workflow templates.")}
+    }
+    let root=doc.root_id() ?? return .Err("A workflow YAML file needs a mapping.")
+    if !workflow_yaml_map(doc,root,["version","name","reviewer","stages"].to_vec()) {return .Err("Workflow YAML v1 requires exactly version, name, reviewer and stages. Unknown or duplicate fields are not supported.")}
+    let version=doc.get(root,"version") ?? return .Err("Workflow YAML requires version 1.")
+    if !(doc.kind(version) is .Scalar) || !(doc.scalar_style(version) is .Plain) || (doc.as_str(version) ?? "")!="1" {return .Err("Unsupported workflow YAML version. Use numeric version: 1.")}
+    let name=workflow_yaml_field(doc,root,"name") ?? return .Err("Workflow name must be a YAML string.")
+    let reviewer=workflow_yaml_field(doc,root,"reviewer") ?? return .Err("Workflow reviewer must be a YAML string.")
+    let list=doc.get(root,"stages") ?? return .Err("Workflow YAML needs stages.")
+    if !(doc.kind(list) is .Seq) || doc.child_count(list)==0 || doc.child_count(list)>WORKFLOW_STAGES {return .Err("Workflow stages must be an ordered sequence of 1 to $WORKFLOW_STAGES entries.")}
+    let stages:Vec<WorkflowStage>=[]
+    for i in 0..doc.child_count(list) {
+        let stage=doc.at(list,i) ?? return .Err("Missing workflow stage.")
+        if !workflow_yaml_map(doc,stage,["title","instruction","agent"].to_vec()) {return .Err("Stage ${i+1} requires exactly title, instruction and agent. Unsupported fields are not executed.")}
+        let title=workflow_yaml_field(doc,stage,"title") ?? return .Err("Stage ${i+1} title must be a YAML string.")
+        let instruction=workflow_yaml_field(doc,stage,"instruction") ?? return .Err("Stage ${i+1} instruction must be a YAML string.")
+        let agent=workflow_yaml_field(doc,stage,"agent") ?? return .Err("Stage ${i+1} agent must be a YAML string.")
+        stages.push(WorkflowStage {title,instruction,agent})
+    }
+    .Ok(WorkflowTemplate {version:WORKFLOW_VERSION,name,reviewer,stages})
+}
+
+// Use the same official parser/emitter for deterministic valid YAML. The
+// typed JSON encoding is a lossless intermediate (YAML 1.2 supports JSON).
+// Verify the emitted document roundtrips through the strict v1 decoder;
+// never export a silently altered/unsupported template.
+fn workflow_template_yaml(t:WorkflowTemplate) -> Result<str,str> {
+    let json=std.json.encode(t)
+    let doc=match try yaml.parse_with(json,workflow_yaml_options()) {
+        .Ok(value)=>move value
+        .Err(_)=>return .Err("Workflow template cannot be represented as bounded YAML.")
+    }
+    let raw=yaml.emit(doc)
+    let round=match read_workflow_yaml(raw) {
+        .Ok(value)=>move value
+        .Err(e)=>return .Err(e)
+    }
+    if std.json.encode(round)!=json {return .Err("Workflow YAML would change the template; export JSON instead.")}
+    .Ok(raw)
+}
+
+fn workflow_yaml_path(path:str) -> bool {let lower=path.lower();lower.ends_with(".yaml") || lower.ends_with(".yml")}
+
+// Visual import ends in the existing editor, not in task creation, scheduling
+// or a grant. The caller must be on this active local project and choose a file.
+fn import_visual_workflow_path(mut s:State,path:str) needs {std.sys.Fs} {
+    if s.view.page!=.Workflows || linked(s).is_some() || s.project>=s.projects.len() || s.projects[s.project].gone_as>0 {s.view.notice="Open an active local project before importing a workflow.";return}
+    if s.view.workflow_draft.is_some() {s.view.notice="Cancel the current draft before importing another template.";return}
+    if !workflow_yaml_path(path) && !path.lower().ends_with(".json") {s.view.notice="Choose a .yaml, .yml or .json workflow template.";return}
+    let p=s.projects[s.project]
+    let t=match read_workflow(path,p.directory,s.team) {.Ok(value)=>move value,.Err(e)=>{s.view.notice=e;return}}
+    let wrong=workflow_problem(t,"Imported template",s.team)
+    if !wrong.is_empty() {s.view.notice=wrong;return}
+    // A successful import is a fresh draft; the goal is never read from a
+    // repository file and creating it remains an explicit owner action.
+    s.view.workflow_draft=.Some(WorkflowDraft {project:p.id,template:t})
+    s.view.notice="Imported template. Enter a goal and review stages before creating. No agents started."
+}
+
+// Export only the pinned template, not the goal, task outputs, permissions,
+// routines, agent credentials or board state. Exclusive create refuses an
+// existing file or symlink; the owner can choose a different filename.
+fn write_workflow_yaml(path:str,t:WorkflowTemplate) -> str needs {std.sys.Fs} {
+    if !path.starts_with("/") || !workflow_yaml_path(path) {return "Choose a new .yaml or .yml filename."}
+    let raw=match workflow_template_yaml(t) {.Ok(value)=>move value,.Err(e)=>return e}
+    let bytes=std.bytes.of_str(raw)
+    let file=std.sys.Fs.open(path,.CreateNew) ?? return "Cannot create the YAML file. Choose a new filename; existing files are not overwritten."
+    defer std.sys.Fs.close_quiet(move file)
+    let at=0u64
+    while at<bytes.len() {
+        let n=std.sys.Fs.write_at(file,at,bytes.view_of()[at..bytes.len()]) ?? return "Could not finish writing the new YAML file. Inspect the partial file."
+        if n==0 {return "Could not finish writing the new YAML file. Inspect the partial file."}
+        at+=n
+    }
+    ""
+}
+
+fn export_visual_workflow_path(mut s:State,id:u64,path:str) needs {std.sys.Fs} {
+    if s.view.page!=.Workflows || linked(s).is_some() || s.project>=s.projects.len() || s.projects[s.project].gone_as>0 {s.view.notice="Open an active local project before exporting a workflow.";return}
+    let p=s.projects[s.project]
+    for w in project_workflows(s,p.id) {
+        if w.tasks[0]!=id {continue}
+        let wrong=write_workflow_yaml(path,w.template)
+        s.view.notice=if wrong.is_empty() {"Exported W-$id as YAML. Only the template was written."} else {wrong}
+        return
+    }
+    s.view.notice="That workflow is no longer here."
+}
+
+test "workflow YAML v1 roundtrips typed templates and preserves multiline instructions" {
+    let text="version: 1\nname: Release checks\nreviewer: Claude\nstages:\n  - title: Build\n    agent: Codex\n    instruction: |-\n      Compare: \"a & b\"\n      # This is literal instruction text.\n      नमस्ते\n"
+    let t=match read_workflow_yaml(text) {.Ok(value)=>move value,.Err(_)=>fail bsqlite.Error.Corrupt}
+    assert t.version==WORKFLOW_VERSION && t.name=="Release checks" && t.reviewer=="Claude" && t.stages.len()==1
+    assert t.stages[0].instruction=="Compare: \"a & b\"\n# This is literal instruction text.\nनमस्ते"
+    assert workflow_problem(t,"Goal",[]).is_empty()
+    let encoded=match workflow_template_yaml(t) {.Ok(value)=>move value,.Err(_)=>fail bsqlite.Error.Corrupt}
+    let round=match read_workflow_yaml(encoded) {.Ok(value)=>move value,.Err(_)=>fail bsqlite.Error.Corrupt}
+    assert std.json.encode(round)==std.json.encode(t)
+    let built=software_workflow()
+    let exported=match workflow_template_yaml(built) {.Ok(value)=>move value,.Err(_)=>fail bsqlite.Error.Corrupt}
+    let imported=match read_workflow_yaml(exported) {.Ok(value)=>move value,.Err(_)=>fail bsqlite.Error.Corrupt}
+    assert std.json.encode(imported)==std.json.encode(built)
+}
+
+test "workflow YAML rejects unsupported fields tags aliases duplicates and wrong types" {
+    let good="version: 1\nname: Example\nreviewer: Claude\nstages:\n  - title: Build\n    agent: Codex\n    instruction: Check it\n"
+    assert read_workflow_yaml(good) is .Ok(_)
+    for invalid in [
+        good.replace("version: 1","version: 2"),good.replace("version: 1","version: \"1\""),good.replace("version: 1","version: 1.0"),
+        good.replace("name: Example","name: null"),good.replace("name: Example","name: true"),good.replace("name: Example","name: 42"),
+        good.replace("name: Example","name: {nested: value}"),good.replace("name: Example","name: !unsafe Example"),
+        good.replace("name: Example","name: &name Example"),good.replace("name: Example","name: &name Example\nreviewer: *name"),
+        good.replace("name: Example","name: Example\nname: Duplicate"),good.replace("agent: Codex","agent: Codex\n    agent: Claude"),
+        good.replace("instruction: Check it","instruction: Check it\n    depends_on: [Build]"),
+        good.replace("instruction: Check it","instruction: !!str Check it"),good.replace("instruction: Check it","instruction: [Check it]"),
+        good.replace("stages:","triggers: [push]\nstages:"),good.replace("stages:","permissions: all\nstages:"),
+        good.replace("agent: Codex","agent: Codex\n    run: \"rm -rf /\""),good.replace("agent: Codex","agent: Codex\n    model: custom"),
+        "$good---\nversion: 1\n", "%TAG !foo! tag:example.com,2020:\n---\n$good", good.replace("name: Example","name: &a [*a]"),
+        good.replace("stages:","stages: []\n#"),good.replace("name: Example","<<: {name: Example}"),
+        good.replace("instruction: Check it","instruction: \"bad\\u0000text\"")
+    ] {assert read_workflow_yaml(invalid) is .Err(_)}
+}
+
+test "workflow YAML CLI and visual import use same saved template without implicit execution" {
+    provide {std.sys.Host} {
+        let tmp=std.test.TempDir.with_prefix("threadlane-workflow-yaml-")?
+        defer tmp.close_quiet()
+        let root=tmp.path().clone()
+        let board="$root/board"
+        let code="$root/code"
+        for dir in [board.clone(),code.clone()] {std.sys.Fs.make_dir_all(dir)?}
+        let db=open_store(board)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,code)?
+        set_mode(mut db,1,0)?
+        let s=State {home:board,projects:[]}
+        let _=sync(mut db,mut s)?
+        assert select_folder(mut s,code)
+        let t=software_workflow()
+        let yaml_file="$code/workflow.yml"
+        let raw=match workflow_template_yaml(t) {.Ok(value)=>move value,.Err(_)=>fail bsqlite.Error.Corrupt}
+        assert save_projects(yaml_file,raw)
+        let imported=match read_workflow("workflow.yml",code,[]) {.Ok(value)=>move value,.Err(_)=>fail bsqlite.Error.Corrupt}
+        assert std.json.encode(imported)==std.json.encode(t)
+        assert (workflow_command(mut db,mut s,["workflow","template","yaml"].to_vec(),code)?)==0u8
+        assert (workflow_command(mut db,mut s,["workflow","preview",yaml_file.clone(),"CLI goal"].to_vec(),code)?)==0u8
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].tasks.is_empty() && s.projects[0].runs.is_empty()
+        let unsafe_file="$code/unsafe.yaml"
+        assert save_projects(unsafe_file,"version: 1\nname: Unsafe\nreviewer: Claude\nstages: []\npermissions: all\n")
+        assert (workflow_command(mut db,mut s,["workflow","create",unsafe_file.clone(),"Unsafe goal"].to_vec(),code)?)!=0u8
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].tasks.is_empty() && s.projects[0].runs.is_empty()
+        assert (workflow_command(mut db,mut s,["workflow","create",yaml_file.clone(),"CLI goal"].to_vec(),code)?)==0u8
+        let _=sync(mut db,mut s)?
+        let rows=project_workflows(s,1)
+        assert rows.len()==1 && rows[0].goal=="CLI goal" && std.json.encode(rows[0].template)==std.json.encode(t)
+        assert s.projects[0].tasks.len()==t.stages.len() && s.projects[0].runs.is_empty()
+        let id=rows[0].tasks[0]
+        assert (workflow_command(mut db,mut s,["workflow","export","W-$id","yaml"].to_vec(),code)?)==0u8
+        s.view.page=.Workflows
+        import_visual_workflow_path(mut s,unsafe_file)
+        assert s.view.workflow_draft.is_none() && s.projects[0].tasks.len()==t.stages.len()
+        import_visual_workflow_path(mut s,yaml_file)
+        let draft=s.view.workflow_draft ?? fail bsqlite.Error.Corrupt
+        assert draft.goal.is_empty() && std.json.encode(draft.template)==std.json.encode(t)
+        assert s.projects[0].tasks.len()==t.stages.len() && s.projects[0].runs.is_empty()
+        edit_workflow_field(mut s,"goal",0,"Visual goal")
+        create_visual_workflow(mut db,mut s)?
+        let _=sync(mut db,mut s)?
+        assert s.view.workflow_draft.is_none() && s.projects[0].tasks.len()==2*t.stages.len() && s.projects[0].runs.is_empty() && s.routines.is_empty()
+        // Export the pinned template, not the goal, and refuse overwrite.
+        let export="$root/export.yaml"
+        export_visual_workflow_path(mut s,id,export)
+        assert s.view.notice.contains("Exported")
+        let saved=std.sys.Fs.read_text(export)?
+        assert !saved.contains("CLI goal") && !saved.contains("Visual goal")
+        let loaded=match read_workflow(export,code,[]) {.Ok(value)=>move value,.Err(_)=>fail bsqlite.Error.Corrupt}
+        assert std.json.encode(loaded)==std.json.encode(t)
+        export_visual_workflow_path(mut s,id,export)
+        assert s.view.notice.contains("not overwritten") && std.sys.Fs.read_text(export)?==saved
+        assert s.projects[0].runs.is_empty() && s.routines.is_empty()
+    }
+}

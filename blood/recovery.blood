@@ -217,6 +217,7 @@ priv fn pause_restored(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Er
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
     db.transaction_immediate { mut tx =>
+        retire_copied_review_corrections(mut tx)?
         // The source and verified snapshot are left untouched. Historical results and
         // decision rows stay, but a crashed/restored board never replays tickets.
         for sql in ["UPDATE projects SET paused = 1, mode = 0", "UPDATE routines SET paused = 1, now = 0",
@@ -233,7 +234,7 @@ priv fn pause_restored(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Er
         // ordinary unpause can make their source configuration match again.
         retire_restored_handoffs(mut tx)?
         // A copy inherits audit history, never merge policy authority or reviewer trust.
-        for table in ["merge_rules","merge_trust","limitation_grants","merge_evidence_policy","merge_local_evidence","merge_local_verdicts"] {
+        for table in ["merge_rules","merge_trust","limitation_grants","merge_evidence_policy","merge_local_evidence","merge_local_verdicts","workflow_owner_check_authorization"] {
             if num_at(read_sql(mut tx,"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",[txt(table)])?,0,0)==1 { let _ = tx.exec("DELETE FROM $table")? }
         }
         // Keep the approved targets and completed outcomes. A send may have
@@ -362,10 +363,12 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
         let task = add_task(mut db, 1, "Recorded task", TASK, [])?
         let run = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "previous", tree: "T-1-a", prompt: "Do not replay" })?
         let _ = db.exec("UPDATE runs SET job = '/old/jobs/test', status = '$WAITING', live = 1 WHERE id = $run")?
+        set_option(mut db,correction_key(run),"private fixture correction")?
         let _ = db.exec("INSERT INTO decisions(run, request, question, answer) VALUES($run, 'old', 'May I?', 'allow')")?
         assert add_note(mut db, 1, task, "Private note")?
         let _ = db.exec("INSERT INTO routines(project, task, rule, agent, node, due, next) VALUES(1, $task, 'every 1h', 'Codex', 'Local', 1, '')")?
         let _ = db.exec("INSERT INTO machines(node, pool) VALUES('remote', '/old')")?
+        let _=db.exec("INSERT INTO workflow_owner_check_authorization(nonce,profile,source_run,request,digest,approved_at,expires_at,state,attempted_at) VALUES('fixture','{}',1,'{}','digest',1,2,'claimed',1)")?
         set_option(mut db, "ssh-endpoint:remote", "host")?
         set_option(mut db, "machine:1", "remote")?
         set_option(mut db, "prefer:$task", "remote")?
@@ -373,6 +376,9 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
             set_option(mut db, key, "remote")?
         }
         set_option(mut db, "ceiling", "auto")?
+        let auto_key=workflow_auto_key(task)
+        let auto_grant=std.json.encode(WorkflowAuto {workflow:task,project:1,definition:workflow_hash("fixture definition")})
+        set_option(mut db,auto_key,auto_grant)?
         assert save_projects("$home/phone.json", "never copied")
         std.sys.Fs.make_dir_all("$home/account-pool")?
         assert save_projects("$home/account-pool/profiles.json", "never copied")
@@ -402,7 +408,12 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
         assert text_at(copy.query("SELECT job FROM runs")?, 0, 0).is_empty() && text_at(copy.query("SELECT session FROM runs")?, 0, 0).is_empty() && text_at(copy.query("SELECT tree FROM runs")?, 0, 0).is_empty()
         assert num_at(copy.query("SELECT paused FROM routines")?, 0, 0) == 1 && num_at(copy.query("SELECT paused FROM projects")?, 0, 0) == 1
         assert copy.query("SELECT node FROM machines")?.is_empty() && copy.query("SELECT value FROM options WHERE name = 'ssh-endpoint:remote'")?.is_empty()
+        assert copy.query("SELECT nonce FROM workflow_owner_check_authorization")?.is_empty() && db.query("SELECT nonce FROM workflow_owner_check_authorization")?.len()==1
+        assert text_at(read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt("review-correction-retired:$run")])?,0,0)=="1" && read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt("review-correction-retired:$run")])?.is_empty()
+        assert read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(correction_key(run))])?.is_empty() && read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(correction_key(run))])?.len()==1
         assert copy.query("SELECT value FROM options WHERE name LIKE 'prefer:%'")?.is_empty()
+        assert read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(auto_key)])?.is_empty()
+        assert text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(auto_key)])?,0,0)==auto_grant
         assert copy.query("SELECT value FROM options WHERE name LIKE 'fallback:%' OR name LIKE 'codex-check:%' OR name LIKE 'reviewed-copy:%' OR name IN ('credit-review', 'credit-run')")?.is_empty()
         assert text_at(copy.query("SELECT value FROM options WHERE name = 'codex-credits'")?, 0, 0) == "remote"
         assert !(std.sys.Fs.exists("$recovered/phone.json") ?? true) && !(std.sys.Fs.exists("$recovered/account-pool") ?? true)

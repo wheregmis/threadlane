@@ -13,6 +13,7 @@ Package {
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "yaml", source: .Blood }
     ]
     ffi: Ffi {
         symbols: ["setenv", "blood_ios_*", "threadlane_notices_start", "threadlane_notices_next", "threadlane_notices_remove", "threadlane_notices_show"]
