@@ -1030,8 +1030,8 @@ not included in the write. The worker checks the attached repository, draft stat
 metadata again immediately before editing; if they changed, review the fresh card. This uses an
 explicit one-time owner decision, not a standing title grant, and neither pushes nor merges.
 
-If publication reports a conflict with the exact current base, the trusted worker has fetched
-both commits and has stopped before pushing. A normal agent sandbox protects the project's Git
+If publication reports a conflict with the exact current base, the trusted worker has verified that
+both exact commits are available and has stopped before pushing. A normal agent sandbox protects the project's Git
 metadata, so asking the agent to fetch, merge or rebase the task branch is not an integration
 mechanism. Copying files from a fresh clone does not establish the required Git ancestry. Preserve
 the existing author's checkout and unpublished commits. The current recovery is an owner-controlled

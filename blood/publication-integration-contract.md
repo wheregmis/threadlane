@@ -1,7 +1,7 @@
 # Trusted exact-base publication integration (not implemented)
 
 A publication conflict is not a provider failure. The trusted worker has
-already fetched the exact remote base object, and ordinary publication must
+verified that the exact author and remote base commits are available, and ordinary publication must
 stop without push or merge. The agent's sandbox protects Git metadata. Do not
 solve this by broadening `.git`, network, shell, or GitHub write permissions,
 by copying files without the merge ancestry, or by accepting a WIP draft as
