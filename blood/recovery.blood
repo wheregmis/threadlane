@@ -132,15 +132,41 @@ priv fn schema_rows(mut db: bsqlite.Database) -> Vec<Vec<str>> needs { std.sys.F
     move out
 }
 
-priv fn inspect_snapshot(path: str) -> Snapshot needs { std.sys.Fs } fails { bsqlite.Error } {
-    if !own_file(path) { fail bsqlite.Error.Io }
+// The old delegation draft added delegated before todo. setup explicitly
+// retained that known shape when migrating through schema 28. Permit only
+// this exact column-definition swap, not arbitrary DDL normalization,
+// reordered columns, unknown objects, or changed constraints/triggers.
+priv fn historical_runs_sql(sql:str) -> str {
+    sql.replace(", todo TEXT NOT NULL DEFAULT '', delegated TEXT NOT NULL DEFAULT ''",", delegated TEXT NOT NULL DEFAULT '', todo TEXT NOT NULL DEFAULT ''")
+}
+
+priv fn snapshot_schema_matches(found:Vec<Vec<str>>, expected:Vec<Vec<str>>) -> bool {
+    if found.len()!=expected.len() {return false}
+    for i in 0..expected.len() {
+        let want=expected[i]
+        let got=found[i]
+        if got==want {continue}
+        if want.len()!=4 || got.len()!=4 || want[0]!="table" || want[1]!="runs" || want[2]!="runs" {return false}
+        let historical=historical_runs_sql(want[3])
+        if historical==want[3] || got!=[want[0].clone(),want[1].clone(),want[2].clone(),historical] {return false}
+    }
+    true
+}
+
+priv fn inspect_snapshot(path: str) -> Result<Snapshot,str> needs { std.sys.Fs } {
+    inspect_snapshot_checked(path) catch {e => .Err("Database read or integrity check could not complete: ${bsqlite.error_text(e)}")}
+}
+
+priv fn inspect_snapshot_checked(path: str) -> Result<Snapshot,str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !own_file(path) {return .Err("Cannot read a private snapshot file.")}
     let db = bsqlite.Database.open(path)?
     defer bsqlite.Database.close(move db)
-    if num_at(db.query("PRAGMA user_version")?, 0, 0) != SCHEMA_VERSION { fail bsqlite.Error.Unsupported }
+    if num_at(db.query("PRAGMA user_version")?, 0, 0) != SCHEMA_VERSION {return .Err("Snapshot database version differs from this build.")}
     let expected = bsqlite.Database.open_memory_rw()?
     defer bsqlite.Database.close(move expected)
     setup(mut expected)?
-    if schema_rows(mut db)? != schema_rows(mut expected)? || !database_problems(mut db)?.is_empty() { fail bsqlite.Error.Corrupt }
+    if !snapshot_schema_matches(schema_rows(mut db)?,schema_rows(mut expected)?) {return .Err("Snapshot schema differs from this build's supported layouts; integrity has not been established.")}
+    if !database_problems(mut db)?.is_empty() {return .Err("Snapshot database integrity or reference check failed.")}
     let stats = Snapshot { schema: SCHEMA_VERSION, bytes: (std.sys.Fs.lstat(path) ?? fail bsqlite.Error.Io).len }
     let rows = db.query("SELECT (SELECT COUNT(*) FROM projects), (SELECT COUNT(*) FROM tasks), (SELECT COUNT(*) FROM runs), (SELECT COUNT(*) FROM decisions), (SELECT COUNT(*) FROM notes), (SELECT COUNT(*) FROM runs WHERE live = 1), (SELECT COUNT(*) FROM routines)")?
     stats.projects = num_at(rows, 0, 0)
@@ -150,7 +176,7 @@ priv fn inspect_snapshot(path: str) -> Snapshot needs { std.sys.Fs } fails { bsq
     stats.notes = num_at(rows, 0, 4)
     stats.live = num_at(rows, 0, 5)
     stats.routines = num_at(rows, 0, 6)
-    move stats
+    .Ok(move stats)
 }
 
 priv fn stable_file(path: str) -> bool needs { std.sys.Fs } {
@@ -171,7 +197,7 @@ priv fn make_snapshot(home: str, dir: str, now: i64, free: u64) -> str needs { s
     defer { std.sys.Fs.remove_tree(pending) ?? {} }
     let path = "$pending/threadlane.db"
     if !sqlite_snapshot("$home/threadlane.db", path) || !standalone_snapshot(path) { return "SQLite backup failed. Install sqlite3, ensure the database is readable and check available disk space. Earlier snapshots were kept." }
-    let snap = inspect_snapshot(path) catch { e => return "Backup verification failed: ${bsqlite.error_text(e)}. Earlier snapshots were kept." }
+    let snap = match inspect_snapshot(path) { .Ok(x) => move x, .Err(e) => return "Backup verification failed: $e Earlier snapshots were kept." }
     snap.id = id.clone()
     snap.at = now
     snap.checksum = hash_snapshot(path)
@@ -208,7 +234,7 @@ priv fn verify_snapshot(dir: str, id: str) -> Result<Snapshot, str> needs { std.
     if !own_file(path) || (std.sys.Fs.lstat(path) ?? return .Err("Cannot read snapshot.")).len != m.bytes || hash_snapshot(path) != m.checksum {
         return .Err("Snapshot checksum failed. It may be incomplete or damaged.")
     }
-    let found = inspect_snapshot(path) catch { e => return .Err("Snapshot schema or integrity cannot be verified: ${bsqlite.error_text(e)}") }
+    let found = match inspect_snapshot(path) { .Ok(x) => move x, .Err(e) => return .Err("Snapshot verification failed: $e") }
     if found.schema != m.schema || found.projects != m.projects || found.tasks != m.tasks || found.runs != m.runs || found.decisions != m.decisions || found.notes != m.notes || found.live != m.live || found.routines != m.routines { return .Err("Snapshot history does not match its manifest.") }
     .Ok(move m)
 }
@@ -285,7 +311,7 @@ priv fn restore_snapshot(root: str, home: str, ask: RestoreAsk) -> str needs { s
     if hash_snapshot(path) != m.checksum { return "Copied database checksum failed. Nothing was restored." }
     let wrong = pause_restored(path) catch { e => return "Cannot pause and validate the recovered data: ${bsqlite.error_text(e)}" }
     if !wrong.is_empty() { return wrong }
-    let found = inspect_snapshot(path) catch { e => return "Cannot verify the recovered board: ${bsqlite.error_text(e)}" }
+    let found = match inspect_snapshot(path) { .Ok(x) => move x, .Err(e) => return "Cannot verify the recovered board: $e" }
     if found.live != 0 || found.projects != m.projects || found.tasks != m.tasks || found.runs != m.runs || found.decisions != m.decisions || found.notes != m.notes || found.routines != m.routines { return "Recovered history does not match the preview." }
     let target = space_home(root, name)
     // Reserve the directory exclusively, then publish only its complete database
@@ -350,6 +376,71 @@ fn recovery_command(root: str, name: str, args: Vec<str>) -> u8 needs { std.sys.
         return 0u8
     }
     problem("Run threadlane help for recovery commands.")
+}
+
+test "recovery accepts the one historical runs layout and distinguishes schema from integrity" {
+    provide { std.sys.Host } {
+        let tmp=std.test.TempDir.with_prefix("threadlane-recovery-layout-")?
+        defer tmp.close_quiet()
+        let root=tmp.path()
+        let reference=bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move reference)
+        setup(mut reference)?
+        let expected=schema_rows(mut reference)?
+        let historical=expected.clone()
+        for i in 0..historical.len() {
+            if historical[i][0]=="table" && historical[i][1]=="runs" {
+                let alternate=historical_runs_sql(historical[i][3])
+                assert alternate!=historical[i][3]
+                historical[i][3]=alternate
+            }
+        }
+        assert historical!=expected && snapshot_schema_matches(historical,expected)
+        // Every other raw schema field remains exact.
+        for (kind,name) in [("table","runs"),("index","runs_task"),("trigger","run_changed")] {
+            let altered=historical.clone()
+            for i in 0..altered.len() {
+                if altered[i][0]==kind && altered[i][1]==name {
+                    altered[i][3]=altered[i][3]+" "
+                }
+            }
+            assert altered!=historical && !snapshot_schema_matches(altered,expected)
+        }
+        let path="$root/legacy.db"
+        {
+            let db=bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            // Build the complete known layout from the trusted fresh schema,
+            // tables before their indexes and triggers. No writable_schema.
+            for kind in ["table","index","trigger"] {
+                for row in historical {
+                    if row[0]==kind {let _=db.exec(row[3])?}
+                }
+            }
+            let _=db.exec("PRAGMA user_version=$SCHEMA_VERSION")?
+            assert database_problems(mut db)?.is_empty()
+        }
+        assert execute(std.sys.argv_command(["/bin/chmod","600",path.clone()])).status==DONE
+        let copy="$root/copy.db"
+        assert sqlite_snapshot(path,copy) && standalone_snapshot(copy)
+        assert inspect_snapshot(copy) is .Ok(_)
+        {
+            let db=bsqlite.Database.open_rw(copy)?
+            defer bsqlite.Database.close(move db)
+            let _=db.exec("ALTER TABLE runs ADD COLUMN unknown TEXT NOT NULL DEFAULT ''")?
+        }
+        let bad=inspect_snapshot(copy)
+        assert bad is .Err(problem) && problem.contains("schema differs")
+        let malformed="$root/orphan.db"
+        assert sqlite_snapshot(path,malformed)
+        {
+            let db=bsqlite.Database.open_rw(malformed)?
+            defer bsqlite.Database.close(move db)
+            let _=db.exec("INSERT INTO tasks(id,project,title,rev) VALUES(1,999,'orphan',1)")?
+        }
+        let bad=inspect_snapshot(malformed)
+        assert bad is .Err(problem) && problem.contains("integrity or reference check failed")
+    }
 }
 
 test "verified recovery snapshots preserve WAL history and never replay work" {
@@ -435,7 +526,7 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
             defer bsqlite.Database.close(move malformed)
             let _ = malformed.exec("DROP TABLE notes")?
         }
-        assert (try inspect_snapshot(invalid)) is .Err(_)
+        assert inspect_snapshot(invalid) is .Err(_)
         std.sys.Fs.remove(invalid)?
         // The directory a cancelled restore reserved is not a board. It must
         // not be overwritten, even when there is no database inside yet.
