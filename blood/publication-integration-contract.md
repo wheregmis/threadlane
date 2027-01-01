@@ -68,17 +68,26 @@ slice that prepares, but never adopts or publishes, an isolated candidate:
   preparation entry point. It verifies the existing exact task-owned branch,
   start/head/base and `ReviewProof` through the existing confined station
   capture (including clean manifest, object store, admin and origin digest),
-  refuses dirty/stale/unowned/forked/symlinked sources, missing target commit,
-  busy task-tree lock, existing candidate or receipt (no replay), and allocates
-  an exclusive private candidate. Immutable objects are imported with
-  descriptor-relative no-follow exclusive writes. Clean results are verified
-  two-parent commits with exact ordered parents `(author head, target SHA)`,
-  tree and containment. Conflicts retain the original author `HEAD`, exact
-  target `MERGE_HEAD`, unmerged index stages, conflict-marker files from the
-  exact conflict tree, named conflict paths and a durable receipt marked
+  validates the exact target commit tree with the same bounded manifest rules
+  as the author, refuses dirty/stale/unowned/forked/symlinked sources, missing
+  or unsupported target commits, busy task-tree lock, existing candidate or
+  receipt (no replay), and allocates an exclusive private candidate with a
+  recorded directory identity. Immutable objects are imported with
+  descriptor-relative no-follow exclusive writes. The trusted helper, guard,
+  reader launcher, Git, loader and bwrap hashes and protected file shapes are
+  revalidated at every helper operation barrier. Clean results validate the
+  exact merged-tree manifest and candidate materialization, then store
+  verified two-parent commits with exact ordered parents `(author head, target
+  SHA)`, tree and containment. Conflicts retain the original author `HEAD`,
+  exact target `MERGE_HEAD`, unmerged index stages, conflict-marker files from
+  the exact conflict tree, named conflict paths and a durable receipt marked
   unverified, unreviewed, unadopted and without publication authority.
-  Source identity is rechecked before and after preparation; the original
-  worktree, branch and refs are never written.
+  Conflict files are written through exclusive same-directory temporary files
+  and atomic rename; no existing path or linked sentinel inode is truncated or
+  written. Receipts are published exclusively without clobbering an existing
+  name and bind the candidate directory identity. Source identity is rechecked
+  before and after preparation; the original worktree, branch and refs are
+  never written.
 - `PUBLICATION_CANDIDATE_ENABLED` is `false`. There is no CLI, relay action,
   owner UI, worker ticket, approval consumption, adoption, publication, merge
   or onboarding caller. The candidate launcher is not compiled into the
@@ -86,8 +95,11 @@ slice that prepares, but never adopts or publishes, an isolated candidate:
 - Native synthetic fixtures cover clean and content-conflict branches, exact
   parents, original source/refs/files unchanged, retained conflicts and no
   replay, dirty/unowned/forked/symlink/locked/missing-target/external-helper
-  refusal, candidate parent/source mount escapes, tampered candidate config,
-  missing guard proof and arbitrary-operation denial.
+  refusal, target-only unsupported symlink/gitlink manifests, candidate
+  parent/source mount escapes, tampered candidate config, missing guard proof,
+  altered helper/guard barrier refusal, hardlink/symlink sentinel-safe atomic
+  conflict replacement, exclusive receipt identity/no-clobber and
+  arbitrary-operation denial.
 
 Concrete remaining requirements before any activation or publication:
 

@@ -13,6 +13,8 @@ const PUBLICATION_CANDIDATE_RECEIPT: str = ".receipt-"
 const PUBLICATION_CANDIDATE_OUTPUT: u64 = 8388608
 const PUBLICATION_CANDIDATE_TIMEOUT: u64 = 10000000000
 const PUBLICATION_CANDIDATE_PATHS: u64 = 128
+const PUBLICATION_CANDIDATE_WORKTREE_FILES: u64 = 4096
+const PUBLICATION_CANDIDATE_WORKTREE_BYTES: u64 = 134217728
 
 @derive(std.Json) struct PublicationCandidateTools {
     reader: HostGitLinuxTools
@@ -48,6 +50,7 @@ struct PublicationCandidateRequest {
     conflicts: Vec<str> = []
     source_snapshot: str = ""
     source_admin: str = ""
+    candidate_identity: str = ""
     proof_base: str = ""
     proof_identity: str = ""
     problem: str = ""
@@ -68,6 +71,7 @@ struct PublicationCandidateRequest {
     conflicts: Vec<str> = []
     problem: str = ""
     receipt: str = ""
+    receipt_identity: str = ""
 }
 
 struct PublicationGitOutput {
@@ -81,22 +85,52 @@ priv fn publication_oid(text: str) -> bool {
     text.len() == 40 && valid_merge_oid(text)
 }
 
+priv fn publication_candidate_protected_file(path: str, name: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || !path.starts_with("/") || (std.path.file_name(path) ?? "") != name { return false }
+    let folder = std.path.parent(path) ?? ""
+    if !host_git_canonical_dir(folder) || (std.sys.Fs.resolve(path) ?? "") != path { return false }
+    let folder_meta = std.sys.Fs.lstat(folder) ?? return false
+    let file_meta = std.sys.Fs.lstat(path) ?? return false
+    (folder_meta.mode & 0o022u16) == 0 && (file_meta.kind is .File) && file_meta.nlink == 1 && (file_meta.mode & 0o022u16) == 0
+}
+
+// Revalidate the exact immutable helper, guard, Git, loader and bwrap
+// identities at every operation barrier, not only at admission.
+priv fn publication_candidate_tool_identity_problem(t: PublicationCandidateTools) -> str needs { std.sys.Fs } {
+    if !std.os.linux() { return "Publication candidate helper is Linux-only." }
+    if t.reader.version != HOST_GIT_LINUX_VERSION || t.version != PUBLICATION_CANDIDATE_VERSION { return "Publication candidate helper version mismatch." }
+    for hash in [t.launcher_hash.clone(), t.reader.launcher_hash.clone(), t.reader.guard_hash.clone(), t.reader.git_hash.clone(), t.reader.loader_hash.clone(), t.reader.bwrap_hash.clone()] {
+        if !workflow_digest_ok(hash) { return "Publication candidate helper is missing a pinned native identity." }
+    }
+    if !publication_candidate_protected_file(t.launcher, "threadlane-candidate-launcher") ||
+        !publication_candidate_protected_file(t.reader.launcher, "threadlane-git-launcher") ||
+        !publication_candidate_protected_file(t.reader.guard, "threadlane-guard.so") {
+        return "Publication candidate protected helper location or file shape changed."
+    }
+    let folder = std.path.parent(t.launcher) ?? ""
+    if folder != (std.path.parent(t.reader.launcher) ?? "") || folder != (std.path.parent(t.reader.guard) ?? "") ||
+        t.launcher == t.reader.launcher || t.launcher == t.reader.guard { return "Publication candidate helper is not separate from the reader helpers." }
+    if (std.sys.Fs.resolve("/lib") ?? "") != "/usr/lib" || (std.sys.Fs.resolve("/lib64") ?? "") != "/usr/lib64" || (std.sys.Fs.resolve("/lib64/ld-linux-x86-64.so.2") ?? "") != HOST_GIT_LINUX_LOADER { return "Publication candidate system interpreter layout changed." }
+    if host_git_linux_hash(t.launcher, true) != t.launcher_hash { return "Publication candidate launcher identity changed." }
+    if host_git_linux_hash(t.reader.launcher, true) != t.reader.launcher_hash { return "Publication candidate reader launcher identity changed." }
+    if host_git_linux_hash(t.reader.guard, true) != t.reader.guard_hash { return "Publication candidate guard identity changed." }
+    if host_git_linux_hash(HOST_GIT_LINUX_EXE, false) != t.reader.git_hash { return "Publication candidate Git identity changed." }
+    if host_git_linux_hash(HOST_GIT_LINUX_LOADER, false) != t.reader.loader_hash { return "Publication candidate loader identity changed." }
+    if host_git_linux_hash(HOST_GIT_LINUX_BWRAP, false) != t.reader.bwrap_hash { return "Publication candidate bwrap identity changed." }
+    ""
+}
+
 // Exact pinned helper identity: the candidate launcher is a separate protected
 // file from the read-only reader launcher and reuses only the pinned guard,
 // system Git, loader and bwrap identities. No runtime path or hash comes from
 // an agent or request.
 priv fn publication_candidate_tools_problem(r: HostGitReader, t: PublicationCandidateTools) -> str needs { std.sys.Fs } {
+    let identity = publication_candidate_tool_identity_problem(t)
+    if !identity.is_empty() { return identity }
     let reader_problem = host_git_linux_tools_problem(r, t.reader)
     if !reader_problem.is_empty() { return reader_problem }
-    if t.version != PUBLICATION_CANDIDATE_VERSION { return "Publication candidate helper version mismatch." }
-    if !workflow_digest_ok(t.launcher_hash) { return "Publication candidate launcher missing a pinned identity." }
     let folder = std.path.parent(t.launcher) ?? ""
-    let name = std.path.file_name(t.launcher) ?? ""
-    if name != "threadlane-candidate-launcher" || !host_git_canonical_dir(folder) { return "Publication candidate launcher location is not protected." }
-    let folder_meta = std.sys.Fs.lstat(folder) ?? return "Publication candidate launcher folder is unavailable."
-    if (folder_meta.mode & 0o022u16) != 0 { return "Publication candidate launcher location is not protected." }
     if folder != (std.path.parent(t.reader.launcher) ?? "") || folder != (std.path.parent(t.reader.guard) ?? "") || t.launcher == t.reader.launcher || t.launcher == t.reader.guard { return "Publication candidate launcher is not separate from the reader helpers." }
-    if host_git_linux_hash(t.launcher, true) != t.launcher_hash { return "Publication candidate launcher identity changed." }
     ""
 }
 
@@ -104,7 +138,9 @@ priv fn publication_candidate_reader(req: PublicationCandidateRequest, home: str
     HostGitReader { root: req.repo.clone(), common: "${req.repo}/.git", work: tree_path(home, req.tree), empty: empty.clone(), linux_tools: .Some(t.reader.clone()) }
 }
 
-priv fn publication_git(source: str, candidate: str, parent: str, empty: str, t: PublicationCandidateTools, kind: str, oid: str) -> PublicationGitOutput needs { std.sys.Process } {
+priv fn publication_git(source: str, candidate: str, parent: str, empty: str, t: PublicationCandidateTools, kind: str, oid: str) -> PublicationGitOutput needs { std.sys.Fs, std.sys.Process } {
+    let barrier = publication_candidate_tool_identity_problem(t)
+    if !barrier.is_empty() { return PublicationGitOutput { problem: barrier } }
     let argv: Vec<str> = ["/usr/bin/env", "-i", HOST_GIT_LINUX_BWRAP,
         "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-net",
         "--disable-userns", "--assert-userns-disabled", "--as-pid-1", "--new-session",
@@ -211,24 +247,74 @@ priv fn publication_candidate_receipt_path(root: str, tree: str) -> str {
     "$root/$PUBLICATION_CANDIDATE_RECEIPT$tree.json"
 }
 
-priv fn publication_candidate_write_receipt(root: str, receipt: PublicationCandidateReceipt) -> bool needs { std.sys.Fs } {
-    if !valid_label(receipt.tree) || !host_git_canonical_dir(root) { return false }
-    let path = publication_candidate_receipt_path(root, receipt.tree)
-    if !publication_path_missing(path) { return false }
-    let file = std.sys.AtomicFile.create(path, 384u32) ?? return false
+// Publish the durable receipt exclusively: a synced temporary file in the
+// private root is hard-linked to the exact receipt name (fails without
+// clobbering if any name exists), then the temporary name is removed and the
+// root is synced. The receipt binds the candidate directory identity.
+priv fn publication_candidate_write_receipt(root: str, receipt: PublicationCandidateReceipt) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !valid_label(receipt.tree) || !host_git_canonical_dir(root) || receipt.directory != "$root/${receipt.tree}" || receipt.candidate_identity.is_empty() { return false }
+    if host_git_file_id(receipt.directory, true) != receipt.candidate_identity { return false }
+    let root_fd = train_open_dir(root) ?? return false
+    defer root_fd.close_quiet()
+    let meta = root_fd.borrow().fstat() ?? return false
+    if std.sys.stat_mode(meta) & 0o170000u16 != 0o040000u16 || std.sys.stat_mode(meta) & 0o077u16 != 0 { return false }
+    let target_path = publication_candidate_receipt_path(root, receipt.tree)
+    let target_name = std.path.file_name(target_path) ?? return false
+    let tmp_path = "$root/.receipt-tmp-${receipt.tree}.json"
+    let tmp_name = std.path.file_name(tmp_path) ?? return false
+    if !host_git_name(target_name) || !host_git_name(tmp_name) { return false }
+    if !publication_path_missing(target_path) { return false }
+    let raw_target = std.bytes.of_str(target_name)
+    let raw_tmp = std.bytes.of_str(tmp_name)
     let bytes = std.bytes.of_str(std.json.encode(receipt))
-    if (try file.write_all(bytes.view_of())) is .Err(_) { file.abort(); return false }
-    file.commit_durable(.Stable) ?? return false
-    true
+    let fd = root_fd.open_at_bytes(raw_tmp.view_of(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 384u32) ?? return false
+    if !publication_fill_temp_fd(fd, bytes, 384u32) {
+        std.os.close_quiet(move fd)
+        publication_discard_temp(root_fd, raw_tmp)
+        return false
+    }
+    let created = std.sys.Fs.stat_fd(fd) ?? {
+        std.os.close_quiet(move fd)
+        publication_discard_temp(root_fd, raw_tmp)
+        return false
+    }
+    std.os.close_quiet(move fd)
+    let linked = match try root_fd.link_at_bytes(raw_tmp.view_of(), root_fd, raw_target.view_of(), 0) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if !linked {
+        publication_discard_temp(root_fd, raw_tmp)
+        return false
+    }
+    let unlinked = match try root_fd.unlink_at_bytes(raw_tmp.view_of(), 0) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if !unlinked { return false }
+    let synced = match try root_fd.sync() {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if !synced { return false }
+    let target = root_fd.fstatat_bytes(raw_target.view_of(), std.os.AT_SYMLINK_NOFOLLOW) ?? return false
+    if std.sys.stat_mode(target) & 0o170000u16 != 0o100000u16 || std.sys.stat_nlink(target) != 1 ||
+        std.sys.stat_dev(target) != created.dev || std.sys.stat_ino(target) != created.inode ||
+        std.sys.stat_size(target) != bytes.len().to_i64() || (std.sys.stat_mode(target) & 0o777u16) != 0o600u16 { return false }
+    let readback = std.sys.Fs.read_regular_bounded_nofollow(target_path, 65536) ?? return false
+    readback.view_of() == bytes.view_of()
 }
 
 priv fn publication_candidate_receipt(root: str, tree: str) -> Option<PublicationCandidateReceipt> needs { std.sys.Fs } {
     if !valid_label(tree) || !host_git_canonical_dir(root) { return .None }
     let path = publication_candidate_receipt_path(root, tree)
+    if host_git_file_id(path, false).is_empty() { return .None }
     let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? return .None
     let text = raw.to_str() ?? return .None
     let receipt = std.json.decode<PublicationCandidateReceipt>(text) ?? return .None
-    if std.json.encode(receipt) != text || receipt.tree != tree || receipt.verified || receipt.reviewed || receipt.adopted || receipt.publication_authorized { return .None }
+    if std.json.encode(receipt) != text || receipt.tree != tree || receipt.directory != "$root/$tree" || receipt.candidate_identity.is_empty() ||
+        host_git_file_id(receipt.directory, true) != receipt.candidate_identity ||
+        receipt.verified || receipt.reviewed || receipt.adopted || receipt.publication_authorized { return .None }
     .Some(receipt)
 }
 
@@ -264,6 +350,74 @@ priv fn publication_parse_conflicts(text: str) -> Option<Vec<str>> {
     .Some(paths)
 }
 
+priv fn publication_fill_temp_fd(fd: std.os.Fd, bytes: Vec<u8>, mode: u32) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let at = 0u64
+    while at < bytes.len() {
+        let n = std.sys.Fs.write_at(fd, at, bytes[at..bytes.len()]) ?? return false
+        if n == 0 || n > bytes.len() - at { return false }
+        at += n
+    }
+    std.sys.set_file_mode(fd, mode) ?? return false
+    std.os.sync(fd) ?? return false
+    true
+}
+
+priv fn publication_discard_temp(dir: std.os.DirFd, raw: Vec<u8>) needs { std.os.Libc } {
+    match try dir.unlink_at_bytes(raw.view_of(), 0) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+// Safe isolated replacement: never truncates or writes an existing path or
+// inode. The complete replacement is created exclusively under a temporary
+// name in the same already-open directory, validated and synced, then renamed
+// atomically over the target. A raced hardlink/symlink at the target path is
+// detached without modifying the linked sentinel.
+priv fn publication_replace_conflict_file(dir: std.os.DirFd, name: str, bytes: Vec<u8>, executable: bool) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !host_git_name(name) { return false }
+    let tmp_name = ".threadlane-write-$name"
+    if tmp_name.len() > 240 { return false }
+    let raw_name = std.bytes.of_str(name)
+    let raw_tmp = std.bytes.of_str(tmp_name)
+    let mode = if executable { 448u32 } else { 384u32 }
+    let fd = dir.open_at_bytes(raw_tmp.view_of(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 384u32) ?? return false
+    if !publication_fill_temp_fd(fd, bytes, mode) {
+        std.os.close_quiet(move fd)
+        publication_discard_temp(dir, raw_tmp)
+        return false
+    }
+    let created = std.sys.Fs.stat_fd(fd) ?? {
+        std.os.close_quiet(move fd)
+        publication_discard_temp(dir, raw_tmp)
+        return false
+    }
+    let renamed = match try dir.rename_at_bytes(raw_tmp.view_of(), dir, raw_name.view_of()) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if !renamed {
+        std.os.close_quiet(move fd)
+        publication_discard_temp(dir, raw_tmp)
+        return false
+    }
+    let after_file = std.sys.Fs.stat_fd(fd) ?? {
+        std.os.close_quiet(move fd)
+        return false
+    }
+    std.os.close_quiet(move fd)
+    let target = dir.fstatat_bytes(raw_name.view_of(), std.os.AT_SYMLINK_NOFOLLOW) ?? return false
+    if std.sys.stat_mode(target) & 0o170000u16 != 0o100000u16 || std.sys.stat_nlink(target) != 1 ||
+        std.sys.stat_dev(target) != created.dev || std.sys.stat_ino(target) != created.inode ||
+        after_file.dev != created.dev || after_file.inode != created.inode ||
+        after_file.nlink != 1 || after_file.len != bytes.len() || std.sys.stat_size(target) != bytes.len().to_i64() ||
+        (std.sys.stat_mode(target) & 0o777u16) != mode.to_u16() { return false }
+    match try dir.sync() {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
 priv fn publication_write_conflict_file(candidate: str, path: str, bytes: Vec<u8>, executable: bool) -> bool needs { std.sys.Fs, std.os.Libc } {
     if !mission_path_ok(path) { return false }
     let root = std.os.DirFd.open_dir_nofollow(candidate) ?? return false
@@ -281,20 +435,9 @@ priv fn publication_write_conflict_at(dir: std.os.DirFd, parts: Vec<str>, index:
     }
     let raw = std.bytes.of_str(name)
     let visible = dir.fstatat_bytes(raw.view_of(), std.os.AT_SYMLINK_NOFOLLOW) ?? return false
-    if std.sys.stat_mode(visible) & 0o170000u16 != 0o100000u16 || std.sys.stat_nlink(visible) != 1 { return false }
-    let fd = dir.open_at_bytes(raw.view_of(), std.os.O_WRONLY | std.os.O_TRUNC | std.os.o_nofollow(), 0u32) ?? return false
-    defer std.os.close_quiet(move fd)
-    let before = std.sys.Fs.stat_fd(fd) ?? return false
-    if !(before.kind is .File) || before.dev != std.sys.stat_dev(visible) || before.inode != std.sys.stat_ino(visible) || before.nlink != 1 { return false }
-    let at = 0u64
-    while at < bytes.len() {
-        let n = std.sys.Fs.write_at(fd, at, bytes[at..bytes.len()]) ?? return false
-        if n == 0 || n > bytes.len() - at { return false }
-        at += n
-    }
-    std.sys.set_file_mode(fd, if executable { 448u32 } else { 384u32 }) ?? return false
-    let after = std.sys.Fs.stat_fd(fd) ?? return false
-    after.len == bytes.len() && after.nlink == 1
+    let mode = std.sys.stat_mode(visible)
+    if mode & 0o170000u16 != 0o100000u16 || std.sys.stat_nlink(visible) != 1 || mode & 0o7000u16 != 0 { return false }
+    publication_replace_conflict_file(dir, name, bytes, executable)
 }
 
 priv fn publication_write_merge_head(candidate: str, target: str) -> bool needs { std.sys.Fs, std.os.Libc } {
@@ -326,7 +469,7 @@ priv fn publication_parse_entry(text: str, path: str) -> Option<(str, bool)> {
     else { .None }
 }
 
-priv fn publication_candidate_finish(root: str, receipt: PublicationCandidateReceipt, result: PublicationCandidateResult) -> PublicationCandidateResult needs { std.sys.Fs } {
+priv fn publication_candidate_finish(root: str, receipt: PublicationCandidateReceipt, result: PublicationCandidateResult) -> PublicationCandidateResult needs { std.sys.Fs, std.os.Libc } {
     let next = PublicationCandidateReceipt {
         status: result.status.clone(),
         candidate_head: result.head.clone(),
@@ -337,12 +480,20 @@ priv fn publication_candidate_finish(root: str, receipt: PublicationCandidateRec
         problem: result.problem.clone(),
         ..receipt.clone()
     }
-    let recorded = publication_candidate_write_receipt(root, next)
-    let problem = if recorded { result.problem.clone() } else if result.problem.is_empty() { "Candidate retained but its receipt could not be recorded." } else { result.problem.clone() }
+    let identity_ok = !receipt.candidate_identity.is_empty() && host_git_file_id(receipt.directory, true) == receipt.candidate_identity
+    let wrote = identity_ok && publication_candidate_write_receipt(root, next)
+    let receipt_path = publication_candidate_receipt_path(root, receipt.tree)
+    let receipt_identity = if wrote { host_git_file_id(receipt_path, false) } else { "" }
+    let recorded = wrote && !receipt_identity.is_empty()
+    let problem = if !identity_ok { "Candidate directory identity changed; candidate retained." }
+        else if recorded { result.problem.clone() }
+        else if result.problem.is_empty() { "Candidate retained but its receipt could not be recorded." }
+        else { result.problem.clone() }
     PublicationCandidateResult {
         status: if recorded { result.status.clone() } else { "failed" },
         directory: receipt.directory.clone(),
-        receipt: if recorded { publication_candidate_receipt_path(root, receipt.tree) } else { "" },
+        receipt: if recorded { receipt_path } else { "" },
+        receipt_identity: receipt_identity,
         problem,
         ..result.clone()
     }
@@ -351,6 +502,50 @@ priv fn publication_candidate_finish(root: str, receipt: PublicationCandidateRec
 priv fn publication_source_current(home: str, req: PublicationCandidateRequest, empty: str, t: PublicationCandidateTools, before: HostGitTree) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let now = host_git_station_capture(home, req.repo, req.tree, req.start, req.head, req.proof, empty, mut host_git_budget(), .Some(t.reader.clone())) ?? return false
     now.source_snapshot == before.source_snapshot && now.admin == before.admin
+}
+
+@derive(Copy) struct PublicationWorktreeBudget { files: u64 = 0, bytes: u64 = 0 }
+
+priv fn publication_worktree_walk(dir: std.os.DirFd, depth: u64, root: bool, mut budget: PublicationWorktreeBudget) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if depth > 32 { return false }
+    let entries = dir.list_dir() ?? return false
+    for entry in entries {
+        if root && entry.name == ".git" { continue }
+        if !host_git_name(entry.name) { return false }
+        let raw = std.bytes.of_str(entry.name)
+        let visible = dir.fstatat_bytes(raw.view_of(), std.os.AT_SYMLINK_NOFOLLOW) ?? return false
+        let mode = std.sys.stat_mode(visible) & 0o170000u16
+        if mode == 0o040000u16 {
+            if (std.sys.stat_mode(visible) & 0o022u16) != 0 { return false }
+            let child = dir.open_dir_at_nofollow(entry.name) ?? return false
+            let actual = child.borrow().fstat() ?? { child.close_quiet(); return false }
+            if std.sys.stat_dev(actual) != std.sys.stat_dev(visible) || std.sys.stat_ino(actual) != std.sys.stat_ino(visible) || !publication_worktree_walk(child, depth + 1, false, mut budget) {
+                child.close_quiet()
+                return false
+            }
+            child.close_quiet()
+        } else if mode == 0o100000u16 {
+            if std.sys.stat_nlink(visible) != 1 || (std.sys.stat_mode(visible) & 0o7000u16) != 0 || (std.sys.stat_mode(visible) & 0o022u16) != 0 { return false }
+            if budget.files >= PUBLICATION_CANDIDATE_WORKTREE_FILES { return false }
+            let size = std.sys.stat_size(visible)
+            if size < 0 { return false }
+            let bytes = size.to_u64()
+            if bytes > PUBLICATION_CANDIDATE_WORKTREE_BYTES - budget.bytes { return false }
+            budget.files += 1
+            budget.bytes += bytes
+        } else { return false }
+    }
+    true
+}
+
+priv fn publication_worktree_shape_ok(candidate: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !host_git_canonical_dir(candidate) { return false }
+    let root = std.os.DirFd.open_dir_nofollow(candidate) ?? return false
+    defer root.close_quiet()
+    let meta = root.borrow().fstat() ?? return false
+    if std.sys.stat_mode(meta) & 0o170000u16 != 0o040000u16 || (std.sys.stat_mode(meta) & 0o022u16) != 0 { return false }
+    let budget = PublicationWorktreeBudget {}
+    publication_worktree_walk(root, 0, true, mut budget)
 }
 
 // First Linux candidate preparation slice: admission through the exact
@@ -384,9 +579,11 @@ priv fn publication_candidate_prepare(home: str, empty: str, req: PublicationCan
     let before = host_git_station_capture(home, req.repo, req.tree, req.start, req.head, req.proof, empty, mut host_git_budget(), .Some(t.reader.clone())) ?? return PublicationCandidateResult { status: "refused", problem: "Task branch/head/base, current clean checkout or exact proof changed. No candidate was created." }
     if before.admin.is_empty() || before.source_snapshot.is_empty() { return PublicationCandidateResult { status: "refused", problem: "Cannot bind exact source repository and worktree identity." } }
     let main_reader = HostGitReader { work: req.repo.clone(), ..r.clone() }
-    if host_git_read(main_reader, mut host_git_budget(), "commit", req.target).is_none() { return PublicationCandidateResult { status: "refused", problem: "The exact target commit is not available in the trusted source object store. No candidate was created." } }
+    let target_manifest = host_git_tree(main_reader, mut host_git_budget(), req.target) ?? return PublicationCandidateResult { status: "refused", problem: "Exact target commit tree contains unsupported paths or modes, or exceeds bounded manifest limits. No candidate was created." }
+    if target_manifest.head != req.target || target_manifest.files.is_empty() { return PublicationCandidateResult { status: "refused", problem: "The exact target commit manifest is missing or invalid. No candidate was created." } }
     let .Some(dir) = publication_candidate_create(root, req.tree) else { return PublicationCandidateResult { status: "refused", problem: "Cannot exclusively allocate the private publication candidate directory." } }
-    let receipt = PublicationCandidateReceipt { tree: req.tree.clone(), directory: dir.clone(), source_repo: req.repo.clone(), source_start: req.start.clone(), author_head: req.head.clone(), target: req.target.clone(), base: req.base.clone(), source_snapshot: before.source_snapshot.clone(), source_admin: before.admin.clone(), proof_base: req.proof.base.clone(), proof_identity: req.proof.identity.clone() }
+    let candidate_identity = host_git_file_id(dir, true)
+    let receipt = PublicationCandidateReceipt { tree: req.tree.clone(), directory: dir.clone(), source_repo: req.repo.clone(), source_start: req.start.clone(), author_head: req.head.clone(), target: req.target.clone(), base: req.base.clone(), source_snapshot: before.source_snapshot.clone(), source_admin: before.admin.clone(), candidate_identity: candidate_identity.clone(), proof_base: req.proof.base.clone(), proof_identity: req.proof.identity.clone() }
     let init = publication_git(req.repo, dir, root, empty, t, "init", "")
     if !init.problem.is_empty() || init.code != 0 { return publication_candidate_finish(root, receipt, PublicationCandidateResult { status: "failed", directory: dir.clone(), problem: publication_git_failure("Candidate Git initialization", init) }) }
     let config = publication_git(req.repo, dir, root, empty, t, "config", "")
@@ -445,6 +642,12 @@ priv fn publication_candidate_prepare(home: str, empty: str, req: PublicationCan
         let final = publication_git(req.repo, dir, root, empty, t, "config", "")
         if !final.problem.is_empty() || final.code != 0 || !publication_candidate_config_ok(final.stdout) {
             return publication_candidate_finish(root, receipt, PublicationCandidateResult { status: "failed", directory: dir.clone(), problem: "Candidate Git config changed during preparation." })
+        }
+        let candidate_reader = HostGitReader { root: dir.clone(), common: "${dir}/.git", work: dir.clone(), empty: empty.clone(), linux_tools: .Some(t.reader.clone()) }
+        let candidate_manifest = host_git_tree(candidate_reader, mut host_git_budget(), commit_id) ?? return publication_candidate_finish(root, receipt, PublicationCandidateResult { status: "failed", directory: dir.clone(), problem: "Clean merged tree manifest contains unsupported paths or modes, or exceeds bounded limits." })
+        if candidate_manifest.head != commit_id || candidate_manifest.tree != merge_tree || candidate_manifest.files.is_empty() { return publication_candidate_finish(root, receipt, PublicationCandidateResult { status: "failed", directory: dir.clone(), problem: "Clean merged tree manifest identity does not match the exact merge result." }) }
+        if !host_git_clean(candidate_reader, mut host_git_budget(), candidate_manifest) || !publication_worktree_shape_ok(dir) {
+            return publication_candidate_finish(root, receipt, PublicationCandidateResult { status: "failed", directory: dir.clone(), problem: "Candidate materialization does not match the clean merged tree manifest." })
         }
         if !publication_source_current(home, req, empty, t, before) { return publication_candidate_finish(root, receipt, PublicationCandidateResult { status: "failed", directory: dir.clone(), problem: "Source identity changed before clean candidate completion; candidate retained." }) }
         let out = PublicationCandidateResult { status: "clean", directory: dir.clone(), head: commit_id.clone(), tree: merge_tree.clone(), merge_tree: merge_tree.clone(), parents: [commit_id.clone(), req.head.clone(), req.target.clone()], problem: "" }
@@ -508,6 +711,7 @@ priv fn publication_candidate_prepare(home: str, empty: str, req: PublicationCan
     if !final.problem.is_empty() || final.code != 0 || !publication_candidate_config_ok(final.stdout) {
         return publication_candidate_finish(root, receipt, PublicationCandidateResult { status: "failed", directory: dir.clone(), problem: "Candidate Git config changed during conflict preparation." })
     }
+    if !publication_worktree_shape_ok(dir) { return publication_candidate_finish(root, receipt, PublicationCandidateResult { status: "failed", directory: dir.clone(), problem: "Conflict candidate materialization contains unsupported or changed files." }) }
     if !publication_source_current(home, req, empty, t, before) { return publication_candidate_finish(root, receipt, PublicationCandidateResult { status: "failed", directory: dir.clone(), problem: "Source identity changed before conflict candidate completion; candidate retained." }) }
     let out = PublicationCandidateResult { status: "conflict", directory: dir.clone(), head: req.head.clone(), tree: "", merge_tree: merge_tree.clone(), conflicts: conflicts.clone(), problem: "" }
     publication_candidate_finish(root, receipt, out)
