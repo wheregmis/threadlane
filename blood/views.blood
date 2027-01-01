@@ -9,7 +9,7 @@ fn short_label(value: str, limit: u64) -> str {
 // Keep state()/review_phase()/finished() authoritative for workflow gates.
 // Only the task window reconciles the verified terminal GitHub observation.
 fn task_display_status(s:State,p:Project,k:u64,status:str)->str {
-    if status.starts_with("In review · ") && s.merged_review_tasks.contains(p.tasks[k].id) {return "Merged"}
+    if one_of(["In review · stale","In review · blocked"],status) && s.merged_review_tasks.contains(p.tasks[k].id) {return "Merged"}
     status
 }
 

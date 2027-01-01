@@ -616,7 +616,12 @@ priv fn merged_review_observation(p:Project,k:u64,found:Vec<Pull>,pr:GithubPull,
     if k>=p.tasks.len() || p.gone_as!=0 || away(p,k)!=0 || p.tasks[k].kind!=TASK || p.tasks[k].workflow_stage.is_some() || p.runs.any(|r| r.task==k && r.live) {return false}
     let task=p.tasks[k].id
     let link=p.tasks[k].review_link ?? return false
-    if !link.required || link.author_digest.is_empty() || review_phase(p,k).is_empty() {return false}
+    let phase=review_phase(p,k)
+    if !link.required || link.author_digest.is_empty() || !one_of(["In review · stale","In review · blocked"],phase) || link.verdict=="Not ready" {return false}
+    // A stale parent record must not conceal an actual live Reviewer child.
+    for child in [link.queued,link.publication_review] {
+        if child>0 && spot(p,child) is .Some(at) && p.runs.any(|r| r.task==at && r.live) {return false}
+    }
     let owned=found.filter(|x| x.task==task && !x.url.is_empty() && !x.follow)
     if owned.len()!=1 || owned[0].state!="MERGED" || owned[0].url!=pr.url || found.any(|x| x.url==pr.url && !x.follow && x.task!=task) {return false}
     let (actual,number)=github_url(pr.url)??return false
@@ -635,6 +640,9 @@ priv fn merged_review_observation(p:Project,k:u64,found:Vec<Pull>,pr:GithubPull,
     let sent=0u64
     for run in p.runs {if run.task==k && wants_draft(run) && !run.live && !run.stop && run.status==DONE && same_copy(run,author) && opened_pulls(run.output).contains(pr.url) && run.id>sent {sent=run.id}}
     if sent==0 {return false}
+    // A newer failed/stopped publication is unresolved, even when the
+    // author later performed a no-change retest of the same worktree.
+    if p.runs.any(|run| run.task==k && run.publish && run.id>sent && (run.stop || run.status!=DONE || unfinished(run))) {return false}
     // No failed/stopped/newer unfinished author turn between publication and
     // a final no-change retest. The usual unpushed detector also compares
     // the most recent saved work diff with what was published.
@@ -750,6 +758,13 @@ test "a terminal owned PR moves the task display to Merged without releasing req
         assert !merged_review_observation(s.projects[0],k,[pull.clone(),Pull {task:child,url:url.clone(),state:"MERGED"}],actual,repo)
         assert !merged_review_observation(s.projects[0],k,[Pull {state:"CLOSED",..pull.clone()}],actual,repo)
         assert !merged_review_observation(s.projects[0],k,[Pull {follow:true,..pull.clone()}],actual,repo)
+        let rejected=s.projects[0].clone()
+        rejected.tasks[k].review_link=.Some(AutoReviewOutcome {verdict:"Not ready",..link.clone()})
+        assert !merged_review_observation(rejected,k,[pull.clone()],actual,repo)
+        let reviewing=s.projects[0].clone()
+        reviewing.tasks[k].review_link=.Some(AutoReviewOutcome {queued:child,..link.clone()})
+        reviewing.runs.push(Run {id:999,task:j,agent:"Codex",role:"Reviewer",delegated:"review",status:RUNNING,live:true})
+        assert !merged_review_observation(reviewing,k,[pull.clone()],actual,repo)
         // A newer live or changed author turn wins. A completed no-change
         // retest of the same copy does not pretend its old review was Ready.
         let newer=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Worker",status:"",tree:tree.clone()})?
@@ -762,6 +777,12 @@ test "a terminal owned PR moves the task display to Merged without releasing req
         let _=sync(mut db,mut s)?
         assert s.merged_review_tasks==[task] && !finished(s.projects[0],k) && unmet(s.projects[0],j)=="T-$task"
         assert option_of(s,link_key)==saved
+        let failed_pub=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Worker",status:"",tree:tree.clone(),publish:true})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=? WHERE id=?",[txt("Failed (exit 1)"),num(failed_pub)])?
+        let retest=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Worker",status:"",tree:tree.clone()})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=? WHERE id=?",[txt(DONE),num(retest)])?
+        let _=sync(mut db,mut s)?
+        assert s.merged_review_tasks.is_empty() && !finished(s.projects[0],k)
     }
 }
 
