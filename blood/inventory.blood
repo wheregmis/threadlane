@@ -148,7 +148,7 @@ fn inventory_previous(p: Project, k: u64, routine: u64) -> Option<InventoryRecor
 }
 
 fn inventory_prompt(goal: str, scan: InventoryScan, prev: Option<InventoryRecord>, retry: bool, binding: str = "") -> str {
-    let prompt = "$goal$INVENTORY_FORM\nOutput the report as one raw JSON object (or one complete json fence), without introductory or trailing prose. A separate threadlane approval block follows the report only if required."
+    let prompt = "$goal$INVENTORY_FORM\nOutput the report as one raw JSON object (or one complete json fence), without introductory or trailing prose. A separate threadlane approval block follows the report only if required.\n$GH_VIEW_GUIDANCE"
     if !binding.is_empty() { prompt.push("\nRoutine workflow binding: $binding") }
     if prev is .Some(old) {
         if retry {
@@ -292,6 +292,14 @@ fn inventory_proposals(mut db: bsqlite.Database, r: Run, id: u64, deeds: Vec<Dee
         }
     }
     inventory_save(mut db,r.id,record)?
+}
+
+test "inventory prompt guides portable GitHub view reads without changing its receipt marker" {
+    let scan=InventoryScan {pages:[[42u64].to_vec()],complete:true}
+    let prompt=inventory_prompt("Inventory",scan,.None,false)
+    assert prompt.starts_with("Inventory$INVENTORY_FORM") && prompt.ends_with("$SCAN_MARK${std.json.encode(scan)}")
+    assert prompt.contains("gh pr view NUMBER --json $GH_PR_VIEW_FIELDS") && prompt.contains("gh issue view NUMBER --json $GH_ISSUE_VIEW_FIELDS") && prompt.contains("gh pr checks NUMBER")
+    assert prompt.contains("closingIssuesReferences or stateReason") && prompt.contains("Missing, failed or truncated evidence is unknown")
 }
 
 test "inventory accepts only one complete raw or fenced JSON report" {
