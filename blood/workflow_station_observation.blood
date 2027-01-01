@@ -539,8 +539,8 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
         let db=open_store(board)?
         defer bsqlite.Database.close(move db)
         let reopened=open_store(board)?
+        defer bsqlite.Database.close(move reopened)
         assert num_at(reopened.query("PRAGMA user_version")?,0,0)==44
-        bsqlite.Database.close(move reopened)
         let old_worker=std.os.env("THREADLANE_TEST_VERIFIER_OLD_WORKER") ?? ""
         if !old_worker.is_empty() {
             let cmd=std.sys.argv_command([old_worker.clone(),"-s","Main","status"])
