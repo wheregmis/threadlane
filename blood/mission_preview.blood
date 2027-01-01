@@ -20,6 +20,7 @@ struct MissionCandidate {
     task:u64
     exact:MissionCheckpoint
     start:str
+    ancestry:Vec<u64>=[]
     after:Vec<u64>=[]
     declared:Vec<str>=[]
     changed:Vec<str>=[]
@@ -106,18 +107,34 @@ fn mission_depends(rows:Vec<MissionCandidate>,later:u64,earlier:u64)->bool {
     }
     false
 }
-// Fixed read-only Git plumbing: no diff/textconv drivers, hooks, optional
-// locks, network fetch, interpolation or shell. Bound output and require
-// valid UTF-8 and exact NUL framing, so no hidden leading/trailing filenames.
-fn mission_diff_paths(repo:str,start:str,head:str)->Option<Vec<str>> needs {std.sys.Process} {
-    if !valid_merge_oid(start) || !valid_merge_oid(head) {return .None}
-    let cmd=std.sys.argv_command(["/usr/bin/env","GIT_NO_LAZY_FETCH=1","GIT_NO_REPLACE_OBJECTS=1","GIT_OPTIONAL_LOCKS=0","GIT_TERMINAL_PROMPT=0","git","-C",repo.clone(),"-c","protocol.allow=never","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","diff-tree","--no-commit-id","--no-ext-diff","--no-textconv","--no-renames","-r","--name-only","-z",start.clone(),head.clone(),"--"])
+// Fixed read-only Git plumbing: no ambient PATH/HOME, replace objects,
+// lazy fetch, external diff/textconv, hooks, optional locks, network, or
+// shell. Only these exact structured reads can reach Git.
+fn mission_git_read(repo:str,kind:str,a:str="",b:str="")->Option<str> needs {std.sys.Fs,std.sys.Process} {
+    let exe=if std.os.macos() {HOST_GIT_EXE} else {"/usr/bin/git"}
+    if (std.sys.Fs.resolve(exe) ?? "")!=exe || !((std.sys.Fs.lstat(exe) ?? return .None).kind is .File) {return .None}
+    let args:Vec<str>=match kind {
+        "diff"=>if valid_merge_oid(a) && valid_merge_oid(b) {["diff-tree","--no-commit-id","--no-ext-diff","--no-textconv","--no-renames","-r","--name-only","-z",a.clone(),b.clone(),"--"]} else {[]}
+        "ancestor"=>if valid_merge_oid(a) && valid_merge_oid(b) {["merge-base","--is-ancestor",a.clone(),b.clone()]} else {[]}
+        "owned"=>if valid_label(a) {["config","--local","--no-includes","--get","branch.${branch(a)}.threadlane-owned"]} else {[]}
+        "baseline"=>if valid_label(a) {["config","--local","--no-includes","--get","branch.${branch(a)}.threadlane-base"]} else {[]}
+        "branch-head"=>if valid_label(a) {["rev-parse","--verify","refs/heads/${branch(a)}"]} else {[]}
+        "head"=>["rev-parse","--verify","HEAD"]
+        _=>[]
+    }
+    if args.is_empty() {return .None}
+    let words:Vec<str>=["/usr/bin/env","-i","PATH=/usr/bin:/bin","HOME=/nonexistent","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null","GIT_NO_LAZY_FETCH=1","GIT_NO_REPLACE_OBJECTS=1","GIT_OPTIONAL_LOCKS=0","GIT_TERMINAL_PROMPT=0",exe,"-C",repo.clone(),"-c","protocol.allow=never","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null"]
+    for arg in args {words.push(arg.clone())}
+    let cmd=std.sys.argv_command(words)
     cmd.stdout=.Capture
     cmd.stderr=.Capture
     std.sys.timeout(mut cmd,10000000000)
     let got=std.sys.run_bytes(cmd,65536) ?? return .None
     if got.timed_out || got.truncated || !(got.status is .Code {code:0}) || got.stderr.len()>0 {return .None}
-    let raw=std.bytes.to_str(got.stdout.view_of()) ?? return .None
+    .Some(std.bytes.to_str(got.stdout.view_of()) ?? return .None)
+}
+fn mission_diff_paths(repo:str,start:str,head:str)->Option<Vec<str>> needs {std.sys.Fs,std.sys.Process} {
+    let raw=mission_git_read(repo,"diff",start,head) ?? return .None
     if raw.is_empty() {return .Some([])}
     if !raw.ends_with("\0") {return .None}
     let names=raw.split("\0")
@@ -131,15 +148,18 @@ fn mission_diff_paths(repo:str,start:str,head:str)->Option<Vec<str>> needs {std.
 }
 fn mission_source_live(mut db:bsqlite.Database,home:str,repo:str,exact:MissionCheckpoint)->Option<str> needs {std.sys.Fs,std.sys.Process} fails {bsqlite.Error} {
     if exact.node!="Local" {return .None}
+    let owned=(mission_git_read(repo,"owned",exact.tree) ?? return .None).trim()
+    let branch_head=(mission_git_read(repo,"branch-head",exact.tree) ?? return .None).trim()
+    let head=(mission_git_read(tree_path(home,exact.tree),"head") ?? return .None).trim()
+    if !valid_merge_oid(owned) || branch_head!=exact.head || head!=exact.head || mission_git_read(repo,"ancestor",owned,exact.head).is_none() || mission_git_read(repo,"ancestor",exact.proof.base,exact.head).is_none() {return .None}
     if exact.source=="workflow receipt" {
         let raw=text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(workflow_receipt_key(exact.run))])?,0,0)
         let receipt=std.json.decode<WorkflowReceipt>(raw) ?? return .None
-        if !workflow_source_matches(home,repo,exact.tree,receipt.start,exact.head,exact.proof) {return .None}
+        let baseline=(mission_git_read(repo,"baseline",exact.tree) ?? return .None).trim()
+        if baseline!=receipt.start || owned!=receipt.start || !workflow_source_matches(home,repo,exact.tree,receipt.start,exact.head,exact.proof) {return .None}
         return .Some(receipt.start.clone())
     }
     if exact.source!="author review source" || !local_source_matches(home,repo,exact.tree,exact.head,exact.proof) {return .None}
-    let owned=git(repo,["config","--get","branch.${branch(exact.tree)}.threadlane-owned"])
-    if owned.status!=DONE || !valid_merge_oid(owned.output) || git(repo,["merge-base","--is-ancestor",owned.output,exact.head.clone()]).status!=DONE {return .None}
     // Ordinary author proofs pin review base, not the task's inherited
     // start. Conservatively expose the entire exact review diff.
     .Some(exact.proof.base.clone())
@@ -182,13 +202,13 @@ fn mission_preview(mut db:bsqlite.Database,home:str,project:u64,revision:u64,inp
         let changed=mission_diff_paths(repo,start,exact.head) ?? {result.problem="Cannot read a bounded literal diff for T-$task.";return result}
         if changed.is_empty() || !changed.all(|path| declared.any(|prefix| mission_path_covers(prefix,path))) {result.problem="T-$task changed files outside its declared touch set, or has no writer diff.";return result}
         if mission_source_live(mut db,home,repo,exact)?!=.Some(start.clone()) {result.problem="T-$task source changed during preview.";return result}
-        result.sources.push(MissionCandidate {task,exact,start,after,declared,changed})
+        result.sources.push(MissionCandidate {task,exact,start,ancestry:path.ids.clone(),after,declared,changed})
     }
     let ordered=mission_candidate_order(result.sources) ?? {result.problem="Dependencies are cyclic or incomplete.";return result}
     for i in 0..ordered.len() {for j in 0..i {
         let a=ordered[j]
         let b=ordered[i]
-        if b.after.contains(a.task) && git(repo,["merge-base","--is-ancestor",a.exact.head.clone(),b.exact.head.clone()]).status!=DONE {
+        if b.after.contains(a.task) && mission_git_read(repo,"ancestor",a.exact.head,b.exact.head).is_none() {
             result.problem="T-${b.task} does not contain dependency T-${a.task}'s exact head. Refresh the dependent task."
             return result
         }
@@ -207,7 +227,8 @@ fn mission_preview(mut db:bsqlite.Database,home:str,project:u64,revision:u64,inp
         for r in ordered {
             let exact=mission_exact_db(mut tx,project,r.task,r.exact.run)? ?? return false
             let deps=std.json.decode<Vec<u64>>(text_at(read_sql(mut tx,"SELECT after FROM tasks WHERE id=? AND project=? AND gone=0",[num(r.task),num(project)])?,0,0)) ?? return false
-            if !mission_same(exact,r.exact) || deps!=r.after {return false}
+            let path=mission_path_db(mut tx,r.task)?
+            if !path.valid || !mission_member(saved,path) || path.ids!=r.ancestry || !mission_same(exact,r.exact) || deps!=r.after {return false}
         }
         true
     }?
@@ -306,6 +327,17 @@ test "mission preview reads real Git diffs, sequences dependencies and creates n
         assert valid.sources[0].changed==["src/file-$a.txt"].to_vec()
         let _=run_sql(mut db,"UPDATE tasks SET after=? WHERE id=?",[txt(std.json.encode([a].to_vec())),num(b)])?
         assert mission_preview(mut db,home,1,revision,input)?.problem.contains("exact head")
+        // A replacement commit could make ambient Git lie about ancestry.
+        // The fixed source read must ignore replace refs even in this case.
+        let ah=valid.sources[0].exact.head
+        let bh=valid.sources[1].exact.head
+        let tree_oid=git(repo,["rev-parse","$bh^{tree}"]).output
+        let replacement=git(repo,["commit-tree",tree_oid,"-p",ah.clone(),"-m","Replacement fixture"])
+        assert replacement.status==DONE
+        assert git(repo,["replace",bh.clone(),replacement.output]).status==DONE
+        assert git(repo,["merge-base","--is-ancestor",ah.clone(),bh.clone()]).status==DONE
+        assert mission_git_read(repo,"ancestor",ah,bh).is_none()
+        assert git(repo,["replace","-d",bh.clone()]).status==DONE
         let _=run_sql(mut db,"UPDATE tasks SET after='[]' WHERE id=?",[num(b)])?
         let copy=existing_copy(home,repo,"mission-writer-$a")
         assert copy.status==DONE && save_projects("${copy.output}/src/file-$a.txt","Dirty")

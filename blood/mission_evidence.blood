@@ -108,6 +108,7 @@ fn mission_record(mut db:bsqlite.Database,project:u64,revision:u64,task:u64,run:
     }?
 }
 fn mission_detail(s:State,p:Project,m:Mission,mut v:ui.View<Msg>) {
+    let owner=s.desktop && linked(s).is_none()
     v.scroll("mission-details",ui.Box {w:.Fill,h:.Fixed(252.0),gap:8.0}) {mut v=>
         let count=0u64
         for k in 0..p.tasks.len() {
@@ -124,7 +125,7 @@ fn mission_detail(s:State,p:Project,m:Mission,mut v:ui.View<Msg>) {
                     }
                     button(mut v,"open","","Open task",.Quiet,.Open(s.project,k))
                 }
-                if m.phase=="active" || m.phase=="paused" {button(mut v,"touch","","Declare touch set",.Quiet,.MissionTouchOpen(m.project,m.revision,t.id))}
+                if owner && (m.phase=="active" || m.phase=="paused") {button(mut v,"touch","","Declare touch set",.Quiet,.MissionTouchOpen(m.project,m.revision,t.id))}
                 for d in m.touches {if d.task==t.id {para(mut v,"declared","Declared paths: ${std.text.join(d.paths,", ")}",meta(mut v))}}
                 if !t.after.is_empty() {para(mut v,"after","Depends on ${std.json.encode(t.after)}",meta(mut v))}
                 if last_work(p,k) is .Some(j) {
@@ -139,7 +140,7 @@ fn mission_detail(s:State,p:Project,m:Mission,mut v:ui.View<Msg>) {
                     if stale {para(mut v,"stale","Earlier mission checkpoint is no longer the current recorded source.",meta(mut v))}
                     if exact is .Some(e) {para(mut v,"source","${e.source} · ${short_label(e.head,12)}",meta(mut v))}
                     if recorded {para(mut v,"checkpoint","Mission checkpoint recorded (not a merge approval).",meta(mut v))}
-                    if !r.live && (m.phase=="active" || m.phase=="paused") {
+                    if owner && !r.live && (m.phase=="active" || m.phase=="paused") {
                         v.row("actions",ui.Box {gap:6.0}) {mut v=>
                             if exact.is_some() && !recorded {button(mut v,"capture","","Record checkpoint",.Secondary,.MissionRecord(m.project,m.revision,t.id,r.id,"checkpoint",""))}
                             let pending=m.corrections.any(|x| x.task==t.id && x.status=="requested")

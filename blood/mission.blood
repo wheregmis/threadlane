@@ -192,30 +192,43 @@ fn mission_context(s:State,p:Project,k:u64)->str {
     if k>=p.tasks.len() || !mission_member(m,mission_path_state(s,p.tasks[k].id)) {return ""}
     "Owner mission context, not permission: ${m.goal}\nScope: ${m.scope}\nStop condition: ${m.stop}\nMission phase: ${m.phase}. Propose ordinary tasks; existing approvals apply."
 }
+priv fn mission_phase_buttons(m:Mission,mut v:ui.View<Msg>) {
+    if m.phase=="active" {button(mut v,"pause","","Pause mission",.Quiet,.MissionChange(m.project,m.revision,"paused"))}
+    if m.phase=="paused" {button(mut v,"resume","","Resume mission",.Secondary,.MissionChange(m.project,m.revision,"active"))}
+    button(mut v,"complete","","Stop: goal met",.Secondary,.MissionChange(m.project,m.revision,"completed"))
+    button(mut v,"cancel","","Cancel mission",.Quiet,.MissionChange(m.project,m.revision,"cancelled"))
+}
 fn mission_panel(s:State,p:Project,mut v:ui.View<Msg>) {
-    if !s.desktop || linked(s).is_some() || p.gone_as>0 || s.view.page!=.Tasks || s.task.is_some() {return}
+    if p.gone_as>0 || s.view.page!=.Tasks || s.task.is_some() {return}
+    let owner=s.desktop && linked(s).is_none()
     if mission_of(s,p.id) is .Some(m) {
         v.col("mission",ui.Box {w:.Fill,gap:6.0,style:framed(mut v,12.0)}) {mut v=>
             v.row("header",ui.Box {w:.Fill,align:.Center,gap:8.0}) {mut v=>
                 v.text("title",if m.phase=="completed" {"Mission · owner marked goal met"} else {"Mission · ${m.phase}"},strong(mut v))
                 push(mut v)
                 button(mut v,"details","","Details",.Quiet,.MissionDetails)
-                if m.phase=="active" {button(mut v,"pause","","Pause",.Quiet,.MissionChange(m.project,m.revision,"paused"))}
-                if m.phase=="paused" {button(mut v,"resume","","Resume",.Secondary,.MissionChange(m.project,m.revision,"active"))}
-                if m.phase=="active" || m.phase=="paused" {
-                    button(mut v,"complete","","Stop: goal met",.Secondary,.MissionChange(m.project,m.revision,"completed"))
-                    button(mut v,"cancel","","Cancel mission",.Quiet,.MissionChange(m.project,m.revision,"cancelled"))
+            }
+            if owner && (m.phase=="active" || m.phase=="paused") {
+                if v.width()<350.0 {
+                    v.col("actions",ui.Box {w:.Fill,gap:4.0}) {mut v=>mission_phase_buttons(m,mut v)}
+                } else {
+                    v.row("actions",ui.Box {w:.Fill,gap:6.0}) {mut v=>mission_phase_buttons(m,mut v)}
                 }
             }
             para(mut v,"goal",m.goal,body(mut v))
             para(mut v,"scope","Scope: ${m.scope} · Stop: ${m.stop}",muted(mut v))
+            if !owner {para(mut v,"readonly","Read-only mission details · edit on the owning desktop.",meta(mut v))}
+            if s.now>=m.deadline.to_i64() {para(mut v,"expired","Launch deadline reached.",meta(mut v))}
+            else if m.claims.len()>=m.limit {para(mut v,"exhausted","Distinct run limit reached.",meta(mut v))}
             para(mut v,"budget","${m.claims.len()}/${m.limit} distinct linked runs reserved · Deadline: ${m.deadline_label} · Existing approvals apply.",meta(mut v))
             if s.view.mission_details {
                 mission_detail(s,p,m,mut v)
-                button(mut v,"preview","","Preview integration order",.Secondary,.MissionPreviewOpen(m.project,m.revision))
-                mission_preview_panel(s,p,m,mut v)
+                if owner {
+                    button(mut v,"preview","","Preview integration order",.Secondary,.MissionPreviewOpen(m.project,m.revision))
+                    mission_preview_panel(s,p,m,mut v)
+                }
             }
-            if s.view.mission_correction is .Some(d) && d.project==p.id {
+            if owner && s.view.mission_correction is .Some(d) && d.project==p.id {
                 v.col("correction-draft",ui.Box {w:.Fill,gap:4.0}) {mut v=>
                     v.text("label","Correction for T-${d.task}, run ${d.run}",meta(mut v))
                     entry(mut v,"value","What needs correcting?",d.text.clone()) {move text=>.MissionCorrectionText(move text)}
@@ -227,7 +240,7 @@ fn mission_panel(s:State,p:Project,mut v:ui.View<Msg>) {
             }
 
         }
-    } else if s.view.mission_draft is .Some(d) && d.project==p.id {
+    } else if !owner {return} else if s.view.mission_draft is .Some(d) && d.project==p.id {
         v.col("mission-draft",ui.Box {w:.Fill,gap:6.0,style:framed(mut v,12.0)}) {mut v=>
             v.text("title","New mission",strong(mut v))
             for field in ["goal","scope","stop","hours","limit","links"] {
@@ -293,4 +306,28 @@ test "mission reserves exact run once, blocks budget and stale phase edits" {
         assert !mission_claim(mut db,1,nested,first,106)?
         assert !mission_change(mut db,1,4,"active")?
     }
+}
+
+test "mission controls are visible on narrow owner board and hidden on read-only board" {
+    let m=Mission {project:1,goal:"Ship the report",scope:"One repository",stop:"Review the result",deadline:9000,limit:3,tasks:[1]}
+    let p=Project {id:1,directory:"/dev/threadlane",tasks:[Task {id:1,text:"Write report"}]}
+    let s=State {projects:[p],desktop:true,space:"Main",spaces:[Space {name:"Main"}],options:[Choose {name:mission_key(1),value:std.json.encode(m)}]}
+    let scene=ui.Scene.open<Msg>(4096,720.0,720.0)
+    let sh=ui.Window.headless(.Dark)
+    let _=scene.step_with(s,mut sh,ui.OutlineText {},draw)
+    assert visible_copy(scene,"Ship the report",720.0,720.0)
+    assert find_label(scene,"Pause mission",720.0).is_some()
+    assert find_label(scene,"Cancel mission",720.0).is_some()
+    s.spaces=[Space {name:"Main",host:"office"}]
+    scene.invalidate()
+    let _=scene.step_with(s,mut sh,ui.OutlineText {},draw)
+    assert visible_copy(scene,"Ship the report",720.0,720.0)
+    assert find_label(scene,"Pause mission",720.0).is_none()
+    assert find_label(scene,"Cancel mission",720.0).is_none()
+    assert find_label(scene,"Details",720.0).is_some()
+    s.spaces=[Space {name:"Main"}]
+    s.desktop=false
+    scene.invalidate()
+    let _=scene.step_with(s,mut sh,ui.OutlineText {},draw)
+    assert find_label(scene,"Pause mission",720.0).is_none()
 }

@@ -33,6 +33,23 @@ Ordinary retry, correction and review still use their own controls and
 approvals. This is not independent proof that a checkout remains unchanged
 on disk; candidate integration must recheck it before use.
 
+## Read-only dependency and touch-set preview
+
+Owners may save literal path declarations before or after a task (never
+while its run is live). These are planning constraints, not sandbox grants.
+The preview selects up to eight recorded same-repository Local writer
+checkpoints with a common review base, rechecks existing owned checkout
+proof and exact heads, and reads the changed paths from Git objects. An
+ordinary author's scope conservatively covers the full review-base diff;
+an exact workflow writer uses its receipt's start. Every actual path must
+match the declaration, and overlapping declarations need a durable
+dependency. A selected dependency must already be an ancestor of the
+dependent head. Missing, no-op or unselected dependencies, remote sources,
+unresolved corrections, changed/dirty worktrees and differing review bases
+are refused. The preview has no candidate branch, no test or merge receipt,
+and no new approval. Revalidate source, path admission and existing owner
+authorization before any later integration.
+
 ## Planned after foundation validation
 
 Inspired by the community OpenCode Mission Control plugin (not an official
