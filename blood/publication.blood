@@ -98,7 +98,19 @@ fn draft_merge_handoff(what: str, base: str, base_head: str, check: DraftMerge) 
     if !check.problem.is_empty() {
         return "Cannot verify whether $what merges cleanly into $base at $base_head. ${check.problem} Nothing was pushed. Retry when Git has both exact commits."
     }
-    "Cannot publish $what. It conflicts with $base at $base_head in ${check.paths}. Merge $base at $base_head into the branch locally, then request publication again. Nothing was pushed."
+    "Cannot publish $what. It conflicts with $base at $base_head in ${check.paths}. Both exact commits were available to the worker, but automatic conflict integration is not supported. The normal agent sandbox protects Git metadata; fetching, merging or copying files in that sandbox is not a safe integration. Keep the original task branch and its unpublished work. The owner needs a trusted Git integration of the exact task head and $base_head on that worker, followed by conflict resolution, local tests and fresh review of the resulting commit, before requesting publication again. Nothing was pushed."
+}
+
+test "draft conflict handoff names exact commits and requires trusted integration without bypassing sandbox" {
+    let head="a".repeat(40)
+    let target="b".repeat(40)
+    let subject="acme/repo:threadlane-blood/T-1 at $head into main"
+    let conflict=draft_merge_handoff(subject,"main",target,DraftMerge {conflicted:true,paths:"shared.txt"})
+    assert conflict.contains(head) && conflict.contains(target) && conflict.contains("shared.txt")
+    assert conflict.contains("Both exact commits were available") && conflict.contains("automatic conflict integration is not supported")
+    assert conflict.contains("sandbox protects Git metadata") && conflict.contains("Keep the original task branch") && conflict.contains("fresh review") && conflict.contains("Nothing was pushed")
+    let missing=draft_merge_handoff(subject,"main",target,DraftMerge {problem:"Base is unavailable."})
+    assert missing.contains("Base is unavailable") && missing.contains("Retry when Git has both exact commits") && !missing.contains("Both exact commits were available")
 }
 
 fn local_publish_base(base: str) -> bool {
