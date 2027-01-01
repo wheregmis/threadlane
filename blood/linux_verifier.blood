@@ -1,0 +1,206 @@
+namespace threadlane
+
+// Unactivated Linux-only verifier core. The trusted Git materializer must
+// make a *fresh*, manifest-verified input tree at <job>/input per command.
+// No live worktree, owner board, agent, policy mutation or network is mounted.
+// A different platform, missing tool/dependencies, or inability to contain
+// the process is a parked run, not permission to try the host instead.
+const LINUX_VERIFY_PROFILE: str = "blood-0.0.28-linux-x86_64-offline-v1"
+const LINUX_VERIFY_BLOOD: str = "988ce52183d0709b86602a9cc49d8a83282b25a636c196c384806868568cba10"
+const LINUX_VERIFY_CAPTURE: u64 = 2097152
+const LINUX_VERIFY_MAX_MS: u64 = 120000
+
+@derive(std.Json) struct LinuxVerifyResult {
+    profile: str = LINUX_VERIFY_PROFILE
+    kind: str = ""
+    job_token: str = ""
+    status: str = "parked"
+    // Same-UID native test code can write its namespace's compiler store
+    // or attempt to write parent report FDs. JSON/exit is observation only.
+    // Never use this as automatic stage or publication authority.
+    report_scope: str = "observed_command_only"
+    exit: i64 = -1
+    stdout_hash: str = ""
+    stderr_hash: str = ""
+    picked: u64 = 0
+    executed: u64 = 0
+    passed: u64 = 0
+    failed: u64 = 0
+    skipped: u64 = 0
+    refused: u64 = 0
+    cached: u64 = 0
+    omitted: u64 = 0
+    names: Vec<str> = []
+    names_hash: str = ""
+    problem: str = ""
+}
+
+@derive(std.Json) struct LinuxCheckJson {route:str,stage:str,ok:bool,diagnostics:Vec<str>}
+@derive(std.Json) struct LinuxLintJson {schema_version:u64,count:u64,errors:u64,warnings:u64,advice:u64}
+@derive(std.Json) struct LinuxTestObservation {engine:str,stop:str,ran:u64,budget_reached:bool}
+@derive(std.Json) struct LinuxTestChoice {name:str,engine:str,refusal:str,cached:bool,observation:Option<LinuxTestObservation>}
+@derive(std.Json) struct LinuxTestJson {
+    route:str,scope:str,requested_engine:str,listing:bool,listed:u64,picked:u64,executed:u64,cached:u64,passed:u64,failed:u64,skipped:u64,refused:u64,omitted:u64,ok:bool,exit_code:i64,choices:Vec<LinuxTestChoice>
+}
+
+struct LinuxVerifyCapture {
+    state:str = "parked"
+    exit:i64 = -1
+    stdout:str = ""
+    stdout_hash:str = ""
+    stderr_hash:str = ""
+}
+
+/// A small fixed recipe, not a shell string or caller-provided argv. The
+/// caps below are inherited hard per-process limits, private tmpfs quotas
+/// and a wall deadline; they are not an aggregate cgroup memory guarantee.
+priv fn linux_verify_argv(input:str,toolchain:str,package:str,token:str,kind:str,probe:bool) -> Vec<str> {
+    if !one_of(["check","lint","test"],kind) || !workflow_digest_ok(token) || (!package.is_empty() && !safe_path(package)) {return []}
+    let dir=if package.is_empty() {"/input"} else {"/input/$package"}
+    let args:Vec<str>=[BWRAP.clone(),"--unshare-user","--unshare-pid","--as-pid-1","--unshare-ipc","--unshare-net","--disable-userns","--assert-userns-disabled","--new-session","--die-with-parent","--cap-drop","ALL",
+        "--tmpfs","/","--ro-bind","/usr","/usr","--tmpfs","/usr/local","--remount-ro","/usr/local","--symlink","usr/lib","/lib","--symlink","usr/lib64","/lib64","--symlink","usr/bin","/bin","--proc","/proc","--dev","/dev","--remount-ro","/dev",
+        "--ro-bind",toolchain.clone(),"/tool","--ro-bind",input.clone(),"/input","--size","536870912","--tmpfs","/scratch","--dir","/scratch/home","--dir","/scratch/cache","--size","134217728","--tmpfs","/tmp","--remount-ro","/","--clearenv",
+        "--setenv","HOME","/scratch/home","--setenv","XDG_CACHE_HOME","/scratch/cache","--setenv","TMPDIR","/tmp","--setenv","PATH","/tool:/usr/bin:/bin","--setenv","LANG","C","--setenv","BLOOD_CC","/usr/bin/clang-19","--setenv","BLOOD_JOBS","2","--setenv","BLOOD_NO_VERDICT_CACHE","1","--setenv","THREADLANE_VERIFIER_TOKEN",token.clone(),
+        "--chdir",dir,"--","/usr/bin/prlimit","--cpu=60:60","--as=2147483648:2147483648","--fsize=67108864:67108864","--nofile=256:256","--nproc=128:128","--core=0:0","--"]
+    if probe {args.push("/usr/bin/true")}
+    else {
+        for a in ["/tool/blood","--db","/scratch/db","--format=json",kind.clone()] {args.push(a.clone())}
+        if kind=="test" {args.push("--engine");args.push("native");args.push("--offline")}
+    }
+    move args
+}
+
+// bwrap's PID namespace init and die-with-parent are the trusted lifetime
+// boundary. We wait for the owned wrapper and both drained pipes. On abort,
+// never enumerate/kill foreign PIDs or assume a process group alone suffices.
+priv fn linux_verify_stopping(stop:str,owner_stop:str) -> bool needs {std.sys.Fs} {
+    (std.sys.Fs.exists(stop)??true) || (!owner_stop.is_empty() && (std.sys.Fs.exists(owner_stop)??true))
+}
+
+priv fn linux_verify_capture(args:Vec<str>,stop:str,ms:u64,owner_stop:str="") -> LinuxVerifyCapture needs {std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    if args.is_empty() || ms==0 || ms>LINUX_VERIFY_MAX_MS {return LinuxVerifyCapture {}}
+    if linux_verify_stopping(stop,owner_stop) {return LinuxVerifyCapture {state:"stopped"}}
+    let cmd=std.sys.argv_command(args)
+    cmd.env=.Some(["PATH=/usr/bin:/bin","LANG=C"])
+    std.sys.in_dir(mut cmd,"/")
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Null,stdout:.Capture,stderr:.Capture,own_group:true,reset_sigpipe:true})??return LinuxVerifyCapture {}
+    let out=std.bytes.Bytes.new()
+    let err=std.bytes.Bytes.new()
+    let until=std.sys.Clock.now()+ms*1000000
+    let out_eof=false
+    let err_eof=false
+    let exited:Option<std.sys.Exit>=.None
+    let state=""
+    while state.is_empty() {
+        if linux_verify_stopping(stop,owner_stop) {state="stopped";break}
+        if std.sys.Clock.now()>=until {state="timed_out";break}
+        if out.len()+err.len()>LINUX_VERIFY_CAPTURE {state="truncated";break}
+        if !out_eof {out_eof=(child.read_stdout_within(mut out,20000000)??1)==0}
+        if !err_eof {err_eof=(child.read_stderr_within(mut err,20000000)??1)==0}
+        if exited.is_none() {exited=child.try_wait()??.None}
+        if out.len()+err.len()>LINUX_VERIFY_CAPTURE {state="truncated";break}
+        if out_eof && err_eof && exited.is_some() {state="exited";break}
+        if out_eof && err_eof {std.sys.Clock.sleep(std.time.millis(10))}
+    }
+    child.abort()
+    if state=="exited" && (linux_verify_stopping(stop,owner_stop)) {state="stopped"}
+    let code=if state=="exited" && exited is .Some(x) {match x {.Code {code:n}=>n.to_i64(), _=>-1}} else {-1}
+    LinuxVerifyCapture {state,exit:code,stdout:if out.len()<=LINUX_VERIFY_CAPTURE {out.to_str()??""} else {""},stdout_hash:std.enc.hex_str(std.crypto.sha256(out.view_of())),stderr_hash:std.enc.hex_str(std.crypto.sha256(err.view_of()))}
+}
+
+// Structured output is produced by the pinned compiler, not a model assertion.
+// Unknown/malformed, zero tests, cached, refused, omitted, skipped or incomplete
+// observations never count as a successful native test. Test names are observed
+// names only, not a static coverage or relevance claim.
+fn linux_verify_result(kind:str,token:str,c:LinuxVerifyCapture) -> LinuxVerifyResult {
+    let r=LinuxVerifyResult {kind:kind.clone(),job_token:token.clone(),status:c.state.clone(),exit:c.exit,stdout_hash:c.stdout_hash.clone(),stderr_hash:c.stderr_hash.clone()}
+    if c.state!="exited" {r.problem="Verifier did not complete within the owned containment and output limits.";return move r}
+    r.status="failed"
+    if kind=="check" {
+        let j=std.json.decode<LinuxCheckJson>(c.stdout)??{r.problem="Missing exact compiler check report.";return move r}
+        if c.exit==0 && j.route=="query-v2" && j.stage=="check" && j.ok && j.diagnostics.is_empty() {r.status="observed_pass"}
+        else {r.problem="Compiler check did not pass."}
+        return move r
+    }
+    if kind=="lint" {
+        let j=std.json.decode<LinuxLintJson>(c.stdout)??{r.problem="Missing exact compiler lint report.";return move r}
+        if c.exit==0 && j.schema_version==1 && j.errors==0 && j.warnings<=j.count && j.advice==j.count-j.warnings {r.status="observed_pass"}
+        else {r.problem="Compiler lint did not pass."}
+        return move r
+    }
+    if kind!="test" {r.problem="Unsupported verifier recipe.";return move r}
+    let j=std.json.decode<LinuxTestJson>(c.stdout)??{r.problem="Missing exact native test report.";return move r}
+    r.picked=j.picked;r.executed=j.executed;r.passed=j.passed;r.failed=j.failed;r.skipped=j.skipped;r.refused=j.refused;r.cached=j.cached;r.omitted=j.omitted
+    let complete=true
+    for x in j.choices {
+        if x.name.trim().is_empty() || x.name.len()>300 || r.names.len()>=4096 || r.names.contains(x.name) || x.cached || !x.refusal.is_empty() || x.engine!="native" {complete=false}
+        if x.observation is .Some(o) {if o.engine!="native" || o.stop!="Complete" || o.ran==0 || o.budget_reached {complete=false}} else {complete=false}
+        if x.name.len()<=300 && r.names.len()<4096 {r.names.push(x.name.clone())}
+    }
+    r.names_hash=permission_digest(std.json.encode(r.names))
+    if c.exit==0 && j.exit_code==0 && j.route=="query-v2" && j.scope=="Workspace" && j.requested_engine=="native" && !j.listing && j.listed==0 && j.ok && j.picked>0 && j.picked==j.executed && j.executed==j.passed && j.picked==r.names.len() && j.failed==0 && j.skipped==0 && j.refused==0 && j.cached==0 && j.omitted==0 && complete {r.status="observed_pass"}
+    else {if j.refused>0 {r.status="refused"};r.problem="Native tests were not all actually executed and completed successfully."}
+    move r
+}
+
+priv fn linux_verify_toolchain(toolchain:str) -> bool needs {std.sys.Process,std.sys.Fs} {
+    if !toolchain.starts_with("/") || (std.sys.Fs.resolve(toolchain)??"")!=toolchain || (std.sys.Fs.resolve("$toolchain/blood")??"")!="$toolchain/blood" {return false}
+    let cmd=std.sys.argv_command(["/usr/bin/sha256sum","--","$toolchain/blood"])
+    cmd.stdout=.Capture;cmd.stderr=.Capture
+    cmd.env=.Some(["PATH=/usr/bin:/bin","LANG=C"])
+    std.sys.timeout(mut cmd,5000000000)
+    let found=execute(cmd)
+    found.status==DONE && found.output.starts_with("$LINUX_VERIFY_BLOOD ")
+}
+
+// A fixed root selector means either a single package or a workspace. Do
+// not force a member-only run when the exact root is a workspace. Ambiguous
+// dual manifests and aliased/non-regular files fail closed.
+priv fn linux_verify_manifest_file(path:str) -> bool needs {std.sys.Fs} {
+    if (std.sys.Fs.resolve(path)??"")!=path {return false}
+    let meta=std.sys.Fs.lstat(path)??return false
+    meta.kind is .File && meta.nlink==1
+}
+
+priv fn linux_verify_manifest_ok(dir:str,package:str) -> bool needs {std.sys.Fs} {
+    let has_package=std.sys.Fs.exists("$dir/package.blood")??return false
+    let has_workspace=std.sys.Fs.exists("$dir/workspace.blood")??return false
+    if has_package==has_workspace {return false}
+    if has_package {return linux_verify_manifest_file("$dir/package.blood")}
+    package.is_empty() && linux_verify_manifest_file("$dir/workspace.blood")
+}
+
+/// Trusted caller only, with station-owned verified toolchain provisioning
+// (including its std store, system runtime and clang; the binary hash alone
+// cannot protect a concurrent same-UID host replacement), and a fresh exact
+// manifest materialization with no hardlinks or unsafe aliases. Each token
+// binds a new owned job directory; its
+/// materialized input is mounted read-only. A caller may only stop its own
+/// directory, which the command cannot see. No receipt/transport/owner grant
+/// integration is activated here.
+fn linux_host_verify(job:str,toolchain:str,package:str,token:str,kind:str,ms:u64,owner_stop:str="") -> LinuxVerifyResult needs {std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    let parked=LinuxVerifyResult {kind:kind.clone(),job_token:token.clone(),problem:"Trusted Linux verifier capability or exact fresh input is unavailable."}
+    if std.os.macos() || !workflow_digest_ok(token) || !one_of(["check","lint","test"],kind) || ms==0 || ms>LINUX_VERIFY_MAX_MS || (!package.is_empty() && !safe_path(package)) {return parked}
+    if !owner_stop.is_empty() && owner_stop!="${std.path.parent(job)??""}/stop" {return parked}
+    if !job.starts_with("/") || (std.path.file_name(job)??"")!=".verify-$token" || (std.sys.Fs.resolve(job)??"")!=job {return LinuxVerifyResult {problem:"Exact owned verifier job path mismatch.",..parked}}
+    let input="$job/input"
+    if (std.sys.Fs.resolve(input)??"")!=input || toolchain.starts_with("$job/") || input.starts_with("$toolchain/") {return LinuxVerifyResult {problem:"Exact isolated input path mismatch.",..parked}}
+    let dir=if package.is_empty() {input.clone()} else {"$input/$package"}
+    if (std.sys.Fs.resolve(dir)??"")!=dir || !linux_verify_manifest_ok(dir,package) {return LinuxVerifyResult {problem:"Exact input package path mismatch.",..parked}}
+    let os=std.sys.argv_command(["/usr/bin/uname","-s","-m"])
+    os.stdout=.Capture;os.stderr=.Capture
+    os.env=.Some(["PATH=/usr/bin:/bin","LANG=C"])
+    std.sys.timeout(mut os,5000000000)
+    let platform=execute(os)
+    if platform.status!=DONE || platform.output.trim()!="Linux x86_64" {return LinuxVerifyResult {problem:"Unsupported verifier station platform.",..parked}}
+    if !linux_verify_toolchain(toolchain) {return LinuxVerifyResult {problem:"Trusted compiler pin could not be verified.",..parked}}
+    // No replay against a previously attempted snapshot. Claim is outside
+    // the mount and never visible or writable by a test.
+    std.sys.Fs.create_dir("$job/used")??return LinuxVerifyResult {problem:"Verifier job attempt already claimed or unavailable.",..parked}
+    let stop="$job/stop"
+    let probe=linux_verify_capture(linux_verify_argv(input,toolchain,package,token,kind,true),stop,5000,owner_stop)
+    if probe.state!="exited" || probe.exit!=0 {return LinuxVerifyResult {status:if probe.state=="stopped" {"stopped"} else {"parked"},exit:probe.exit,stdout_hash:probe.stdout_hash.clone(),stderr_hash:probe.stderr_hash.clone(),problem:"Actual isolated verifier capability probe failed (${probe.state}, exit ${probe.exit}). No host fallback.",..parked}}
+    let c=linux_verify_capture(linux_verify_argv(input,toolchain,package,token,kind,false),stop,ms,owner_stop)
+    if !linux_verify_toolchain(toolchain) {return LinuxVerifyResult {problem:"Trusted compiler changed during verification.",..parked}}
+    linux_verify_result(kind,token,c)
+}

@@ -1,0 +1,273 @@
+namespace threadlane
+
+// Initial verifier transport supports a direct, already enrolled account and
+// one distinct trusted public host key. The owner sees the resolved endpoint
+// and fingerprint. Ordinary worker SSH and Cloud connections are unchanged.
+@derive(std.Json) struct VerifySshPin {
+    host: str = ""
+    user: str = ""
+    port: u64 = 0
+    lookup: str = ""
+    key_type: str = ""
+    key: str = ""
+    fingerprint: str = ""
+    identity: str = ""
+    identity_public_hash: str = ""
+    agent: str = ""
+}
+
+priv fn verifier_simple_host(raw:str) -> bool {
+    if raw.is_empty() || raw.len()>253 || raw.starts_with("-") {return false}
+    for c in raw.chars() {if !(c>='a' && c<='z' || c>='A' && c<='Z' || c>='0' && c<='9' || c=='.' || c=='-') {return false}}
+    true
+}
+
+priv fn verifier_simple_user(raw:str) -> bool {
+    if raw.is_empty() || raw.len()>64 || raw.starts_with("-") {return false}
+    for c in raw.chars() {if !(c>='a' && c<='z' || c>='A' && c<='Z' || c>='0' && c<='9' || c=='.' || c=='-' || c=='_') {return false}}
+    true
+}
+
+priv fn verifier_direct(endpoint:str) -> Option<(str,str,u64)> {
+    let (user,host,port)=address_parts(endpoint) ?? return .None
+    if !verifier_simple_user(user) || !verifier_simple_host(host) {return .None}
+    let n=if port.is_empty() {22u64} else {std.text.parse_u64(port) ?? return .None}
+    if n==0 || n>65535 {return .None}
+    .Some((host.lower(),user,n))
+}
+
+priv fn verifier_lookup(host:str,port:u64) -> str {if port==22 {host.clone()} else {"[$host]:$port"}}
+
+priv fn verifier_key_algorithms(kind:str) -> str {
+    if kind=="ssh-ed25519" || kind=="ecdsa-sha2-nistp256" || kind=="ecdsa-sha2-nistp384" || kind=="ecdsa-sha2-nistp521" {return kind.clone()}
+    if kind=="ssh-rsa" {return "rsa-sha2-512,rsa-sha2-256"}
+    ""
+}
+
+priv fn verifier_key_fingerprint(kind:str,key:str) -> str {
+    if verifier_key_algorithms(kind).is_empty() || key.len()>8192 {return ""}
+    let raw=std.enc.base64_decode_vec(std.bytes.of_str(key).view_of(),.Standard) ?? return ""
+    if raw.len()<4+kind.len() || raw[0]!=0u8 || raw[1]!=0u8 || raw[2]!=0u8 || raw[3].to_u64()!=kind.len() ||
+        raw[4..4+kind.len()]!=std.bytes.of_str(kind).view_of() {return ""}
+    "SHA256:${std.enc.base64_str(std.crypto.sha256(raw.view_of()),.StandardNoPad)}"
+}
+
+priv fn verifier_safe_pin_path(path:str) -> bool {
+    if !path.starts_with("/") || path.len()>4096 {return false}
+    for c in path.chars() {if c=='\n' || c=='\r' || c=='\t' || c=='"' || c=='\\' || c=='%' {return false}}
+    true
+}
+
+fn verifier_pin_shape(p:VerifySshPin) -> bool {
+    verifier_simple_host(p.host) && verifier_simple_user(p.user) && p.port>0 && p.port<=65535 &&
+        p.lookup==verifier_lookup(p.host,p.port) && !p.fingerprint.is_empty() &&
+        p.fingerprint==verifier_key_fingerprint(p.key_type,p.key) &&
+        verifier_safe_pin_path(p.identity) && workflow_digest_ok(p.identity_public_hash) &&
+        (p.agent=="none" || verifier_safe_pin_path(p.agent))
+}
+
+priv fn verifier_expand(path:str,home:str) -> str {
+    if path.starts_with("~/") {"$home/${path[2..path.len()]}"} else {path.clone()}
+}
+
+priv fn verifier_public_hash(path:str) -> str needs {std.sys.Fs} {
+    if !verifier_safe_pin_path(path) || (std.sys.Fs.resolve(path) ?? "")!=path {return ""}
+    let st=std.sys.Fs.lstat(path) ?? return ""
+    if !(st.kind is .File) || st.nlink!=1 || st.mode & 0o022u16!=0 {return ""}
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,16384) ?? return ""
+    if bytes.len()==0 || (std.sys.Fs.lstat(path) ?? return "")!=st {return ""}
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+
+// Never read a private key. Only pin its path/metadata and companion public
+// identity, preserving the owner's existing local SSH agent (not forwarded).
+priv fn verifier_identity_hash(path:str) -> str needs {std.sys.Fs} {
+    if !verifier_safe_pin_path(path) || (std.sys.Fs.resolve(path) ?? "")!=path {return ""}
+    let st=std.sys.Fs.lstat(path) ?? return ""
+    if !(st.kind is .File) || st.nlink!=1 {return ""}
+    if path.ends_with(".pub") {return verifier_public_hash(path)}
+    if st.mode & 0o077u16!=0 {return ""}
+    verifier_public_hash("$path.pub")
+}
+
+priv fn verifier_known_key(path:str,lookup:str) -> Option<Vec<(str,str)>> needs {std.sys.Fs,std.sys.Process} {
+    if path=="none" || verifier_path_missing(path) {return .Some([])}
+    if !verifier_safe_pin_path(path) || (std.sys.Fs.resolve(path) ?? "")!=path {return .None}
+    let st=std.sys.Fs.lstat(path) ?? return .None
+    if !(st.kind is .File) || st.mode & 0o022u16!=0 || st.nlink!=1 {return .None}
+    let checked=std.sys.Fs.read_regular_bounded_nofollow(path,8388608) ?? return .None
+    let cmd=std.sys.argv_command(["/usr/bin/ssh-keygen","-F",lookup.clone(),"-f",path.clone()])
+    cmd.stdout=.Capture;cmd.stderr=.Capture
+    std.sys.timeout(mut cmd,5000000000)
+    let result=std.sys.run_bytes(cmd,65536) ?? return .None
+    if result.timed_out || result.truncated || result.stderr.len()!=0 || (std.sys.Fs.lstat(path) ?? return .None)!=st {return .None}
+    let after=std.sys.Fs.read_regular_bounded_nofollow(path,8388608) ?? return .None
+    if checked.view_of()!=after.view_of() {return .None}
+    if result.status is .Code {code:1} {return if result.stdout.len()==0 {.Some([])} else {.None}}
+    if !(result.status is .Code {code:0}) {return .None}
+    let raw=std.bytes.to_str(result.stdout.view_of()) ?? return .None
+    let out:Vec<(str,str)>=[]
+    for line in std.text.lines(raw) {
+        let row=line.trim()
+        if row.is_empty() || row.starts_with("#") {continue}
+        let parts=row.replace("\t"," ").split(" ").filter(|x| !x.is_empty())
+        if parts.len()<3 || parts[0].starts_with("@") || verifier_key_fingerprint(parts[1],parts[2]).is_empty() {return .None}
+        out.push((parts[1].clone(),parts[2].clone()))
+    }
+    .Some(move out)
+}
+
+priv fn verifier_pin_from_config(endpoint:str,effective:str,home:str,socket:str) -> Option<VerifySshPin> needs {std.sys.Fs,std.sys.Process} {
+    let (host,user,port)=verifier_direct(endpoint) ?? return .None
+    let seen_host=""
+    let seen_user=""
+    let seen_port=0u64
+    let strict=false
+    let known:Vec<str>=[]
+    let ids:Vec<str>=[]
+    let agent=socket.clone()
+    for line in std.text.lines(effective) {
+        let cut=line.find(" ") ?? continue
+        let key=line[0..cut].clone()
+        let value=line[cut+1..line.len()].trim()
+        if key=="hostname" {if !seen_host.is_empty() {return .None};seen_host=value.lower()}
+        if key=="user" {if !seen_user.is_empty() {return .None};seen_user=value.clone()}
+        if key=="port" {if seen_port>0 {return .None};seen_port=std.text.parse_u64(value) ?? return .None}
+        if key=="stricthostkeychecking" {strict=value=="true" || value=="yes"}
+        if one_of(["proxycommand","proxyjump","hostkeyalias","knownhostscommand","controlpath"],key) && value!="none" {return .None}
+        if one_of(["canonicalizehostname","verifyhostkeydns","controlmaster","controlpersist"],key) && !one_of(["false","no","none","0"],value) {return .None}
+        if key=="userknownhostsfile" || key=="globalknownhostsfile" {
+            for path in value.split(" ") {if !path.is_empty() {known.push(verifier_expand(path,home))}}
+        }
+        if key=="identityfile" {ids.push(verifier_expand(value,home))}
+        if key=="identityagent" {agent=if value=="SSH_AUTH_SOCK" || value=="${"$"}SSH_AUTH_SOCK" {socket.clone()} else {verifier_expand(value,home)}}
+    }
+    if !strict || seen_host!=host || seen_user!=user || seen_port!=port || known.is_empty() || known.len()>8 || ids.len()>32 {return .None}
+    let lookup=verifier_lookup(host,port)
+    let keys:Vec<(str,str)>=[]
+    for path in known {
+        let hits=verifier_known_key(path,lookup) ?? return .None
+        for k in hits {if !keys.any(|x| x.0==k.0 && x.1==k.1) {keys.push(k.clone())}}
+    }
+    if keys.len()!=1 {return .None}
+    let found:Vec<str>=[]
+    for path in ids {
+        if path=="none" || verifier_path_missing(path) {continue}
+        if verifier_identity_hash(path).is_empty() {return .None}
+        if !found.contains(path) {found.push(path.clone())}
+    }
+    if found.len()!=1 {return .None}
+    if agent.is_empty() || agent=="none" {agent="none"}
+    else {agent=std.sys.Fs.resolve(agent) ?? return .None;if !verifier_safe_pin_path(agent) {return .None}}
+    let (key_type,key)=keys[0]
+    let pin=VerifySshPin {host,user,port,lookup,key_type:key_type.clone(),key:key.clone(),fingerprint:verifier_key_fingerprint(key_type,key),identity:found[0].clone(),identity_public_hash:verifier_identity_hash(found[0]),agent}
+    if verifier_pin_shape(pin) {.Some(pin)} else {.None}
+}
+
+fn verifier_resolve_pin(endpoint:str) -> Option<VerifySshPin> needs {std.sys.Fs,std.sys.Process,std.sys.Env} {
+    let _=verifier_direct(endpoint) ?? return .None
+    let config=std.os.env("THREADLANE_SSH_CONFIG") ?? ""
+    if !config.is_empty() && !verifier_safe_pin_path(config) {return .None}
+    let cmd=ssh_plain(endpoint,config,["-G"])
+    cmd.stdout=.Capture;cmd.stderr=.Capture
+    std.sys.timeout(mut cmd,5000000000)
+    let result=std.sys.run_bytes(cmd,262144) ?? return .None
+    if result.timed_out || result.truncated || !(result.status is .Code {code:0}) {return .None}
+    let raw=std.bytes.to_str(result.stdout.view_of()) ?? return .None
+    verifier_pin_from_config(endpoint,raw,std.os.env("HOME") ?? "",std.os.env("SSH_AUTH_SOCK") ?? "")
+}
+
+fn verifier_pin_file(home:str,p:VerifySshPin) -> str needs {std.sys.Fs} {
+    if !verifier_pin_shape(p) {return ""}
+    let canonical=std.sys.Fs.resolve(home) ?? return ""
+    let root="$canonical/verifier-ssh-pins"
+    if verifier_path_missing(root) {std.sys.Fs.create_dir_mode(root,448u32) ?? return ""}
+    if !host_git_canonical_dir(root) || (std.sys.Fs.lstat(root) ?? return "").mode & 0o077u16!=0 {return ""}
+    let path="$root/${workflow_hash(std.json.encode(p))}.known_hosts"
+    let text="${p.lookup} ${p.key_type} ${p.key}\n"
+    if verifier_path_missing(path) {if !verifier_write_durable(path,text) {return ""}}
+    let st=std.sys.Fs.lstat(path) ?? return ""
+    if !(st.kind is .File) || st.nlink!=1 || st.mode & 0o077u16!=0 || (std.sys.Fs.resolve(path) ?? "")!=path {return ""}
+    let raw=std.sys.Fs.read_regular_bounded_nofollow(path,16384) ?? return ""
+    if (raw.to_str() ?? "")!=text {return ""}
+    path
+}
+
+// Exact explicit transport: ignore ambient SSH config for this verifier
+// only. No keyscan, accept-new, proxy, dynamic known-host provider, multiplex
+// connection, agent forwarding or new identity discovery. A missing or
+// changed pinned public identity is a refusal, never a remap.
+fn verifier_pinned_cmd(home:str,p:VerifySshPin,node:str,verb:str) -> Option<std.sys.Command> needs {std.sys.Fs} {
+    if !verifier_pin_shape(p) || !ssh_label(node) || (verb!="--verify-preflight" && verb!="--verify-stdio") ||
+        verifier_identity_hash(p.identity)!=p.identity_public_hash {return .None}
+    let path=verifier_pin_file(home,p)
+    if !verifier_safe_pin_path(path) {return .None}
+    let endpoint="${p.user}@${p.host}:${p.port}"
+    let opts:Vec<str>=["-o","UserKnownHostsFile=\"$path\"","-o","GlobalKnownHostsFile=none","-o","UpdateHostKeys=no","-o","VerifyHostKeyDNS=no",
+        "-o","HostKeyAlgorithms=${verifier_key_algorithms(p.key_type)}","-o","ProxyCommand=none","-o","ProxyJump=none","-o","ControlMaster=no","-o","ControlPath=none","-o","ControlPersist=no","-o","IdentitiesOnly=yes","-o","IdentityAgent=\"${p.agent}\"","-i",p.identity.clone()]
+    let cmd=ssh_plain(endpoint,"/dev/null",opts)
+    for arg in [WORKER_PROGRAM,verb.clone(),node.clone()] {std.sys.arg(mut cmd,arg)}
+    .Some(move cmd)
+}
+
+// Fixture-only public key blob for pure contract tests; never used to connect.
+fn verifier_fixture_pin() -> VerifySshPin {
+    let key="AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB"
+    VerifySshPin {host:"127.0.0.1",user:"fixture",port:22,lookup:"127.0.0.1",key_type:"ssh-ed25519",key:key.clone(),fingerprint:verifier_key_fingerprint("ssh-ed25519",key),identity:"/fixture/id_ed25519",identity_public_hash:workflow_hash("fixture public identity"),agent:"none"}
+}
+
+test "verifier pins an actual already trusted direct SSH identity and refuses changed config" {
+    provide {std.sys.Host,Setenv} {
+        let tmp=std.test.TempDir.with_prefix("threadlane-verifier-pin-")?
+        defer tmp.close_quiet()
+        let home=std.sys.Fs.resolve(tmp.path())?
+        for name in ["identity","host","other"] {
+            assert execute(std.sys.argv_command(["/usr/bin/ssh-keygen","-q","-t","ed25519","-N","","-f","$home/$name"])).status==DONE
+        }
+        let pubkey=std.sys.Fs.read_text("$home/host.pub")?.split(" ")
+        let other=std.sys.Fs.read_text("$home/other.pub")?.split(" ")
+        let config="$home/config"
+        let known="$home/known"
+        let initial="Host 127.0.0.1\n HostName 127.0.0.1\n User fixture\n Port 2222\n IdentityFile $home/identity\n IdentitiesOnly yes\n IdentityAgent none\n UserKnownHostsFile $known\n GlobalKnownHostsFile none\n StrictHostKeyChecking yes\n"
+        assert save_projects(config,initial)
+        let key="[127.0.0.1]:2222 ${pubkey[0]} ${pubkey[1]}\n"
+        assert save_projects(known,key)
+        let old=std.os.env("THREADLANE_SSH_CONFIG") ?? ""
+        defer set_env("THREADLANE_SSH_CONFIG",old)
+        set_env("THREADLANE_SSH_CONFIG",config)
+        let endpoint="fixture@127.0.0.1:2222"
+        let p=verifier_resolve_pin(endpoint) ?? fail bsqlite.Error.Corrupt
+        assert p.host=="127.0.0.1" && p.user=="fixture" && p.port==2222 && p.key==pubkey[1] && p.agent=="none"
+        assert verifier_pin_shape(p) && verifier_pin_shape(verifier_fixture_pin())
+        let file=verifier_pin_file(home,p)
+        assert !file.is_empty() && std.sys.Fs.read_text(file)?==key
+        let mode=std.sys.Fs.lstat(file)?
+        assert mode.mode & 0o077u16==0
+        let pinned=verifier_pinned_cmd(home,p,"office","--verify-stdio") ?? fail bsqlite.Error.Corrupt
+        assert pinned.args.contains("/dev/null") && pinned.args.contains("StrictHostKeyChecking=yes") && pinned.args.contains("GlobalKnownHostsFile=none")
+        assert pinned.args.contains("ForwardAgent=no") && pinned.args.contains("ProxyCommand=none") && pinned.args.contains("ControlMaster=no")
+        // Ask OpenSSH itself to parse the exact verifier command without
+        // establishing any network connection.
+        let argv=["/usr/bin/ssh","-G"].to_vec()
+        for arg in pinned.args {argv.push(arg.clone())}
+        let inspect=std.sys.argv_command(argv)
+        inspect.stdout=.Capture;inspect.stderr=.Capture
+        let resolved=execute(inspect)
+        assert resolved.status==DONE && resolved.output.contains("hostname 127.0.0.1") && resolved.output.contains("user fixture") && resolved.output.contains("port 2222")
+        assert resolved.output.contains("hostkeyalgorithms ssh-ed25519") && resolved.output.contains("userknownhostsfile $file")
+        assert execute(std.sys.argv_command(["/usr/bin/ssh-keygen","-H","-f",known.clone()])).status==DONE
+        let hashed=verifier_resolve_pin(endpoint) ?? fail bsqlite.Error.Corrupt
+        assert std.json.encode(p)==std.json.encode(hashed)
+        assert save_projects(config,initial.replace("HostName 127.0.0.1","HostName 127.0.0.2"))
+        assert verifier_resolve_pin(endpoint).is_none()
+        assert save_projects(config,initial)
+        let changed="[127.0.0.1]:2222 ${other[0]} ${other[1]}\n"
+        assert save_projects(known,changed)
+        let p2=verifier_resolve_pin(endpoint) ?? fail bsqlite.Error.Corrupt
+        assert p2.fingerprint!=p.fingerprint
+        assert save_projects(known,"$key$changed") && verifier_resolve_pin(endpoint).is_none()
+        assert save_projects(known,key)
+        assert save_projects("$home/identity.pub",std.sys.Fs.read_text("$home/other.pub")?)
+        assert verifier_pinned_cmd(home,p,"office","--verify-stdio").is_none()
+    }
+}

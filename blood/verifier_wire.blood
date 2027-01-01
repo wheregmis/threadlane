@@ -1,0 +1,260 @@
+namespace threadlane
+
+// Protocol 51: a typed non-agent channel. It cannot carry a Ticket, provider
+// prompt, executable, arbitrary command, credentials or any station path.
+// This transport-only implementation never launches a process; the later
+// supervisor must own actual claim, cancellation, quiescence and attestation.
+// Generic relay_stdio also accepts cloud forwarding; a node label is not
+// proof of SSH ingress. Execution must use a dedicated authenticated enrolled
+// SSH entry point, pinned endpoint, and fixed exact build/profile. No cloud or
+// mounted fallback. Ordinary ingress refuses statelessly before any spool write.
+// No protection claimed against an unconfined malicious UID.
+// Before a real adapter may call a journal, enforce one live claim per enrolled
+// owner/worker with a bounded tombstone budget; remove a terminal tombstone
+// only after its issued request can never start again and process quiescence
+// is known. Never reclaim ambiguous work merely because a deadline passed.
+// Matched protocol/build required: old50 rejects v51 and .verify ids, but may
+// also reject 51 responses to ordinary frames (not a bidirectional downgrade).
+// The receipt field hashes the full durable producer receipt, identity is its
+// station proof, and tree is a Git object ID (not a worktree name or path).
+const VERIFIER_RECIPE: str = LINUX_VERIFY_PROFILE
+const VERIFIER_ID: str = ".verify-"
+
+@derive(std.Json) struct VerifyRequest {
+    nonce: str
+    node: str
+    place: str
+    repo: str
+    project: u64
+    workflow: u64
+    stage: u64
+    task: u64
+    run: u64
+    definition: str
+    receipt: str
+    identity: str
+    source_start: str
+    source_checkout: str
+    source_snapshot: str
+    admin: str
+    reader_profile: str
+    toolchain_profile: str
+    clang_hash: str
+    package_scope: str
+    base: str
+    head: str
+    tree: str
+    build: str
+    profile: str
+    recipe: str
+    issued: i64
+    expires: i64
+    seconds: u64
+    output_bytes: u64
+}
+
+@derive(std.Json) struct VerifyFrame {
+    op: str
+    digest: str
+    request: VerifyRequest
+}
+
+@derive(std.Json) struct VerifyStatus {
+    digest: str
+    nonce: str
+    state: str
+}
+
+@derive(std.Json) priv struct VerifyJournal {
+    kind: str
+    request: VerifyRequest
+    digest: str
+    acknowledged: bool = false
+}
+
+fn verifier_request_shape(r: VerifyRequest) -> bool {
+    workflow_digest_ok(r.nonce) && ssh_label(r.node) && valid_label(r.place) &&
+    outside_repo(r.repo) && r.project>0 && r.workflow>0 && r.stage<WORKFLOW_STAGES &&
+    r.task>0 && r.run>0 && workflow_digest_ok(r.definition) && workflow_digest_ok(r.receipt) &&
+    workflow_digest_ok(r.identity) && valid_merge_oid(r.source_start) && valid_label(r.source_checkout) && workflow_digest_ok(r.source_snapshot) && workflow_digest_ok(r.admin) && workflow_digest_ok(r.reader_profile) && workflow_digest_ok(r.toolchain_profile) && workflow_digest_ok(r.clang_hash) && (r.package_scope=="root" || r.package_scope=="blood") && valid_merge_oid(r.base) && valid_merge_oid(r.head) &&
+    valid_merge_oid(r.tree) && valid_merge_oid(r.build) && workflow_digest_ok(r.profile) &&
+    r.recipe==VERIFIER_RECIPE && r.issued>0 && r.expires>r.issued &&
+    r.expires<=253402300799 && r.expires-r.issued<=300 &&
+    r.seconds>0 && r.seconds<=900 && r.output_bytes>0 && r.output_bytes<=LINUX_VERIFY_CAPTURE
+}
+
+fn verifier_frame_shape(q: Exchange, f: VerifyFrame) -> bool {
+    q.version==51 && q.id=="$VERIFIER_ID${f.request.nonce}" &&
+    safe_component(q.id,VERIFIER_ID) && q.node==f.request.node &&
+    q.ticket.is_empty() && q.request.is_empty() && q.answer.is_empty() &&
+    !q.ack && !q.stop && q.cleanup.is_empty() &&
+    (f.op=="start" || f.op=="poll" || f.op=="cancel" || f.op=="ack") &&
+    verifier_request_shape(f.request) && f.digest==workflow_hash(std.json.encode(f.request))
+}
+
+// Refusal is the only terminal answer this implementation can produce. An
+// acknowledged refusal is retained as a tombstone (not dropped on ack).
+// Unknown or corrupt journals never mean "not started, try again".
+priv fn verifier_status(j: VerifyJournal) -> VerifyStatus {
+    VerifyStatus {digest:j.digest.clone(),nonce:j.request.nonce.clone(),state:if j.acknowledged {"acknowledged"} else {"unsupported"}}
+}
+
+// Private synthetic journal; no production ingress or caller until the
+// authenticated supervisor, exclusive admission and retention are integrated.
+priv fn verifier_sync(q: Exchange, cfg: Station, root: str, now: i64, build: str) -> Option<VerifyStatus> needs {std.sys.Fs} {
+    let f=q.verifier ?? return .None
+    if !verifier_frame_shape(q,f) || cfg.node!=q.node || now<=0 {return .None}
+    let at = "$root/${q.id}"
+    let path = "$at/journal"
+    // relay_stdio serializes requests under the station link lock. Also
+    // reject duplicate creation rather than recovering a half-created journal.
+    if !(std.sys.Fs.exists(at) ?? return .None) {
+        if f.op!="start" || now<f.request.issued || now>=f.request.expires ||
+            f.request.build!=build || place_dir(cfg,f.request.place).is_empty() {return .None}
+        std.sys.Fs.create_dir_mode(at,448u32) ?? return .None
+        let j=VerifyJournal {kind:"refusal-v1",request:f.request.clone(),digest:f.digest.clone()}
+        if !save_projects(path,std.json.encode(j)) {return .None}
+        return .Some(verifier_status(j))
+    }
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,8192) ?? return .None
+    let raw=bytes.to_str() ?? return .None
+    let j=std.json.decode<VerifyJournal>(raw) ?? return .None
+    if j.kind!="refusal-v1" || std.json.encode(j)!=raw || j.digest!=f.digest || std.json.encode(j.request)!=std.json.encode(f.request) {return .None}
+    // Poll/cancel/ack after expiry still reconcile the exact stored refusal.
+    // Neither a duplicate start nor a cancel can turn it into executed work.
+    if f.op=="ack" && !j.acknowledged {
+        j.acknowledged=true
+        if !save_projects(path,std.json.encode(j)) {return .None}
+    }
+    .Some(verifier_status(j))
+}
+
+fn verifier_unauthorized(q:Exchange) -> Option<VerifyStatus> {
+    let f=q.verifier ?? return .None
+    if !verifier_frame_shape(q,f) {return .None}
+    .Some(VerifyStatus {digest:f.digest.clone(),nonce:f.request.nonce.clone(),state:"unauthorized"})
+}
+
+fn verifier_update_shape(q:Exchange,u:Update) -> bool {
+    if q.verifier is .Some(f) {
+        let v=u.verifier ?? return false
+        return verifier_frame_shape(q,f) && u.version==51 && u.node==q.node && u.id==q.id &&
+            v.digest==f.digest && v.nonce==f.request.nonce &&
+            v.state=="unauthorized" &&
+            u.request.is_empty() && u.question.is_empty() && u.result.is_empty() &&
+            u.progress.is_empty() && u.todo.is_empty() && u.cleanup.is_empty() &&
+            u.installed.is_empty() && u.measurement.is_empty() &&
+            std.json.encode(u.resources)==std.json.encode(Resources {}) &&
+            std.json.encode(u.capabilities)==std.json.encode(Capabilities {})
+    }
+    u.verifier.is_none()
+}
+
+priv fn fixture_sync(q:Exchange, f:VerifyFrame, cfg:Station, root:str, now:i64, build:str) -> Option<VerifyStatus> needs {std.sys.Fs} {
+    let msg=q.clone()
+    msg.verifier=.Some(f.clone())
+    verifier_sync(msg,cfg,root,now,build)
+}
+
+priv fn verify_fixture() -> Exchange {
+    let h = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let c = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let r=VerifyRequest {nonce:h.clone(),node:"office",place:"proj",repo:"acme/repo",project:1,workflow:2,stage:0,task:2,run:3,definition:h.clone(),receipt:h.clone(),identity:h.clone(),source_start:c.clone(),source_checkout:"fixture",source_snapshot:h.clone(),admin:h.clone(),reader_profile:h.clone(),toolchain_profile:h.clone(),clang_hash:h.clone(),package_scope:"root",base:c.clone(),head:c.clone(),tree:c.clone(),build:c.clone(),profile:h.clone(),recipe:VERIFIER_RECIPE,issued:10,expires:310,seconds:90,output_bytes:1024}
+    Exchange {node:r.node.clone(),id:"$VERIFIER_ID${r.nonce}",verifier:.Some(VerifyFrame {op:"start",digest:workflow_hash(std.json.encode(r)),request:r})}
+}
+
+test "verifier protocol is disjoint and journal refusal never executes or replays" {
+    provide {std.sys.MemFs,std.sys.Process.Test,std.sys.Clock.Test} {
+        let q=verify_fixture()
+        let f=q.verifier ?? fail bsqlite.Error.Io
+        let cfg=Station {node:"office",workspace:"",projects:[Checkout {name:"proj",dir:"/code"}]}
+        let root="/spool"
+        let at="$root/${q.id}"
+        std.sys.Fs.make_dir_all(root) ?? fail bsqlite.Error.Io
+        assert valid_exchange(q,cfg.node)
+        assert !std.json.encode(Exchange {node:"office"}).contains("verifier")
+        let round=std.json.decode<Exchange>(std.json.encode(q)) ?? fail bsqlite.Error.Io
+        assert valid_exchange(round,cfg.node)
+        let old=q.clone()
+        old.version=50
+        assert !valid_exchange(old,cfg.node)
+        old.verifier=.None
+        assert !valid_exchange(old,cfg.node)
+        let mixed=q.clone()
+        mixed.ticket=std.json.encode(Ticket {node:"office",agent:0,prompt:"run",review:true})
+        assert worker_sync(mixed,cfg,root,["Codex"]).is_none()
+        mixed.ticket=""
+        mixed.ack=true
+        assert !valid_exchange(mixed,cfg.node)
+        mixed.ack=false
+        mixed.stop=true
+        assert !valid_exchange(mixed,cfg.node)
+        // Even a syntactically valid start, poll, cancel or ack on generic
+        // relay must be refused before allocation; no Cloud/SSH inference.
+        for op in ["start","poll","cancel","ack"] {
+            let g=q.clone()
+            let gf=f.clone()
+            gf.op=op.clone()
+            g.verifier=.Some(gf)
+            let denied=worker_sync(g,cfg,root,["Codex"]) ?? fail bsqlite.Error.Io
+            let ds=denied.verifier ?? fail bsqlite.Error.Io
+            assert ds.state=="unauthorized" && verifier_update_shape(g,denied)
+            assert !(std.sys.Fs.exists(at) ?? true)
+        }
+        let poll=f.clone()
+        poll.op="poll"
+        assert fixture_sync(q,poll,cfg,root,11,f.request.build).is_none()
+        poll.op="cancel"
+        assert fixture_sync(q,poll,cfg,root,11,f.request.build).is_none()
+        poll.op="ack"
+        assert fixture_sync(q,poll,cfg,root,11,f.request.build).is_none()
+        assert fixture_sync(q,f,cfg,root,310,f.request.build).is_none()
+        assert fixture_sync(q,f,cfg,root,11,"").is_none()
+        assert fixture_sync(q,f,Station {node:"office",workspace:"/legacy"},root,11,f.request.build).is_none()
+        assert !(std.sys.Fs.exists(at) ?? true)
+        let s=fixture_sync(q,f,cfg,root,11,f.request.build) ?? fail bsqlite.Error.Io
+        assert s.state=="unsupported" && s.digest==f.digest && s.nonce==f.request.nonce
+        assert !(std.sys.Fs.exists("$at/ticket") ?? true)
+        let original=std.sys.Fs.read_text("$at/journal") ?? fail bsqlite.Error.Io
+        let duplicate=fixture_sync(q,f,cfg,root,11,f.request.build) ?? fail bsqlite.Error.Io
+        assert duplicate.state=="unsupported"
+        let foreign=f.clone()
+        foreign.request.head=foreign.request.nonce.clone()
+        foreign.digest=workflow_hash(std.json.encode(foreign.request))
+        assert fixture_sync(q,foreign,cfg,root,12,f.request.build).is_none()
+        foreign.request.nonce=foreign.request.receipt.replace("a","b")
+        foreign.digest=workflow_hash(std.json.encode(foreign.request))
+        assert fixture_sync(q,foreign,cfg,root,12,f.request.build).is_none()
+        assert (std.sys.Fs.read_text("$at/journal") ?? "")==original
+        poll.op="cancel"
+        let cancelled=fixture_sync(q,poll,cfg,root,400,f.request.build) ?? fail bsqlite.Error.Io
+        assert cancelled.state=="unsupported"
+        poll.op="ack"
+        let ack=fixture_sync(q,poll,cfg,root,400,f.request.build) ?? fail bsqlite.Error.Io
+        assert ack.state=="acknowledged"
+        let again=fixture_sync(q,f,cfg,root,401,f.request.build) ?? fail bsqlite.Error.Io
+        assert again.state=="acknowledged"
+        let u=Update {node:q.node.clone(),id:q.id.clone(),verifier:.Some(again)}
+        assert !verifier_update_shape(q,u)
+        u.verifier=verifier_unauthorized(q)
+        assert verifier_update_shape(q,u)
+        u.result="Done"
+        assert !verifier_update_shape(q,u)
+        u.result=""
+        u.node="foreign"
+        assert !verifier_update_shape(q,u)
+        u.node=q.node.clone()
+        u.verifier=.Some(VerifyStatus {digest:f.digest.clone(),nonce:f.request.nonce.clone(),state:"passed"})
+        assert !verifier_update_shape(q,u)
+        u.verifier=verifier_unauthorized(q)
+        u.version=50
+        assert !verifier_update_shape(q,u)
+        assert save_projects("$at/journal","corrupt")
+        assert fixture_sync(q,f,cfg,root,11,f.request.build).is_none()
+        assert (std.sys.Fs.read_text("$at/journal") ?? "")=="corrupt"
+        std.sys.Fs.remove_tree(at) ?? fail bsqlite.Error.Io
+        std.sys.Fs.create_dir(at) ?? fail bsqlite.Error.Io
+        assert fixture_sync(q,f,cfg,root,11,f.request.build).is_none()
+        assert !(std.sys.Fs.exists("$at/journal") ?? true)
+    }
+}

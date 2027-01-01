@@ -104,11 +104,13 @@ fn run_visual_workflow(mut db: bsqlite.Database, mut s: State, id: u64, review: 
 fn workflows_page(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     let local = linked(s).is_none()
+    let rows = project_workflows(s,p.id)
+    let editing=s.view.workflow_draft.is_some() && local && p.gone_as==0
+    if local && s.desktop {verifier_global_status(mut v,s,p,rows,!editing)}
     if s.view.workflow_draft is .Some(d) && d.project == p.id && local && p.gone_as == 0 {
         workflow_editor(s, d, mut v)
         return
     }
-    let rows = project_workflows(s, p.id)
     if !s.view.notice.is_empty() { banner(mut v, "workflow-notice", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     v.row("workflow-heading", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
         v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
@@ -180,6 +182,7 @@ priv fn workflow_card(s: State, p: Project, w: WorkflowInstance, local: bool, mu
             let status = if k is .Some(at) { if away(p, at) > 0 { "Archived or removed" } else { state(p, at) } } else { "Missing" }
             let stage = w.template.stages[i]
             workflow_node(mut v, "stage$i", WorkflowNode { number: "${i + 1}", title: stage.title.clone(), detail: "${workflow_actor_words(s.team, stage.agent, s, p.id)} · T-${w.tasks[i]}", status, open: if k is .Some(at) { .Some(Msg.Open(s.project, at)) } else { .None } })
+            if local && s.desktop && p.gone_as==0 && valid {verifier_workflow_stage(mut v,s,p,w,i)}
             workflow_arrow(mut v, "next$i")
         }
         let review: Option<u64> = if w.review > 0 { spot(p, w.review) } else { .None }

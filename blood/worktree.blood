@@ -234,8 +234,14 @@ fn review_checkout_proof(home: str,cwd: str,tree: str) -> ReviewProof needs {std
     let dotgit=mapping_stat("$work/.git")
     let origin=mapped_identity(root)
     if folder.is_empty() || metadata.is_empty() || checkout.is_empty() || dotgit.is_empty() || origin.is_empty() { return ReviewProof {} }
-    let proof=std.json.encode(["review-station-v1",root,gitdir,work,folder,metadata,checkout,dotgit,origin,tree.clone()].to_vec())
-    ReviewProof {base:base.output.clone(),identity:std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(proof).view_of()))}
+    ReviewProof {base:base.output.clone(),identity:review_station_digest(root,gitdir,work,folder,metadata,checkout,dotgit,origin,tree)}
+}
+
+// Preserve the existing station-proof byte encoding. The verifier may obtain
+// these observations through confined plumbing rather than ambient Git.
+fn review_station_digest(root:str,gitdir:str,work:str,folder:str,metadata:str,checkout:str,dotgit:str,origin:str,tree:str) -> str {
+    let proof=std.json.encode(["review-station-v1",root.clone(),gitdir.clone(),work.clone(),folder.clone(),metadata.clone(),checkout.clone(),dotgit.clone(),origin.clone(),tree.clone()].to_vec())
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(proof).view_of()))
 }
 fn local_source_matches(home: str,cwd: str,tree: str,head: str,proof: ReviewProof) -> bool needs {std.sys.Fs,std.sys.Process} {
     let actual=review_checkout_proof(home,cwd,tree)

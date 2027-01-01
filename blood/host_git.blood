@@ -1,0 +1,817 @@
+namespace threadlane
+
+// Uninvoked prerequisite for Local host checks. There is deliberately no CLI,
+// board grant, provider hook, or fallback to ambient Git. A caller must first
+// prove this native profile and separately authorize the capture.
+const HOST_GIT_EXE: str = "/Applications/Xcode.app/Contents/Developer/usr/bin/git"
+const HOST_GIT_OUTPUT: u64 = 8388608
+const HOST_GIT_TOTAL: u64 = 67108864
+const HOST_GIT_FILES: u64 = 2048
+const HOST_GIT_COMMANDS: u64 = 1024
+const HOST_GIT_CAPTURE_BYTES: u64 = 83886080
+const HOST_GIT_DEADLINE: u64 = 120000000000
+const HOST_GIT_STORE_ENTRIES: u64 = 16384
+const HOST_GIT_POLICY: str = "(version 1)\n(deny default)\n(allow process-exec (literal \"/Applications/Xcode.app/Contents/Developer/usr/bin/git\"))\n(allow file-read-metadata)\n(allow sysctl-read)\n(allow file-read* (literal \"/\") (subpath \"/System/Library\") (subpath \"/usr/lib\") (subpath \"/Applications/Xcode.app/Contents/Developer\") (subpath \"/private/var/db/dyld\") (subpath (param \"ROOT\")) (subpath (param \"COMMON\")) (subpath (param \"WORK\")) (subpath (param \"EMPTY\")) (literal \"/dev/null\"))\n(allow file-write* (literal \"/dev/null\"))\n(deny network*)"
+
+struct HostGitReader { root:str, common:str, work:str, empty:str, linux_tools:Option<HostGitLinuxTools>=.None }
+struct HostGitEntry { path:str, oid:str, executable:bool, bytes:Vec<u8> }
+struct HostGitTree { head:str, tree:str, files:Vec<HostGitEntry>, total:u64=0, entries:u64=0, admin:str="", source_snapshot:str="" }
+struct HostGitBudget { until:u64, commands:u64=0, bytes:u64=0, reason:str="", reader_quiet:bool=true }
+
+priv fn host_git_budget() -> HostGitBudget needs {std.sys.Clock} {HostGitBudget {until:std.sys.Clock.now()+HOST_GIT_DEADLINE}}
+
+priv fn host_git_budget_open(mut b:HostGitBudget,now:u64) -> bool {
+    if !b.reason.is_empty() {return false}
+    if now>=b.until {b.reason="Confined Git capture exceeded its aggregate 120-second deadline. No source accepted.";return false}
+    if b.commands>=HOST_GIT_COMMANDS {b.reason="Confined Git capture exceeded its bounded command count. No source accepted.";return false}
+    if b.bytes>=HOST_GIT_CAPTURE_BYTES {b.reason="Confined Git capture exceeded its aggregate output limit. No source accepted.";return false}
+    true
+}
+
+priv fn host_git_budget_result(mut b:HostGitBudget,now:u64,bytes:u64,uncertain:bool) -> bool {
+    if uncertain {b.reason="Confined Git command timed out, was truncated or could not finish. No source accepted.";return false}
+    if bytes>HOST_GIT_CAPTURE_BYTES-b.bytes {b.reason="Confined Git capture exceeded its aggregate output limit. No source accepted.";return false}
+    b.bytes+=bytes
+    if now>=b.until {b.reason="Confined Git capture exceeded its aggregate 120-second deadline. No source accepted.";return false}
+    true
+}
+
+priv fn host_git_oid(s:str) -> bool { s.len()==40 && valid_merge_oid(s) }
+
+priv fn host_git_canonical_dir(path:str) -> bool needs {std.sys.Fs} {
+    path.starts_with("/") && (std.sys.Fs.resolve(path) ?? "")==path && (std.sys.Fs.lstat(path) ?? return false).kind is .Dir
+}
+
+priv fn host_git_reader_ok(r:HostGitReader) -> bool needs {std.sys.Fs} {
+    if r.root=="/" || r.common!="${r.root}/.git" || !host_git_canonical_dir(r.root) || !host_git_canonical_dir(r.common) || !host_git_canonical_dir("${r.common}/objects") || !host_git_canonical_dir("${r.common}/objects/pack") || !host_git_canonical_dir("${r.common}/objects/info") || !host_git_canonical_dir(r.work) || !host_git_canonical_dir(r.empty) {return false}
+    if r.empty==r.root || r.empty==r.common || r.empty==r.work || r.root.starts_with("${r.empty}/") || r.work.starts_with("${r.empty}/") || r.empty.starts_with("${r.root}/") || r.empty.starts_with("${r.work}/") || (std.sys.Fs.lstat(r.empty) ?? return false).mode & 0o077u16!=0 || !(std.sys.Fs.list(r.empty) ?? return false).is_empty() {return false}
+    if std.os.macos() {return r.linux_tools.is_none() && (std.sys.Fs.resolve(HOST_GIT_EXE) ?? "")==HOST_GIT_EXE && (std.sys.Fs.lstat(HOST_GIT_EXE) ?? return false).kind is .File}
+    if std.os.linux() {let t=r.linux_tools ?? return false;return host_git_linux_tools_ok(r,t)}
+    false
+}
+
+// Fixed Git builtins only. In particular no status, checkout, archive, diff,
+// hooks, filters, network, custom commands or shell; no config inheritance.
+priv fn host_git_args(kind:str,oid:str) -> Vec<str> {
+    if kind=="config" && oid.is_empty() {return ["config","--local","--no-includes","--null","--list"]}
+    if kind=="head" && oid.is_empty() {return ["rev-parse","--verify","HEAD"]}
+    if kind=="index" && oid.is_empty() {return ["ls-files","--stage","-z"]}
+    if kind=="others" && oid.is_empty() {return ["ls-files","--others","-z"]}
+    if kind=="top" && oid.is_empty() {return ["rev-parse","--show-toplevel"]}
+    if kind=="common" && oid.is_empty() {return ["rev-parse","--path-format=absolute","--git-common-dir"]}
+    if kind=="ancestor" {let parts=oid.split(":");if parts.len()==2 && host_git_oid(parts[0]) && host_git_oid(parts[1]) {return ["merge-base","--is-ancestor",parts[0].clone(),parts[1].clone()]}}
+    if kind=="branch" && oid.is_empty() {return ["symbolic-ref","--quiet","HEAD"]}
+    if kind=="roots" && oid.is_empty() {return ["rev-list","--max-parents=0","HEAD"]}
+    if kind=="origin" && oid.is_empty() {return ["remote","get-url","origin"]}
+    if (kind=="commit" || kind=="tree" || kind=="blob") && host_git_oid(oid) {return ["cat-file",kind.clone(),oid.clone()]}
+    []
+}
+
+priv fn host_git_sandbox(r:HostGitReader,argv:Vec<str>) -> std.sys.Command needs {std.sys.Process} {
+    let args:Vec<str>=["/usr/bin/env","-i","HOME=${r.empty}","PATH=/usr/bin:/bin","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null","GIT_OPTIONAL_LOCKS=0","GIT_NO_REPLACE_OBJECTS=1","GIT_TERMINAL_PROMPT=0","/usr/bin/sandbox-exec","-D","ROOT=${r.root}","-D","COMMON=${r.common}","-D","WORK=${r.work}","-D","EMPTY=${r.empty}","-p",HOST_GIT_POLICY]
+    for a in argv {args.push(a.clone())}
+    let cmd=std.sys.argv_command(args)
+    cmd.stdout=.Capture
+    cmd.stderr=.Capture
+    std.sys.timeout(mut cmd,30000000000)
+    move cmd
+}
+
+priv fn host_git_read(r:HostGitReader,mut budget:HostGitBudget,kind:str,oid:str="") -> Option<Vec<u8>> needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if !host_git_budget_open(mut budget,std.sys.Clock.now()) || !host_git_reader_ok(r) {return .None}
+    let args=host_git_args(kind,oid)
+    if args.is_empty() {return .None}
+    let argv:Vec<str>=[HOST_GIT_EXE,"-C",r.work.clone(),"-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-c","submodule.recurse=false","-c","core.commitGraph=false","-c","core.multiPackIndex=false"]
+    for a in args {argv.push(a.clone())}
+    let now=std.sys.Clock.now()
+    if !host_git_budget_open(mut budget,now) {return .None}
+    let cmd=if std.os.macos() {host_git_sandbox(r,argv)} else {let t=r.linux_tools ?? return .None;host_git_linux_command(r,t,kind,oid)}
+    let remain=budget.until-now
+    std.sys.timeout(mut cmd,if remain<30000000000 {remain} else {30000000000})
+    let left=HOST_GIT_CAPTURE_BYTES-budget.bytes
+    budget.commands+=1
+    // False before process invocation, true only after a completed guarded
+    // synchronous exit. Missing result, timeout, truncation or guard mismatch
+    // never permits a quiescent source refusal.
+    let was_quiet=budget.reader_quiet
+    budget.reader_quiet=false
+    let result=std.sys.run_bytes(cmd,if left<HOST_GIT_OUTPUT {left} else {HOST_GIT_OUTPUT}) ?? {budget.reason="Confined Git command could not finish. No source accepted.";return .None}
+    let stderr=std.bytes.to_str(result.stderr.view_of()) ?? "invalid"
+    let expected=if std.os.linux() {HOST_GIT_LINUX_MARKER} else {""}
+    if was_quiet && !result.timed_out && !result.truncated && stderr==expected && result.status is .Code {code:_} {budget.reader_quiet=true}
+    if !host_git_budget_result(mut budget,std.sys.Clock.now(),result.stdout.len()+result.stderr.len(),result.timed_out || result.truncated) || !(result.status is .Code {code:0}) || stderr!=expected {return .None}
+    .Some(result.stdout.view_of().to_vec())
+}
+
+// Narrow configuration profile: reject includes, alternate stores, worktree
+// config, external filter/attributes, sparse checkout and unknown extensions.
+// Config output is private (may contain a credential-bearing origin).
+priv fn host_git_config_ok(raw:Vec<u8>) -> bool {
+    if raw.len()==0 || raw.len()>65536 || raw[raw.len()-1]!=0u8 {return false}
+    let at=0u64
+    for i in 0..raw.len() {
+        if raw[i]!=0u8 {continue}
+        let row=std.bytes.to_str(raw[at..i]) ?? return false
+        at=i+1
+        let split=row.find("\n") ?? return false
+        let key=row[0..split].lower()
+        let value=row[split+1..row.len()].clone()
+        if key=="core.repositoryformatversion" {if value!="0" {return false};continue}
+        if key=="core.bare" {if value!="false" {return false};continue}
+        if one_of(["core.filemode","core.logallrefupdates","core.ignorecase","core.precomposeunicode"],key) {continue}
+        if key.starts_with("remote.") || key.starts_with("branch.") || key.starts_with("user.") {continue}
+        return false
+    }
+    at==raw.len()
+}
+
+// Stable nofollow file metadata. Include the device/inode and change stamp,
+// not just the path, so an observed store/admin replacement is not equivalent.
+priv fn host_git_stamp(path:str,dir:bool) -> str needs {std.sys.Fs} {
+    let meta=std.sys.Fs.lstat(path) ?? return ""
+    if dir {if !(meta.kind is .Dir) || !host_git_canonical_dir(path) {return ""}}
+    else {if !(meta.kind is .File) || meta.nlink!=1 {return ""}}
+    if meta.dev==0 || meta.inode==0 {return ""}
+    "${meta.dev}:${meta.inode}:${meta.mode}:${meta.len}:${meta.modified.ns}:${meta.changed.ns}"
+}
+
+priv fn host_git_hex(text:str,size:u64) -> bool {
+    if text.len()!=size {return false}
+    for c in text.chars() {if !(c>='0' && c<='9' || c>='a' && c<='f') {return false}}
+    true
+}
+
+priv fn host_git_pack_name(name:str) -> bool {
+    if name=="multi-pack-index" {return true}
+    if !name.starts_with("pack-") || name.len()<46 {return false}
+    host_git_hex(name[5..45].clone(),40) && one_of([".pack",".idx",".rev",".bitmap",".mtimes",".keep"],name[45..name.len()].clone())
+}
+
+// Git may consult any relevant pack/loose objects while walking commits.
+// Refuse shared/symlinked object stores and unsupported object metadata rather
+// than relying on the sandbox alone. No traversal outside canonical dirs.
+priv fn host_git_storage_snapshot(r:HostGitReader,mut budget:HostGitBudget) -> str needs {std.sys.Fs,std.sys.Clock} {
+    let root="${r.common}/objects"
+    let stamp=host_git_stamp(root,true)
+    if stamp.is_empty() {return ""}
+    let rows:Vec<str>=[stamp.clone()]
+    let count=0u64
+    for entry in (std.sys.Fs.list(root) ?? return "") {
+        if !host_git_budget_open(mut budget,std.sys.Clock.now()) {return ""}
+        let name=entry.name
+        if name!="info" && name!="pack" && !host_git_hex(name,2) {return ""}
+        let directory="$root/$name"
+        let info=host_git_stamp(directory,true)
+        if info.is_empty() {return ""}
+        rows.push("$name:$info")
+        for file in (std.sys.Fs.list(directory) ?? return "") {
+            if !host_git_budget_open(mut budget,std.sys.Clock.now()) {return ""}
+            count+=1
+            if count>HOST_GIT_STORE_ENTRIES {budget.reason="Confined Git object store exceeds its bounded metadata profile. No source accepted.";return ""}
+            let leaf=file.name
+            if name=="pack" {if !host_git_pack_name(leaf) {return ""}}
+            else if name=="info" {if !one_of(["packs","commit-graph"],leaf) {return ""}}
+            else if !host_git_hex(leaf,38) {return ""}
+            let meta=host_git_stamp("$directory/$leaf",false)
+            if meta.is_empty() {return ""}
+            rows.push("$name/$leaf:$meta")
+        }
+        if host_git_stamp(directory,true)!=info {return ""}
+    }
+    if host_git_stamp(root,true)!=stamp {return ""}
+    rows.sort()
+    workflow_hash(std.json.encode(rows))
+}
+
+priv fn host_git_small_file(path:str) -> str needs {std.sys.Fs} {
+    let stamp=host_git_stamp(path,false)
+    if stamp.is_empty() {return ""}
+    let raw=std.sys.Fs.read_regular_bounded_nofollow(path,8192) ?? return ""
+    if host_git_stamp(path,false)!=stamp {return ""}
+    raw.to_str() ?? ""
+}
+
+priv fn host_git_admin_path(r:HostGitReader) -> str needs {std.sys.Fs} {
+    if r.root==r.work {return r.common.clone()}
+    let pointer=host_git_small_file("${r.work}/.git")
+    if !pointer.starts_with("gitdir: ") || !pointer.ends_with("\n") {return ""}
+    let admin=pointer[8..pointer.len()-1].clone()
+    let parent="${r.common}/worktrees"
+    let leaf=std.path.file_name(admin) ?? return ""
+    if !host_git_name(leaf) || admin!="$parent/$leaf" || !host_git_canonical_dir(parent) || !host_git_canonical_dir(admin) {return ""}
+    if host_git_small_file("$admin/gitdir")!="${r.work}/.git\n" || host_git_small_file("$admin/commondir")!="../..\n" {return ""}
+    admin
+}
+
+priv fn host_git_no_split(path:str) -> bool needs {std.sys.Fs} {
+    if !host_git_canonical_dir(path) {return false}
+    let entries=std.sys.Fs.list(path) ?? return false
+    entries.len()<=HOST_GIT_STORE_ENTRIES && !entries.any(|e| e.name.starts_with("sharedindex."))
+}
+
+// A linked checkout must point to an actual, ordinary registered admin dir
+// within the canonical common store, and that admin's reverse pointer must
+// identify exactly this .git file. Capture the stronger evidence separately
+// without changing the historical review-station-v1 digest.
+priv fn host_git_admin_snapshot(r:HostGitReader) -> str needs {std.sys.Fs} {
+    let admin=host_git_admin_path(r)
+    if admin.is_empty() || !host_git_no_split(r.common) || !host_git_no_split(admin) {return ""}
+    let pointer=""
+    let reverse=""
+    let commondir=""
+    let rows:Vec<str>=[]
+    if r.root!=r.work {
+        let dotgit="${r.work}/.git"
+        pointer=host_git_small_file(dotgit)
+        if !pointer.starts_with("gitdir: ") || !pointer.ends_with("\n") {return ""}
+        if pointer[8..pointer.len()-1]!=admin {return ""}
+        reverse=host_git_small_file("$admin/gitdir")
+        commondir=host_git_small_file("$admin/commondir")
+        if reverse!="$dotgit\n" || commondir!="../..\n" {return ""}
+        for file in [dotgit.clone(),"$admin/gitdir","$admin/commondir"] {
+            let stamp=host_git_stamp(file,false)
+            if stamp.is_empty() {return ""}
+            rows.push(stamp)
+        }
+        if host_git_small_file(dotgit)!=pointer || host_git_small_file("$admin/gitdir")!=reverse || host_git_small_file("$admin/commondir")!=commondir {return ""}
+    }
+    if (try std.sys.Fs.lstat("$admin/config.worktree")) is .Ok(_) || (std.sys.Fs.exists("$admin/config.worktree") ?? true) {return ""}
+    let dir=host_git_stamp(admin,true)
+    if dir.is_empty() {return ""}
+    rows.push(dir)
+    for file in ["$admin/HEAD","$admin/index"] {
+        let stamp=host_git_stamp(file,false)
+        if stamp.is_empty() {return ""}
+        rows.push(stamp)
+    }
+    workflow_hash(std.json.encode([admin,pointer,reverse,commondir,std.json.encode(rows)].to_vec()))
+}
+
+// Snapshot exactly the relevant main/worker HEAD and loose or packed branch
+// references. The rest of packed-refs is still frozen, so unrelated packing
+// or a loose↔packed transition conservatively invalidates this observation.
+priv fn host_git_packed(r:HostGitReader) -> Option<(str,str)> needs {std.sys.Fs} {
+    let path="${r.common}/packed-refs"
+    if !((try std.sys.Fs.lstat(path)) is .Ok(_)) {
+        if (std.sys.Fs.exists(path) ?? true) {return .None}
+        return .Some(("","absent"))
+    }
+    let stamp=host_git_stamp(path,false)
+    if stamp.is_empty() {return .None}
+    let raw=std.sys.Fs.read_regular_bounded_nofollow(path,1048576) ?? return .None
+    if host_git_stamp(path,false)!=stamp {return .None}
+    let words=raw.to_str() ?? return .None
+    .Some((words,"$stamp:${workflow_hash(words)}"))
+}
+
+priv fn host_git_ref_snapshot(common:str,ref:str,packed:str) -> str needs {std.sys.Fs} {
+    if !ref.starts_with("refs/heads/") {return ""}
+    let parts=ref.split("/")
+    if parts.len()<3 || parts.len()>32 || parts.any(|part| !host_git_name(part)) {return ""}
+    let parent=common.clone()
+    let missing=false
+    for i in 0..parts.len()-1 {
+        let entries=std.sys.Fs.list(parent) ?? return ""
+        if entries.len()>HOST_GIT_STORE_ENTRIES {return ""}
+        let exact=entries.any(|e| e.name==parts[i])
+        parent="$parent/${parts[i]}"
+        if (try std.sys.Fs.lstat(parent)) is .Ok(_) {
+            if !exact || !host_git_canonical_dir(parent) {return ""}
+        } else {if (std.sys.Fs.exists(parent) ?? true) {return ""};missing=true;break}
+    }
+    let path="$common/$ref"
+    if !missing && (try std.sys.Fs.lstat(path)) is .Ok(_) {
+        let entries=std.sys.Fs.list(parent) ?? return ""
+        if entries.len()>HOST_GIT_STORE_ENTRIES || !entries.any(|e| e.name==parts[parts.len()-1]) {return ""}
+        let stamp=host_git_stamp(path,false)
+        let text=host_git_small_file(path)
+        if stamp.is_empty() || text.len()!=41 || !text.ends_with("\n") || !host_git_oid(text[0..40].clone()) || host_git_stamp(path,false)!=stamp {return ""}
+        return "$ref:$stamp:${text.trim()}"
+    }
+    if !missing && (std.sys.Fs.exists(path) ?? true) {return ""}
+    let found=""
+    for row in packed.lines() {
+        if row.starts_with("#") || row.starts_with("^") || row.is_empty() {continue}
+        let pair=row.split(" ")
+        if pair.len()!=2 {return ""}
+        if pair[1]==ref {if !found.is_empty() || !host_git_oid(pair[0]) {return ""};found=pair[0].clone()}
+    }
+    if found.is_empty() {""} else {"$ref:packed:$found"}
+}
+
+priv fn host_git_head_snapshot(r:HostGitReader,path:str,packed:str) -> str needs {std.sys.Fs} {
+    let stamp=host_git_stamp(path,false)
+    let raw=host_git_small_file(path)
+    if stamp.is_empty() || !raw.ends_with("\n") || host_git_stamp(path,false)!=stamp {return ""}
+    let value=raw[0..raw.len()-1].clone()
+    if host_git_oid(value) {return "$stamp:$value"}
+    if !value.starts_with("ref: ") {return ""}
+    let observed=host_git_ref_snapshot(r.common,value[5..value.len()].clone(),packed)
+    if observed.is_empty() {""} else {"$stamp:$observed"}
+}
+
+priv fn host_git_refs_snapshot(r:HostGitReader) -> str needs {std.sys.Fs} {
+    if !host_git_canonical_dir("${r.common}/refs") || !host_git_canonical_dir("${r.common}/refs/heads") {return ""}
+    let admin=host_git_admin_path(r)
+    if admin.is_empty() {return ""}
+    let (packed,stamp)=host_git_packed(r) ?? return ""
+    let main=host_git_head_snapshot(r,"${r.common}/HEAD",packed)
+    let work=host_git_head_snapshot(r,"$admin/HEAD",packed)
+    let (_,after)=host_git_packed(r) ?? return ""
+    if main.is_empty() || work.is_empty() || after!=stamp {return ""}
+    workflow_hash(std.json.encode([stamp,main,work].to_vec()))
+}
+
+priv fn host_git_config_snapshot(r:HostGitReader,mut budget:HostGitBudget) -> str needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if !host_git_budget_open(mut budget,std.sys.Clock.now()) || !host_git_reader_ok(r) {return ""}
+    let admin=host_git_admin_snapshot(r)
+    let storage=host_git_storage_snapshot(r,mut budget)
+    let refs=host_git_refs_snapshot(r)
+    if admin.is_empty() || storage.is_empty() || refs.is_empty() {return ""}
+    for path in ["${r.common}/shallow","${r.common}/config.worktree","${r.common}/objects/info/alternates","${r.common}/objects/info/http-alternates","${r.common}/info/grafts","${r.common}/info/sparse-checkout"] {
+        if (try std.sys.Fs.lstat(path)) is .Ok(_) || (std.sys.Fs.exists(path) ?? true) {return ""}
+    }
+    let raw=std.sys.Fs.read_regular_bounded_nofollow("${r.common}/config",65536) ?? return ""
+    let meta=std.sys.Fs.lstat("${r.common}/config") ?? return ""
+    if !(meta.kind is .File) || meta.nlink!=1 {return ""}
+    let config=host_git_read(r,mut budget,"config") ?? return ""
+    if !host_git_config_ok(config) {return ""}
+    let again=std.sys.Fs.read_regular_bounded_nofollow("${r.common}/config",65536) ?? return ""
+    if raw.view_of()!=again.view_of() || (std.sys.Fs.lstat("${r.common}/config") ?? return "")!=meta {return ""}
+    if host_git_admin_snapshot(r)!=admin || host_git_refs_snapshot(r)!=refs || !host_git_budget_open(mut budget,std.sys.Clock.now()) {return ""}
+    workflow_hash(std.json.encode([admin,storage,refs,std.enc.hex_str(std.crypto.sha256(raw.view_of()))].to_vec()))
+}
+
+priv fn host_git_hash(kind:str,raw:Vec<u8>) -> str {
+    let h=std.crypto.Sha1.new()
+    let header=std.bytes.of_str("$kind ${raw.len()}\u{0}")
+    h.update(header.view_of())
+    h.update(raw.view_of())
+    std.enc.hex_str(h.finish())
+}
+
+// ASCII-only names are deliberate for the initial profile: no Unicode or
+// filesystem case-normalization ambiguity, traversal, Git administration,
+// links, gitlinks, or special modes. Check every component case-insensitively.
+priv fn host_git_name(name:str) -> bool {
+    if name.is_empty() || name.len()>128 || name=="." || name==".." || name.lower()==".git" {return false}
+    for c in name.chars() {
+        if !(c>='a' && c<='z' || c>='A' && c<='Z' || c>='0' && c<='9' || c=='.' || c=='_' || c=='-') {return false}
+    }
+    true
+}
+
+priv fn host_git_manifest(r:HostGitReader,mut budget:HostGitBudget,oid:str,prefix:str,depth:u64,mut out:HostGitTree) -> bool needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if depth>32 || !host_git_oid(oid) {return false}
+    let raw=host_git_read(r,mut budget,"tree",oid) ?? return false
+    if raw.len()>524288 || host_git_hash("tree",raw)!=oid {return false}
+    let at=0u64
+    let names:Vec<str>=[]
+    while at<raw.len() {
+        if !host_git_budget_open(mut budget,std.sys.Clock.now()) {return false}
+        if out.entries>=HOST_GIT_FILES*2 {return false}
+        out.entries+=1
+        let space=at
+        while space<raw.len() && raw[space]!=32u8 {space+=1}
+        if space==raw.len() {return false}
+        let mode=std.bytes.to_str(raw[at..space]) ?? return false
+        let end=space+1
+        while end<raw.len() && raw[end]!=0u8 {end+=1}
+        if end>=raw.len() || end+21>raw.len() {return false}
+        let name=std.bytes.to_str(raw[space+1..end]) ?? return false
+        if !host_git_name(name) || names.contains(name.lower()) {return false}
+        names.push(name.lower())
+        let id=std.enc.hex_str(raw[end+1..end+21])
+        at=end+21
+        let path=if prefix.is_empty() {name.clone()} else {"$prefix/$name"}
+        if mode=="40000" {if !host_git_manifest(r,mut budget,id,path,depth+1,mut out) {return false};continue}
+        if mode!="100644" && mode!="100755" {return false}
+        if out.files.len()>=HOST_GIT_FILES {return false}
+        let blob=host_git_read(r,mut budget,"blob",id) ?? return false
+        if blob.len()>HOST_GIT_TOTAL-out.total || host_git_hash("blob",blob)!=id {return false}
+        out.total+=blob.len()
+        out.files.push(HostGitEntry {path,oid:id,executable:mode=="100755",bytes:blob})
+    }
+    true
+}
+
+priv fn host_git_tree(r:HostGitReader,mut budget:HostGitBudget,head:str) -> Option<HostGitTree> needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if !host_git_oid(head) || host_git_config_snapshot(r,mut budget).is_empty() {return .None}
+    let got=host_git_read(r,mut budget,"commit",head) ?? return .None
+    if host_git_hash("commit",got)!=head || got.len()<46 {return .None}
+    let first=std.bytes.to_str(got[0..46]) ?? return .None
+    if !first.starts_with("tree ") || !first.ends_with("\n") {return .None}
+    let tree=first[5..45].clone()
+    let result=HostGitTree {head:head.clone(),tree:tree.clone(),files:[]}
+    if !host_git_manifest(r,mut budget,tree,"",0,mut result) || result.files.is_empty() {return .None}
+    .Some(result)
+}
+
+// Descriptor-relative, nofollow walks; no external path can be substituted
+// by symlinking a parent component. New files use O_EXCL and O_NOFOLLOW.
+priv fn host_git_materialize_file(dir:std.os.DirFd,parts:Vec<str>,index:u64,e:HostGitEntry) -> bool needs {std.os.Libc,std.sys.Fs} {
+    let name=parts[index]
+    if !host_git_name(name) {return false}
+    let raw=std.bytes.of_str(name)
+    if index+1<parts.len() {
+        let child=dir.open_dir_at_nofollow(name) ?? {
+            dir.mkdir_at_bytes(raw.view_of(),448u32) ?? return false
+            dir.open_dir_at_nofollow(name) ?? return false
+        }
+        defer child.close_quiet()
+        return host_git_materialize_file(child,parts,index+1,e)
+    }
+    let f=dir.open_at_bytes(raw.view_of(),std.os.O_WRONLY|std.os.O_CREAT|std.os.O_EXCL|std.os.o_nofollow(),384u32) ?? return false
+    defer std.os.close_quiet(move f)
+    let at=0u64
+    while at<e.bytes.len() {
+        let n=std.sys.Fs.write_at(f,at,e.bytes[at..e.bytes.len()]) ?? return false
+        if n==0 {return false}
+        at+=n
+    }
+    std.sys.set_file_mode(f,if e.executable {448u32} else {384u32}) ?? return false
+    let meta=std.sys.Fs.stat_fd(f) ?? return false
+    meta.kind is .File && meta.nlink==1 && meta.len==e.bytes.len()
+}
+
+priv fn host_git_materialize(parent:str,leaf:str,manifest:HostGitTree) -> bool needs {std.sys.Fs,std.os.Libc} {
+    if !(std.os.macos() || std.os.linux()) || !host_git_name(leaf) || !host_git_canonical_dir(parent) || manifest.files.is_empty() {return false}
+    // The caller supplies a unique private parent, never the original repo.
+    let meta=std.sys.Fs.lstat(parent) ?? return false
+    if meta.mode & 0o077u16!=0 {return false}
+    let root=std.os.DirFd.open_dir_nofollow(parent) ?? return false
+    defer root.close_quiet()
+    let name=std.bytes.of_str(leaf)
+    root.mkdir_at_bytes(name.view_of(),448u32) ?? return false
+    let dst=root.open_dir_at_nofollow(leaf) ?? return false
+    defer dst.close_quiet()
+    for e in manifest.files {if !host_git_materialize_file(dst,e.path.split("/"),0,e) {return false}}
+    true
+}
+
+priv fn host_git_verify_file(dir:std.os.DirFd,parts:Vec<str>,index:u64,e:HostGitEntry) -> bool needs {std.os.Libc,std.sys.Fs} {
+    let name=parts[index]
+    if !host_git_name(name) {return false}
+    if index+1<parts.len() {
+        let child=dir.open_dir_at_nofollow(name) ?? return false
+        defer child.close_quiet()
+        return host_git_verify_file(child,parts,index+1,e)
+    }
+    let raw=std.bytes.of_str(name)
+    let f=dir.open_at_bytes(raw.view_of(),std.os.O_RDONLY|std.os.O_NONBLOCK|std.os.o_nofollow(),0u32) ?? return false
+    defer std.os.close_quiet(move f)
+    let before=std.sys.Fs.stat_fd(f) ?? return false
+    if !(before.kind is .File) || before.nlink!=1 || before.len!=e.bytes.len() || (before.mode & 0o7000u16)!=0 || ((before.mode & 0o100u16)!=0)!=e.executable {return false}
+    let got=std.bytes.Bytes.new()
+    let n=std.sys.Fs.read_at(f,0,before.len,mut got) ?? return false
+    n==before.len && got.view_of()==e.bytes.view_of() && (std.sys.Fs.stat_fd(f) ?? return false)==before
+}
+
+priv fn host_git_verify_files(path:str,manifest:HostGitTree,mut budget:HostGitBudget) -> bool needs {std.sys.Fs,std.os.Libc,std.sys.Clock} {
+    if !host_git_canonical_dir(path) {return false}
+    let root=std.os.DirFd.open_dir_nofollow(path) ?? return false
+    defer root.close_quiet()
+    for e in manifest.files {if !host_git_budget_open(mut budget,std.sys.Clock.now()) || !host_git_verify_file(root,e.path.split("/"),0,e) {return false}}
+    host_git_budget_open(mut budget,std.sys.Clock.now())
+}
+
+priv fn host_git_index_matches(raw:Vec<u8>,manifest:HostGitTree) -> bool {
+    let at=0u64
+    let count=0u64
+    let names:Vec<str>=[]
+    for i in 0..raw.len() {
+        if raw[i]!=0u8 {continue}
+        let row=std.bytes.to_str(raw[at..i]) ?? return false
+        at=i+1
+        let tab=row.find("\t") ?? return false
+        let fields=row[0..tab].clone().split(" ")
+        let path=row[tab+1..row.len()].clone()
+        if fields.len()!=3 || fields[2]!="0" || names.contains(path) {return false}
+        names.push(path.clone())
+        if !manifest.files.any(|e| e.path==path && e.oid==fields[1] && fields[0]==if e.executable {"100755"} else {"100644"}) {return false}
+        count+=1
+    }
+    at==raw.len() && count==manifest.files.len()
+}
+
+// No status/refresh or filters: index must be the committed manifest and raw
+// file contents/modes match, with no untracked (including ignored) files.
+priv fn host_git_clean(r:HostGitReader,mut budget:HostGitBudget,manifest:HostGitTree) -> bool needs {std.sys.Fs,std.sys.Process,std.os.Libc,std.sys.Clock} {
+    let head=host_git_read(r,mut budget,"head") ?? return false
+    if (std.bytes.to_str(head.view_of()) ?? "").trim()!=manifest.head {return false}
+    let index=host_git_read(r,mut budget,"index") ?? return false
+    let others=host_git_read(r,mut budget,"others") ?? return false
+    others.is_empty() && host_git_index_matches(index,manifest) && host_git_verify_files(r.work,manifest,mut budget)
+}
+
+// Exact existing station proof. No ambient source Git helper or writable Git
+// checkout is used here. The caller still needs a frozen owner-approved job.
+priv fn host_git_words(r:HostGitReader,mut budget:HostGitBudget,kind:str) -> str needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let raw=host_git_read(r,mut budget,kind) ?? return ""
+    (std.bytes.to_str(raw.view_of()) ?? "").trim()
+}
+
+priv fn host_git_config_value(raw:Vec<u8>,key:str) -> str {
+    let at=0u64
+    let result=""
+    let count=0u64
+    for i in 0..raw.len() {
+        if raw[i]!=0u8 {continue}
+        let row=std.bytes.to_str(raw[at..i]) ?? return ""
+        at=i+1
+        let split=row.find("\n") ?? return ""
+        if row[0..split]==key {result=row[split+1..row.len()].clone();count+=1}
+    }
+    if count==1 {result} else {""}
+}
+
+priv fn host_git_file_id(path:str,want_dir:bool) -> str needs {std.sys.Fs} {
+    let meta=std.sys.Fs.lstat(path) ?? return ""
+    if want_dir {if !(meta.kind is .Dir) {return ""}}
+    else {if !(meta.kind is .File) || meta.nlink!=1 {return ""}}
+    if meta.dev==0 || meta.inode==0 {return ""}
+    "${meta.dev}:${meta.inode}"
+}
+
+priv fn host_git_station_matches(r:HostGitReader,mut budget:HostGitBudget,tree:str,start:str,head:str,proof:ReviewProof) -> bool needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if !host_git_reader_ok(r) || r.root==r.work || !valid_label(tree) || !host_git_oid(start) || !workflow_proof_ok(head,proof) || !host_git_oid(head) || !host_git_oid(proof.base) {return false}
+    if (std.sys.Fs.exists("${r.work}.threadlane-preparing") ?? true) {return false}
+    let config=host_git_read(r,mut budget,"config") ?? return false
+    if !host_git_config_ok(config) {return false}
+    let key="branch.${branch(tree)}."
+    if host_git_config_value(config,"${key}threadlane-owned")!=start || host_git_config_value(config,"${key}threadlane-base")!=start || host_git_config_value(config,"$key$REVIEW_BASE")!=proof.base {return false}
+    if host_git_words(r,mut budget,"branch")!="refs/heads/${branch(tree)}" || host_git_words(r,mut budget,"head")!=head || host_git_words(r,mut budget,"common")!=r.common || host_git_words(r,mut budget,"top")!=r.work {return false}
+    if host_git_read(r,mut budget,"ancestor","${proof.base}:$head").is_none() || host_git_read(r,mut budget,"ancestor","$start:$head").is_none() {return false}
+    let main=HostGitReader {work:r.root.clone(),..r.clone()}
+    if host_git_words(main,mut budget,"top")!=r.root || host_git_words(main,mut budget,"common")!=r.common {return false}
+    let roots=host_git_words(main,mut budget,"roots")
+    if roots.is_empty() {return false}
+    // remote get-url is a local config read only; missing origin is valid.
+    let observed_origin=host_git_words(main,mut budget,"origin")
+    if !host_git_config_value(config,"remote.origin.url").is_empty() && observed_origin.is_empty() {return false}
+    let origin=mapped_identity_digest(observed_origin,roots)
+    let folder=host_git_file_id(r.root,true)
+    let metadata=host_git_file_id(r.common,true)
+    let checkout=host_git_file_id(r.work,true)
+    let dotgit=host_git_file_id("${r.work}/.git",false)
+    if folder.is_empty() || metadata.is_empty() || checkout.is_empty() || dotgit.is_empty() {return false}
+    review_station_digest(r.root,r.common,r.work,folder,metadata,checkout,dotgit,origin,tree)==proof.identity
+}
+
+priv fn host_git_station_capture(home:str,repo:str,tree:str,start:str,head:str,proof:ReviewProof,empty:str,mut budget:HostGitBudget,linux_tools:Option<HostGitLinuxTools>=.None) -> Option<HostGitTree> needs {std.sys.Fs,std.sys.Process,std.os.Libc,std.sys.Clock} {
+    if !host_git_canonical_dir(home) || !valid_label(tree) {return .None}
+    let root=std.sys.Fs.resolve(repo) ?? return .None
+    let work=tree_path(home,tree)
+    let r=HostGitReader {root:root.clone(),common:"$root/.git",work,empty:empty.clone(),linux_tools:linux_tools.clone()}
+    let admin=host_git_admin_snapshot(r)
+    let before=host_git_config_snapshot(r,mut budget)
+    if admin.is_empty() || before.is_empty() || !host_git_station_matches(r,mut budget,tree,start,head,proof) {return .None}
+    let manifest=host_git_tree(r,mut budget,head) ?? return .None
+    if !host_git_clean(r,mut budget,manifest) || !host_git_station_matches(r,mut budget,tree,start,head,proof) || host_git_admin_snapshot(r)!=admin || host_git_config_snapshot(r,mut budget)!=before || !host_git_budget_open(mut budget,std.sys.Clock.now()) {return .None}
+    manifest.admin=admin
+    manifest.source_snapshot=before
+    .Some(manifest)
+}
+
+// Test-only source capture. This is deliberately not a station-proof API;
+// the eventual caller must bind and revalidate the exact existing proof and
+// directory file IDs, and perform the native sandbox capability probes.
+priv fn host_git_fixture_capture(r:HostGitReader,head:str,mut budget:HostGitBudget) -> Option<HostGitTree> needs {std.sys.Fs,std.sys.Process,std.os.Libc,std.sys.Clock} {
+    let before=host_git_config_snapshot(r,mut budget)
+    if before.is_empty() {return .None}
+    let manifest=host_git_tree(r,mut budget,head) ?? return .None
+    if !host_git_clean(r,mut budget,manifest) || host_git_config_snapshot(r,mut budget)!=before || !host_git_budget_open(mut budget,std.sys.Clock.now()) {return .None}
+    manifest.source_snapshot=before
+    .Some(manifest)
+}
+
+priv fn host_git_test_capture(r:HostGitReader,head:str) -> Option<HostGitTree> needs {std.sys.Fs,std.sys.Process,std.os.Libc,std.sys.Clock} {
+    let budget=host_git_budget()
+    host_git_fixture_capture(r,head,mut budget)
+}
+
+priv fn host_git_test_station(home:str,repo:str,tree:str,start:str,head:str,proof:ReviewProof,empty:str) -> Option<HostGitTree> needs {std.sys.Fs,std.sys.Process,std.os.Libc,std.sys.Clock} {
+    let budget=host_git_budget()
+    host_git_station_capture(home,repo,tree,start,head,proof,empty,mut budget)
+}
+
+priv fn host_git_test_verify(path:str,manifest:HostGitTree) -> bool needs {std.sys.Fs,std.os.Libc,std.sys.Clock} {
+    let budget=host_git_budget()
+    host_git_verify_files(path,manifest,mut budget)
+}
+
+test "confined Git raw objects materialize independent exact files and refuse hostile config" {
+    provide {std.sys.Host,std.os.Libc} {
+        if !std.os.macos() || !(std.sys.Fs.exists(HOST_GIT_EXE) ?? false) {return}
+        let tmp=std.test.TempDir.with_prefix("threadlane-host-git-")?
+        defer tmp.close_quiet()
+        let folder=std.sys.Fs.resolve(tmp.path())?
+        let repo="$folder/repo"
+        let empty="$folder/empty"
+        let output="$folder/output"
+        for d in [repo.clone(),empty.clone(),output.clone()] {std.sys.Fs.create_dir_mode(d,448u32)?}
+        assert git(repo,["init","--quiet","-b","main"]).status==DONE
+        assert save_projects("$repo/a.txt","hello\n")
+        assert save_projects("$repo/.gitignore","ignored\n")
+        std.sys.Fs.make_dir_all("$repo/sub")?
+        assert save_projects("$repo/sub/run.sh","#!/bin/sh\nexit 0\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","755","$repo/sub/run.sh"])).status==DONE
+        assert git(repo,["add","."]).status==DONE && git(repo,["commit","-m","Fixture"]).status==DONE
+        let head=git(repo,["rev-parse","HEAD"]).output
+        let reader=HostGitReader {root:repo.clone(),common:"$repo/.git",work:repo.clone(),empty}
+        assert host_git_reader_ok(reader)
+        let denied=std.sys.run_bytes(host_git_sandbox(reader,["/bin/sh","-c","touch '$folder/shell-marker'"]),1024)?
+        assert !(denied.status is .Code {code:0}) && !(std.sys.Fs.exists("$folder/shell-marker") ?? true)
+        assert host_git_args("status","").is_empty() && host_git_args("blob","--filter").is_empty()
+        let original_config=std.sys.Fs.read_text("$repo/.git/config")?
+        // Git itself may not write the source, even if a command somehow
+        // escaped the fixed builtin selector. The test invokes the profile directly.
+        let mutation=std.sys.run_bytes(host_git_sandbox(reader,[HOST_GIT_EXE,"-C",repo.clone(),"config","core.testMarker","forbidden"]),1024)?
+        assert !(mutation.status is .Code {code:0}) && std.sys.Fs.read_text("$repo/.git/config")?==original_config
+        let outside="$folder/outside-marker"
+        assert save_projects(outside,"synthetic sentinel")
+        let alias="/System/Volumes/Data$outside"
+        assert std.sys.Fs.read_text(alias)?=="synthetic sentinel"
+        let allowed=std.sys.run_bytes(host_git_sandbox(reader,[HOST_GIT_EXE,"-C",repo.clone(),"hash-object","--no-filters","$repo/a.txt"]),1024)?
+        assert allowed.status is .Code {code:0}
+        for name in [outside.clone(),alias] {
+            let blocked=std.sys.run_bytes(host_git_sandbox(reader,[HOST_GIT_EXE,"-C",repo.clone(),"hash-object","--no-filters",name.clone()]),1024)?
+            assert !(blocked.status is .Code {code:0})
+        }
+        let manifest=host_git_test_capture(reader,head) ?? fail bsqlite.Error.Corrupt
+        assert manifest.files.len()==3
+        assert host_git_materialize(output,"first",manifest) && host_git_test_verify("$output/first",manifest)
+        assert !host_git_materialize(output,"first",manifest)
+        assert !(std.sys.Fs.exists("$output/first/.git") ?? true)
+        let original=std.sys.Fs.read_text("$repo/a.txt")?
+        assert save_projects("$output/first/a.txt","candidate changed")
+        assert std.sys.Fs.read_text("$repo/a.txt")?==original
+        assert host_git_materialize(output,"second",manifest) && host_git_test_verify("$output/second",manifest)
+        assert save_projects("$repo/ignored","untracked ignored")
+        assert host_git_test_capture(reader,head).is_none()
+        std.sys.Fs.remove("$repo/ignored")?
+        assert save_projects("$repo/a.txt","dirty")
+        assert host_git_test_capture(reader,head).is_none()
+        assert save_projects("$repo/a.txt",original)
+        assert host_git_test_capture(reader,head).is_some()
+        // A same-root symlink is still unsupported: the read-only sandbox
+        // alone cannot attest alternate object/admin identities.
+        let objects="$repo/.git/objects"
+        let saved_objects="$repo/copied-objects"
+        assert execute(std.sys.argv_command(["/bin/mv",objects.clone(),saved_objects.clone()])).status==DONE
+        assert execute(std.sys.argv_command(["/bin/ln","-s",saved_objects.clone(),objects.clone()])).status==DONE
+        assert host_git_test_capture(reader,head).is_none()
+        std.sys.Fs.remove(objects)?
+        assert execute(std.sys.argv_command(["/bin/mv",saved_objects,objects.clone()])).status==DONE
+        let pack="$objects/pack"
+        let saved_pack="$repo/copied-pack"
+        assert execute(std.sys.argv_command(["/bin/mv",pack.clone(),saved_pack.clone()])).status==DONE
+        assert execute(std.sys.argv_command(["/bin/ln","-s",saved_pack.clone(),pack.clone()])).status==DONE
+        assert host_git_test_capture(reader,head).is_none()
+        std.sys.Fs.remove(pack)?
+        assert execute(std.sys.argv_command(["/bin/mv",saved_pack,pack])).status==DONE
+        let loose="$objects/${head[0..2]}/${head[2..head.len()]}"
+        let alias_object="$folder/object-hardlink"
+        assert execute(std.sys.argv_command(["/bin/ln",loose,alias_object.clone()])).status==DONE
+        assert host_git_test_capture(reader,head).is_none()
+        std.sys.Fs.remove(alias_object)?
+        assert host_git_test_capture(reader,head).is_some()
+        // Packed-only main ref is supported, but symlink/hardlink aliases
+        // and a real split index must not supply exact source evidence.
+        assert git(repo,["pack-refs","--all"]).status==DONE
+        assert host_git_test_capture(reader,head).is_some()
+        let packed_alias="$folder/packed-hardlink"
+        assert execute(std.sys.argv_command(["/bin/ln","$repo/.git/packed-refs",packed_alias.clone()])).status==DONE
+        assert host_git_test_capture(reader,head).is_none()
+        std.sys.Fs.remove(packed_alias)?
+        let loose_ref="$repo/.git/refs/heads/main"
+        let fake_ref="$folder/fake-ref"
+        assert save_projects(fake_ref,"$head\n")
+        assert execute(std.sys.argv_command(["/bin/ln","-s",fake_ref,loose_ref.clone()])).status==DONE
+        assert host_git_test_capture(reader,head).is_none()
+        std.sys.Fs.remove(loose_ref)?
+        assert host_git_test_capture(reader,head).is_some()
+        assert git(repo,["update-index","--split-index"]).status==DONE
+        assert host_git_test_capture(reader,head).is_none()
+        assert git(repo,["update-index","--no-split-index"]).status==DONE
+        // These names were created only by the previous synthetic Git command.
+        for e in std.sys.Fs.list("$repo/.git")? {if e.name.starts_with("sharedindex.") {std.sys.Fs.remove("$repo/.git/${e.name}")?}}
+        assert host_git_test_capture(reader,head).is_some()
+        let marker="$folder/config-marker"
+        let script="$folder/marker.sh"
+        assert save_projects(script,"#!/bin/sh\n/usr/bin/touch '$marker'\nexit 0\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700",script.clone()])).status==DONE
+        assert git(repo,["config","core.fsmonitor",script.clone()]).status==DONE
+        assert host_git_test_capture(reader,head).is_none() && !(std.sys.Fs.exists(marker) ?? true)
+        assert git(repo,["config","--unset","core.fsmonitor"]).status==DONE
+        assert git(repo,["config","filter.evil.clean",script.clone()]).status==DONE
+        assert save_projects("$repo/.gitattributes","*.txt filter=evil\n")
+        assert host_git_test_capture(reader,head).is_none() && !(std.sys.Fs.exists(marker) ?? true)
+        std.sys.Fs.remove("$repo/.gitattributes")?
+        assert git(repo,["config","--unset","filter.evil.clean"]).status==DONE
+        let include="$folder/included-config"
+        assert save_projects(include,"[core]\n\tfsmonitor = $script\n")
+        assert git(repo,["config","include.path",include]).status==DONE
+        assert host_git_test_capture(reader,head).is_none() && !(std.sys.Fs.exists(marker) ?? true)
+        assert git(repo,["config","--unset","include.path"]).status==DONE
+        assert host_git_test_capture(reader,head).is_some()
+        // A many-entry manifest cannot continue after the shared command
+        // budget expires, even though each individual Git command is fast.
+        for n in 0..16u64 {assert save_projects("$repo/file-$n.txt","bounded")}
+        assert git(repo,["add","."]).status==DONE && git(repo,["commit","-m","Many files"]).status==DONE
+        let many=git(repo,["rev-parse","HEAD"]).output
+        let budget=HostGitBudget {until:std.sys.Clock.now()+HOST_GIT_DEADLINE,commands:HOST_GIT_COMMANDS-8}
+        assert host_git_fixture_capture(reader,many,mut budget).is_none()
+        assert budget.commands==HOST_GIT_COMMANDS && budget.reason.contains("command count")
+        let expired=HostGitBudget {until:std.sys.Clock.now()}
+        assert host_git_fixture_capture(reader,many,mut expired).is_none() && expired.commands==0 && expired.reason.contains("deadline")
+        assert host_git_test_capture(reader,many).is_some()
+        assert execute(std.sys.argv_command(["/bin/ln","-s",outside.clone(),"$repo/linked"])).status==DONE
+        assert git(repo,["add","linked"]).status==DONE && git(repo,["commit","-m","Unsupported link"]).status==DONE
+        let linked_head=git(repo,["rev-parse","HEAD"]).output
+        assert host_git_test_capture(reader,linked_head).is_none()
+        assert std.sys.Fs.read_text(outside)?=="synthetic sentinel"
+    }
+}
+
+test "confined Git exact station proof refuses same-head replacement and source links" {
+    provide {std.sys.Host,std.os.Libc} {
+        if !std.os.macos() || !(std.sys.Fs.exists(HOST_GIT_EXE) ?? false) {return}
+        let tmp=std.test.TempDir.with_prefix("threadlane-host-git-station-")?
+        defer tmp.close_quiet()
+        let folder=std.sys.Fs.resolve(tmp.path())?
+        let repo="$folder/repo"
+        let home="$folder/home"
+        let empty="$folder/empty"
+        for d in [repo.clone(),home.clone(),empty.clone()] {std.sys.Fs.create_dir_mode(d,448u32)?}
+        assert git(repo,["init","--quiet","-b","main"]).status==DONE
+        assert save_projects("$repo/file.txt","station bytes")
+        assert git(repo,["add","file.txt"]).status==DONE && git(repo,["commit","-m","Fixture"]).status==DONE
+        let head=git(repo,["rev-parse","HEAD"]).output
+        let name="fixture"
+        let work=tree_path(home,name)
+        std.sys.Fs.make_dir_all("$home/.threadlane-worktrees")?
+        assert git(repo,["worktree","add","--quiet","-b",branch(name),work.clone(),head.clone()]).status==DONE
+        for key in ["threadlane-owned","threadlane-base",REVIEW_BASE] {assert git(repo,["config","branch.${branch(name)}.$key",head.clone()]).status==DONE}
+        let proof=review_checkout_proof(home,repo,name)
+        assert workflow_proof_ok(head,proof)
+        let first=host_git_test_station(home,repo,name,head,head,proof,empty) ?? fail bsqlite.Error.Corrupt
+        assert workflow_digest_ok(first.admin) && workflow_digest_ok(first.source_snapshot)
+        let reader=HostGitReader {root:repo.clone(),common:"$repo/.git",work:work.clone(),empty:empty.clone()}
+        let refs_before=host_git_refs_snapshot(reader)
+        assert workflow_digest_ok(refs_before)
+        // Changing the main HEAD to another ref at the same SHA changes
+        // the new frozen observation even though historical roots agree.
+        assert git(repo,["branch","other",head.clone()]).status==DONE
+        assert git(repo,["symbolic-ref","HEAD","refs/heads/other"]).status==DONE
+        assert host_git_refs_snapshot(reader)!=refs_before
+        assert git(repo,["symbolic-ref","HEAD","refs/heads/main"]).status==DONE
+        assert host_git_test_station(home,repo,name,head,head,proof,empty).is_some()
+        let ref_alias="$folder/branch-hardlink"
+        assert execute(std.sys.argv_command(["/bin/ln","$repo/.git/refs/heads/${branch(name)}",ref_alias.clone()])).status==DONE
+        assert host_git_test_station(home,repo,name,head,head,proof,empty).is_none()
+        std.sys.Fs.remove(ref_alias)?
+        assert host_git_test_station(home,repo,name,head,head,proof,empty).is_some()
+        let pointer=std.sys.Fs.read_text("$work/.git")?
+        let admin=pointer[8..pointer.len()-1].clone()
+        let reverse=std.sys.Fs.read_text("$admin/gitdir")?
+        assert save_projects("$admin/gitdir","$folder/another/.git\n")
+        assert host_git_test_station(home,repo,name,head,head,proof,empty).is_none()
+        assert save_projects("$admin/gitdir",reverse)
+        assert host_git_test_station(home,repo,name,head,head,proof,empty).is_some()
+        let saved_admin="$repo/copied-admin"
+        assert execute(std.sys.argv_command(["/bin/mv",admin.clone(),saved_admin.clone()])).status==DONE
+        assert execute(std.sys.argv_command(["/bin/ln","-s",saved_admin.clone(),admin.clone()])).status==DONE
+        assert host_git_test_station(home,repo,name,head,head,proof,empty).is_none()
+        std.sys.Fs.remove(admin)?
+        assert execute(std.sys.argv_command(["/bin/mv",saved_admin,admin])).status==DONE
+        assert host_git_test_station(home,repo,name,head,head,proof,empty).is_some()
+        assert save_projects("$work/file.txt","dirty")
+        assert host_git_test_station(home,repo,name,head,head,proof,empty).is_none()
+        assert save_projects("$work/file.txt","station bytes")
+        std.sys.Fs.remove("$work/file.txt")?
+        assert execute(std.sys.argv_command(["/bin/ln","$repo/file.txt","$work/file.txt"])).status==DONE
+        assert host_git_test_station(home,repo,name,head,head,proof,empty).is_none()
+        std.sys.Fs.remove("$work/file.txt")?
+        assert execute(std.sys.argv_command(["/bin/ln","-s","$repo/file.txt","$work/file.txt"])).status==DONE
+        assert host_git_test_station(home,repo,name,head,head,proof,empty).is_none()
+        std.sys.Fs.remove("$work/file.txt")?
+        assert save_projects("$work/file.txt","station bytes")
+        assert host_git_test_station(home,repo,name,head,head,proof,empty).is_some()
+        assert git(repo,["worktree","remove",work.clone()]).status==DONE
+        assert git(repo,["worktree","add","--quiet",work.clone(),branch(name)]).status==DONE
+        assert host_git_test_station(home,repo,name,head,head,proof,empty).is_none()
+        assert git(repo,["worktree","remove",work]).status==DONE
+    }
+}
+
+// No native process is launched by these pure aggregate-boundary assertions.
+test "confined Git aggregate deadline and output accounting fail closed" {
+    let b=HostGitBudget {until:10,bytes:HOST_GIT_CAPTURE_BYTES-2}
+    assert host_git_budget_open(mut b,9)
+    assert !host_git_budget_result(mut b,9,3,false) && b.reason.contains("output limit")
+    let t=HostGitBudget {until:10}
+    assert !host_git_budget_open(mut t,10) && t.commands==0 && t.reason.contains("deadline")
+    let n=HostGitBudget {until:10,commands:HOST_GIT_COMMANDS}
+    assert !host_git_budget_open(mut n,1) && n.reason.contains("command count")
+}

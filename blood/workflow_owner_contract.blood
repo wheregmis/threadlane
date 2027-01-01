@@ -1,0 +1,350 @@
+namespace threadlane
+
+// The sole native hub attempt journal. Private DesktopGesture and Executor
+// values are not credentials: only the window-private native owner reducer
+// and the exact enrolled, host-key-pinned SSH adapter may call them. Linked,
+// phone and generic agent actions cannot allocate this authority. Generic
+// relay unauthorized responses do not establish worker quiescence.
+const OWNER_PREVIEW_TTL: u64 = 300
+const OWNER_CLAIM_TTL: u64 = 900
+const OWNER_CHECK_TABLE: str = "CREATE TABLE IF NOT EXISTS workflow_owner_check_authorization(
+ nonce TEXT PRIMARY KEY,
+ profile TEXT NOT NULL,
+ source_run INTEGER NOT NULL,
+ request TEXT NOT NULL,
+ digest TEXT NOT NULL,
+ approved_at INTEGER NOT NULL,
+ expires_at INTEGER NOT NULL,
+ state TEXT NOT NULL,
+ claimed_at INTEGER NOT NULL DEFAULT 0,
+ deadline INTEGER NOT NULL DEFAULT 0,
+ attempted_at INTEGER NOT NULL DEFAULT 0,
+ terminal_at INTEGER NOT NULL DEFAULT 0,
+ observation TEXT NOT NULL DEFAULT '',
+ terminal TEXT NOT NULL DEFAULT '',
+ acknowledged_at INTEGER NOT NULL DEFAULT 0,
+ last_remote TEXT NOT NULL DEFAULT '',
+ checked_at INTEGER NOT NULL DEFAULT 0
+)"
+
+@derive(std.Json) priv struct OwnerCheckPreview {
+    profile: HostCheckProfile
+    nonce: str
+    shown_at: u64
+    expires_at: u64
+}
+
+priv enum CheckOrigin { DesktopGesture, LinkedWish, Phone, Cli, Management, GenericOption, Executor, Unknown }
+
+priv fn owner_context(p:HostCheckProfile,origin:CheckOrigin,boundary:str,executor:bool=false) -> bool {
+    host_check_profile_ok(p) && workflow_digest_ok(boundary) && boundary==p.owner_scope &&
+        (if executor {origin is .Executor} else {origin is .DesktopGesture})
+}
+
+priv fn owner_preview(p:HostCheckProfile,nonce:str,now:u64,origin:CheckOrigin,boundary:str) -> Option<OwnerCheckPreview> {
+    if !owner_context(p,origin,boundary) || !workflow_digest_ok(nonce) || now==0 || now>253402300799-OWNER_PREVIEW_TTL {return .None}
+    .Some(OwnerCheckPreview {profile:p.clone(),nonce:nonce.clone(),shown_at:now,expires_at:now+OWNER_PREVIEW_TTL})
+}
+
+priv fn owner_preview_current(p:OwnerCheckPreview,now:u64,origin:CheckOrigin,boundary:str) -> bool {
+    owner_context(p.profile,origin,boundary) && workflow_digest_ok(p.nonce) && p.shown_at>0 &&
+        p.shown_at<=253402300799-OWNER_PREVIEW_TTL && p.expires_at==p.shown_at+OWNER_PREVIEW_TTL &&
+        now>=p.shown_at && now<p.expires_at
+}
+
+priv fn owner_verify_request(p:HostCheckProfile,nonce:str,issued:u64,expires:u64) -> VerifyRequest {
+    let r=p.source
+    VerifyRequest {nonce:nonce.clone(),node:r.input.node.clone(),place:r.input.place.clone(),repo:p.repo.clone(),
+        project:r.input.project,workflow:r.input.workflow,stage:r.input.stage,task:r.input.task,run:r.input.run,
+        definition:r.input.definition.clone(),receipt:workflow_hash(std.json.encode(r)),identity:r.proof.identity.clone(),
+        source_start:r.start.clone(),source_checkout:r.input.tree.clone(),source_snapshot:p.source_snapshot.clone(),admin:p.admin.clone(),reader_profile:p.reader_profile.clone(),toolchain_profile:p.toolchain_hash.clone(),clang_hash:p.clang_hash.clone(),package_scope:p.package_scope.clone(),base:r.proof.base.clone(),head:r.head.clone(),tree:p.tree_oid.clone(),build:p.build.clone(),
+        profile:workflow_hash(std.json.encode(p)),recipe:p.version.clone(),issued:issued.to_i64(),expires:expires.to_i64(),
+        seconds:OWNER_CLAIM_TTL,output_bytes:LINUX_VERIFY_CAPTURE}
+}
+
+priv fn owner_approve(mut db:bsqlite.Database,p:OwnerCheckPreview,confirmed_nonce:str,now:u64,origin:CheckOrigin,boundary:str) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    if confirmed_nonce!=p.nonce || !owner_preview_current(p,now,origin,boundary) {return false}
+    let request=owner_verify_request(p.profile,p.nonce,now,p.expires_at)
+    if !verifier_request_shape(request) {return false}
+    let raw=std.json.encode(request)
+    db.transaction_immediate {mut tx =>
+        if !host_check_db_current(mut tx,p.profile)? {return false}
+        let run=p.profile.source.input.run
+        let _=run_sql(mut tx,"UPDATE workflow_owner_check_authorization SET state='expired',terminal_at=? WHERE state='approved' AND expires_at<=?",[num(now),num(now)])?
+        run_sql(mut tx,"INSERT OR IGNORE INTO workflow_owner_check_authorization(nonce,profile,source_run,request,digest,approved_at,expires_at,state) SELECT ?,?,?,?,?,?,?,'approved' WHERE NOT EXISTS(SELECT 1 FROM workflow_owner_check_authorization WHERE source_run=? AND state IN('approved','claimed','cancel-requested'))",[txt(p.nonce),txt(std.json.encode(p.profile)),num(run),txt(raw),txt(workflow_hash(raw)),num(now),num(p.expires_at),num(run)])?==1
+    }?
+}
+
+// A single globally exclusive board slot. The persisted request/nonce is the
+// station job identity; it cannot be replaced on reconnect, by expiry or by
+// candidate command output. No arbitrary caller-supplied job ID.
+priv fn owner_claim(mut db:bsqlite.Database,p:HostCheckProfile,nonce:str,now:u64,origin:CheckOrigin,boundary:str) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    if !owner_context(p,origin,boundary,true) || !workflow_digest_ok(nonce) || now==0 || now>253402300799-OWNER_CLAIM_TTL {return false}
+    db.transaction_immediate {mut tx =>
+        if !host_check_db_current(mut tx,p)? {return false}
+        let rows=read_sql(mut tx,"SELECT request,digest,approved_at,expires_at FROM workflow_owner_check_authorization WHERE nonce=? AND profile=? AND state='approved'",[txt(nonce),txt(std.json.encode(p))])?
+        if rows.len()!=1 {return false}
+        let raw=std.json.encode(owner_verify_request(p,nonce,num_at(rows,0,2),num_at(rows,0,3)))
+        if raw!=text_at(rows,0,0) || workflow_hash(raw)!=text_at(rows,0,1) {return false}
+        run_sql(mut tx,"UPDATE workflow_owner_check_authorization SET state='claimed',claimed_at=?,deadline=? WHERE nonce=? AND profile=? AND state='approved' AND approved_at<=? AND expires_at>? AND NOT EXISTS(SELECT 1 FROM workflow_owner_check_authorization WHERE state IN('claimed','cancel-requested') OR (terminal<>'' AND acknowledged_at=0))",[num(now),num(now+OWNER_CLAIM_TTL),txt(nonce),txt(std.json.encode(p)),num(now),num(now)])?==1
+    }?
+}
+
+priv fn owner_revoke(mut db:bsqlite.Database,p:HostCheckProfile,nonce:str,now:u64,origin:CheckOrigin) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    if !(origin is .DesktopGesture) || !host_check_profile_ok(p) || !workflow_digest_ok(nonce) || now==0 {return false}
+    db.transaction_immediate {mut tx =>
+        run_sql(mut tx,"UPDATE workflow_owner_check_authorization SET state=CASE WHEN state='claimed' AND attempted_at>0 THEN 'cancel-requested' WHEN state='claimed' THEN 'canceled' ELSE 'revoked' END,terminal_at=CASE WHEN state='approved' OR attempted_at=0 THEN ? ELSE terminal_at END WHERE nonce=? AND profile=? AND state IN('approved','claimed') AND approved_at<=?",[num(now),txt(nonce),txt(std.json.encode(p)),num(now)])?==1
+    }?
+}
+
+// The hub records attempted-before-send atomically and emits one start only.
+// A crash after this commit but before the actual send is deliberately unknown,
+// not permission to reissue start. Poll the immutable job or cancel it.
+priv fn owner_start(mut db:bsqlite.Database,p:HostCheckProfile,nonce:str,now:u64,origin:CheckOrigin,boundary:str) -> Option<Exchange> needs {std.sys.Fs} fails {bsqlite.Error} {
+    if !owner_context(p,origin,boundary,true) || !workflow_digest_ok(nonce) || now==0 {return .None}
+    db.transaction_immediate {mut tx =>
+        if !host_check_db_current(mut tx,p)? {return .None}
+        let rows=read_sql(mut tx,"SELECT request,digest FROM workflow_owner_check_authorization WHERE nonce=? AND profile=? AND state='claimed' AND attempted_at=0 AND claimed_at<=? AND expires_at>? AND deadline>?",[txt(nonce),txt(std.json.encode(p)),num(now),num(now),num(now)])?
+        if rows.len()!=1 {return .None}
+        let request=std.json.decode<VerifyRequest>(text_at(rows,0,0)) ?? return .None
+        let f=VerifyFrame {op:"start",digest:text_at(rows,0,1),request:request.clone()}
+        let q=Exchange {node:request.node.clone(),id:"$VERIFIER_ID$nonce",verifier:.Some(f)}
+        if !valid_exchange(q,q.node) {return .None}
+        if run_sql(mut tx,"UPDATE workflow_owner_check_authorization SET attempted_at=? WHERE nonce=? AND profile=? AND state='claimed' AND attempted_at=0",[num(now),txt(nonce),txt(std.json.encode(p))])?!=1 {return .None}
+        .Some(q)
+    }?
+}
+
+// Reconciliation never rebuilds a request from a new or changed profile.
+// Even after expiry, an attempted run keeps its exact identity. The same
+// terminal acknowledgement may be resent without allocating new work.
+priv fn owner_frame(mut db:bsqlite.Database,nonce:str,op:str) -> Option<Exchange> needs {std.sys.Fs} fails {bsqlite.Error} {
+    if !workflow_digest_ok(nonce) || (op!="poll" && op!="cancel" && op!="ack") {return .None}
+    let rows=read_sql(mut db,"SELECT request,digest,state FROM workflow_owner_check_authorization WHERE nonce=? AND attempted_at>0",[txt(nonce)])?
+    if rows.len()!=1 {return .None}
+    let state=text_at(rows,0,2)
+    if (op=="poll" && state!="claimed" && state!="cancel-requested") ||
+       (op=="cancel" && state!="cancel-requested") ||
+       (op=="ack" && state!="refused" && state!="canceled" && state!="observed" && state!="stale-observation" && state!="timed-out" && state!="limited") {return .None}
+    let request=std.json.decode<VerifyRequest>(text_at(rows,0,0)) ?? return .None
+    let f=VerifyFrame {op:op.clone(),digest:text_at(rows,0,1),request:request.clone()}
+    let q=Exchange {node:request.node.clone(),id:"$VERIFIER_ID$nonce",verifier:.Some(f)}
+    if !valid_exchange(q,q.node) {return .None}
+    .Some(q)
+}
+
+// Only synthetic dedicated journal refusal is terminal here. Generic
+// unauthorized, unknown, disconnect, timeout or an arbitrary "passed" can
+// never release this slot, even after its deadline. A real authenticated
+// supervisor outcome eventually replaces this reducer with atomic exact
+// host check receipt settlement, based on verified whole-job quiescence.
+priv fn owner_settle_refusal(mut db:bsqlite.Database,p:HostCheckProfile,nonce:str,status:VerifyStatus,now:u64,origin:CheckOrigin,boundary:str) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    if !owner_context(p,origin,boundary,true) || status.nonce!=nonce || !workflow_digest_ok(nonce) || now==0 ||
+        (status.state!="unsupported" && status.state!="acknowledged") {return false}
+    db.transaction_immediate {mut tx =>
+        let rows=read_sql(mut tx,"SELECT state,claimed_at,digest FROM workflow_owner_check_authorization WHERE nonce=? AND profile=? AND attempted_at>0 AND state IN('claimed','cancel-requested')",[txt(nonce),txt(std.json.encode(p))])?
+        if rows.len()!=1 || now<num_at(rows,0,1) || text_at(rows,0,2)!=status.digest {return false}
+        let state=text_at(rows,0,0)
+        let terminal=if state=="cancel-requested" {"canceled"} else {"refused"}
+        run_sql(mut tx,"UPDATE workflow_owner_check_authorization SET state=?,terminal_at=? WHERE nonce=? AND profile=? AND digest=? AND state=?",[txt(terminal),num(now),txt(nonce),txt(std.json.encode(p)),txt(status.digest),txt(state)])?==1
+    }?
+}
+
+// Only an exact authenticated dedicated response (or the controlled actual
+// binary fixture) may settle. The owner adapter is still separate here; the
+// synthetic executor origin is NOT authentication on its own. No "passed"
+// task outcome, review, approval, action grant or automatic transition.
+priv fn owner_record_terminal(mut db:bsqlite.Database,p:HostCheckProfile,nonce:str,reply:VerifyDedicatedReply,now:u64,origin:CheckOrigin,boundary:str) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    if !owner_context(p,origin,boundary,true) || !workflow_digest_ok(nonce) || now==0 {return false}
+    db.transaction_immediate {mut tx =>
+        let rows=read_sql(mut tx,"SELECT state,request,digest,attempted_at,deadline FROM workflow_owner_check_authorization WHERE nonce=? AND profile=? AND attempted_at>0 AND state IN('claimed','cancel-requested') AND terminal=''",[txt(nonce),txt(std.json.encode(p))])?
+        if rows.len()!=1 || now<num_at(rows,0,3) {return false}
+        let request=std.json.decode<VerifyRequest>(text_at(rows,0,1)) ?? return false
+        let f=VerifyFrame {op:"poll",digest:text_at(rows,0,2),request:request.clone()}
+        let q=Exchange {node:request.node.clone(),id:"$VERIFIER_ID$nonce",verifier:.Some(f.clone())}
+        if !verifier_dedicated_shape(q,reply) {return false}
+        let end=reply.terminal ?? return false
+        let state=text_at(rows,0,0)
+        let current=host_check_db_current(mut tx,p)?
+        let terminal=if state=="cancel-requested" {"canceled"} else if end.state=="observed" && (!current || now>=num_at(rows,0,4)) {"stale-observation"} else {end.state.clone()}
+        let observation=if reply.observation is .Some(o) {std.json.encode(o)} else {""}
+        run_sql(mut tx,"UPDATE workflow_owner_check_authorization SET state=?,terminal_at=?,observation=?,terminal=? WHERE nonce=? AND profile=? AND digest=? AND state=? AND terminal=''",[txt(terminal),num(now),txt(observation),txt(std.json.encode(end)),txt(nonce),txt(std.json.encode(p)),txt(f.digest),txt(state)])?==1
+    }?
+}
+
+fn owner_mark_ack(mut db:bsqlite.Database,p:HostCheckProfile,nonce:str,reply:VerifyDedicatedReply,now:u64) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    if reply.state!="acknowledged" || !workflow_digest_ok(nonce) || now==0 {return false}
+    db.transaction_immediate {mut tx =>
+        let rows=read_sql(mut tx,"SELECT request,digest,terminal,terminal_at FROM workflow_owner_check_authorization WHERE nonce=? AND profile=? AND terminal<>'' AND acknowledged_at=0",[txt(nonce),txt(std.json.encode(p))])?
+        if rows.len()!=1 || now<num_at(rows,0,3) {return false}
+        let request=std.json.decode<VerifyRequest>(text_at(rows,0,0)) ?? return false
+        let q=Exchange {node:request.node.clone(),id:"$VERIFIER_ID$nonce",verifier:.Some(VerifyFrame {op:"ack",digest:text_at(rows,0,1),request})}
+        let end=reply.terminal ?? return false
+        if !verifier_dedicated_shape(q,reply) || std.json.encode(end)!=text_at(rows,0,2) {return false}
+        run_sql(mut tx,"UPDATE workflow_owner_check_authorization SET acknowledged_at=? WHERE nonce=? AND profile=? AND terminal=? AND acknowledged_at=0",[num(now),txt(nonce),txt(std.json.encode(p)),txt(std.json.encode(end))])?==1
+    }?
+}
+
+fn owner_mark_remote(mut db:bsqlite.Database,nonce:str,state:str,now:u64) needs {std.sys.Fs} fails {bsqlite.Error} {
+    if !workflow_digest_ok(nonce) || !one_of(["starting","running","cancel-requested","busy","unknown","blocked"],state) {return}
+    let _=run_sql(mut db,"UPDATE workflow_owner_check_authorization SET last_remote=?,checked_at=? WHERE nonce=? AND state IN('claimed','cancel-requested')",[txt(state),num(now),txt(nonce)])?
+}
+
+fn owner_abandon_unsent(mut db:bsqlite.Database,nonce:str,now:u64,state:str) needs {std.sys.Fs} fails {bsqlite.Error} {
+    if !workflow_digest_ok(nonce) || !one_of(["expired","stale"],state) {return}
+    let _=run_sql(mut db,"UPDATE workflow_owner_check_authorization SET state=?,terminal_at=? WHERE nonce=? AND state IN('approved','claimed') AND attempted_at=0",[txt(state),num(now),txt(nonce)])?
+}
+
+priv fn owner_state(mut db:bsqlite.Database,nonce:str) -> str needs {std.sys.Fs} fails {bsqlite.Error} {
+    text_at(read_sql(mut db,"SELECT state FROM workflow_owner_check_authorization WHERE nonce=?",[txt(nonce)])?,0,0)
+}
+
+// Synthetic current producer and enrolled source station; fixed metadata
+// below is fixture data, not discovered tool or checkout identity.
+priv fn owner_fixture_profile(mut db:bsqlite.Database,project:u64,dir:str) -> HostCheckProfile needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
+    add_project(mut db,dir)?
+    set_option(mut db,"managed:office","1")?
+    set_option(mut db,"machine:$project","office")?
+    set_option(mut db,"place:office:$project","proj-$project")?
+    set_option(mut db,"ssh-endpoint:office","fixture@127.0.0.1")?
+    let w=insert_workflow(mut db,project,software_workflow(),"Build")?
+    let id=enqueue(mut db,w.tasks[0],Run {task:0,agent:"Codex",status:"",node:"office",tree:"fixture-$project"})?
+    let _=run_sql(mut db,"UPDATE runs SET job=? WHERE id=?",[txt("/board/.job-$project"),num(id)])?
+    let s=State {home:"/board",projects:[]}
+    let _=sync(mut db,mut s)?
+    let pi=s.projects.len()
+    for i in 0..s.projects.len() {if s.projects[i].id==project {pi=i;break}}
+    if pi>=s.projects.len() {fail bsqlite.Error.Corrupt}
+    let p=s.projects[pi]
+    let input=WorkflowStageInput {project,workflow:w.tasks[0],stage:0,task:w.tasks[0],run:id,definition:workflow_definition(p,w),job:".job-$project",actor:"Codex",node:"office",place:"proj-$project",tree:"fixture-$project"}
+    assert bind_workflow_input(mut db,input)?
+    let sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let receipt=WorkflowReceipt {input,start:sha.clone(),head:sha.clone(),proof:fixture_review_proof()}
+    let r=p.runs[0]
+    finish(mut db,r,Reply {status:DONE,output:"Fixture\n```task-outcome\n{\"outcome\":\"complete\",\"remaining\":[],\"checks\":[\"fixture\"]}\n```",workflow_receipt:.Some(receipt)})?
+    let (source,exact_dir)=host_check_source(mut db,w.tasks[0],0)? ?? fail bsqlite.Error.Corrupt
+    HostCheckProfile {version:HOST_CHECK_VERSION,generation:1,owner_scope:workflow_hash("synthetic trusted adapter"),source,directory:exact_dir,repo:"acme/repo-$project",tree_oid:sha.clone(),source_snapshot:workflow_hash("fixture source"),admin:workflow_hash("fixture admin"),reader_profile:workflow_hash("fixture reader"),package_scope:"root",build:sha,endpoint_hash:workflow_hash("fixture@127.0.0.1"),ssh_pin:verifier_fixture_pin(),blood_hash:LINUX_VERIFY_BLOOD,clang_hash:workflow_hash("fixture-clang"),toolchain_hash:workflow_hash("fixture-toolchain")}
+}
+
+test "one inert owner attempt carries an immutable request through refusal reconnect and cancellation" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("/board")?
+        std.sys.Fs.make_dir_all("/spool")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _=db.exec(OWNER_CHECK_TABLE)?
+        let _=run_sql(mut db,"INSERT INTO machines(node,pool) VALUES('office','')",[])?
+        let a=owner_fixture_profile(mut db,1,"/repo-a")?
+        let b=owner_fixture_profile(mut db,2,"/repo-b")?
+        assert host_check_db_current(mut db,a)? && host_check_db_current(mut db,b)?
+        assert !host_check_db_current(mut db,HostCheckProfile {directory:"/different",..a.clone()})?
+        set_option(mut db,"cloud:office","1")?
+        assert !host_check_db_current(mut db,a)?
+        set_option(mut db,"cloud:office","0")?
+        set_option(mut db,"ssh-endpoint:office","fixture@127.0.0.2")?
+        assert !host_check_db_current(mut db,a)?
+        set_option(mut db,"ssh-endpoint:office","fixture@127.0.0.1")?
+        let nonce=workflow_hash("owner-1")
+        let other=workflow_hash("owner-2")
+        let p=owner_preview(a,nonce,100,.DesktopGesture,a.owner_scope) ?? fail bsqlite.Error.Corrupt
+        let q=owner_preview(b,other,100,.DesktopGesture,b.owner_scope) ?? fail bsqlite.Error.Corrupt
+        let origins:Vec<CheckOrigin>=[.LinkedWish,.Phone,.Cli,.Management,.GenericOption,.Executor,.Unknown]
+        for origin in origins {
+            assert owner_preview(a,nonce,100,origin,a.owner_scope).is_none()
+            assert !owner_approve(mut db,p,nonce,101,origin,a.owner_scope)?
+        }
+        assert !owner_approve(mut db,p,nonce,101,.DesktopGesture,workflow_hash("changed"))?
+        assert !owner_approve(mut db,p,other,101,.DesktopGesture,a.owner_scope)?
+        // Lookalike Option/Wish values are not approvals.
+        set_option(mut db,"workflow-owner-check:fixture",std.json.encode(p))?
+        assert owner_state(mut db,nonce)?.is_empty()
+        assert !owner_claim(mut db,a,nonce,101,.Executor,a.owner_scope)?
+        assert owner_approve(mut db,p,nonce,101,.DesktopGesture,a.owner_scope)?
+        assert !owner_approve(mut db,p,nonce,102,.DesktopGesture,a.owner_scope)?
+        assert owner_approve(mut db,q,other,101,.DesktopGesture,b.owner_scope)?
+        assert !owner_claim(mut db,HostCheckProfile {generation:2,..a.clone()},nonce,102,.Executor,a.owner_scope)?
+        assert owner_claim(mut db,a,nonce,102,.Executor,a.owner_scope)?
+        assert !owner_claim(mut db,b,other,102,.Executor,b.owner_scope)?
+        assert owner_frame(mut db,nonce,"poll")?.is_none()
+        let start=owner_start(mut db,a,nonce,103,.Executor,a.owner_scope)? ?? fail bsqlite.Error.Corrupt
+        assert owner_start(mut db,a,nonce,104,.Executor,a.owner_scope)?.is_none()
+        let f=start.verifier ?? fail bsqlite.Error.Corrupt
+        assert start.id=="$VERIFIER_ID$nonce" && f.request.receipt==workflow_hash(std.json.encode(a.source))
+        assert !std.json.encode(start).contains(a.directory)
+        let cfg=Station {node:"office",workspace:"",projects:[Checkout {name:"proj-1",dir:"/station/source"}]}
+        // Actual generic relay denies without writing; denial or a lost reply
+        // never settles the potentially attempted dedicated request.
+        let denied=worker_sync(start,cfg,"/spool",[]) ?? fail bsqlite.Error.Corrupt
+        let status=denied.verifier ?? fail bsqlite.Error.Corrupt
+        assert status.state=="unauthorized" && !(std.sys.Fs.exists("/spool/${start.id}") ?? true)
+        assert !owner_settle_refusal(mut db,a,nonce,status,104,.Executor,a.owner_scope)?
+        assert !owner_settle_refusal(mut db,a,nonce,VerifyStatus {digest:f.digest.clone(),nonce:nonce.clone(),state:"passed"},104,.Executor,a.owner_scope)?
+        assert !owner_settle_refusal(mut db,a,nonce,VerifyStatus {digest:workflow_hash("tampered"),nonce:nonce.clone(),state:"unsupported"},104,.Executor,a.owner_scope)?
+        let poll=owner_frame(mut db,nonce,"poll")? ?? fail bsqlite.Error.Corrupt
+        let pf=poll.verifier ?? fail bsqlite.Error.Corrupt
+        assert poll.id==start.id && pf.digest==f.digest
+        assert verifier_sync(poll,cfg,"/spool",105,a.build).is_none()
+        assert owner_state(mut db,nonce)?=="claimed"
+        assert !owner_claim(mut db,b,other,105,.Executor,b.owner_scope)?
+        // A disposable private journal models receipt of the already-attempted
+        // request; no production adapter can make this call.
+        let refused=verifier_sync(start,cfg,"/spool",106,a.build) ?? fail bsqlite.Error.Corrupt
+        assert refused.state=="unsupported"
+        assert !owner_revoke(mut db,a,nonce,107,.Phone)?
+        assert owner_revoke(mut db,a,nonce,107,.DesktopGesture)?
+        let cancel=owner_frame(mut db,nonce,"cancel")? ?? fail bsqlite.Error.Corrupt
+        assert cancel.id==start.id
+        let recovered=verifier_sync(cancel,cfg,"/spool",108,a.build) ?? fail bsqlite.Error.Corrupt
+        assert recovered.state=="unsupported" && recovered.digest==refused.digest
+        assert owner_settle_refusal(mut db,a,nonce,recovered,109,.Executor,a.owner_scope)?
+        assert owner_state(mut db,nonce)?=="canceled"
+        assert !owner_settle_refusal(mut db,a,nonce,recovered,110,.Executor,a.owner_scope)?
+        let ack=owner_frame(mut db,nonce,"ack")? ?? fail bsqlite.Error.Corrupt
+        let acknowledged=verifier_sync(ack,cfg,"/spool",110,a.build) ?? fail bsqlite.Error.Corrupt
+        assert acknowledged.state=="acknowledged"
+        assert owner_claim(mut db,b,other,111,.Executor,b.owner_scope)?
+        assert owner_revoke(mut db,b,other,112,.DesktopGesture)?
+        assert owner_state(mut db,other)?=="canceled" && owner_frame(mut db,other,"ack")?.is_none()
+        assert read_sql(mut db,"SELECT id FROM runs",[])?.len()==2
+    }
+}
+
+test "inert owner expiry and source changes cannot release an uncertain attempted job" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _=db.exec(OWNER_CHECK_TABLE)?
+        let _=run_sql(mut db,"INSERT INTO machines(node,pool) VALUES('office','')",[])?
+        let a=owner_fixture_profile(mut db,1,"/repo-a")?
+        let b=owner_fixture_profile(mut db,2,"/repo-b")?
+        let n=workflow_hash("expire")
+        let p=owner_preview(a,n,100,.DesktopGesture,a.owner_scope) ?? fail bsqlite.Error.Corrupt
+        assert owner_approve(mut db,p,n,101,.DesktopGesture,a.owner_scope)?
+        assert !owner_claim(mut db,a,n,400,.Executor,a.owner_scope)?
+        let second=workflow_hash("second")
+        let q=owner_preview(a,second,400,.DesktopGesture,a.owner_scope) ?? fail bsqlite.Error.Corrupt
+        assert owner_approve(mut db,q,second,401,.DesktopGesture,a.owner_scope)?
+        assert owner_state(mut db,n)?=="expired"
+        assert owner_claim(mut db,a,second,402,.Executor,a.owner_scope)?
+        let start=owner_start(mut db,a,second,403,.Executor,a.owner_scope)? ?? fail bsqlite.Error.Corrupt
+        let f=start.verifier ?? fail bsqlite.Error.Corrupt
+        // No supervisor contacted. Timeout, expired consent, and a fresh
+        // source must not silently free the board-wide occupied slot.
+        let _=enqueue(mut db,a.source.input.task,Run {task:0,agent:"Codex",status:"",node:"office",tree:"newer"})?
+        assert !host_check_db_current(mut db,a)?
+        let third=workflow_hash("third")
+        let r=owner_preview(b,third,1400,.DesktopGesture,b.owner_scope) ?? fail bsqlite.Error.Corrupt
+        assert owner_approve(mut db,r,third,1401,.DesktopGesture,b.owner_scope)?
+        assert !owner_claim(mut db,b,third,1402,.Executor,b.owner_scope)?
+        assert owner_start(mut db,a,second,1402,.Executor,a.owner_scope)?.is_none()
+        let poll=owner_frame(mut db,second,"poll")? ?? fail bsqlite.Error.Corrupt
+        assert poll.id==start.id
+        assert !owner_settle_refusal(mut db,a,second,VerifyStatus {digest:f.digest.clone(),nonce:second.clone(),state:"unknown"},1403,.Executor,a.owner_scope)?
+        assert owner_revoke(mut db,a,second,1404,.DesktopGesture)?
+        assert owner_state(mut db,second)?=="cancel-requested"
+        assert !owner_claim(mut db,b,third,1405,.Executor,b.owner_scope)?
+        assert owner_frame(mut db,second,"cancel")?.is_some()
+        assert read_sql(mut db,"SELECT id FROM runs",[])?.len()==3
+    }
+}

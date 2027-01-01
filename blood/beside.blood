@@ -222,12 +222,17 @@ fn mapped_identity(dir: str) -> str needs { std.sys.Fs,std.sys.Process } {
     let roots = git(dir,["rev-list","--max-parents=0","HEAD"])
     if roots.status != DONE || roots.output.is_empty() { return "" }
     let origin = git(dir,["remote","get-url","origin"])
-    let (url, alternate) = far_url(if origin.status == DONE { origin.output.clone() } else { "" })
+    mapped_identity_digest(if origin.status == DONE { origin.output.clone() } else { "" },roots.output)
+}
+
+// Pure identity encoding shared with the confined reader (no Git or I/O).
+fn mapped_identity_digest(origin:str,roots:str) -> str {
+    let (url, alternate) = far_url(origin)
     let github = github_id(url)
     let source = if !github.is_empty() { "github:${github.lower()}" } else if url.starts_with("git@github.com:") { alternate.clone() } else { url.clone() }
     // Local origins are never sent; root identities remain explicit in the
     // trusted station mapping and checked again against the hub checkout.
-    let sorted = roots.output.lines()
+    let sorted = roots.lines()
     sorted.sort_by(|a,b| a.cmp(b))
     std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(std.json.encode([source,std.text.join(sorted,"\n")].to_vec())).view_of()))
 }

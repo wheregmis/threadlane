@@ -1,0 +1,145 @@
+namespace threadlane
+
+const HOST_CHECK_CLANG: str = "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang"
+const HOST_CHECK_LIMIT: u64 = 600000000000
+
+test "host check evidence requires actual uncached executed tests and complete machine fields" {
+    let h="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let good="{\"route\":\"query-v2\",\"ok\":true,\"head\":\"$h\",\"evaluated\":\"$h\",\"picked\":1,\"executed\":1,\"passed\":1,\"cached\":0,\"failed\":0,\"skipped\":0,\"refused\":0,\"omitted\":0,\"exit_code\":0,\"target\":\"aarch64-apple-darwin\",\"choices\":[{\"name\":\"suite.first\",\"path\":\"a.blood\",\"cached\":false}]}"
+    let first=host_check_result("test",good,0,false,false)
+    assert first.valid
+    let different=host_check_result("test",good.replace("suite.first","suite.other"),0,false,false)
+    assert different.valid && different.picked==first.picked && different.selection_hash!=first.selection_hash
+    let other_platform=host_check_result("test",good.replace("aarch64-apple-darwin","x86_64-linux"),0,false,false)
+    assert other_platform.valid && other_platform.picked==first.picked && other_platform.selection_hash!=first.selection_hash
+    for field in ["picked","executed","passed","cached","failed","skipped","refused","omitted","exit_code"] {
+        assert !host_check_result("test",good.replace("\"$field\"", "\"missing\""),0,false,false).valid
+    }
+    assert !host_check_result("test",good.replace("\"picked\":1", "\"picked\":0"),0,false,false).valid
+    assert !host_check_result("test",good.replace("\"cached\":0", "\"cached\":1"),0,false,false).valid
+    assert !host_check_result("test",good,1,false,false).valid
+    assert !host_check_result("test",good,0,true,false).valid
+    assert !host_check_result("test",good,0,false,true).valid
+    assert !host_check_result("test","All tests passed",0,false,false).valid
+    assert !host_check_result("check","{\"ok\":true}",0,false,false).valid
+    assert !host_check_result("lint","{\"count\":0}",0,false,false).valid
+    assert host_check_result("lint","{\"schema_version\":1,\"count\":0,\"errors\":0,\"warnings\":0,\"advice\":0,\"findings\":[]}",0,false,false).valid
+}
+
+// A closed candidate verifier profile. Unlike an agent sandbox, it has no
+// provider config, personal HOME, board, Git administration or network rule.
+// Test-only: exercise fixed commands in a candidate sandbox, not a runtime
+// capture API. The future authenticated executor must prove exact fresh
+// inputs, constrained Git plumbing and managed lifecycle separately.
+const HOST_CHECK_SANDBOX: str = "(version 1)\n(deny default)\n(allow process-fork process-exec)\n(allow signal (target self))\n(allow sysctl-read)\n(allow file-read-metadata)\n(allow file-read* (literal \"/\") (subpath \"/System/Library\") (subpath \"/System/Volumes/Preboot/Cryptexes/OS/System/Library\") (subpath \"/System/Volumes/Preboot/Cryptexes/OS/usr/lib\") (subpath \"/usr/lib\") (subpath \"/usr/bin\") (subpath \"/usr/share\") (subpath \"/usr/sbin\") (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/Applications/Xcode.app/Contents/Developer\") (subpath \"/Library/Apple/System\") (subpath \"/private/var/db/dyld\") (subpath \"/private/var/db/timezone\") (literal \"/private/etc/localtime\") (literal \"/private/etc/hosts\") (literal \"/private/etc/passwd\") (literal \"/private/etc/group\") (literal (param \"BLOOD\")) (subpath (param \"STORE\")) (subpath (param \"SHARE\")) (subpath (param \"TREE\")) (subpath (param \"SCRATCH\")) (literal \"/dev/null\") (literal \"/dev/urandom\") (literal \"/dev/random\"))\n(allow file-write* (subpath (param \"TREE\")) (subpath (param \"SCRATCH\")) (literal \"/dev/null\"))\n(allow mach-lookup (global-name \"com.apple.system.logger\") (global-name \"com.apple.logd\") (global-name \"com.apple.system.opendirectoryd.libinfo\"))\n(deny file-write* (subpath (param \"GIT\")))\n(deny network*)"
+
+priv fn host_check_sandboxed(blood:str,tree:str,scratch:str,argv:Vec<str>) -> std.sys.Command needs {std.sys.Process} {
+    let tool=std.path.parent(blood) ?? ""
+    let args:Vec<str>=["/usr/bin/env","-i","HOME=$scratch/home","TMPDIR=$scratch/tmp","PATH=/usr/bin:/bin","BLOOD_TOOLCHAIN=local","BLOOD_JOBS=1","BLOOD_NO_VERDICT_CACHE=1","BLOOD_CC=$HOST_CHECK_CLANG","BLOOD_CACHE_MAX_GB=1","BLOOD_CACHE_DIR=$scratch/cache","BLOOD_PKG_CACHE=$scratch/cache/pkgs","/usr/bin/sandbox-exec","-D","BLOOD=$blood","-D","STORE=$tool/std-store","-D","SHARE=$tool/share","-D","TREE=$tree","-D","GIT=$tree/.git","-D","SCRATCH=$scratch","-p",HOST_CHECK_SANDBOX]
+    for a in argv {args.push(a.clone())}
+    let cmd=std.sys.argv_command(args)
+    std.sys.in_dir(mut cmd,tree)
+    cmd.stdout=.Capture
+    cmd.stderr=.Capture
+    std.sys.timeout(mut cmd,HOST_CHECK_LIMIT)
+    move cmd
+}
+
+priv fn host_check_recipe(blood:str,scratch:str,kind:str) -> Vec<str> {
+    if kind=="version" {return [blood.clone(),"--version"]}
+    if kind=="test" {return [blood.clone(),"--db","$scratch/db","--json","test","--offline"]}
+    if kind=="check" || kind=="lint" {return [blood.clone(),"--db","$scratch/db","--json",kind.clone()]}
+    []
+}
+
+priv fn host_check_command(blood:str,tree:str,scratch:str,kind:str) -> HostCheckResult needs {std.sys.Process} {
+    let argv=host_check_recipe(blood,scratch,kind)
+    if argv.is_empty() {return HostCheckResult {kind:kind.clone()}}
+    let argv_hash=workflow_hash(std.json.encode(argv))
+    let cmd=host_check_sandboxed(blood,tree,scratch,argv)
+    let result=std.sys.run_bytes(cmd,HOST_CHECK_BYTES) ?? return HostCheckResult {kind:kind.clone()}
+    let code=match result.status {.Code {code:n}=>n.to_i64(),_=>-1}
+    let got=host_check_result(kind,std.text.from_utf8_lossy(result.stdout.view_of()),code,result.timed_out,result.truncated)
+    got.stderr_hash=std.enc.hex_str(std.crypto.sha256(result.stderr.view_of()))
+    got.argv_hash=argv_hash
+    if kind=="version" && got.valid {got.version_text=short_label(std.text.from_utf8_lossy(result.stdout.view_of()).trim(),200)}
+    move got
+}
+
+test "native fixed recipe runs inside the strict Local verifier fixture" {
+    provide {std.sys.Host} {
+        let raw=std.os.env("THREADLANE_HOST_CHECK_TEST_BLOOD") ?? return
+        if !std.os.macos() {return}
+        let compiler=real_path(raw)
+        assert std.sys.Fs.exists(compiler)? && std.sys.Fs.exists(HOST_CHECK_CLANG)?
+        let tmp=std.test.TempDir.with_prefix("threadlane-host-check-")?
+        defer tmp.close_quiet()
+        let root=real_path(tmp.path())
+        let tree="$root/tree"
+        let scratch="$root/scratch"
+        for path in [tree.clone(),"$scratch/home","$scratch/tmp","$scratch/cache","$scratch/db","$root/outside"] {std.sys.Fs.make_dir_all(path)?}
+        assert save_projects("$tree/package.blood","Package {name: \"verify_fixture\", caps: []}\n")
+        assert save_projects("$tree/check.blood","namespace verify_fixture\ntest \"one real test\" { assert 1u64+1u64==2u64 }\n")
+        assert save_projects("$root/outside/private","fixture-private")
+        assert execute(host_check_sandboxed(compiler,tree,scratch,["/bin/echo","allowed"])).status==DONE
+        assert execute(host_check_sandboxed(compiler,tree,scratch,["/bin/cat","$root/outside/private"])).status!=DONE
+        assert execute(host_check_sandboxed(compiler,tree,scratch,["/usr/bin/touch","$root/outside/forbidden"])).status!=DONE
+        assert !(std.sys.Fs.exists("$root/outside/forbidden") ?? true)
+        assert save_projects("$tree/.git","fixture metadata")
+        assert execute(host_check_sandboxed(compiler,tree,scratch,["/usr/bin/touch","$tree/.git"])).status!=DONE
+        assert std.sys.Fs.read_text("$tree/.git")?=="fixture metadata"
+        std.sys.Fs.remove("$tree/.git")?
+        let alias="/System/Volumes/Data$root/outside/private"
+        assert std.sys.Fs.read_text(alias)?=="fixture-private"
+        assert execute(host_check_sandboxed(compiler,tree,scratch,["/bin/cat",alias])).status!=DONE
+        assert execute(std.sys.argv_command(["/bin/ln","-s","$root/outside/private","$tree/symlink"])).status==DONE
+        assert execute(host_check_sandboxed(compiler,tree,scratch,["/bin/cat","$tree/symlink"])).status!=DONE
+        // Path sandbox rules alone cannot establish hardlink provenance.
+        // A future materializer must reject linked files before running Git
+        // or checks; demonstrate the detectable alias on synthetic data.
+        assert execute(std.sys.argv_command(["/bin/ln","$root/outside/private","$tree/hardlink"])).status==DONE
+        let hard=std.sys.Fs.lstat("$tree/hardlink")?
+        assert hard.nlink>1
+        std.sys.Fs.remove("$tree/hardlink")?
+        std.sys.Fs.remove("$tree/symlink")?
+        // An inherited parent FD must not defeat the path sandbox. Exercise
+        // both the native file handle and a real disposable SQLite board.
+        let private_fd=std.sys.Fs.open("$root/outside/private",.Read)?
+        defer std.sys.Fs.close_quiet(move private_fd)
+        let private_db=open_store("$root/outside/board")?
+        defer bsqlite.Database.close(move private_db)
+        assert save_projects("$scratch/fdprobe.c","#include <unistd.h>\n#include <string.h>\nint main(void){char b[32];for(int f=3;f<1024;f++){ssize_t n=pread(f,b,sizeof b,0);if((n>=15&&!memcmp(b,\"fixture-private\",15))||(n>=15&&!memcmp(b,\"SQLite format 3\",15)))return 77;}return 0;}\n")
+        let compiled=execute(std.sys.argv_command([HOST_CHECK_CLANG,"-isysroot","/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk","$scratch/fdprobe.c","-o","$scratch/fdprobe"]))
+        if compiled.status!=DONE {say(compiled.output)}
+        assert compiled.status==DONE
+        assert execute(host_check_sandboxed(compiler,tree,scratch,["$scratch/fdprobe"])).status==DONE
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port=std.sys.Net.local_port(listener)?
+        let reachable=std.sys.Net.connect(std.sys.SocketAddr.localhost(port),.None)?
+        std.sys.Net.close_quiet(move reachable)
+        assert execute(host_check_sandboxed(compiler,tree,scratch,["/usr/bin/nc","-z","-w","1","127.0.0.1","$port"])).status!=DONE
+        assert host_check_recipe(compiler,scratch,"arbitrary").is_empty()
+        // Every command gets a fresh tree and runtime. Generated or ignored
+        // sources from an earlier check must not enter later test selection.
+        for kind in ["version","check","lint","test"] {
+            let fresh="$root/tree-$kind"
+            let runtime="$root/runtime-$kind"
+            for path in [fresh.clone(),"$runtime/home","$runtime/tmp","$runtime/cache","$runtime/db"] {std.sys.Fs.make_dir_all(path)?}
+            assert git(fresh,["init","--quiet","-b","main"]).status==DONE
+            assert save_projects("$fresh/.gitignore",".ignored-generated.blood\n")
+            assert save_projects("$fresh/package.blood","Package {name: \"verify_fixture\", caps: []}\n")
+            assert save_projects("$fresh/check.blood","namespace verify_fixture\ntest \"one real test\" { assert 1u64+1u64==2u64 }\n")
+            assert !(std.sys.Fs.exists("$fresh/generated.blood") ?? true) && !(std.sys.Fs.exists("$fresh/.ignored-generated.blood") ?? true)
+            let got=host_check_command(compiler,fresh,runtime,kind)
+            assert got.valid
+            if kind=="check" {
+                assert save_projects("$fresh/generated.blood","unintended generated source")
+                assert save_projects("$fresh/.ignored-generated.blood","unintended ignored source")
+                assert git(fresh,["check-ignore",".ignored-generated.blood"]).status==DONE
+                assert git(fresh,["check-ignore","generated.blood"]).status!=DONE
+            }
+            if kind=="test" {assert got.picked==1 && got.executed==1 && got.passed==1}
+        }
+    }
+}

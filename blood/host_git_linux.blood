@@ -1,0 +1,138 @@
+namespace threadlane
+
+// Private native adapter, not a command or worker authorization. A future
+// trusted capture owner must supply hashes pinned from an installed build;
+// never derive the expected hashes from agent-provided paths or output.
+const HOST_GIT_LINUX_VERSION: str = "threadlane-host-git-linux-v1"
+const HOST_GIT_LINUX_MARKER: str = "threadlane-linux-git-guard-v1\n"
+const HOST_GIT_LINUX_EXE: str = "/usr/bin/git"
+const HOST_GIT_LINUX_BWRAP: str = "/usr/bin/bwrap"
+const HOST_GIT_LINUX_LOADER: str = "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+@derive(std.Json) struct HostGitLinuxTools {
+    version:str
+    launcher:str
+    guard:str
+    launcher_hash:str
+    guard_hash:str
+    git_hash:str
+    loader_hash:str
+    bwrap_hash:str
+}
+
+priv fn host_git_linux_hash(path:str,private:bool) -> str needs {std.sys.Fs} {
+    if !path.starts_with("/") || (std.sys.Fs.resolve(path) ?? "")!=path {return ""}
+    let meta=std.sys.Fs.lstat(path) ?? return ""
+    if !(meta.kind is .File) || meta.mode & 0o022u16!=0 || (private && meta.nlink!=1) {return ""}
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,33554432) ?? return ""
+    if bytes.len()==0 || (std.sys.Fs.lstat(path) ?? return "")!=meta {return ""}
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+
+priv fn host_git_linux_path_ok(r:HostGitReader,t:HostGitLinuxTools,path:str,name:str) -> bool needs {std.sys.Fs} {
+    let folder=std.path.parent(path) ?? return false
+    if (std.path.file_name(path) ?? "")!=name || !host_git_canonical_dir(folder) || (std.sys.Fs.lstat(folder) ?? return false).mode & 0o022u16!=0 {return false}
+    for source in [r.root.clone(),r.work.clone(),r.common.clone(),r.empty.clone()] {
+        if path==source || path.starts_with("$source/") || source.starts_with("$folder/") {return false}
+    }
+    folder==(std.path.parent(t.launcher) ?? "") && folder==(std.path.parent(t.guard) ?? "")
+}
+
+priv fn host_git_linux_tools_problem(r:HostGitReader,t:HostGitLinuxTools) -> str needs {std.sys.Fs} {
+    // Deliberately narrow initial Linux layout: actual tested x86-64 system
+    // Git with usr-merged libraries and a source entirely under /home.
+    if !std.os.linux() || t.version!=HOST_GIT_LINUX_VERSION {return "Linux reader profile version/platform mismatch."}
+    if !r.root.starts_with("/home/") || !r.work.starts_with("/home/") || !r.empty.starts_with("/home/") {return "Linux reader roots must be canonical /home paths."}
+    if r.root!=r.work && (r.root.starts_with("${r.work}/") || r.work.starts_with("${r.root}/")) {return "Linux reader source roots overlap."}
+    if (std.sys.Fs.resolve("/lib") ?? "")!="/usr/lib" || (std.sys.Fs.resolve("/lib64") ?? "")!="/usr/lib64" || (std.sys.Fs.resolve("/lib64/ld-linux-x86-64.so.2") ?? "")!=HOST_GIT_LINUX_LOADER {return "Linux system interpreter layout mismatch."}
+    if !host_git_canonical_dir("/usr/lib") || !host_git_canonical_dir("/usr/lib64") {return "Linux system library roots are not canonical."}
+    if !host_git_linux_path_ok(r,t,t.launcher,"threadlane-git-launcher") || !host_git_linux_path_ok(r,t,t.guard,"threadlane-guard.so") {return "Linux helper locations are not separate canonical protected files."}
+    for hash in [t.launcher_hash.clone(),t.guard_hash.clone(),t.git_hash.clone(),t.loader_hash.clone(),t.bwrap_hash.clone()] {if !workflow_digest_ok(hash) {return "Linux reader missing pinned native tool identity."}}
+    if host_git_linux_hash(t.launcher,true)!=t.launcher_hash {return "Linux launcher identity changed."}
+    if host_git_linux_hash(t.guard,true)!=t.guard_hash {return "Linux guard identity changed."}
+    if host_git_linux_hash(HOST_GIT_LINUX_EXE,false)!=t.git_hash {return "Linux Git identity changed."}
+    if host_git_linux_hash(HOST_GIT_LINUX_LOADER,false)!=t.loader_hash {return "Linux loader identity changed."}
+    if host_git_linux_hash(HOST_GIT_LINUX_BWRAP,false)!=t.bwrap_hash {return "Linux sandbox identity changed."}
+    ""
+}
+
+priv fn host_git_linux_tools_ok(r:HostGitReader,t:HostGitLinuxTools) -> bool needs {std.sys.Fs} {host_git_linux_tools_problem(r,t).is_empty()}
+
+// No shell or LD_PRELOAD input from caller. The compiled launcher performs
+// its own fixed builtin selector, clean env and private constructor handshake.
+// Source paths are mounted at their same canonical locations, keeping the
+// existing absolute worktree/admin pointers meaningful without writable Git.
+priv fn host_git_linux_command(r:HostGitReader,t:HostGitLinuxTools,kind:str,oid:str) -> std.sys.Command needs {std.sys.Process} {
+    let argv:Vec<str>=["/usr/bin/env","-i",HOST_GIT_LINUX_BWRAP,"--unshare-user","--unshare-pid","--unshare-ipc","--unshare-net","--as-pid-1","--new-session","--die-with-parent",
+        "--dir","/usr","--dir","/usr/bin","--dir","/etc","--ro-bind","/usr/lib","/usr/lib","--ro-bind","/usr/lib64","/usr/lib64","--symlink","usr/lib","/lib","--symlink","usr/lib64","/lib64",
+        "--ro-bind",HOST_GIT_LINUX_EXE,HOST_GIT_LINUX_EXE,"--ro-bind","/etc/ld.so.cache","/etc/ld.so.cache","--dev","/dev","--proc","/proc","--tmpfs","/tmp","--ro-bind",r.root.clone(),r.root.clone()]
+    if r.work!=r.root {for a in ["--ro-bind",r.work.clone(),r.work.clone()] {argv.push(a.clone())}}
+    for a in ["--ro-bind",r.empty.clone(),"/empty","--ro-bind",t.launcher.clone(),"/threadlane-git-launcher","--ro-bind",t.guard.clone(),"/threadlane-guard.so","--clearenv","--chdir","/","/threadlane-git-launcher",r.work.clone(),kind.clone(),oid.clone()] {argv.push(a.clone())}
+    let cmd=std.sys.argv_command(argv)
+    cmd.stdout=.Capture
+    cmd.stderr=.Capture
+    move cmd
+}
+
+// Test-only profile from explicitly compiled disposable fixture files. No
+// runtime lookup or fallback; the real owner must pin trusted package hashes.
+priv fn host_git_linux_fixture_tools(dir:str) -> HostGitLinuxTools needs {std.sys.Fs} {
+    let launcher="$dir/threadlane-git-launcher"
+    let guard="$dir/threadlane-guard.so"
+    HostGitLinuxTools {version:HOST_GIT_LINUX_VERSION,launcher:launcher.clone(),guard:guard.clone(),launcher_hash:host_git_linux_hash(launcher,true),guard_hash:host_git_linux_hash(guard,true),git_hash:host_git_linux_hash(HOST_GIT_LINUX_EXE,false),loader_hash:host_git_linux_hash(HOST_GIT_LINUX_LOADER,false),bwrap_hash:host_git_linux_hash(HOST_GIT_LINUX_BWRAP,false)}
+}
+
+test "confined Git Linux private reader verifies fixed native helper and exact source" {
+    provide {std.sys.Host,std.os.Libc} {
+        if !std.os.linux() {return}
+        // Only the native Linux test runner supplies disposable trusted helper
+        // binaries compiled from the private sources. Ordinary tests do not.
+        let tools_dir=std.os.env("THREADLANE_HOST_GIT_LINUX_TEST_TOOLS") ?? return
+        let fixture=std.os.env("THREADLANE_HOST_GIT_LINUX_TEST_ROOT") ?? return
+        if !fixture.starts_with("/home/") || !host_git_canonical_dir(fixture) {fail bsqlite.Error.Corrupt}
+        let repo="$fixture/repo"
+        let empty="$fixture/empty"
+        let output="$fixture/output"
+        for d in [repo.clone(),empty.clone(),output.clone()] {std.sys.Fs.create_dir_mode(d,448u32)?}
+        let t=host_git_linux_fixture_tools(tools_dir)
+        let r=HostGitReader {root:repo.clone(),common:"$repo/.git",work:repo.clone(),empty,linux_tools:.Some(t.clone())}
+        assert git(repo,["init","--quiet","-b","main"]).status==DONE
+        assert save_projects("$repo/a.txt","Linux fixture bytes\n")
+        assert save_projects("$repo/.gitignore","ignored\n")
+        assert git(repo,["add","."]).status==DONE && git(repo,["commit","-m","Native Linux fixture"]).status==DONE
+        let head=git(repo,["rev-parse","HEAD"]).output
+        if !host_git_reader_ok(r) {
+            let problem=host_git_linux_tools_problem(r,t)
+            say(if problem.is_empty() {"Linux canonical source/empty directory profile refused."} else {problem})
+            say("Pinned identity lengths: ${t.launcher_hash.len()}/${t.guard_hash.len()}/${t.git_hash.len()}/${t.loader_hash.len()}/${t.bwrap_hash.len()}")
+        }
+        assert host_git_reader_ok(r)
+        let manifest=host_git_test_capture(r,head) ?? fail bsqlite.Error.Corrupt
+        assert manifest.files.len()==2 && host_git_materialize(output,"fresh",manifest) && host_git_test_verify("$output/fresh",manifest)
+        assert !(std.sys.Fs.exists("$output/fresh/.git") ?? true)
+        assert save_projects("$repo/ignored","untracked ignored") && host_git_test_capture(r,head).is_none()
+        std.sys.Fs.remove("$repo/ignored")?
+        let bad=HostGitLinuxTools {guard_hash:workflow_hash("not the guard"),..t.clone()}
+        assert !host_git_reader_ok(HostGitReader {linux_tools:.Some(bad),..r.clone()})
+        let marker="$fixture/config-marker"
+        assert git(repo,["config","core.fsmonitor","/usr/bin/touch $marker"]).status==DONE
+        assert host_git_test_capture(r,head).is_none() && !(std.sys.Fs.exists(marker) ?? true)
+        assert git(repo,["config","--unset","core.fsmonitor"]).status==DONE
+        assert host_git_test_capture(r,head).is_some()
+        let home="$fixture/station"
+        std.sys.Fs.create_dir_mode(home,448u32)?
+        std.sys.Fs.make_dir_all("$home/.threadlane-worktrees")?
+        let tree="linux-fixture"
+        let work=tree_path(home,tree)
+        assert git(repo,["worktree","add","--quiet","-b",branch(tree),work.clone(),head.clone()]).status==DONE
+        for key in ["threadlane-owned","threadlane-base",REVIEW_BASE] {assert git(repo,["config","branch.${branch(tree)}.$key",head.clone()]).status==DONE}
+        let proof=review_checkout_proof(home,repo,tree)
+        assert workflow_proof_ok(head,proof)
+        let budget=host_git_budget()
+        let linked=host_git_station_capture(home,repo,tree,head,head,proof,r.empty,mut budget,.Some(t.clone())) ?? fail bsqlite.Error.Corrupt
+        assert workflow_digest_ok(linked.admin) && workflow_digest_ok(linked.source_snapshot) && linked.files.len()==2
+        assert save_projects("$work/a.txt","dirty")
+        let stale=host_git_budget()
+        assert host_git_station_capture(home,repo,tree,head,head,proof,r.empty,mut stale,.Some(t)).is_none()
+        // Caller-owned fixture root cleanup is external, never a live repo.
+    }
+}

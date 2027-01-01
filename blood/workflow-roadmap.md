@@ -87,6 +87,63 @@ requests for external actions stop with an explicit reason; a fresh stage
 or separately authorized ordinary task is required. No approval is granted
 by a stage receipt.
 
+**Host-check groundwork (P1.2, held/private).** One typed synthetic
+owner attempt binds the exact current workflow receipt, source checkout and
+station mapping, commit/tree, source/admin snapshot, fixed Linux tool and
+reader profile, expiry and budget. A board-wide exclusive claim allocates
+one nonce; the first start is durably marked before send, and a reconnect
+polls the same request. A lost/unknown reply or timeout cannot clear its
+slot or allocate a new attempt. Cancellation before send releases safely;
+after send it must be reconciled against verified whole-job quiescence.
+Generic relay v51 denies verifier frames statelessly before any journal
+write; a dedicated authenticated, host-key-pinned enrolled SSH route is a
+separate prerequisite. Cloud and legacy/mounted fallback remain unavailable.
+
+The held native fixtures use only a disposable station and synthetic owner
+gesture. They connect a confined Git reader and fresh exact snapshots to
+fixed Linux Blood 0.0.28 check/lint/native-test commands, not agent-supplied
+argv. The root selector admits a single package or a canonical workspace
+manifest; a literal member selector is distinct and never claims whole-workspace
+coverage. The trusted station supervisor freezes exact source evidence before
+and after; observed command status/counts/hashes are stored on the same
+attempt row, not as a workflow approval. Local command-parser/sandbox
+fixtures remain observations only. Native test code can potentially distort
+its own report/cache; even an observed exit zero is **not** attested command
+coverage, a passed check gate, review approval or automatic advancement.
+An exact quiescent observed terminal can be acknowledged in the private
+fixture: a durable tombstone precedes removal of the known command snapshots;
+corrupt, unacknowledged or unknown journals block new station attempts. The
+held spool retains up to 128 attempt tombstones and refuses rather than reuses
+a spent nonce. Schema 44 stores the one owner-confirmed attempt and its exact terminal/ACK;
+no historical approval is inferred on migration. The native local Workflows
+window can prepare a read-only exact preview from an enrolled SSH station,
+then explicitly confirm one fixed recipe. Linked/phone/CLI/generic actions
+cannot allocate owner approval. Background native hub sync reconciles the
+exact request and ACK before another claim. The separate enrolled SSH supervisor route requires a
+protected explicit station provision, exact worker build, and durable
+request/hashed single-use random child capability. It does not load agent
+setups. Its async poll/cancel/ack contract keeps an abandoned claim unknown;
+only a quiescent actual supervisor terminal may be reconciled. The native window owns its nonserialized preview and shows source, station,
+scope, command observations and cancellation/unknown without altering the
+normal review action. No new action grant or automatic verdict.
+
+The practical initial trust model is a trusted Mac hub and explicitly
+enrolled Linux station with a trusted supervisory UID, protected provisioned
+native reader/compiler profile and isolated job processes. It is not a
+defense against a malicious unconfined process sharing that UID. Before live activation, explicitly provision and verify the enrolled
+station/hub with protected tool pins and test actual owner action and strict
+SSH; source-only native owner opt-in and dedicated ingress are not a live
+installation. Preserve bounded durable claim
+and tombstone retention, cancellation/timeout/whole-job quiescence and
+recovery across restart. No blind process kills or automatic replay after
+lost evidence. Per-process/time/output limits are not adversarial aggregate
+CPU/disk quotas. RLIMIT_NPROC is charged against the applicable real UID
+/thread count, not one job; before automatic retry or advance, test actual
+user mapping and normal/busy-worker coexistence on bounded disposable
+fixtures. Distinguish fork/resource pressure from source failure. Preserve existing independent review and scoped action
+permissions; any automatic transition needs separately authenticated
+complete check and review evidence.
+
 ### 2. Bounded automatic progression and repair
 
 - [ ] Add an explicit, owner-selected auto-advance mode to a workflow
