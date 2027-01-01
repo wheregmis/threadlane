@@ -1160,6 +1160,8 @@ test "process launch diagnostics retain safe categories and no began marker or p
             assert result.status==NO_START && result.output.contains(word) && !result.limit && result.wait==0
         }
         let command=std.sys.argv_command(["/usr/bin/printf","ordinary-success"])
+        command.stdout=.Capture
+        command.stderr=.Capture
         assert execute(command).status==DONE && run_gh_action(command,false).output=="ordinary-success"
         let good=supervise(command,dir,OPENCODE,1000000000)
         assert good.status==DONE && good.output=="ordinary-success" && (std.sys.Fs.exists("$dir/progress")??false)
