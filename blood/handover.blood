@@ -466,7 +466,7 @@ test "a very long conversation goes on in a new session that knows the latest of
         let talk = add_task(mut db, 1, "Hi", CHAT, [])?
         let s = State { projects: [], home: "/board" }
         for n in 0..SESSION_TURNS + 1 {
-            let _ = enqueue(mut db, talk, Run { task: 0, agent: "Codex", status: "", node: "Local", session: if n == 0 { "" } else { "s-1" }, prompt: "Question $n." })?
+            let _ = enqueue(mut db, talk, Run { task: 0, agent: "Codex", model: "gpt-6", status: "", node: "Local", session: if n == 0 { "" } else { "s-1" }, prompt: "Question $n." })?
             let _ = sync(mut db, mut s)?
             assert seat(mut db, s, 0, n)? == (n == SESSION_TURNS)
             let _ = sync(mut db, mut s)?

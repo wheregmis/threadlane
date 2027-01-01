@@ -426,7 +426,12 @@ priv fn line_up(mut db: bsqlite.Database, task: u64, r: Run, source: str = "") -
 /// turn. Older queued active tasks and any active decision have priority;
 /// already claimed jobs keep their supervision even if their task is archived.
 fn chat_claim_admission(mut db: bsqlite.Database, project: u64, task: u64, run: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    read_sql(mut db,"SELECT 1 FROM tasks t WHERE t.id=? AND t.project=? AND (t.chat<>$CHAT OR NOT EXISTS(SELECT 1 FROM runs o JOIN tasks ot ON ot.id=o.task WHERE ot.project=t.project AND ot.chat=$CHAT AND o.id<>? AND o.live=1 AND (o.job<>'' OR (ot.gone=0 AND o.status<>'$NEXT' AND (o.status<>'$QUEUED' OR o.id<?)))))",[num(task),num(project),num(run),num(run)])?.len()==1
+    let rows=read_sql(mut db,"SELECT chat FROM tasks WHERE id = ? AND project = ?",[num(task),num(project)])?
+    if rows.is_empty() {return false}
+    if num_at(rows,0,0)!=CHAT {return true}
+    // Use the trusted transaction's current rows, without a correlated
+    // subquery against an aliased outer row (not supported by bsqlite).
+    read_sql(mut db,"SELECT o.id FROM runs o JOIN tasks t ON t.id = o.task WHERE t.project = ? AND t.chat = $CHAT AND o.id <> ? AND o.live = 1 AND (o.job <> '' OR (t.gone = 0 AND o.status <> '$NEXT' AND (o.status <> '$QUEUED' OR o.id < ?))) LIMIT 1",[num(project),num(run),num(run)])?.is_empty()
 }
 
 /// Let messages that were lined up go in, once nothing else happens in their conversation.
