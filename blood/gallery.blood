@@ -672,7 +672,7 @@ test "gallery renders bounded parallel workflow editor and sibling graph" {
         let w=WorkflowInstance {template:draft.template.clone(),goal:draft.goal.clone(),project:1,tasks:ids.clone()}
         s.options.push(Choose {name:workflow_key(ids[0]),value:std.json.encode(w)})
         shot(mut s,dir,"workflow-graph-wide",1440.0,1000.0)
-        shot(mut s,dir,"workflow-graph-narrow",440.0,860.0)
+        shot(mut s,dir,"workflow-graph-narrow",860.0,1100.0)
     }
 }
 
