@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Owner-local validation and package preparation; never uploads or signs release manifests."""
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -51,6 +52,25 @@ def local_minisign(selected, path, temporary):
     return f"{shim}:{path}"
 
 
+# This is the trusted, independently pinned compiler distribution, not a
+# remotely staged package; keep the remote archive verification cap unchanged.
+TOOLCHAIN_LIMIT=256*1024*1024
+
+
+def verify_toolchain_archive(path):
+    archive=Path(path).resolve(strict=True)
+    V.require(archive.is_file() and 0<archive.stat().st_size<=TOOLCHAIN_LIMIT,"Invalid official Blood archive size")
+    with archive.open("rb") as stream:
+        digest=hashlib.sha256()
+        remaining=TOOLCHAIN_LIMIT
+        while chunk:=stream.read(1024*1024):
+            remaining-=len(chunk)
+            V.require(remaining>=0,"Official Blood archive exceeds size limit")
+            digest.update(chunk)
+    V.require(digest.hexdigest()==V.BLOOD_SHA,"Wrong official Blood archive digest")
+    return archive
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--blood-archive",type=Path,required=True,help="Official pinned macOS Blood 0.0.28 tar.gz")
@@ -64,8 +84,7 @@ def main():
     V.require(git("remote","get-url","origin")=="https://github.com/wheregmis/threadlane.git","Canonical source remote required")
     V.require(V.api("git/ref/heads/main")["object"]["sha"]==sha,"Exact current main required")
     V.require(json.loads(subprocess.check_output(["gh","api","user"]))["login"]==V.OWNER,"Owner GitHub account required")
-    archive=args.blood_archive.resolve()
-    V.require(archive.is_file() and archive.stat().st_size<=V.LIMIT and V.digest(archive.read_bytes())==V.BLOOD_SHA,"Wrong official Blood archive digest")
+    archive=verify_toolchain_archive(args.blood_archive)
     out=args.output.absolute()
     V.require(not out.is_relative_to(V.ROOT),"Output must be outside source checkout")
     out.mkdir(mode=0o700)

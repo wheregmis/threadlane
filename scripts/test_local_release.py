@@ -2,6 +2,7 @@
 import argparse
 import copy
 import importlib.util
+import hashlib
 import io
 import json
 import os
@@ -210,6 +211,24 @@ class Release(unittest.TestCase):
         self.assertTrue((self.output/V.VERIFIED).exists())
 
 class LocalTool(unittest.TestCase):
+    def test_pinned_toolchain_cap_is_distinct_from_remote_archive_cap(self):
+        spec=importlib.util.spec_from_file_location("prepare",Path(__file__).with_name("prepare-local-mac-release.py"))
+        prepare=importlib.util.module_from_spec(spec);spec.loader.exec_module(prepare)
+        self.assertEqual(prepare.V.LIMIT,128*1024*1024)
+        with tempfile.TemporaryDirectory() as d:
+            archive=Path(d,"compiler.tar.gz")
+            size=138*1024*1024
+            with archive.open("wb") as stream:stream.truncate(size)
+            zero=b"\0"*(1024*1024)
+            sha=hashlib.sha256()
+            for _ in range(138):sha.update(zero)
+            with patch.object(prepare.V,"BLOOD_SHA",sha.hexdigest()):
+                self.assertEqual(prepare.verify_toolchain_archive(archive),archive.resolve())
+                with archive.open("r+b") as stream:stream.write(b"changed")
+                with self.assertRaises(ValueError):prepare.verify_toolchain_archive(archive)
+            with archive.open("wb") as stream:stream.truncate(prepare.TOOLCHAIN_LIMIT+1)
+            with self.assertRaises(ValueError):prepare.verify_toolchain_archive(archive)
+
     def test_explicit_minisign_only_links_literal_executable(self):
         spec=importlib.util.spec_from_file_location("prepare",Path(__file__).with_name("prepare-local-mac-release.py"))
         prepare=importlib.util.module_from_spec(spec);spec.loader.exec_module(prepare)
