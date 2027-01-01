@@ -1,0 +1,123 @@
+namespace threadlane
+
+// Retry of a started job is a new launch of its own native session, not a
+// new checkout or different provider. Older ticket decoders reject this colon
+// marker rather than interpreting it as a branch or skipping the proof.
+const RETRY_SOURCE_PREFIX: str = "retry-local:"
+const RETRY_HELD: str = "Retry review required"
+const RETRY_REVIEW_SQL: str = "'$RETRY_HELD','Worker stopped','Worker failed','Disconnected','Session changed','$TIMED_OUT'"
+const RETRY_REVIEW_WORDS: str = "Review retained work and any prior actions in the original task before starting it explicitly. No automatic retry."
+
+fn retry_review_needed(mut db: bsqlite.Database,task: u64) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    !read_sql(mut db,"SELECT 1 FROM runs WHERE id=(SELECT MAX(id) FROM runs WHERE task=? AND publish=0) AND live=0 AND status IN ($RETRY_REVIEW_SQL)",[num(task)])?.is_empty()
+}
+@derive(std.Json) struct RetrySource {
+    head: str
+    proof: ReviewProof
+    account: u64 = 0
+    scope: str = ""
+    effective: str = ""
+}
+@derive(std.Json) struct RetryWait {
+    attempt: u64, due: u64, node: str, actor: str, model: str, role: str, tree: str, session: str, prompt_hash: str, plan_hash: str, policy: str,
+    @std.Json(omit_empty) source: Option<RetrySource> = .None
+}
+
+fn retry_source_shape(src: RetrySource) -> bool {
+    valid_merge_oid(src.head) && valid_merge_oid(src.proof.base) && src.proof.identity.len()==64 && valid_merge_oid(src.proof.identity) && src.account>0 && src.scope.len()==64 && valid_merge_oid(src.scope) && src.effective.len()==64 && valid_merge_oid(src.effective)
+}
+
+fn retry_scope(actor: str, model: str, node: str, session: str, sandbox: SandboxPolicy = SandboxPolicy {}, access: Vec<ClaudeAccess> = [], mode: u64 = 0) -> str {local_text_digest(std.json.encode([actor.clone(),model.clone(),node.clone(),session.clone(),std.json.encode(sandbox),std.json.encode(access),"$mode"].to_vec()))}
+
+fn retry_mode_for(s: State,p: Project,r: Run) -> u64 {
+    let a=mode_for(s.team,p,r.role)
+    let b=mode_for_with(s,p,r.role)
+    if a<b {a} else {b}
+}
+fn retry_scope_current(s: State,p: Project,r: Run,session: str) -> str {retry_scope(r.agent,r.model,r.node,session,sandbox_for(s,p.id,!r.delegated.is_empty()),access_rules(s,agent_index(r.agent)),retry_mode_for(s,p,r))}
+
+priv fn retry_path_id(path: str) -> str needs {std.sys.Fs,std.sys.Process} {
+    let actual=std.sys.Fs.resolve(path) ?? return ""
+    let identity=mapping_stat(actual)
+    if identity.is_empty() {return ""}
+    local_text_digest(std.json.encode([actual,identity].to_vec()))
+}
+
+fn retry_effective_scope(policy: SandboxPolicy,open: Vec<str>,writes: Vec<str>,dir: str,home: str,account: str) -> str needs {std.sys.Fs,std.sys.Process} {
+    // The worker's own temporary shelf may move to a new job, but its read
+    // permission class is unchanged. Other resolved path and account-folder
+    // identities are bound, never transported as cleartext paths.
+    let shelf="${real_path(dir)}/shelf"
+    let stable: Vec<str> = []
+    let has_shelf=open.contains(shelf)
+    let needed=retry_path_id(account)
+    if needed.is_empty() {return ""}
+    for path in open {if path!=shelf {let id=retry_path_id(path);if id.is_empty() {return ""};stable.push(id)}}
+    let written: Vec<str> = []
+    for path in writes {let id=retry_path_id(path);if id.is_empty() {return ""};written.push(id)}
+    let denied: Vec<str> = []
+    for path in policy.paths.deny_read {if valid_sandbox_path(path) {let id=retry_path_id(expand_sandbox_path(path,home));if id.is_empty() {return ""};denied.push(id)}}
+    local_text_digest(std.json.encode([std.json.encode(policy),std.json.encode(stable),std.json.encode(written),std.json.encode(denied),std.json.encode(has_shelf),needed].to_vec()))
+}
+
+fn retry_preflight_ticket(t: Ticket,s: State,p: Project,r: Run) -> bool {
+    let mode=t.retry_mode ?? return false
+    t.review && !t.publish && t.node==r.node && t.agent<AGENTS.len() && AGENTS[t.agent]==r.agent && t.model==r.model && t.session==r.session && t.tree==r.tree && retry_scope(r.agent,r.model,r.node,r.session,t.sandbox,t.access,mode)==retry_scope_current(s,p,r,r.session)
+}
+
+fn retry_launch_question(r: Run, question: str) -> bool {
+    if r.tries==0 || r.publish || r.job.is_empty() {return false}
+    let mode=if r.session.is_empty() {"Start"} else {"Resume session ${r.session} with"}
+    let head=std.text.lines(question).get(0) ?? ""
+    head.starts_with("$mode ${agent_words(r.agent,r.model)} on ${r.node} in ") && head.ends_with("?")
+}
+
+fn retry_source_marker(tree: str, src: RetrySource) -> str { "$RETRY_SOURCE_PREFIX${src.head}:${src.proof.base}:$tree:${src.proof.identity}:${src.account}:${src.scope}:${src.effective}" }
+
+fn retry_source_pin(base: str) -> Option<(str,RetrySource)> {
+    let parts=base.split(":")
+    if parts.len()!=8 || parts[0]!="retry-local" || !valid_label(parts[3]) {return .None}
+    let account=std.text.parse_u64(parts[5]) ?? return .None
+    if "$account"!=parts[5] {return .None}
+    let src=RetrySource {head:parts[1].clone(),proof:ReviewProof {base:parts[2].clone(),identity:parts[4].clone()},account,scope:parts[6].clone(),effective:parts[7].clone()}
+    if !retry_source_shape(src) {return .None}
+    .Some((parts[3].clone(),src))
+}
+
+fn retry_account_alias(home: str,pick: AccountPick) -> u64 needs {std.sys.Fs,std.sys.Process} {
+    if pick.folder.is_empty() || pick.identity.is_empty() || !init_accounts(home) {return 0}
+    quota_alias(home,pick.folder,pick.identity)
+}
+
+fn retry_source_matches(home: str,cwd: str,tree: str,src: RetrySource) -> bool needs {std.sys.Fs,std.sys.Process} {
+    if !retry_source_shape(src) || !valid_label(tree) {return false}
+    let actual=review_checkout_proof(home,cwd,tree)
+    actual.base==src.proof.base && actual.identity==src.proof.identity && clean_revision(home,cwd,tree)==src.head && git(cwd,["merge-base","--is-ancestor",src.proof.base.clone(),src.head.clone()]).status==DONE
+}
+
+fn retry_wait_key(id: u64) -> str {"retry-wait:$id"}
+fn retry_matches(r: Run, held: RetryWait) -> bool {
+    r.tries>0 && held.attempt==r.tries && held.due==r.due && held.node==r.node && held.actor==r.agent && held.model==r.model && held.role==r.role && held.tree==r.tree && held.session==r.session && held.prompt_hash==local_text_digest(r.prompt) && held.plan_hash==local_text_digest(r.plan) && !r.node.is_empty() && (held.source.is_none() || (!r.session.is_empty() && !r.model.is_empty() && valid_label(r.tree) && retry_source_shape(held.source ?? RetrySource {head:"",proof:ReviewProof {}})))
+}
+
+fn retry_wait_value(mut db: bsqlite.Database,r: Run) -> str needs {std.sys.Fs} fails {bsqlite.Error} {
+    text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(retry_wait_key(r.id))])?,0,0)
+}
+
+fn retry_hold(s: State,p: Project,r: Run) -> str {
+    if r.tries==0 {return ""}
+    let held=std.json.decode<RetryWait>(option_of(s,retry_wait_key(r.id))) ?? return "Previous retry has no exact execution evidence. Review and resume explicitly."
+    if !retry_matches(r,held) {return "The original retry scope changed. Review and resume explicitly."}
+    if held.policy!=retry_scope_current(s,p,r,r.session) {return "The original retry approval mode or tool scope changed. Review and resume explicitly."}
+    if held.source is .Some(src) && src.scope!=retry_scope_current(s,p,r,r.session) {return "The original retry agent, model, session or sandbox policy changed. Review and resume explicitly."}
+    if held.source.is_some() && (!p.others.is_empty() || workspace_mode_of(s,p.id)!="worktree" && !workspace_mode_of(s,p.id).is_empty()) {return "The original retry requires its single Git worktree. Restore the original setup before retrying."}
+    ""
+}
+
+fn retry_marker(s: State,r: Run) -> str {
+    if r.tries==0 {return ""}
+    let held=std.json.decode<RetryWait>(option_of(s,retry_wait_key(r.id))) ?? return ""
+    if !retry_matches(r,held) {return ""}
+    let src=held.source ?? return ""
+    retry_source_marker(r.tree,src)
+}

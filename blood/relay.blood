@@ -9,7 +9,8 @@ const MIN_RELAY_VERSION: u64 = 38
 // v48 adds trusted publisher attribution; v49 adds immutable local review pins.
 // v50 adds exact workflow stage inputs and receipts.
 // v51 adds a disjoint typed verifier refusal/journal channel.
-const RELAY_VERSION: u64 = 51
+// v52 adds exact retry policy/account/effective-guard evidence.
+const RELAY_VERSION: u64 = 52
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
 
@@ -132,6 +133,9 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>, home: 
         if std.sys.Fs.exists("$dir/result") ?? false { std.sys.Fs.remove_tree(dir) ?? return .None }
         return .Some(move u)
     }
+    // Earlier peers may settle/stop an existing claim, but cannot start a
+    // new provider from a ticket that lacks the current retry contract.
+    if q.version!=RELAY_VERSION && !(std.sys.Fs.exists("$dir/claimed") ?? false) && !(std.sys.Fs.exists("$dir/result") ?? false) && !(q.stop && (std.sys.Fs.exists("$dir/ticket") ?? false)) {return .None}
     // A link sends the ticket once. After that the copy here counts.
     let raw = if q.ticket.is_empty() { std.sys.Fs.read_text("$dir/ticket") ?? return .None } else { q.ticket.clone() }
     let ticket = std.json.decode<Ticket>(raw) ?? return .None
@@ -787,12 +791,13 @@ priv fn field_names(source: str, name: str) -> str {
 test "a change to what workers receive comes with a new version" {
     provide { std.sys.Host } {
         let rows: Vec<str> = ["$RELAY_VERSION"]
-        for (file, name) in [("worker", "Ticket"), ("actions", "Deed"), ("hub", "Reply"), ("relay", "Exchange"), ("relay", "Update"), ("verifier_wire","VerifyRequest"), ("verifier_wire","VerifyFrame"), ("verifier_wire","VerifyStatus")] {
-            rows.push(field_names(std.sys.Fs.read_text(if std.sys.Fs.exists("blood/package.blood") ?? false {"blood/$file.blood"} else {"$file.blood"})?, name))
+        for (file, name) in [("worker", "Ticket"), ("actions", "Deed"), ("hub", "Reply"), ("retry_wait","RetrySource"), ("workflow_receipt","WorkflowPoint"), ("workflow_receipt","WorkflowStageInput"), ("workflow_receipt","WorkflowReceipt"), ("relay", "Exchange"), ("relay", "Update"), ("verifier_wire","VerifyRequest"), ("verifier_wire","VerifyFrame"), ("verifier_wire","VerifyStatus")] {
+            let path=if std.sys.Fs.exists("blood/package.blood") ?? false {"blood/$file.blood"} else {"$file.blood"}
+            rows.push(field_names(std.sys.Fs.read_text(path)?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "51\nTicket node agent prompt session title asked review delegated tree existing publish drafts grant_run github_receipt github_login deeds model bases base also mapped place titles hours build_slots unattended heavy budget_off shelf owner_at access verified_until revision sandbox agent_id agent_spec workspace_mode workflow_input\nDeed act repo number replace title text method labels remove tag at base people comments args file to keep wip\nReply status output session changes error limit wait used quota_at quota_profile quota_bucket revision default_at windows todo refusal images_sent attribution review_proof workflow_receipt\nExchange version node id ticket request answer ack stop cleanup verifier\nUpdate version node id installed resources capabilities measurement request question result progress todo cleanup verifier\nVerifyRequest nonce node place repo project workflow stage task run definition receipt identity source_start source_checkout source_snapshot admin reader_profile toolchain_profile clang_hash package_scope base head tree build profile recipe issued expires seconds output_bytes\nVerifyFrame op digest request\nVerifyStatus digest nonce state"
-        assert compatible_relay(38) && compatible_relay(39) && compatible_relay(40) && compatible_relay(41) && compatible_relay(42) && compatible_relay(43) && compatible_relay(44) && compatible_relay(45) && compatible_relay(46) && compatible_relay(47) && compatible_relay(48) && compatible_relay(49) && compatible_relay(50) && !compatible_relay(37)
+        assert std.text.join(rows, "\n") == "52\nTicket node agent prompt session title asked review delegated tree existing publish drafts grant_run github_receipt github_login deeds model bases base also mapped place titles hours build_slots unattended heavy budget_off shelf owner_at access verified_until revision sandbox agent_id agent_spec workspace_mode workflow_input retry_mode\nDeed act repo number replace title text method labels remove tag at base people comments args file to keep wip\nReply status output session changes error limit wait used quota_at quota_profile quota_bucket revision default_at windows todo refusal images_sent attribution review_proof retry_source workflow_receipt\nRetrySource head proof account scope effective\nWorkflowPoint task run node tree start head proof digest\nWorkflowStageInput project workflow stage task run definition job actor role model place node tree base parent repair repair_session repair_prompt observe\nWorkflowReceipt input start head proof digest\nExchange version node id ticket request answer ack stop cleanup verifier\nUpdate version node id installed resources capabilities measurement request question result progress todo cleanup verifier\nVerifyRequest nonce node place repo project workflow stage task run definition receipt identity source_start source_checkout source_snapshot admin reader_profile toolchain_profile clang_hash package_scope base head tree build profile recipe issued expires seconds output_bytes\nVerifyFrame op digest request\nVerifyStatus digest nonce state"
+        assert compatible_relay(38) && compatible_relay(39) && compatible_relay(40) && compatible_relay(41) && compatible_relay(42) && compatible_relay(43) && compatible_relay(44) && compatible_relay(45) && compatible_relay(46) && compatible_relay(47) && compatible_relay(48) && compatible_relay(49) && compatible_relay(50) && compatible_relay(51) && compatible_relay(52) && !compatible_relay(37) && !compatible_relay(53)
     }
 }
 

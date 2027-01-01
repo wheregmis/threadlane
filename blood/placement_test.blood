@@ -309,7 +309,10 @@ test "placement survives an intervening enqueue and sessionless retry until the 
         assert enqueue(mut db, second, run, .Now, "lead assignment")? > 0
         let s = State { projects: [], home: "/board" }
         let _ = sync(mut db, mut s)?
-        assert postpone(mut db, s, s.projects[0].runs[0], dir, Reply { status: "Failed (exit 1)", output: "HTTP 503", wait: 30 })?
+        assert !postpone(mut db, s, s.projects[0].runs[0], dir, Reply { status: "Failed (exit 1)", output: "HTTP 503", wait: 30 })?
+        let before=s.projects[0].runs[0]
+        assert save_projects("$dir/ticket",std.json.encode(Ticket {node:before.node.clone(),agent:CODEX,model:before.model.clone(),tree:before.tree.clone(),session:before.session.clone(),prompt:before.prompt.clone(),review:true,retry_mode:.Some(retry_mode_for(s,s.projects[0],before))}))
+        assert postpone(mut db, s, s.projects[0].runs[0], dir, Reply { status: ACCOUNT_WAIT, output: "Account cooling before launch", wait: 30 })?
         let _ = sync(mut db, mut s)?
         assert s.projects[0].runs[0].session.is_empty() && describe(s.projects[0], 0, s).contains("Local (run choice)")
         let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = ? WHERE id = ?", [txt(DONE), num(id)])?

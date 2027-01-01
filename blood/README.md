@@ -477,16 +477,27 @@ It also sees each member's CLI, the machine its work runs on and whether that ma
 busy, paused or offline, and why a member cannot take work. A plan for a member with another
 machine than the lead's always waits for your approval.
 
-A member can have a backup CLI. When a new run reaches a usage limit, the backup takes
-over at once in the same worktree, with the same instructions and its own default
-model. You approved the run already, so it does not ask again. A follow-up on a task waits
-for the limit instead, because only its own CLI knows the conversation.
+A member can have a backup CLI. A new, unstarted Chat message may select an
+explicitly configured backup when the primary is cooling down. A started
+session never switches CLI, model, machine, account or checkout automatically.
+A fresh message is not a replay of a previously launched task. Antigravity
+still asks before it starts a chat when its access cannot be limited.
 
-Chat goes on with the backup too. It gets the latest messages, the project's notes and the
-board, and answers in the same chat until the limit resets. Then the member's own CLI has
-it again. If a member without a backup reaches a limit, choose one in **Team**, and the
-waiting message goes to it at once. Antigravity asks before it takes over a chat, because
-it has no read-only switch.
+When a worker reports that account selection is cooling down **before launch**,
+the run parks with a persisted next eligible time and bounded retry count. It
+holds no compute slot. A started ordinary Codex or Claude session can retry
+only with its explicit original model, authenticated account alias, unchanged
+sandbox policy and native session, and its exact clean single-repository Git
+worktree checkpoint and station identity. The worker verifies those again
+before starting. Older workers reject the retry marker. Glitches back off at
+30, 120 and 480 seconds (at most three retries); account/quota waits respect
+the provider's stated wait and stop after at most 48 retries. A default model,
+OpenCode or another unverifiable CLI login, missing/replaced/dirty checkout,
+changed policy or exhausted retry budget leaves the work retained for explicit
+review. No automatic backup resumes it. The Lead also cannot replay a held
+retry or uncertain stopped/disconnected claim. Start it directly from its task
+after reviewing prior effects. These checks grant no permission to push, merge,
+or perform a tool action.
 
 A member can have a limit on how many runs it has at once. The next ones wait.
 
@@ -793,6 +804,12 @@ unknown even when the exit code or message changes. Retries within a run
 count only once, when the run ends. Success clears the streak. Home shows
 one flag with the category, count and first and last failure times. Start
 the goal again, message the lead or use **Run now** on its routine to resume.
+
+An external GitHub wait uses the persisted plan and deadline. A fresh observation
+that checks ended, a PR closed/merged, a run ended or a release appeared wakes
+only that exact waiting run once; a stale or duplicate observation cannot replace
+a later plan or skip the owner's deadline. Cancelling an external wait or a parked retry does not complete its task. The observation is information for
+the next turn, not a passing check or approval. While waiting, no agent runs.
 
 ## Reusable software workflows
 
@@ -1421,10 +1438,10 @@ keeps going when the window closes, and there is one per account.
 - Runs queue instead of being refused. This computer runs two agents at a time, and a
   machine over SSH one. Choose 1 to 8 in **Machines**, or up to 16 with
   `threadlane machines slots Local 3`. Every question shows in the Inbox at once, and
-  approved runs take turns. One that waits for its turn stays **Approved**, counts as queued
+  approved runs take turns. A verified prelaunch approval question holds no physical slot; runtime tool questions and unknown claims stay conservative. Role limits still count their own outstanding work. One that waits for its turn stays **Approved**, counts as queued
   and says why it waits. It turns **Running** when its agent starts. A machine over SSH does
   not say that it is full, only that the agent has not started. A machine that shares a
-  folder always runs one.
+  folder always runs one. An offline stop remains unconfirmed; its exact ticket and stop request are preserved until the original worker reports a terminal result. No new run is inferred from silence.
   After approval and the account check, workers register for a slot on the computer.
   The earliest eligible request goes first, even across spaces and hub restarts.
   Local waits show the occupied slots and effective limit, a hold such as a benchmark,
