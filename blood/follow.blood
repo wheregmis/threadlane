@@ -800,11 +800,11 @@ test "review admission refuses closed merged or mismatched live PR before creati
         let base="b".repeat(40)
         let stale="c".repeat(40)
         for raw in [fake_review_refs(head,head,stale,base,7,"CLOSED"),fake_review_refs(head,head,stale,base,7,"MERGED"),fake_review_refs(head,head,stale,base,8),fake_review_refs(head,head,stale,base,7,"OPEN","acme/other"),fake_review_refs(head,head,stale,base,7,"OPEN","acme/repo","https://github.com/acme/other/pull/7"),fake_review_refs(head,stale,stale,base),"{}"] {
-            assert queue_pinned_review(mut db,mut s,0,url,"Reviewer",Reply {status:DONE,output:raw})?==0
+            assert queue_pinned_review(mut db,mut s,0,url,"Reviewer",Reply {status:DONE,output:raw.clone()})?==0
             assert !s.view.notice.is_empty()
         }
         let good=fake_review_refs(head,head,stale,base,7,"OPEN","acme/repo","",true)
-        for raw in [good.replace("\"isCrossRepository\":true,",""),good.replace("\"isCrossRepository\":true","\"isCrossRepository\":\"true\""),good.replace("\"name\":\"feature\"","\"name\":\"../feature\"")] {assert queue_pinned_review(mut db,mut s,0,url,"Reviewer",Reply {status:DONE,output:raw})?==0}
+        for raw in [good.replace("\"isCrossRepository\":true,",""),good.replace("\"isCrossRepository\":true","\"isCrossRepository\":\"true\""),good.replace("\"name\":\"feature\"","\"name\":\"../feature\"")] {assert queue_pinned_review(mut db,mut s,0,url,"Reviewer",Reply {status:DONE,output:raw.clone()})?==0}
         assert queue_pinned_review(mut db,mut s,0,url,"Reviewer",Reply {status:"Failed",output:good.clone()})?==0
         let _=sync(mut db,mut s)?
         assert s.projects[0].tasks.is_empty() && s.projects[0].runs.is_empty()
