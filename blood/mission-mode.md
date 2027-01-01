@@ -37,7 +37,7 @@ on disk; candidate integration must recheck it before use.
 
 Owners may save literal path declarations before or after a task (never
 while its run is live). These are planning constraints, not sandbox grants.
-The preview selects up to eight recorded same-repository Local writer
+The internal preview selects up to eight recorded same-repository Local writer
 checkpoints with a common review base, rechecks existing owned checkout
 proof and exact heads, and reads the changed paths from Git objects. An
 ordinary author's scope conservatively covers the full review-base diff;
@@ -46,18 +46,17 @@ match the declaration, and overlapping declarations need a durable
 dependency. A selected dependency must already be an ancestor of the
 dependent head. Missing, no-op or unselected dependencies, remote sources,
 unresolved corrections, changed/dirty worktrees and differing review bases
-are refused. The preview has no candidate branch, no test or merge receipt,
+are refused. The initial strict station profile also refuses historical current-checkout worktrees without a recorded baseline and writers whose inherited baseline differs from their initial ownership marker; no metadata is inferred or rewritten. The preview has no candidate branch, no test or merge receipt,
 and no new approval. Revalidate source, path admission and existing owner
-authorization before any later integration.
+authorization before any later integration. The owner UI currently holds this operation until a dedicated, confined background reader is wired.
 
-## Owner-invoked isolated candidate (local macOS only)
+## Isolated candidate foundation (local macOS only, not enabled)
 
-A valid read-only preview offers a separate owner click to create one
-retained candidate. The hub records the train intent before initializing its
+The internal candidate foundation is exercised by disposable-repository tests only. No owner UI action launches it while the confined background worker is incomplete. A valid read-only preview is required to create one retained candidate. The hub records the train intent before initializing its
 unique repository outside the authored repository. Source storage, selected
 expanded trees and destination size are bounded (conservative 512 MiB total
 estimate and 2 GiB free disk reserve). A fresh candidate imports only ordinary
-Git objects through bounded exclusive writes, not refs, configuration,
+Git objects through descriptor-relative nofollow reads and bounded exclusive writes, not refs, configuration,
 hooks or external transport. The fixed local Git process is confined to
 read-only source and writable isolated candidate paths, with network and
 other executables denied. Selected object hashes/connectivity are verified
@@ -72,9 +71,26 @@ storage/profile, and retains at most one candidate per mission.
 A successful candidate has a distinct typed candidate-source receipt and
 is **unverified**. It is not a workflow receipt, a test execution result,
 a reviewer verdict or a protected merge authorization. Trusted checker
-support for this new source type remains a separate required slice. The
-local station is trusted; this does not claim a defense against a hostile
-local account concurrently replacing parent directories.
+support for this new source type remains a separate required slice. The local station remains trusted; this does not claim complete defense against a hostile account concurrently replacing live repository metadata used by the existing strict reader.
+
+## Required production activation gate
+
+The generic desktop/linked/phone action layer must not acquire the native
+Libc capability merely to run a long Git operation. Before exposing either
+button, route a one-shot owner-only request through the existing dedicated
+background process pattern. Persist a typed intent in the owner's board
+with exact mission revision, project, selected task/run/checkpoint IDs,
+operation (preview or candidate), and nonce; generic options, imports,
+restores, agent output and linked clients cannot create such an intent.
+Atomically claim that exact request once; a stale/restarted claim remains
+interrupted, never replayed. Re-read membership/source before operations
+and store only the exact bounded result with the matching request/revision.
+The worker alone gets Libc and strict native source reads. UI tracks actual
+pending/complete/blocked/interrupted state asynchronously, not speculative
+progress. Candidate execution still needs a distinct owner click on that
+exact completed preview; no worker may infer publication, check or merge
+permission. Add restart, forged request, linked/phone denial, stale revision,
+responsive UI and native confinement tests before enabling either control.
 
 ## Planned after foundation validation
 

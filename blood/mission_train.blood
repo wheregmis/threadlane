@@ -140,17 +140,54 @@ fn train_git(source:str,candidate:str,kind:str,oid:str="")->Reply needs {std.sys
 // into the freshly initialized candidate. No source refs/config/hooks are
 // copied, no transport or upload-pack is invoked, and source object metadata
 // must remain identical. Git then verifies hashes/connectivity in confinement.
-fn train_copy_object(from:str,to:str,mut total:TrainSize)->bool needs {std.sys.Fs} {
-    let stamp=host_git_stamp(from,false)
-    if stamp.is_empty() || total.entries>=TRAIN_ENTRIES || (std.sys.Fs.exists(to) ?? true) {return false}
-    let f=std.sys.Fs.open(from,.ReadNonBlockNoFollow) ?? return false
-    defer std.sys.Fs.close(move f) ?? {}
+// All object bytes cross only descriptor-relative nofollow opens. The
+// full absolute directory walk is anchored at /; intermediate symlink
+// replacement cannot redirect a read or exclusive write outside that tree.
+fn train_open_path(dir:std.os.DirFd,parts:Vec<str>,i:u64)->Option<std.os.DirFd> needs {std.os.Libc} {
+    let name=parts[i]
+    if name.is_empty() || name=="." || name==".." || name.contains("/") {return .None}
+    let next=dir.open_dir_at_nofollow(name) ?? return .None
+    if i+1==parts.len() {return .Some(move next)}
+    defer next.close_quiet()
+    train_open_path(next,parts,i+1)
+}
+fn train_open_dir(path:str)->Option<std.os.DirFd> needs {std.os.Libc} {
+    if !path.starts_with("/") || path=="/" {return .None}
+    let root=std.os.DirFd.open_dir_nofollow("/") ?? return .None
+    defer root.close_quiet()
+    train_open_path(root,path[1..path.len()].clone().split("/"),0)
+}
+fn train_create_candidate(home:str,leaf:str)->bool needs {std.os.Libc} {
+    if !host_git_name(leaf) {return false}
+    let root=train_open_dir(home) ?? return false
+    defer root.close_quiet()
+    let name=".threadlane-mission-candidates"
+    let raw=std.bytes.of_str(name)
+    let parent=root.open_dir_at_nofollow(name) ?? {
+        root.mkdir_at_bytes(raw.view_of(),448u32) ?? return false
+        root.open_dir_at_nofollow(name) ?? return false
+    }
+    defer parent.close_quiet()
+    let meta=parent.borrow().fstat() ?? return false
+    if std.sys.stat_mode(meta)&0o077u16!=0 {return false}
+    let child=std.bytes.of_str(leaf)
+    parent.mkdir_at_bytes(child.view_of(),448u32) ?? return false
+    let directory=parent.open_dir_at_nofollow(leaf) ?? return false
+    defer directory.close_quiet()
+    let created=directory.borrow().fstat() ?? return false
+    std.sys.stat_mode(created)&0o077u16==0 && (directory.list_dir() ?? return false).is_empty()
+}
+fn train_copy_object(from:std.os.DirFd,to:std.os.DirFd,name:str,mut total:TrainSize)->bool needs {std.os.Libc,std.sys.Fs} {
+    if total.entries>=TRAIN_ENTRIES {return false}
+    let raw=std.bytes.of_str(name)
+    let visible=from.fstatat_bytes(raw.view_of(),std.os.AT_SYMLINK_NOFOLLOW) ?? return false
+    if std.sys.stat_mode(visible)&0o170000u16!=0o100000u16 || std.sys.stat_nlink(visible)!=1 {return false}
+    let f=from.open_at_bytes(raw.view_of(),std.os.O_RDONLY|std.os.O_NONBLOCK|std.os.o_nofollow(),0u32) ?? return false
+    defer std.os.close_quiet(move f)
     let before=std.sys.Fs.stat_fd(f) ?? return false
-    if !(before.kind is .File) || before.nlink!=1 || before.len>TRAIN_BYTES/2-total.bytes {return false}
-    let visible=std.sys.Fs.lstat(from) ?? return false
-    if visible!=before {return false}
-    let dst=std.sys.Fs.open(to,.CreateNew) ?? return false
-    defer std.sys.Fs.close(move dst) ?? {}
+    if !(before.kind is .File) || before.dev!=std.sys.stat_dev(visible) || before.inode!=std.sys.stat_ino(visible) || before.nlink!=1 || before.len>TRAIN_BYTES/2-total.bytes {return false}
+    let dst=to.open_at_bytes(raw.view_of(),std.os.O_WRONLY|std.os.O_CREAT|std.os.O_EXCL|std.os.o_nofollow(),384u32) ?? return false
+    defer std.os.close_quiet(move dst)
     let at=0u64
     while at<before.len {
         let chunk=std.bytes.Bytes.new()
@@ -165,45 +202,51 @@ fn train_copy_object(from:str,to:str,mut total:TrainSize)->bool needs {std.sys.F
         }
         at+=n
     }
-    if (std.sys.Fs.stat_fd(f) ?? return false)!=before || host_git_stamp(from,false)!=stamp || (std.sys.Fs.stat_fd(dst) ?? return false).len!=before.len {return false}
+    let after=from.fstatat_bytes(raw.view_of(),std.os.AT_SYMLINK_NOFOLLOW) ?? return false
+    if (std.sys.Fs.stat_fd(f) ?? return false)!=before || std.sys.stat_ino(after)!=before.inode || std.sys.stat_dev(after)!=before.dev || (std.sys.Fs.stat_fd(dst) ?? return false).len!=before.len {return false}
     total.entries+=1
     total.bytes+=before.len
     true
 }
-fn train_import_objects(source:str,candidate:str)->bool needs {std.sys.Fs,std.sys.Clock} {
+fn train_import_objects_bound(src:str,dst:str,mut budget:HostGitBudget)->bool needs {std.os.Libc,std.sys.Fs,std.sys.Clock} {
+    let source=train_open_dir(src) ?? return false
+    defer source.close_quiet()
+    let target=train_open_dir(dst) ?? return false
+    defer target.close_quiet()
+    let copied=TrainSize {}
+    for entry in source.list_dir() ?? return false {
+        let name=entry.name
+        if name=="info" {continue}
+        if name!="pack" && !host_git_hex(name,2) {return false}
+        let from=source.open_dir_at_nofollow(name) ?? return false
+        defer from.close_quiet()
+        let raw=std.bytes.of_str(name)
+        if name!="pack" {target.mkdir_at_bytes(raw.view_of(),448u32) ?? return false}
+        let to=target.open_dir_at_nofollow(name) ?? return false
+        defer to.close_quiet()
+        for file in from.list_dir() ?? return false {
+            if !host_git_budget_open(mut budget,std.sys.Clock.now()) {return false}
+            let leaf=file.name
+            if name=="pack" {
+                if !host_git_pack_name(leaf) {return false}
+                if !leaf.ends_with(".pack") && !leaf.ends_with(".idx") {continue}
+            } else if !host_git_hex(leaf,38) {return false}
+            if !train_copy_object(from,to,leaf,mut copied) {return false}
+        }
+    }
+    copied.entries>0
+}
+fn train_import_objects(source:str,candidate:str)->bool needs {std.sys.Fs,std.sys.Clock,std.os.Libc} {
     let reader=HostGitReader {root:source.clone(),common:"$source/.git",work:source.clone(),empty:candidate.clone()}
     let budget=host_git_budget()
     let before=host_git_storage_snapshot(reader,mut budget)
     let src="$source/.git/objects"
     let dst="$candidate/.git/objects"
     if before.is_empty() || !host_git_canonical_dir(src) || !host_git_canonical_dir(dst) {return false}
-    let copied=TrainSize {}
-    for entry in std.sys.Fs.list(src) ?? return false {
-        let name=entry.name
-        if name=="info" {continue}
-        if name!="pack" && !host_git_hex(name,2) {return false}
-        let from="$src/$name"
-        let to="$dst/$name"
-        if !host_git_canonical_dir(from) {return false}
-        if name!="pack" {std.sys.Fs.create_dir(to) ?? return false}
-        if !host_git_canonical_dir(to) {return false}
-        let stamp=host_git_stamp(from,true)
-        for file in std.sys.Fs.list(from) ?? return false {
-            if !host_git_budget_open(mut budget,std.sys.Clock.now()) || !host_git_canonical_dir(from) || !host_git_canonical_dir(to) {return false}
-            let leaf=file.name
-            if name=="pack" {
-                if !host_git_pack_name(leaf) {return false}
-                // Derived indexes/config are not source authority. Git can
-                // resolve copied packs by their ordinary .pack/.idx pair.
-                if !leaf.ends_with(".pack") && !leaf.ends_with(".idx") {continue}
-            } else if !host_git_hex(leaf,38) {return false}
-            if !train_copy_object("$from/$leaf","$to/$leaf",mut copied) {return false}
-        }
-        if stamp.is_empty() || host_git_stamp(from,true)!=stamp {return false}
-    }
-    copied.entries>0 && host_git_storage_snapshot(reader,mut budget)==before
+    if !train_import_objects_bound(src,dst,mut budget) {return false}
+    host_git_storage_snapshot(reader,mut budget)==before
 }
-fn train_initialize(source:str,candidate:str,train:MissionTrain)->str needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+fn train_initialize(source:str,candidate:str,train:MissionTrain)->str needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc} {
     let initial=train_git(source,candidate,"init")
     if initial.status!=DONE {return "Confined initialization failed: ${initial.output}"}
     if !train_import_objects(source,candidate) {return "Bounded object import refused changed or unsupported storage."}
@@ -271,7 +314,7 @@ fn train_fail(mut db:bsqlite.Database,current:MissionTrain,reason:str)->str need
     let _=train_set(mut db,current,next)?
     "$reason Any partial candidate is retained; no merge or verification claimed."
 }
-fn train_sources_current(mut db:bsqlite.Database,home:str,repo:str,train:MissionTrain)->bool needs {std.sys.Fs,std.sys.Process,std.sys.Clock} fails {bsqlite.Error} {
+fn train_sources_current(mut db:bsqlite.Database,home:str,repo:str,train:MissionTrain)->bool needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc} fails {bsqlite.Error} {
     let m=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(train.project))])?,0,0)) ?? return false
     let recorded=m.train ?? return false
     if m.phase!="active" || unix_now().to_u64()>=m.deadline || std.json.encode(recorded)!=std.json.encode(train) {return false}
@@ -314,7 +357,7 @@ fn train_merge_step(mut db:bsqlite.Database,repo:str,before:MissionTrain,source:
     if !train_set(mut db,current,next)? {return .None}
     .Some(next)
 }
-fn mission_train_launch(mut db:bsqlite.Database,home:str,shown:MissionPreview)->str needs {std.sys.Fs,std.sys.Process,std.sys.Clock} fails {bsqlite.Error} {
+fn mission_train_launch(mut db:bsqlite.Database,home:str,shown:MissionPreview)->str needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc} fails {bsqlite.Error} {
     if !shown.problem.is_empty() || shown.sources.is_empty() {return "Prepare a valid read-only preview first."}
     let ids:Vec<str>=[]
     for r in shown.sources {ids.push("T-${r.task}")}
@@ -324,13 +367,12 @@ fn mission_train_launch(mut db:bsqlite.Database,home:str,shown:MissionPreview)->
     let problem=train_preflight(home,repo,preview)
     if !problem.is_empty() {return problem}
     let parent="$home/.threadlane-mission-candidates"
-    std.sys.Fs.make_dir_all(parent) ?? return "Cannot create candidate directory."
-    if !host_git_canonical_dir(parent) || parent==repo || parent.starts_with("$repo/") || repo.starts_with("$parent/") {return "Candidate root is not isolated."}
+    if parent==repo || parent.starts_with("$repo/") || repo.starts_with("$parent/") {return "Candidate root is not isolated."}
     let directory="$parent/${shown.project}-${shown.revision}"
     if std.sys.Fs.exists(directory) ?? true {return "Candidate directory already exists; no clone repeated."}
     let train=MissionTrain {id:shown.revision,project:shown.project,base:shown.base.clone(),directory:directory.clone(),sources:preview.sources.clone()}
     if !train_begin(mut db,preview,train,unix_now().to_u64())? {return "Mission changed or already has a retained candidate."}
-    std.sys.Fs.make_dir_all(directory) ?? return train_fail(mut db,train,"Cannot create the isolated candidate folder.")?
+    if !train_create_candidate(home,"${shown.project}-${shown.revision}") {return train_fail(mut db,train,"Cannot exclusively create the private isolated candidate folder.")?}
     if !host_git_canonical_dir(directory) || !train_sources_current(mut db,home,repo,train)? {return train_fail(mut db,train,"Source or candidate directory changed.")?}
     if !train_preflight(home,repo,preview).is_empty() {return train_fail(mut db,train,"Source capacity changed before cloning.")?}
     let initialized=train_initialize(repo,directory,train)
@@ -354,7 +396,7 @@ fn mission_train_launch(mut db:bsqlite.Database,home:str,shown:MissionPreview)->
 }
 
 test "mission creates an isolated unverified candidate and never repeats a durable train" {
-    provide {std.sys.Host} {
+    provide {std.sys.Host,std.os.Libc} {
         if !std.os.macos() {return}
         let tmp=std.test.TempDir.with_prefix("threadlane-mission-train-")?
         defer tmp.close_quiet()
@@ -363,6 +405,7 @@ test "mission creates an isolated unverified candidate and never repeats a durab
         std.sys.Fs.make_dir_all(repo)?
         assert git(repo,["init","--quiet","-b","main"]).status==DONE
         assert git(repo,["commit","--allow-empty","-m","Base"]).status==DONE
+        let base=git(repo,["rev-parse","HEAD"]).output
         let db=open_store(home)?
         defer bsqlite.Database.close(move db)
         add_project(mut db,repo)?
@@ -376,7 +419,7 @@ test "mission creates an isolated unverified candidate and never repeats a durab
         let revision=3u64
         for task in [a,b] {
             let tree="train-author-$task"
-            let made=prepare(home,repo,tree,[],"current","","","",true)
+            let made=prepare(home,repo,tree,[],base.clone(),"","",base.clone(),true)
             assert made.status==DONE
             let proof=review_checkout_proof(home,repo,tree)
             let run=enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"Local",tree})?
@@ -426,7 +469,7 @@ test "mission creates an isolated unverified candidate and never repeats a durab
 }
 
 test "confined candidate merge conflict leaves immutable failed step and both source branches" {
-    provide {std.sys.Host} {
+    provide {std.sys.Host,std.os.Libc} {
         if !std.os.macos() {return}
         let tmp=std.test.TempDir.with_prefix("threadlane-mission-conflict-")?
         defer tmp.close_quiet()
@@ -497,5 +540,26 @@ test "confined candidate merge conflict leaves immutable failed step and both so
         assert std.sys.Fs.exists("$directory/.git/MERGE_HEAD")?
         assert git(repo,["for-each-ref","--format=%(refname):%(objectname)","refs/heads"]).output==refs
         assert !train_begin(mut db,MissionPreview {revision:m.revision,..preview.clone()},preparing,now)?
+    }
+}
+
+
+test "mission object import rejects symlink parents and candidate allocation races" {
+    provide {std.sys.Host,std.os.Libc} {
+        if !std.os.macos() {return}
+        let tmp=std.test.TempDir.with_prefix("threadlane-mission-import-fd-")?
+        defer tmp.close_quiet()
+        let home=std.sys.Fs.resolve(tmp.path()) ?? fail bsqlite.Error.Corrupt
+        let external="$home/external"
+        std.sys.Fs.create_dir_mode(external,448u32)?
+        let alias="$home/alias"
+        let cmd=std.sys.argv_command(["/bin/ln","-s",external.clone(),alias.clone()])
+        assert (std.sys.run_bytes(cmd,4096)?).status is .Code {code:0}
+        if train_open_dir(alias) is .Some(fd) {fd.close_quiet();assert false}
+        if train_open_dir("$alias/child") is .Some(fd) {fd.close_quiet();assert false}
+        assert train_create_candidate(home,"race")
+        assert !train_create_candidate(home,"race")
+        assert host_git_canonical_dir("$home/.threadlane-mission-candidates/race")
+        assert (std.sys.Fs.list(external)?).is_empty()
     }
 }

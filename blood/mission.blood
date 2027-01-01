@@ -234,7 +234,7 @@ fn mission_panel(s:State,p:Project,mut v:ui.View<Msg>) {
             if s.view.mission_details {
                 mission_detail(s,p,m,mut v)
                 if owner {
-                    button(mut v,"preview","","Preview integration order",.Secondary,.MissionPreviewOpen(m.project,m.revision))
+                    para(mut v,"preview-held","Integration preview and candidate execution are held pending a confined background worker.",meta(mut v))
                     mission_preview_panel(s,p,m,mut v)
                 }
             }

@@ -111,20 +111,18 @@ fn mission_depends(rows:Vec<MissionCandidate>,later:u64,earlier:u64)->bool {
 // lazy fetch, external diff/textconv, hooks, optional locks, network, or
 // shell. Only these exact structured reads can reach Git.
 fn mission_git_read(repo:str,kind:str,a:str="",b:str="")->Option<str> needs {std.sys.Fs,std.sys.Process} {
-    let exe=if std.os.macos() {HOST_GIT_EXE} else {"/usr/bin/git"}
+    if !std.os.macos() || !host_git_canonical_dir(repo) || !host_git_canonical_dir("$repo/.git") {return .None}
+    let exe=HOST_GIT_EXE
     if (std.sys.Fs.resolve(exe) ?? "")!=exe || !((std.sys.Fs.lstat(exe) ?? return .None).kind is .File) {return .None}
     let args:Vec<str>=match kind {
         "diff"=>if valid_merge_oid(a) && valid_merge_oid(b) {["diff-tree","--no-commit-id","--no-ext-diff","--no-textconv","--no-renames","-r","--name-only","-z",a.clone(),b.clone(),"--"]} else {[]}
         "ancestor"=>if valid_merge_oid(a) && valid_merge_oid(b) {["merge-base","--is-ancestor",a.clone(),b.clone()]} else {[]}
         "owned"=>if valid_label(a) {["config","--local","--no-includes","--get","branch.${branch(a)}.threadlane-owned"]} else {[]}
-        "baseline"=>if valid_label(a) {["config","--local","--no-includes","--get","branch.${branch(a)}.threadlane-base"]} else {[]}
-        "branch-head"=>if valid_label(a) {["rev-parse","--verify","refs/heads/${branch(a)}"]} else {[]}
         "sizes"=>if valid_merge_oid(a) {["ls-tree","--full-tree","-r","-l","-z",a.clone()]} else {[]}
-        "head"=>["rev-parse","--verify","HEAD"]
         _=>[]
     }
     if args.is_empty() {return .None}
-    let words:Vec<str>=["/usr/bin/env","-i","PATH=/usr/bin:/bin","HOME=/nonexistent","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null","GIT_NO_LAZY_FETCH=1","GIT_NO_REPLACE_OBJECTS=1","GIT_OPTIONAL_LOCKS=0","GIT_TERMINAL_PROMPT=0",exe,"-C",repo.clone(),"-c","protocol.allow=never","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null"]
+    let words:Vec<str>=["/usr/bin/env","-i","PATH=/usr/bin:/bin","HOME=/nonexistent","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null","GIT_NO_LAZY_FETCH=1","GIT_NO_REPLACE_OBJECTS=1","GIT_OPTIONAL_LOCKS=0","GIT_TERMINAL_PROMPT=0","/usr/bin/sandbox-exec","-D","ROOT=$repo","-D","COMMON=$repo/.git","-D","WORK=$repo","-D","EMPTY=/nonexistent","-p",HOST_GIT_POLICY,exe,"-C",repo.clone(),"-c","protocol.allow=never","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","-c","core.commitGraph=false","-c","core.multiPackIndex=false"]
     for arg in args {words.push(arg.clone())}
     let cmd=std.sys.argv_command(words)
     cmd.stdout=.Capture
@@ -147,25 +145,26 @@ fn mission_diff_paths(repo:str,start:str,head:str)->Option<Vec<str>> needs {std.
     }
     .Some(paths)
 }
-fn mission_source_live(mut db:bsqlite.Database,home:str,repo:str,exact:MissionCheckpoint)->Option<str> needs {std.sys.Fs,std.sys.Process} fails {bsqlite.Error} {
-    if exact.node!="Local" {return .None}
+fn mission_source_live(mut db:bsqlite.Database,home:str,repo:str,exact:MissionCheckpoint)->Option<str> needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc} fails {bsqlite.Error} {
+    if exact.node!="Local" || !std.os.macos() || !host_git_canonical_dir(home) || !host_git_canonical_dir(repo) {return .None}
+    let empty="$home/.threadlane-mission-reader-empty"
+    if !(std.sys.Fs.exists(empty) ?? true) {std.sys.Fs.create_dir_mode(empty,448u32) ?? return .None}
     let owned=(mission_git_read(repo,"owned",exact.tree) ?? return .None).trim()
-    let branch_head=(mission_git_read(repo,"branch-head",exact.tree) ?? return .None).trim()
-    let head=(mission_git_read(tree_path(home,exact.tree),"head") ?? return .None).trim()
-    if !valid_merge_oid(owned) || branch_head!=exact.head || head!=exact.head || mission_git_read(repo,"ancestor",owned,exact.head).is_none() || mission_git_read(repo,"ancestor",exact.proof.base,exact.head).is_none() {return .None}
+    if !valid_merge_oid(owned) {return .None}
+    let start=owned.clone()
     if exact.source=="workflow receipt" {
         let raw=text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(workflow_receipt_key(exact.run))])?,0,0)
         let receipt=std.json.decode<WorkflowReceipt>(raw) ?? return .None
-        let baseline=(mission_git_read(repo,"baseline",exact.tree) ?? return .None).trim()
-        if baseline!=receipt.start || owned!=receipt.start || !workflow_source_matches(home,repo,exact.tree,receipt.start,exact.head,exact.proof) {return .None}
-        return .Some(receipt.start.clone())
-    }
-    if exact.source!="author review source" || !local_source_matches(home,repo,exact.tree,exact.head,exact.proof) {return .None}
-    // Ordinary author proofs pin review base, not the task's inherited
-    // start. Conservatively expose the entire exact review diff.
-    .Some(exact.proof.base.clone())
+        if owned!=receipt.start {return .None}
+    } else if exact.source!="author review source" {return .None}
+    // Read actual committed content, checkout and index under the existing
+    // strict no-write Git profile. Never invoke ambient Git status or hooks.
+    let budget=host_git_budget()
+    if host_git_station_capture(home,repo,exact.tree,start,exact.head,exact.proof,empty,mut budget).is_none() {return .None}
+    .Some(if exact.source=="workflow receipt" {start} else {exact.proof.base.clone()})
 }
-fn mission_preview(mut db:bsqlite.Database,home:str,project:u64,revision:u64,input:str)->MissionPreview needs {std.sys.Fs,std.sys.Process} fails {bsqlite.Error} {
+
+fn mission_preview(mut db:bsqlite.Database,home:str,project:u64,revision:u64,input:str)->MissionPreview needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc} fails {bsqlite.Error} {
     let result=MissionPreview {project,revision}
     let m=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(project))])?,0,0)) ?? {result.problem="Mission missing.";return result}
     if m.project!=project || m.revision!=revision {result.problem="Mission changed; refresh.";return result}
@@ -198,7 +197,7 @@ fn mission_preview(mut db:bsqlite.Database,home:str,project:u64,revision:u64,inp
         let declarations=m.touches.filter(|d| d.task==task)
         if declarations.len()!=1 {result.problem="Declare a touch set for T-$task first.";return result}
         let declared=declarations[0].paths.clone()
-        let start=mission_source_live(mut db,home,repo,exact)? ?? {result.problem="T-$task checkout is missing, remote, changed or not owned.";return result}
+        let start=mission_source_live(mut db,home,repo,exact)? ?? {result.problem="T-$task checkout is missing, remote, changed or not owned under the strict source profile. Rerun with an explicit immutable source baseline if the recorded baseline is absent or differs from ownership.";return result}
         if start==exact.head {result.problem="T-$task did not produce a writer change; select its writer instead.";return result}
         let changed=mission_diff_paths(repo,start,exact.head) ?? {result.problem="Cannot read a bounded literal diff for T-$task.";return result}
         if changed.is_empty() || !changed.all(|path| declared.any(|prefix| mission_path_covers(prefix,path))) {result.problem="T-$task changed files outside its declared touch set, or has no writer diff.";return result}
@@ -255,7 +254,7 @@ fn mission_preview_panel(s:State,p:Project,m:Mission,mut v:ui.View<Msg>) {
             v.text("label","Select exact writer checkpoints (T-12, T-15)",meta(mut v))
             entry(mut v,"value","T-12, T-15",d.text.clone()) {move text=>.MissionPreviewText(move text)}
             v.row("actions",ui.Box {gap:8.0}) {mut v=>
-                button(mut v,"run","","Read-only preview",.Primary,.MissionPreviewRun)
+                para(mut v,"preview-held","Exact source preview is held until the confined background reader is available.",meta(mut v))
                 button(mut v,"close","","Close",.Quiet,.MissionPreviewDismiss)
             }
         }
@@ -267,20 +266,22 @@ fn mission_preview_panel(s:State,p:Project,m:Mission,mut v:ui.View<Msg>) {
             para(mut v,"preview-title","Read-only integration order · Base ${short_label(preview.base,12)}",strong(mut v))
             for r in preview.sources {para(mut v,"preview-task-${r.task}","T-${r.task} · ${short_label(r.exact.head,12)} · ${r.changed.len()} changed paths: ${short_label(std.text.join(r.changed,", "),300)}",meta(mut v))}
             para(mut v,"preview-note","No candidate, test run or merge was created. Revalidate every source before integration.",meta(mut v))
-            if m.phase=="active" && m.train.is_none() {button(mut v,"candidate","","Create isolated unverified candidate",.Secondary,.MissionTrainStart(m.project,m.revision))}
+            if m.phase=="active" && m.train.is_none() {para(mut v,"candidate-held","Candidate execution held until background confinement validation is complete.",meta(mut v))}
         }
     }
 }
 
 test "mission preview reads real Git diffs, sequences dependencies and creates no candidate" {
-    provide {std.sys.Host} {
+    provide {std.sys.Host,std.os.Libc} {
         let tmp=std.test.TempDir.with_prefix("threadlane-mission-order-")?
         defer tmp.close_quiet()
-        let home=tmp.path().clone()
+        if !std.os.macos() {return}
+        let home=std.sys.Fs.resolve(tmp.path()) ?? fail bsqlite.Error.Corrupt
         let repo="$home/repo"
         std.sys.Fs.make_dir_all(repo)?
         assert git(repo,["init","--quiet","-b","main"]).status==DONE
         assert git(repo,["commit","--allow-empty","-m","Base"]).status==DONE
+        let base=git(repo,["rev-parse","HEAD"]).output
         let db=open_store(home)?
         defer bsqlite.Database.close(move db)
         add_project(mut db,repo)?
@@ -295,7 +296,7 @@ test "mission preview reads real Git diffs, sequences dependencies and creates n
         let revision=3u64
         for task in [a,b] {
             let tree="mission-writer-$task"
-            let made=prepare(home,repo,tree,[],"current","","","",true)
+            let made=prepare(home,repo,tree,[],base.clone(),"","",base.clone(),true)
             assert made.status==DONE
             let proof=review_checkout_proof(home,repo,tree)
             let run=enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"Local",tree})?
@@ -341,6 +342,29 @@ test "mission preview reads real Git diffs, sequences dependencies and creates n
         assert mission_git_read(repo,"ancestor",ah,bh).is_none()
         assert git(repo,["replace","-d",bh.clone()]).status==DONE
         let _=run_sql(mut db,"UPDATE tasks SET after='[]' WHERE id=?",[num(b)])?
+        // Historical current-checkout worktrees omit the immutable baseline.
+        // Do not backfill or infer it merely to pass the strict station proof.
+        let baseline_key="branch.${branch("mission-writer-$a")}.threadlane-base"
+        assert git(repo,["config","--unset",baseline_key.clone()]).status==DONE
+        assert mission_preview(mut db,home,1,revision,input)?.problem.contains("not owned")
+        assert git(repo,["config",baseline_key,base.clone()]).status==DONE
+        let marker="$home/fsmonitor-ran"
+        let script="$home/fsmonitor-sentinel.sh"
+        assert save_projects(script,"#!/bin/sh\n/usr/bin/touch '$marker'\nexit 0\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700",script.clone()])).status==DONE
+        assert git(repo,["config","core.fsmonitor",script]).status==DONE
+        let config=std.sys.Fs.read_regular_bounded_nofollow("$repo/.git/config",65536)?
+        let admin=host_git_admin_path(HostGitReader {root:repo.clone(),common:"$repo/.git",work:tree_path(home,"mission-writer-$a"),empty:"$home/.threadlane-mission-reader-empty"})
+        let index=std.sys.Fs.read_regular_bounded_nofollow("$admin/index",1048576)?
+        let config_stamp=host_git_stamp("$repo/.git/config",false)
+        let index_stamp=host_git_stamp("$admin/index",false)
+        assert !config_stamp.is_empty() && !index_stamp.is_empty()
+        assert mission_preview(mut db,home,1,revision,input)?.problem.contains("not owned")
+        assert !(std.sys.Fs.exists(marker) ?? true)
+        assert std.sys.Fs.read_regular_bounded_nofollow("$repo/.git/config",65536)?.view_of()==config.view_of()
+        assert std.sys.Fs.read_regular_bounded_nofollow("$admin/index",1048576)?.view_of()==index.view_of()
+        assert host_git_stamp("$repo/.git/config",false)==config_stamp && host_git_stamp("$admin/index",false)==index_stamp
+        assert git(repo,["config","--unset","core.fsmonitor"]).status==DONE
         let copy=existing_copy(home,repo,"mission-writer-$a")
         assert copy.status==DONE && save_projects("${copy.output}/src/file-$a.txt","Dirty")
         assert mission_preview(mut db,home,1,revision,input)?.problem.contains("not owned")
