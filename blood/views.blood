@@ -469,14 +469,25 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
     v.row("task", ui.Box { h: .Fill, gap: if narrow(mut v) { 10.0 } else { 24.0 } }) { mut v =>
         v.col("main", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
             v.row("crumb", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                if narrow(mut v) { icon_button(mut v, "back", "Back to Tasks", "chevron.left", .Secondary, .Go(.Tasks)) }
-                else { button(mut v, "back", "chevron.left", "Tasks", .Secondary, .Go(.Tasks)) }
+                if narrow(mut v) {
+                    // A phone Back target is a full 44pt touch target; compact desktop keeps its 28pt icon.
+                    icon_button(mut v, "back", "Back to Tasks", "chevron.left", .Secondary, .Go(.Tasks), if phone(mut v) { 44.0 } else { 28.0 })
+                } else { button(mut v, "back", "chevron.left", "Tasks", .Secondary, .Go(.Tasks)) }
                 let quiet = muted(mut v)
                 v.text("id", tag(p, k), quiet)
                 chip(mut v, "state", if away(p, k) == LATER { "Later" } else if away(p, k) > 0 { "Archived" } else { state(p, k) })
                 if !phone(mut v) { task_tools(s, k, running, mut v) }
             }
-            if phone(mut v) && !running { v.row("tools", ui.Box { align: .Center, gap: 4.0 }) { mut v => task_tools(s, k, running, mut v) } }
+            if phone(mut v) && !running {
+                v.col("tools", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+                    // Give the long continuation action its own full-width row so it never clips
+                    // or pushes the other permitted actions off a 320/390pt phone screen.
+                    if continue_button_available(s, k) {
+                        button_sized(mut v, "continue", "", "Continue remaining objectives", .Secondary, .Fill, .ContinueTask(p.tasks[k].id))
+                    }
+                    v.row("actions", ui.Box { align: .Center, gap: 4.0 }) { mut v => task_tools(s, k, running, mut v) }
+                }
+            }
             let title = face(mut v, 19.0, ui.FACE_SEMIBOLD, INK)
             let name = headline(task, 180)
             if s.view.rewrite.is_empty() {
@@ -1610,5 +1621,143 @@ test "posted review receipt is visible from the author on desktop and phone" {
         let _=w.step_with(s,mut sh,ui.OutlineText {},draw)
         let id=ui.key("window").child("middle").child("project").child("task").child("main").child("github-review").child("action")
         assert w.control(id).is_some()
+    }
+}
+
+priv fn phone_task_fixture(light: bool) -> State {
+    State {
+        now: 1000, space: MAIN, spaces: [Space { name: MAIN, host: "your Mac" }], light
+        view: View { page: .Tasks }, task: .Some(0)
+        projects: [Project {
+            id: 1, directory: "/fictional/shop", title: "Shop"
+            tasks: [
+                Task { id: 1, text: "Finish export", kind: TASK },
+                Task { id: 2, text: "Archived task", kind: TASK, gone: ARCHIVED },
+                Task { id: 3, text: "Running task", kind: TASK }
+            ]
+            runs: [
+                Run { id: 11, task: 0, agent: "OpenCode", role: "Backend Developer", node: "Office-Linux", status: DONE, routine_result: "partial", output: "Partial. Remaining: verify export", changes: "diff", at: 900 },
+                Run { id: 12, task: 1, agent: "OpenCode", status: DONE, changes: "diff", at: 910 },
+                Run { id: 13, task: 2, agent: "OpenCode", status: RUNNING, live: true, job: "/job", at: 920 }
+            ]
+        }]
+        live: [Live { project: 0, index: 2, dir: "/job" }]
+    }
+}
+
+priv fn phone_task_rect(scene: ui.Scene<Msg>, id: ui.Id, width: f32, height: f32) -> ui.Rect {
+    let rect = scene.rect_of(id) ?? { assert false; ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    assert rect.w > 0.0 && rect.h > 0.0 && rect.x >= 0.0 && rect.y >= 0.0 && rect.x + rect.w <= width + 0.5 && rect.y + rect.h <= height + 0.5
+    rect
+}
+
+priv fn phone_task_button(scene: ui.Scene<Msg>, id: ui.Id, width: f32, height: f32) -> ui.Rect {
+    assert scene.control(id) is .Some(_)
+    phone_task_rect(scene, id, width, height)
+}
+
+priv fn phone_task_label(scene: ui.Scene<Msg>, words: str) -> bool {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let gone: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = scene.a11y.pack_full(mut nodes, mut gone, mut bytes)
+    for n in nodes {
+        let text = std.bytes.to_str(bytes.view_of()[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()]) ?? ""
+        if text == words || text.starts_with("$words,") { return true }
+    }
+    false
+}
+
+priv fn phone_task_draw(mut scene: ui.Scene<Msg>, s: State, mut sh: ui.Window) needs { ui.WindowHost } {
+    for _ in 0..3u64 {
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw)
+    }
+}
+
+priv fn phone_task_click(mut scene: ui.Scene<Msg>, s: State, id: ui.Id) -> Vec<Msg> {
+    let out: Vec<Msg> = []
+    let .Some(rect) = scene.rect_of(id) else { return move out }
+    let x = rect.x + rect.w / 2.0
+    let y = rect.y + rect.h / 2.0
+    scene.input_with(mut out, ui.Input.Move { x, y }, |_, mut v| draw(s, mut v), |mut out, move msg, move cmds| { out.push(move msg); move cmds })
+    scene.input_with(mut out, ui.Input.Down { x, y }, |_, mut v| draw(s, mut v), |mut out, move msg, move cmds| { out.push(move msg); move cmds })
+    scene.input_with(mut out, ui.Input.Up { x, y }, |_, mut v| draw(s, mut v), |mut out, move msg, move cmds| { out.push(move msg); move cmds })
+    move out
+}
+
+priv fn check_phone_task_detail(width: f32, light: bool) needs { ui.WindowHost } {
+    let s = phone_task_fixture(light)
+    let sh = ui.Window.open(width, 844.0, "Threadlane", if light { .Light } else { .Dark }, .Headless)
+    defer sh.close()
+    let scene = ui.Scene.open<Msg>(4096, width, 844.0)
+    let base = ui.key("window").child("middle").child("project").child("task").child("main")
+    let back_id = base.child("crumb").child("back").child("action")
+    let state_id = base.child("crumb").child("state")
+    phone_task_draw(mut scene, s, mut sh)
+
+    // Partial completion with changes: Continue gets its own row, and review/edit/archive stay visible and routed.
+    let back = phone_task_button(scene, back_id, width, 844.0)
+    assert back.w >= 44.0 && back.h >= 44.0
+    let _ = phone_task_rect(scene, state_id, width, 844.0)
+    assert phone_task_label(scene, "Back to Tasks") && phone_task_label(scene, "Partial")
+    let cont_id = base.child("tools").child("continue").child("action")
+    let cont = phone_task_button(scene, cont_id, width, 844.0)
+    assert cont.w >= width - 32.5
+    let review_id = base.child("tools").child("actions").child("check").child("action")
+    let edit_id = base.child("tools").child("actions").child("edit").child("action")
+    let archive_id = base.child("tools").child("actions").child("archive").child("action")
+    let review = phone_task_button(scene, review_id, width, 844.0)
+    let edit = phone_task_button(scene, edit_id, width, 844.0)
+    let archive = phone_task_button(scene, archive_id, width, 844.0)
+    assert cont.y + cont.h <= review.y + 0.5
+    assert review.x + review.w <= edit.x + 0.5 && edit.x + edit.w <= archive.x + 0.5
+    assert phone_task_label(scene, "Continue remaining objectives") && phone_task_label(scene, "Get review")
+    assert phone_task_label(scene, "Edit") && phone_task_label(scene, "Archive")
+    let got = phone_task_click(mut scene, s, cont_id)
+    assert got.len() == 1 && match got[0] { .ContinueTask(id) => id == 1, _ => false }
+    let got = phone_task_click(mut scene, s, review_id)
+    assert got.len() == 1 && match got[0] { .ReviewWork(id) => id == 1, _ => false }
+    let got = phone_task_click(mut scene, s, edit_id)
+    assert got.len() == 1 && got[0] is .Rewrite
+    let got = phone_task_click(mut scene, s, archive_id)
+    assert got.len() == 1 && match got[0] { .PutAway(id, state) => id == 1 && state == ARCHIVED, _ => false }
+    let got = phone_task_click(mut scene, s, back_id)
+    assert got.len() == 1 && got[0] is .Go(.Tasks)
+
+    // Archived task: restore/delete remain visible, with no continuation or edit toolbar entry.
+    s.task = .Some(1)
+    phone_task_draw(mut scene, s, mut sh)
+    let back = phone_task_button(scene, back_id, width, 844.0)
+    assert back.w >= 44.0 && back.h >= 44.0
+    let _ = phone_task_rect(scene, state_id, width, 844.0)
+    assert phone_task_label(scene, "Archived")
+    let restore_id = base.child("tools").child("actions").child("restore").child("action")
+    let delete_id = base.child("tools").child("actions").child("delete").child("action")
+    let _ = phone_task_button(scene, restore_id, width, 844.0)
+    let _ = phone_task_button(scene, delete_id, width, 844.0)
+    assert scene.control(cont_id) is .None && scene.control(review_id) is .None && scene.control(edit_id) is .None && scene.control(archive_id) is .None
+    let got = phone_task_click(mut scene, s, restore_id)
+    assert got.len() == 1 && match got[0] { .PutAway(id, state) => id == 2 && state == 0, _ => false }
+    let got = phone_task_click(mut scene, s, delete_id)
+    assert got.len() == 1 && match got[0] { .PutAway(id, state) => id == 2 && state == DELETED, _ => false }
+
+    // Running task: the action toolbar stays away, while Back and its status remain visible.
+    s.task = .Some(2)
+    phone_task_draw(mut scene, s, mut sh)
+    let back = phone_task_button(scene, back_id, width, 844.0)
+    assert back.w >= 44.0 && back.h >= 44.0
+    let _ = phone_task_rect(scene, state_id, width, 844.0)
+    assert phone_task_label(scene, "Running")
+    assert scene.rect_of(base.child("tools")) is .None && scene.control(cont_id) is .None && scene.control(review_id) is .None && scene.control(edit_id) is .None && scene.control(archive_id) is .None
+    let got = phone_task_click(mut scene, s, back_id)
+    assert got.len() == 1 && got[0] is .Go(.Tasks)
+}
+
+test "phone task detail keeps Continue and every permitted action visible at 320 and 390" {
+    provide { ui.WindowHost } {
+        for width in [320.0f32, 390.0] {
+            for light in [false, true] { check_phone_task_detail(width, light) }
+        }
     }
 }
