@@ -124,7 +124,27 @@ fn tree_name(task: u64, job: str) -> str {
 }
 
 const CAPTURE: u64 = 16777216
-const NO_LAUNCH: str = "Check that the agent CLI is installed and on PATH."
+// The outer worker launcher (often env/bwrap) is not necessarily the CLI.
+// Only report the OS category, never IoError.path, argv, environment or
+// untrusted diagnostics. A launch/capture refusal is not a provider result.
+fn launch_failure(kind:std.sys.IoKind)->Reply {
+    let reason=match kind {
+        .NotFound=>"Executable or working directory not found. Check this worker's tools and the task checkout."
+        .Denied | .NotPermitted=>"Process launch was denied. Check worker executable and working directory permissions."
+        .NotDir | .IsDir=>"Invalid executable or working directory type. Check the task checkout and worker setup."
+        .Invalid=>"Invalid process launch request. Check the worker setup."
+        .WouldBlock=>"The OS temporarily refused the process operation. Check worker resources."
+        .TimedOut=>"The process operation timed out. Check worker health."
+        .BrokenPipe | .UnexpectedEof=>"The process connection could not be established. Check worker health."
+        .Other(code)=>if code==std.os.EAGAIN {"The OS temporarily refused the process operation (resource pressure). Check worker capacity."}
+            else if code==std.os.ENOMEM {"Not enough memory to start or capture the subprocess. Check worker memory."}
+            else if code==std.os.EMFILE || code==std.os.ENFILE {"File descriptor limit reached. Check worker process and descriptor usage."}
+            else if code==std.os.ENOSPC {"No space available for the process operation. Check worker storage."}
+            else {"The OS refused the process operation (error $code). Check worker health."}
+        _=>"The OS could not establish the subprocess. Check worker health."
+    }
+    Reply {status:NO_START,output:"The worker could not establish the subprocess. $reason"}
+}
 
 fn exit_words(status: std.sys.Exit) -> str {
     match status {
@@ -134,9 +154,8 @@ fn exit_words(status: std.sys.Exit) -> str {
 }
 
 fn execute(cmd: std.sys.Command) -> Reply needs { std.sys.Process } {
-    let result = std.sys.run_bytes(cmd, CAPTURE) ?? return Reply {
-        status: NO_START, output: NO_LAUNCH.clone()
-    }
+    let result = try {std.sys.run_bytes(cmd,CAPTURE)?} catch {std.sys.IoError {kind,path:_}=>return launch_failure(kind)}
+    if result.spawn is .Some(error) {return launch_failure(error.kind)}
     let status = exit_words(result.status)
     let out = std.text.from_utf8_lossy(result.stdout.view_of())
     let err = std.text.from_utf8_lossy(result.stderr.view_of())

@@ -1077,7 +1077,7 @@ test "a process tree is found in any order and leaves others out" {
 /// Run an agent until it ends, its time is up, or someone stops it. Ending it ends what it started too.
 fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
-    let child = std.sys.spawn_io(cmd, opts) ?? return Reply { status: NO_START, output: NO_LAUNCH.clone() }
+    let child = try {std.sys.spawn_io(cmd,opts)?} catch {std.sys.IoError {kind,path:_}=>return launch_failure(kind)}
     // Only now is an agent at work. The hub learns it from here, also over the relay.
     let _ = save_projects("$dir/progress", AGENT_BEGAN)
     let out = std.bytes.Bytes.new()
@@ -1135,6 +1135,35 @@ fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply ne
     let diagnostic = std.text.from_utf8_lossy(err.view_of())
     let error = if agent == CLAUDE && status.starts_with("Failed") && claude_refusal(diagnostic) { diagnostic.clone() } else { "" }
     Reply { status, todo, error, output: "$text\n$diagnostic" }
+}
+
+test "process launch diagnostics retain safe categories and no began marker or private path" {
+    provide {std.sys.Host} {
+        let tmp=std.test.TempDir.with_prefix("threadlane-launch-failure-")?
+        defer tmp.close_quiet()
+        let dir=tmp.path()
+        let private_path="$dir/private-executable"
+        let private_arg="fixture-private-argument"
+        let missing=std.sys.argv_command([private_path.clone(),private_arg.clone()])
+        let absent_dir=std.sys.argv_command(["/usr/bin/true",private_arg.clone()])
+        std.sys.in_dir(mut absent_dir,"$dir/private-working-directory")
+        for cmd in [missing,absent_dir] {
+            let result=supervise(cmd,dir,OPENCODE,1000000000)
+            assert result.status==NO_START && result.output.contains("not found") && !result.limit && result.wait==0 && result.session.is_empty()
+            assert !(std.sys.Fs.exists("$dir/progress")??true) && !result.output.contains(dir) && !result.output.contains(private_arg) && !result.output.contains("private-")
+            for r in [execute(cmd),run_gh_action(cmd,false)] {
+                assert r.status==NO_START && r.output.contains("not found") && !r.output.contains("private-") && !r.output.contains(dir)
+            }
+        }
+        for (kind,word) in [(std.sys.IoKind.Denied,"denied"),(std.sys.IoKind.NotPermitted,"denied"),(std.sys.IoKind.Other {code:std.os.EAGAIN},"resource pressure"),(std.sys.IoKind.Other {code:std.os.ENOMEM},"memory"),(std.sys.IoKind.Other {code:std.os.EMFILE},"descriptor"),(std.sys.IoKind.Other {code:std.os.ENFILE},"descriptor"),(std.sys.IoKind.Other {code:std.os.ENOSPC},"space")] {
+            let result=launch_failure(kind)
+            assert result.status==NO_START && result.output.contains(word) && !result.limit && result.wait==0
+        }
+        let command=std.sys.argv_command(["/usr/bin/printf","ordinary-success"])
+        assert execute(command).status==DONE && run_gh_action(command,false).output=="ordinary-success"
+        let good=supervise(command,dir,OPENCODE,1000000000)
+        assert good.status==DONE && good.output=="ordinary-success" && (std.sys.Fs.exists("$dir/progress")??false)
+    }
 }
 
 test "ending an agent also ends a command in its own process group" {
