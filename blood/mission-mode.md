@@ -48,7 +48,7 @@ dependent head. Missing, no-op or unselected dependencies, remote sources,
 unresolved corrections, changed/dirty worktrees and differing review bases
 are refused. The initial strict station profile also refuses historical current-checkout worktrees without a recorded baseline and writers whose inherited baseline differs from their initial ownership marker; no metadata is inferred or rewritten. The preview has no candidate branch, no test or merge receipt,
 and no new approval. Revalidate source, path admission and existing owner
-authorization before any later integration. The owner UI currently holds this operation until a dedicated, confined background reader is wired.
+authorization before any later integration. The owner Mac can request this operation from the native Mission details. Linked, phone and unsupported hosts cannot launch it.
 
 ## Isolated candidate foundation (local macOS only, not enabled)
 
@@ -82,14 +82,13 @@ background process pattern. Persist a typed intent in the owner's board
 with exact mission revision, project, selected task/run/checkpoint IDs,
 operation (preview or candidate), and nonce; generic options, imports,
 restores, agent output and linked clients cannot create such an intent.
-The preview-only worker now stores this optional typed intent in the existing mission record, avoiding a new option prefix or scheduler. A separate native gesture seam and dedicated CLI worker are defined; both launch paths are held. Pending intents expire for claim after two minutes; the read-only running lifetime is bounded to 40 minutes, with no automatic replay. An explicit new owner preview may replace an expired pending/read-only request; the previous nonce cannot publish a result. The owner account and private board are trusted; the nonce binds a durable request, not a boundary against malicious same-UID processes. Atomically claim that exact request once; a stale/restarted claim remains interrupted, never replayed. Re-read membership/source before operations
+The preview-only worker now stores this optional typed intent in the existing mission record, avoiding a new option prefix or scheduler. A separate owner-native gesture and dedicated read-only CLI worker are enabled on Mac; candidate launch remains held. Pending intents expire for claim after two minutes; the read-only running lifetime is bounded to 40 minutes, with no automatic replay. An explicit new owner preview may replace an expired pending/read-only request; the previous nonce cannot publish a result. The owner account and private board are trusted; the nonce binds a durable request, not a boundary against malicious same-UID processes. Atomically claim that exact request once; a stale/restarted claim remains interrupted, never replayed. Re-read membership/source before operations
 and store only the exact bounded result with the matching request/revision.
 The worker alone gets Libc and strict native source reads. The detached process receives only an explicit board home and fixed system PATH, not the parent provider/credential environment. Recorded preview status rechecks the current task pins, dependency/ancestry evidence and expiry; changed sources show stale rather than a reusable current preview. UI tracks actual
 pending/complete/blocked/interrupted state asynchronously, not speculative
 progress. Candidate execution still needs a distinct owner click on that
 exact completed preview; no worker may infer publication, check or merge
-permission. Add restart, forged request, linked/phone denial, stale revision,
-responsive UI and native confinement tests before enabling either control.
+permission. Read-only preview activation requires restart, forged request, linked/phone denial, stale revision, responsive UI and native confinement evidence. Candidate execution still has its own required validation gate.
 
 ## Planned after foundation validation
 

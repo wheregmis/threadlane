@@ -250,17 +250,19 @@ fn mission_preview_panel(s:State,p:Project,m:Mission,mut v:ui.View<Msg>) {
             }
         }
     }
-    if s.view.mission_preview_draft is .Some(d) && d.project==p.id {
+    if s.view.mission_preview_draft is .Some(d) && d.project==p.id && mission_preview_owner(s,p,m) {
         v.col("mission-preview-draft",ui.Box {w:.Fill,gap:4.0}) {mut v=>
             v.text("label","Select exact writer checkpoints (T-12, T-15)",meta(mut v))
             entry(mut v,"value","T-12, T-15",d.text.clone()) {move text=>.MissionPreviewText(move text)}
             v.row("actions",ui.Box {gap:8.0}) {mut v=>
-                para(mut v,"preview-held","Exact source preview is held until the confined background reader is available.",meta(mut v))
+                let pending=if m.job is .Some(job) {mission_job_inflight(job,s.now.to_u64())} else {false}
+                if pending {para(mut v,"preview-pending","Preview pending or running; no duplicate launch.",meta(mut v))}
+                else {button(mut v,"run","","Run read-only preview",.Primary,.MissionPreviewRun)}
                 button(mut v,"close","","Close",.Quiet,.MissionPreviewDismiss)
             }
         }
     }
-    let shown=if m.job is .Some(job) && job.status=="complete" && mission_job_state_current(s,p,m,job) {job.result.clone()} else {s.mission_preview.clone()}
+    let shown:Option<MissionPreview>=if m.job is .Some(job) {if job.status=="complete" && mission_job_state_current(s,p,m,job) {job.result.clone()} else {.None}} else {s.mission_preview.clone()}
     if shown is .Some(preview) && preview.project==p.id {
         if preview.revision!=m.revision {para(mut v,"stale-preview","Mission changed. Reopen preview.",meta(mut v))}
         else if !preview.problem.is_empty() {para(mut v,"preview-problem",preview.problem,meta(mut v))}
@@ -268,13 +270,13 @@ fn mission_preview_panel(s:State,p:Project,m:Mission,mut v:ui.View<Msg>) {
             para(mut v,"preview-title","Read-only integration order · Base ${short_label(preview.base,12)}",strong(mut v))
             for r in preview.sources {para(mut v,"preview-task-${r.task}","T-${r.task} · ${short_label(r.exact.head,12)} · ${r.changed.len()} changed paths: ${short_label(std.text.join(r.changed,", "),300)}",meta(mut v))}
             para(mut v,"preview-note","No candidate, test run or merge was created. Revalidate every source before integration.",meta(mut v))
-            if m.phase=="active" && m.train.is_none() {para(mut v,"candidate-held","Candidate execution held until background confinement validation is complete.",meta(mut v))}
+            if m.phase=="active" && m.train.is_none() {para(mut v,"candidate-held","Candidate execution is not enabled.",meta(mut v))}
         }
     }
 }
 
 test "mission preview reads real Git diffs, sequences dependencies and creates no candidate" {
-    provide {std.sys.Host,std.os.Libc} {
+    provide {std.sys.Host,std.os.Libc,Setenv} {
         let tmp=std.test.TempDir.with_prefix("threadlane-mission-order-")?
         defer tmp.close_quiet()
         if !std.os.macos() {return}
@@ -372,22 +374,81 @@ test "mission preview reads real Git diffs, sequences dependencies and creates n
         let retried=mission_job_claim(mut db,1,retry_nonce,now+MISSION_JOB_START)? ?? fail bsqlite.Error.Corrupt
         assert mission_job_claim(mut db,1,retry_nonce,now+MISSION_JOB_START)?.is_none()
         assert mission_job_finish(mut db,retried,valid,now+MISSION_JOB_START)?
-        // The opt-in binary fixture is built from this exact source with only
-        // the held gate flipped in a separate private worktree. No production
-        // or live user board is used; the regular service test remains above.
+        // The optional private E2E binary differs only by a harmless inherited
+        // credential-sentinel denial. Actual native button messages drive the
+        // same owner-only launch handler, not generic act or direct job setup.
         let binary=std.os.env("THREADLANE_MISSION_E2E_BINARY") ?? ""
         if !binary.is_empty() {
             let issued=unix_now().to_u64()
-            let detached_nonce=workflow_hash("detached actual process")
-            let request=mission_job_prepare(mut db,1,revision,input,detached_nonce,issued,.DesktopGesture)?.job ?? fail bsqlite.Error.Corrupt
-            let wrong="$home/wrong-board"
-            std.sys.Fs.create_dir_mode(wrong,448u32)?
-            assert mission_job_spawn(wrong,binary,request)
-            std.sys.Clock.sleep(std.time.millis(200))
-            assert !(std.sys.Fs.exists("$wrong/threadlane.db") ?? true)
+            let _=sync(mut db,mut s)?
+            s.now=issued.to_i64();s.desktop=true;s.space="Main";s.spaces=[Space {name:"Main"}]
+            s.view.page=.Tasks;s.view.mission_details=true;s.view.mission_preview_draft=.None
+            let hand=Hand {s:s.clone(),high:1600.0}
+            let scene=ui.Scene.open<Msg>(4096,1000.0,1600.0)
+            let sh=ui.Window.headless(.Dark)
+            let _=scene.step_with(hand.s,mut sh,ui.OutlineText {},draw)
+            let (x,y)=find_label(scene,"Preview integration order",1600.0) ?? fail bsqlite.Error.Corrupt
+            send(mut hand,mut scene,.Down {x,y});send(mut hand,mut scene,.Up {x,y})
+            assert hand.sent.len()==1
+            if hand.sent[0] is .MissionPreviewOpen(project,rev) {assert project==1 && rev==revision} else {assert false}
+            let cmds=ui.Cmds.new<Msg>()
+            on(mut hand.s,hand.sent[0].clone(),mut cmds)
+            on(mut hand.s,.MissionPreviewText(input.clone()),mut cmds)
+            hand.sent=[]
+            scene.invalidate();let _=scene.step_with(hand.s,mut sh,ui.OutlineText {},draw)
+            let (x,y)=find_label(scene,"Run read-only preview",1600.0) ?? fail bsqlite.Error.Corrupt
+            send(mut hand,mut scene,.Down {x,y});send(mut hand,mut scene,.Up {x,y})
+            assert hand.sent.len()==1 && hand.sent[0] is .MissionPreviewRun
+            let before=std.json.encode((mission_of(hand.s,1) ?? fail bsqlite.Error.Corrupt).job)
+            // Neither a generic board action nor the linked/phone/agent native
+            // attempts may create an owner job, even with a crafted draft.
+            act(mut db,mut hand.s,.MissionPreviewRun,"Desktop")?
+            act(mut db,mut hand.s,.MissionPreviewRun,"Linked client")?
+            act(mut db,mut hand.s,.MissionPreviewRun,"Phone")?
+            assert !for_board(.MissionPreviewRun)
+            let guest=hand.s.clone();guest.spaces=[Space {name:"Main",host:"office"}]
+            scene.invalidate();let _=scene.step_with(guest,mut sh,ui.OutlineText {},draw)
+            assert find_label(scene,"Preview integration order",1600.0).is_none() && find_label(scene,"Run read-only preview",1600.0).is_none()
+            mission_preview_native_using(mut db,mut guest,binary)?
+            guest.spaces=[Space {name:"Main"}];guest.desktop=false
+            scene.invalidate();let _=scene.step_with(guest,mut sh,ui.OutlineText {},draw)
+            assert find_label(scene,"Preview integration order",1600.0).is_none() && find_label(scene,"Run read-only preview",1600.0).is_none()
+            mission_preview_native_using(mut db,mut guest,binary)?
+            let agent=hand.s.clone()
+            let old_mark=std.os.env(AGENT_MARK) ?? ""
+            set_env(AGENT_MARK,"synthetic-denial")
+            mission_preview_native_using(mut db,mut agent,binary)?
+            set_env(AGENT_MARK,old_mark)
+            assert save_projects("$home/far",std.json.encode(Far {host:"fixture"}))
+            mission_preview_native_using(mut db,mut hand.s,binary)?
+            std.sys.Fs.remove("$home/far")?
+            let unchanged=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(1))])?,0,0)) ?? fail bsqlite.Error.Corrupt
+            assert std.json.encode(unchanged.job)==before
+            // Deterministic pending duplicate: no new nonce/job even when a
+            // stale Run gesture is injected while the pending button is hidden.
+            let pending_nonce=workflow_hash("pending duplicate fixture")
+            let pending_job=mission_job_prepare(mut db,1,revision,input,pending_nonce,issued,.DesktopGesture)?.job ?? fail bsqlite.Error.Corrupt
+            let _=load_options(mut db,mut hand.s)?
+            scene.invalidate();let _=scene.step_with(hand.s,mut sh,ui.OutlineText {},draw)
+            assert find_label(scene,"Run read-only preview",1600.0).is_none()
+            mission_preview_native_using(mut db,mut hand.s,binary)?
             let pending=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(1))])?,0,0)) ?? fail bsqlite.Error.Corrupt
-            assert (pending.job ?? fail bsqlite.Error.Corrupt).status=="pending"
-            assert mission_job_spawn(home,binary,request)
+            let expected:Option<MissionJob>=.Some(pending_job.clone())
+            assert std.json.encode(pending.job)==std.json.encode(expected)
+            assert mission_job_claim(mut db,1,pending_nonce,issued+MISSION_JOB_START)?.is_none()
+            let _=load_options(mut db,mut hand.s)?
+            // Deliver the actual Run button's message through the dedicated
+            // native handler; it generates the nonce and starts the real binary.
+            hand.sent=[]
+            scene.invalidate();let _=scene.step_with(hand.s,mut sh,ui.OutlineText {},draw)
+            let (x,y)=find_label(scene,"Run read-only preview",1600.0) ?? fail bsqlite.Error.Corrupt
+            send(mut hand,mut scene,.Down {x,y});send(mut hand,mut scene,.Up {x,y})
+            assert hand.sent.len()==1 && hand.sent[0] is .MissionPreviewRun
+            mission_preview_native_using(mut db,mut hand.s,binary)?
+            let started=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(1))])?,0,0)) ?? fail bsqlite.Error.Corrupt
+            let request=started.job ?? fail bsqlite.Error.Corrupt
+            assert request.nonce!=pending_nonce && request.created>=issued
+            let detached_nonce=request.nonce.clone()
             let receipt:Option<MissionJob>=.None
             for _ in 0..480u64 {
                 let saved=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(1))])?,0,0)) ?? fail bsqlite.Error.Corrupt
@@ -396,12 +457,16 @@ test "mission preview reads real Git diffs, sequences dependencies and creates n
                 std.sys.Clock.sleep(std.time.millis(250))
             }
             let done=receipt ?? fail bsqlite.Error.Corrupt
-            let _=dbg("Detached worker: ${done.status} ${done.problem}")
+            let _=dbg("Native Run click → detached worker: ${done.status} ${done.problem}")
             assert done.status=="complete" && done.nonce==detached_nonce && done.claimed>=issued
             assert std.json.encode(done.result ?? fail bsqlite.Error.Corrupt)==std.json.encode(valid)
             assert !(std.sys.Fs.exists("$home/.threadlane-mission-candidates") ?? true)
+            let wrong="$home/wrong-board"
+            std.sys.Fs.create_dir_mode(wrong,448u32)?
+            assert mission_job_spawn(wrong,binary,request)
             assert mission_job_spawn(home,binary,request)
             std.sys.Clock.sleep(std.time.millis(200))
+            assert !(std.sys.Fs.exists("$wrong/threadlane.db") ?? true)
             let after=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(1))])?,0,0)) ?? fail bsqlite.Error.Corrupt
             let prior:Option<MissionJob>=.Some(done.clone())
             assert std.json.encode(after.job)==std.json.encode(prior)
@@ -427,6 +492,8 @@ test "mission preview reads real Git diffs, sequences dependencies and creates n
         let _=scene.step_with(s,mut sh,ui.OutlineText {},draw)
         assert visible_copy(scene,"Source preview · complete",1000.0,1600.0)
         assert visible_copy(scene,"Read-only integration order",1000.0,1600.0)
+        assert find_label(scene,"Create isolated unverified candidate",1600.0).is_none()
+        s.mission_preview=.Some(valid.clone())
         s.projects[0].tasks[spot(s.projects[0],b) ?? fail bsqlite.Error.Corrupt].after=[a]
         scene.invalidate()
         let _=scene.step_with(s,mut sh,ui.OutlineText {},draw)

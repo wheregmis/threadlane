@@ -239,7 +239,10 @@ fn mission_panel(s:State,p:Project,mut v:ui.View<Msg>) {
                         let phase=if !mission_job_state_current(s,p,m,job) {"stale"} else if (job.status=="pending" || job.status=="running") && !mission_job_inflight(job,s.now.to_u64()) {"interrupted or stale"} else {job.status.clone()}
                         para(mut v,"preview-job","Source preview · $phase. ${job.problem} No automatic replay.",meta(mut v))
                     }
-                    para(mut v,"preview-held","Integration preview and candidate execution are held pending a confined background worker.",meta(mut v))
+                    if mission_preview_owner(s,p,m) {
+                        if s.view.mission_preview_draft.is_none() {button(mut v,"preview","","Preview integration order",.Secondary,.MissionPreviewOpen(m.project,m.revision))}
+                    } else {para(mut v,"preview-held","Confined source preview is available on the owning Mac for an active local single-repository mission.",meta(mut v))}
+                    para(mut v,"candidate-held","Read-only source preview only. No candidate, check, publication or merge.",meta(mut v))
                     mission_preview_panel(s,p,m,mut v)
                 }
             }

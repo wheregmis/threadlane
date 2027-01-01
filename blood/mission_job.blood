@@ -1,9 +1,8 @@
 namespace threadlane
 
-// Initial background worker handles read-only previews only. Do not enable a
-// native launch control until the final strict reader and actual process entry
-// have been validated together. This is not a generic board action or scheduler.
-const MISSION_PREVIEW_ENABLED:bool=false
+// Read-only preview only. Candidate execution and trusted checks remain
+// unavailable. This is not a generic board action or scheduler.
+const MISSION_PREVIEW_ENABLED:bool=true
 const MISSION_JOB_START:u64=120
 const MISSION_JOB_LIFE:u64=2400
 const MISSION_JOB_RESULT_BYTES:u64=262144
@@ -31,6 +30,9 @@ priv enum MissionJobOrigin {DesktopGesture,Linked,Phone,Agent,Generic,Unknown}
 }
 struct MissionJobRequest {job:Option<MissionJob>=.None,problem:str=""}
 
+fn mission_preview_owner(s:State,p:Project,m:Mission)->bool {
+    MISSION_PREVIEW_ENABLED && std.os.macos() && s.desktop && linked(s).is_none() && s.view.page==.Tasks && s.task.is_none() && p.gone_as==0 && p.id==m.project && p.others.is_empty() && (m.phase=="active" || m.phase=="paused") && s.now>=0 && s.now.to_u64()<m.deadline
+}
 fn mission_job_inflight(job:MissionJob,now:u64)->bool {
     if job.status!="pending" && job.status!="running" {return false}
     if now<job.created {return true}
@@ -187,17 +189,23 @@ fn mission_preview_worker(raw:str)->u8 needs {std.sys.Fs,std.sys.Process,std.sys
     defer bsqlite.Database.close(move db)
     if mission_job_run(mut db,home,project,parts[1]) ?? false {0u8} else {2u8}
 }
-// Native-only gesture seam, outside act() and linked/phone routing. The
-// launch remains disabled until exact final reader/process validation.
+// Native-only gesture seam, outside act() and linked/phone routing. Only
+// this wrapper resolves the installed executable; tests use the same private
+// handler with a separately built disposable binary, never a user/agent path.
 fn mission_preview_native(mut db:bsqlite.Database,mut s:State) needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Random} fails {bsqlite.Error} {
-    if !MISSION_PREVIEW_ENABLED {s.view.notice="Exact source preview is held pending final background reader validation.";return}
+    mission_preview_native_using(mut db,mut s,own_path())?
+}
+priv fn mission_preview_native_using(mut db:bsqlite.Database,mut s:State,executable:str) needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Random} fails {bsqlite.Error} {
+    if !MISSION_PREVIEW_ENABLED || !std.os.macos() {s.view.notice="Confined source preview is available only on the owning Mac.";return}
     if !s.desktop || from_agent() || far_of(s.home).is_some() || linked(s).is_some() || s.project>=s.projects.len() || s.view.page!=.Tasks || s.task.is_some() {return}
     let draft=s.view.mission_preview_draft ?? return
-    if draft.project!=s.projects[s.project].id || s.projects[s.project].gone_as!=0 {return}
+    let p=s.projects[s.project]
+    let m=mission_of(s,p.id) ?? return
+    if draft.project!=p.id || !mission_preview_owner(s,p,m) {return}
     let random=std.sys.Random.bytes(32) ?? {s.view.notice="Cannot allocate an exact preview.";return}
     let nonce=std.enc.hex_str(random.view_of())
     let request=mission_job_prepare(mut db,draft.project,draft.revision,draft.text,nonce,unix_now().to_u64(),.DesktopGesture)?
     let job=request.job ?? {s.view.notice=request.problem.clone();return}
     let _=load_options(mut db,mut s)?
-    s.view.notice=if mission_job_spawn(s.home,own_path(),job) {"Reading exact sources in the background."} else {"Could not start the preview worker. The intent will not replay automatically."}
+    s.view.notice=if mission_job_spawn(s.home,executable,job) {"Reading exact sources in the background."} else {"Could not start the preview worker. The intent will not replay automatically."}
 }

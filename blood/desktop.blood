@@ -282,13 +282,10 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
             s.view.notice=mission_touch_save(mut db,d.project,d.revision,d.task,d.text,unix_now().to_u64())?
             if s.view.notice.is_empty() {s.view.mission_touch=.None;let _=load_options(mut db,mut s)?}
         }
-        .MissionPreviewRun => {
-            if !s.desktop || from_agent() || source!="Desktop" || far_of(s.home).is_some() || linked(s).is_some() || i>=s.projects.len() {return}
-            let d=s.view.mission_preview_draft ?? return
-            if d.project!=s.projects[i].id {return}
-            s.mission_preview=.None
-            s.view.notice="Exact source preview is held pending the confined background reader."
-        }
+        // Native event loop handles owner preview before generic act().
+        // Stale, linked, phone or direct generic messages cannot launch it.
+        .MissionPreviewRun => {}
+
         .MissionRecord(project,revision,task,run,action,reason) => {
             if !s.desktop || from_agent() || source!="Desktop" || far_of(s.home).is_some() || linked(s).is_some() || i>=s.projects.len() || project!=s.projects[i].id {return}
             s.view.notice=mission_record(mut db,project,revision,task,run,action,reason,unix_now().to_u64())?
