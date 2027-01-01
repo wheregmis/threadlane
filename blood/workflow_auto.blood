@@ -34,7 +34,7 @@ fn workflow_event_words(event:WorkflowEvent) -> str {
 fn workflow_auto_key(id:u64) -> str { "auto-workflow:$id" }
 
 fn workflow_auto_enabled(s:State,w:WorkflowInstance) -> bool {
-    if w.tasks.is_empty() {return false}
+    if w.template.version!=1 || w.tasks.is_empty() {return false}
     let a=std.json.decode<WorkflowAuto>(option_of(s,workflow_auto_key(w.tasks[0]))) ?? return false
     a.workflow==w.tasks[0] && a.project==w.project
 }

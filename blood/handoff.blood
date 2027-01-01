@@ -234,6 +234,7 @@ priv fn source_diff(saved: BindingSource, cur: BindingSource) -> str {
 
 priv fn current_workflow(mut db: bsqlite.Database,p: u64,id: u64) -> (BindingWorkflow, str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let w = get_workflow(mut db,id)? ?? return (BindingWorkflow {}, "workflow is missing")
+    if w.template.version!=1 {return (BindingWorkflow {}, "Graph workflows currently require manual stage starts.")}
     if w.project != p || w.tasks.is_empty() || w.tasks[0] != id || w.tasks.len() != w.template.stages.len() { return (BindingWorkflow {}, "workflow is missing or invalid") }
     let stages: Vec<BindingStage> = []
     for task in w.tasks {
@@ -595,6 +596,7 @@ priv fn drain_checked(mut db: bsqlite.Database,s: State,source: u64,dir: str,rep
             if reserved >= effective_slots(fresh,"Local").slots { return }
             set_option(mut tx,"intake:$source","Check workflow stages and project availability")?
             let w = get_workflow(mut tx,b.workflow)? ?? return
+            if w.template.version!=1 {return}
             let issue = num_at(rows,0,1)
             for j in 0..fresh.projects.len() {
                 let p = fresh.projects[j]

@@ -1,0 +1,320 @@
+namespace threadlane
+
+// Version 2 is a deliberately bounded graph: one sequential writer spine,
+// followed by at least two read-only observers of its final immutable head.
+// Independent review is the only fan-in. No writer branch combination.
+fn workflow_graph_problem(t:WorkflowTemplate) -> str {
+    if t.version==1 {
+        if t.stages.any(|x| !x.after.is_empty() || x.observe.is_some()) {return "Version 1 uses ordered stages; graph fields require version 2."}
+        return ""
+    }
+    if t.version!=2 || t.stages.len()<3 {return "A graph needs a writer and at least two observation leaves."}
+    let writer=0u64
+    let observations=0u64
+    for i in 0..t.stages.len() {
+        let x=t.stages[i]
+        if i==0 {
+            if !x.after.is_empty() || x.observe.is_some() {return "The first stage must be the sole writer root."}
+            continue
+        }
+        if x.after.len()!=1 || x.after[0]>=i {return "Each graph edge must point to exactly one earlier stage; cycles and writer joins are unsupported."}
+        if x.observe==.Some(true) {
+            if x.after[0]!=writer {return "Every observation leaf must depend on the final writer."}
+            observations+=1
+        } else {
+            if x.observe.is_some() || observations>0 || x.after[0]!=writer {return "Writers must form a single chain before observation leaves."}
+            writer=i
+        }
+    }
+    if observations<2 {"A graph needs at least two observation leaves."} else {""}
+}
+
+fn workflow_parent(t:WorkflowTemplate,i:u64) -> Option<u64> {
+    if i==0 {return .None}
+    if t.version==1 {return .Some(i-1)}
+    if t.version!=2 || i>=t.stages.len() || t.stages[i].after.len()!=1 || t.stages[i].after[0]>=i {return .None}
+    .Some(t.stages[i].after[0])
+}
+
+fn workflow_dependencies(t:WorkflowTemplate,ids:Vec<u64>,i:u64) -> Vec<u64> {
+    if workflow_parent(t,i) is .Some(n) {if n<ids.len() {return [ids[n]]}}
+    []
+}
+
+fn workflow_observe(t:WorkflowTemplate,i:u64) -> bool {
+    t.version==2 && i<t.stages.len() && t.stages[i].observe==.Some(true)
+}
+
+// Current receipt equality binds every leaf to the actual preceding writer.
+// A successful sibling is not redispatched after another leaf fails.
+fn workflow_graph_receipt(p:Project,w:WorkflowInstance,i:u64) -> Option<WorkflowReceipt> {
+    let receipt=current_workflow_receipt(p,w,i) ?? return .None
+    if workflow_observe(w.template,i) && receipt.start!=receipt.head {return .None}
+    let at=i
+    let child=receipt.clone()
+    for _ in 0..WORKFLOW_STAGES {
+        let parent=workflow_parent(w.template,at)
+        if parent.is_none() {if child.input.parent.is_none() {return .Some(receipt)};return .None}
+        let n=parent ?? return .None
+        let prior=current_workflow_receipt(p,w,n) ?? return .None
+        let expected:Option<WorkflowPoint>=.Some(workflow_point(prior))
+        if std.json.encode(child.input.parent)!=std.json.encode(expected) {return .None}
+        at=n
+        child=move prior
+    }
+    .None
+}
+
+fn workflow_graph_next(p:Project,w:WorkflowInstance) -> u64 {
+    let pending=w.tasks.len()
+    let retry=w.tasks.len()
+    for i in 0..w.tasks.len() {
+        if workflow_graph_receipt(p,w,i).is_some() {continue}
+        if pending==w.tasks.len() {pending=i}
+        let k=spot(p,w.tasks[i]) ?? return i
+        if p.runs.any(|r| r.task==k && r.live) {continue}
+        if workflow_parent(w.template,i) is .Some(n) {if workflow_graph_receipt(p,w,n).is_none() {continue}}
+        if last_work(p,k).is_none() {return i}
+        if retry==w.tasks.len() {retry=i}
+    }
+    if retry<w.tasks.len() {retry} else {pending}
+}
+
+fn workflow_graph_work_problem(p:Project,w:WorkflowInstance) -> str {
+    for i in 0..w.tasks.len() {
+        let k=spot(p,w.tasks[i]) ?? return "Stage missing."
+        if finished(p,k) && workflow_graph_receipt(p,w,i).is_none() {
+            return "A completed graph stage has stale or unverified exact evidence; start a fresh graph from the verified input."
+        }
+    }
+    ""
+}
+
+fn workflow_ticket_observe(t:Ticket) -> bool {if t.workflow_input is .Some(x) {x.observe==.Some(true)} else {false}}
+
+// Provider shell sandbox alone does not constrain arbitrary MCP/hook code.
+// Refuse observer-specific project configuration along the launch path. User
+// config is ignored by the command, while installation-wide overrides must
+// be absent. This is a narrow trusted station profile, not OS attestation.
+fn workflow_observer_config_ok(home:str,root:str,place:str) -> bool needs {std.sys.Fs} {
+    let h=std.sys.Fs.resolve(home) ?? return false
+    let r=std.sys.Fs.resolve(root) ?? return false
+    let path=std.sys.Fs.resolve(place) ?? return false
+    if !r.starts_with("$h/") || !(path==r || path.starts_with("$r/")) {return false}
+    for _ in 0..64 {
+        if path==h {return !(std.sys.Fs.exists("/etc/codex/config.toml")??true) && !(std.sys.Fs.exists("/etc/codex/requirements.toml")??true)}
+        for name in [".codex",".mcp.json"] {
+            let f="$path/$name"
+            if (try std.sys.Fs.lstat(f)) is .Ok(_) || (std.sys.Fs.exists(f)??true) {return false}
+        }
+        path=std.path.parent(path) ?? return false
+        if !(path==h || path.starts_with("$h/")) {return false}
+    }
+    false
+}
+
+// Retry only the exact graph-owned local review, never an arbitrary prior
+// PR/review task. The caller holds the existing immediate queue transaction.
+fn workflow_graph_review_terminal(mut db:bsqlite.Database,project:u64,task:u64,author:u64,head:str,tree:str,proof:ReviewProof) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    let rows=read_sql(mut db,"SELECT base,after FROM tasks WHERE id=? AND project=? AND gone=0 AND chat=$TASK",[num(task),num(project)])?
+    if rows.len()!=1 || text_at(rows,0,0)!=local_review_pin_text(head,tree,proof) || (std.json.decode<Vec<u64>>(text_at(rows,0,1))??[])!=[author] {return false}
+    if !read_sql(mut db,"SELECT id FROM runs WHERE task=? AND live=1",[num(task)])?.is_empty() {return false}
+    let latest=read_sql(mut db,"SELECT role,delegated,status FROM runs WHERE task=? AND publish=0 ORDER BY id DESC LIMIT 1",[num(task)])?
+    latest.len()==1 && text_at(latest,0,0)=="Reviewer" && text_at(latest,0,1)=="review" && !text_at(latest,0,2).is_empty()
+}
+
+// Recheck the whole fan-in inside the existing review queue transaction.
+fn workflow_graph_join_current(mut db:bsqlite.Database,tail:WorkflowReceipt) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    let w=get_workflow(mut db,tail.input.workflow)? ?? return false
+    if w.template.version==1 {return true}
+    if w.template.version!=2 || !workflow_graph_problem(w.template).is_empty() {return false}
+    for i in 0..w.tasks.len() {
+        let id=w.tasks[i]
+        let run=num_at(read_sql(mut db,"SELECT COALESCE(MAX(id),0) FROM runs WHERE task=? AND publish=0",[num(id)])?,0,0)
+        let r=std.json.decode<WorkflowReceipt>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(workflow_receipt_key(run))])?,0,0)) ?? return false
+        let rows=read_sql(mut db,"SELECT routine_result,output FROM runs WHERE id=? AND task=? AND live=0 AND status=?",[num(run),num(id),txt(DONE)])?
+        if rows.len()!=1 || text_at(rows,0,0)!="complete" || stage_paused(text_at(rows,0,1)) || !workflow_receipt_shape(r) || r.input.stage!=i || r.input.workflow!=w.tasks[0] || r.input.run!=run || r.digest!=stored_review_author_digest(mut db,run)? || !workflow_input_current(mut db,r.input)? {return false}
+    }
+    true
+}
+
+priv fn workflow_graph_fixture() -> WorkflowTemplate {
+    WorkflowTemplate {version:2,name:"Parallel evidence",reviewer:"Claude",stages:[
+        WorkflowStage {title:"Build",agent:"Codex",instruction:"Build"},
+        WorkflowStage {title:"Inspect behavior",agent:"Codex",instruction:"Inspect",after:[0],observe:.Some(true)},
+        WorkflowStage {title:"Inspect regressions",agent:"Codex",instruction:"Inspect",after:[0],observe:.Some(true)}
+    ]}
+}
+
+test "bounded DAG rejects cycles disconnected nodes writer joins and old version fields" {
+    let t=workflow_graph_fixture()
+    assert workflow_graph_problem(t).is_empty()
+    assert workflow_dependencies(t,[11,12,13],1)==[11] && workflow_dependencies(t,[11,12,13],2)==[11]
+    let bad=t.clone()
+    bad.stages[1].after=[2]
+    assert !workflow_graph_problem(bad).is_empty()
+    bad.stages[1].after=[]
+    assert !workflow_graph_problem(bad).is_empty()
+    bad.stages[1].after=[0]
+    bad.stages[2].after=[0,1]
+    assert !workflow_graph_problem(bad).is_empty()
+    assert !workflow_graph_problem(WorkflowTemplate {version:1,..t.clone()}).is_empty()
+    assert !std.json.encode(software_workflow()).contains("\"observe\"") && !std.json.encode(software_workflow()).contains("\"after\"")
+    assert (try workflow_template_yaml(t)) is .Err(_)
+}
+
+test "graph concurrent leaf claims preserve successful sibling and refuse changed or stale evidence" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/repo")?
+        assert save_member(mut db,[],Member {name:"Reviewer",agent:"Claude"})?.is_empty()
+        set_option(mut db,"auto-reviews:1","1")?
+        assert save_member(mut db,[],Member {name:"Inspector",agent:"Codex",model:"gpt-6-luna",mode:3})?.is_empty()
+        let template=workflow_graph_fixture()
+        template.reviewer="Reviewer"
+        template.stages[1].agent="Inspector"
+        template.stages[2].agent="Inspector"
+        let w=insert_workflow(mut db,1,template,"Build")?
+        let a=enqueue(mut db,w.tasks[0],Run {task:0,agent:"Codex",status:"",node:"Local",tree:"graph-author"})?
+        let _=run_sql(mut db,"UPDATE runs SET job='/board/.job-author' WHERE id=?",[num(a)])?
+        let s=State {home:"/board",projects:[]}
+        let _=sync(mut db,mut s)?
+        let p=s.projects[0]
+        assert p.tasks[1].after==[w.tasks[0]] && p.tasks[2].after==[w.tasks[0]]
+        let definition=workflow_definition(p,w)
+        let input=WorkflowStageInput {project:1,workflow:w.tasks[0],stage:0,task:w.tasks[0],run:a,definition:definition.clone(),job:".job-author",actor:"Codex",node:"Local",tree:"graph-author"}
+        assert bind_workflow_input(mut db,input)?
+        let sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let proof=fixture_review_proof()
+        let receipt=WorkflowReceipt {input,start:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",head:sha.clone(),proof:proof.clone()}
+        assert settle_workflow_stage(mut db,s,p.runs[0],"/board/.job-author",Reply {status:DONE,output:workflow_complete("Author done"),changes:"fixture change",revision:sha.clone(),review_proof:proof,workflow_receipt:.Some(receipt)})?
+        let _=sync(mut db,mut s)?
+        let saved=current_workflow_receipt(s.projects[0],w,0) ?? fail bsqlite.Error.Corrupt
+        assert workflow_next(s.projects[0],w)==1
+        assert !finished(s.projects[0],0) && unmet(s.projects[0],1).is_empty() && unmet(s.projects[0],2).is_empty()
+        assert s.projects[0].tasks[0].review_link is .Some(link) && link.required && link.queued==0
+        let b=enqueue(mut db,w.tasks[1],Run {task:1,agent:"Codex",role:"Inspector",model:"gpt-6-luna",status:"",node:"Local",tree:"graph-left"})?
+        let _=run_sql(mut db,"UPDATE runs SET job='/board/.job-left' WHERE id=?",[num(b)])?
+        let left=WorkflowStageInput {project:1,workflow:w.tasks[0],stage:1,task:w.tasks[1],run:b,definition:definition.clone(),job:".job-left",actor:"Codex",role:"Inspector",model:"gpt-6-luna",node:"Local",tree:"graph-left",parent:.Some(workflow_point(saved)),observe:.Some(true)}
+        let _=sync(mut db,mut s)?
+        let p=s.projects[0]
+        let at=last_work(p,1) ?? fail bsqlite.Error.Corrupt
+        let (dispatch,why)=workflow_dispatch_input(s,p,p.runs[at],left.tree,"/board/.job-left")
+        let expected:Option<WorkflowStageInput>=.Some(left.clone())
+        assert why.is_empty() && std.json.encode(dispatch)==std.json.encode(expected)
+        assert bind_workflow_input(mut db,left)?
+        // A legacy worker that drops the new field recomputes a different
+        // internal marker, and cannot accept a read-only ticket as a writer.
+        let ticket=Ticket {node:"Local",agent:CODEX,prompt:"Fixture",model:left.model.clone(),tree:left.tree.clone(),base:workflow_marker(left),review:true,workflow_input:.Some(left.clone())}
+        assert ticket.base.starts_with(WORKFLOW_OBSERVE_PIN) && !valid_ref(ticket.base) && decode_ticket(std.json.encode(ticket)).is_some()
+        assert decode_ticket(std.json.encode(Ticket {workflow_input:.Some(WorkflowStageInput {observe:.None,..left.clone()}),..ticket.clone()})).is_none()
+        assert decode_ticket(std.json.encode(Ticket {sandbox:SandboxPolicy {mode:.Off},..ticket.clone()})).is_none()
+        let cmd=turn(ticket,"","/fixture")
+        assert cmd.args.contains("read-only") && cmd.args.contains("--ignore-user-config") && !cmd.args.contains("workspace-write")
+        assert cmd.args.contains("mcp_servers={}") && cmd.args.contains("hooks") && cmd.args.contains("plugins")
+        std.sys.Fs.make_dir_all("/fixture/home/work/sub")?
+        assert workflow_observer_config_ok("/fixture/home","/fixture/home/work","/fixture/home/work/sub")
+        assert save_projects("/fixture/home/work/.mcp.json","{}")
+        assert !workflow_observer_config_ok("/fixture/home","/fixture/home/work","/fixture/home/work/sub")
+        std.sys.Fs.remove("/fixture/home/work/.mcp.json")?
+        let _=sync(mut db,mut s)?
+        assert workflow_next(s.projects[0],w)==2
+        let (why,queued)=launch_workflow(mut db,s,w.tasks[0],1,false)?
+        assert why.is_empty() && queued==w.tasks[2]
+        let _=sync(mut db,mut s)?
+        let c=s.projects[0].runs[last_work(s.projects[0],2) ?? fail bsqlite.Error.Corrupt].id
+        let _=run_sql(mut db,"UPDATE runs SET job='/board/.job-right',tree='graph-right' WHERE id=?",[num(c)])?
+        let right=WorkflowStageInput {stage:2,task:w.tasks[2],run:c,job:".job-right",tree:"graph-right",..left.clone()}
+        assert bind_workflow_input(mut db,right)?
+        assert !workflow_input_current(mut db,WorkflowStageInput {observe:.None,..right.clone()})?
+        assert !workflow_input_shape(WorkflowStageInput {repair:.Some(workflow_point(saved)),repair_session:"session",repair_prompt:workflow_hash("fixture"),..right.clone()})
+        // A stale/imported-looking V1 grant must not enable V2 automation.
+        set_option(mut db,workflow_auto_key(w.tasks[0]),std.json.encode(WorkflowAuto {workflow:w.tasks[0],project:1,definition:definition.clone()}))?
+        let _=sync(mut db,mut s)?
+        let before=s.projects[0].runs.len()
+        assert !workflow_auto_enabled(s,w) && !advance_workflow_auto(mut db,s,w.tasks[0])?
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].runs.len()==before
+        let ok=WorkflowReceipt {input:right.clone(),start:sha.clone(),head:sha.clone(),proof:fixture_review_proof()}
+        assert !workflow_receipt_shape(WorkflowReceipt {head:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",..ok.clone()})
+        let _=sync(mut db,mut s)?
+        let at=last_work(s.projects[0],2) ?? fail bsqlite.Error.Corrupt
+        finish(mut db,s.projects[0].runs[at],Reply {status:DONE,output:workflow_complete("Right done"),workflow_receipt:.Some(ok)})?
+        let _=sync(mut db,mut s)?
+        assert workflow_graph_receipt(s.projects[0],w,2).is_some() && !workflow_receipt_chain(s.projects[0],w,3)
+        let at=last_work(s.projects[0],1) ?? fail bsqlite.Error.Corrupt
+        finish(mut db,s.projects[0].runs[at],Reply {status:"Failed",output:"Fixture failure"})?
+        let _=sync(mut db,mut s)?
+        assert workflow_next(s.projects[0],w)==1 && workflow_graph_receipt(s.projects[0],w,2).is_some()
+        let retry=enqueue(mut db,w.tasks[1],Run {task:1,agent:"Codex",role:"Inspector",model:"gpt-6-luna",status:"",node:"Local",tree:"graph-retry"})?
+        let _=run_sql(mut db,"UPDATE runs SET job='/board/.job-retry' WHERE id=?",[num(retry)])?
+        let fresh=WorkflowStageInput {run:retry,tree:"graph-retry",job:".job-retry",..left.clone()}
+        assert bind_workflow_input(mut db,fresh)?
+        let _=sync(mut db,mut s)?
+        let at=last_work(s.projects[0],1) ?? fail bsqlite.Error.Corrupt
+        finish(mut db,s.projects[0].runs[at],Reply {status:DONE,output:workflow_complete("Left retry done"),workflow_receipt:.Some(WorkflowReceipt {input:fresh,start:sha.clone(),head:sha.clone(),proof:fixture_review_proof()})})?
+        let _=sync(mut db,mut s)?
+        assert workflow_next(s.projects[0],w)==3 && workflow_receipt_chain(s.projects[0],w,3)
+        let tail=current_workflow_receipt(s.projects[0],w,2) ?? fail bsqlite.Error.Corrupt
+        assert workflow_graph_join_current(mut db,tail)?
+        let (why,review)=launch_workflow(mut db,s,w.tasks[0],1,true)?
+        assert why.is_empty() && review>0
+        let _=sync(mut db,mut s)?
+        let at=spot(s.projects[0],review) ?? fail bsqlite.Error.Corrupt
+        let run=last_work(s.projects[0],at) ?? fail bsqlite.Error.Corrupt
+        finish(mut db,s.projects[0].runs[run],Reply {status:"Failed",output:"Fixture review failed"})?
+        let _=sync(mut db,mut s)?
+        let (why,repeated)=launch_workflow(mut db,s,w.tasks[0],1,true)?
+        assert why.is_empty() && repeated>0 && repeated!=review
+        let (why,duplicate)=launch_workflow(mut db,s,w.tasks[0],1,true)?
+        assert !why.is_empty() && duplicate==0
+        let stored=get_workflow(mut db,w.tasks[0])? ?? fail bsqlite.Error.Corrupt
+        assert stored.review==repeated
+        let _=enqueue(mut db,w.tasks[0],Run {task:0,agent:"Codex",status:"",node:"Local",tree:"graph-replacement"})?
+        let _=sync(mut db,mut s)?
+        assert workflow_graph_receipt(s.projects[0],w,2).is_none()
+        assert !workflow_input_current(mut db,right)? && !workflow_graph_join_current(mut db,tail)?
+    }
+}
+
+test "native graph siblings materialize separate exact worktrees from the common writer" {
+    provide {std.sys.Host} {
+        let tmp=std.test.TempDir.with_prefix("threadlane-graph-native-")?
+        defer tmp.close_quiet()
+        let home=tmp.path().clone()
+        let repo="$home/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        assert git(repo,["init","--quiet","-b","main"]).status==DONE
+        assert git(repo,["commit","--allow-empty","-m","Base"]).status==DONE
+        let root=WorkflowStageInput {project:1,workflow:1,stage:0,task:1,run:1,definition:workflow_hash("native graph"),job:".job-author",actor:"Codex",node:"Local",tree:"graph-native-author",base:"current"}
+        let ticket=Ticket {node:"Local",agent:CODEX,prompt:"Fixture",review:true,tree:root.tree.clone(),base:workflow_marker(root),workflow_input:.Some(root.clone())}
+        let author=workflow_worker_checkout(home,repo,ticket,"")
+        assert author.status==DONE
+        let proof=review_checkout_proof(home,repo,ticket.tree)
+        let start=workflow_worker_start(home,repo,ticket,proof)
+        assert valid_merge_oid(start)
+        assert save_projects("${author.output}/implementation.txt","Fixture source")
+        assert git(author.output,["add","implementation.txt"]).status==DONE && git(author.output,["commit","-m","Writer"]).status==DONE
+        let saved=workflow_worker_finish(home,repo,ticket,start,proof,"changed") ?? fail bsqlite.Error.Corrupt
+        saved.digest=workflow_hash("fixture root")
+        let left=WorkflowStageInput {stage:1,task:2,run:2,job:".job-left",tree:"graph-native-left",base:"",parent:.Some(workflow_point(saved)),observe:.Some(true),..root.clone()}
+        let right=WorkflowStageInput {stage:2,task:3,run:3,job:".job-right",tree:"graph-native-right",..left.clone()}
+        let a=Ticket {tree:left.tree.clone(),base:workflow_marker(left),workflow_input:.Some(left),..ticket.clone()}
+        let b=Ticket {tree:right.tree.clone(),base:workflow_marker(right),workflow_input:.Some(right),..ticket.clone()}
+        let x=workflow_worker_checkout(home,repo,a,"")
+        let y=workflow_worker_checkout(home,repo,b,"")
+        assert x.status==DONE && y.status==DONE && x.output!=y.output && x.output!=author.output && y.output!=author.output
+        let xp=review_checkout_proof(home,repo,a.tree)
+        let yp=review_checkout_proof(home,repo,b.tree)
+        assert workflow_worker_start(home,repo,a,xp)==saved.head && workflow_worker_start(home,repo,b,yp)==saved.head
+        assert workflow_worker_finish(home,repo,a,saved.head,xp,"").is_some()
+        assert save_projects("${y.output}/unexpected.txt","Untrusted write")
+        assert workflow_worker_finish(home,repo,b,saved.head,yp,"").is_none()
+        assert workflow_worker_finish(home,repo,a,saved.head,xp,"").is_some()
+        assert git(y.output,["add","unexpected.txt"]).status==DONE && git(y.output,["commit","-m","Unexpected change"]).status==DONE
+        assert workflow_worker_finish(home,repo,b,saved.head,yp,"changed").is_none()
+        assert workflow_worker_finish(home,repo,a,saved.head,xp,"").is_some()
+    }
+}

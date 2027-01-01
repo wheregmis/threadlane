@@ -646,6 +646,7 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
             task.review_parent = .None
             task.workflow_receipt=.None
             task.workflow_exact=false
+            task.graph_ready_parent=.None
         }
     }
     for setting in s.options {
@@ -685,6 +686,21 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
                     s.projects[i].tasks[k].workflow_stage = .Some(true)
                     s.projects[i].tasks[k].workflow_exact=option_of(s,"workflow-enrolled:${w.tasks[0]}")=="1"
                 }
+            }
+        }
+    }
+    // Only after every receipt and graph marker has been loaded, derive
+    // the narrow local dependency override. Dispatch revalidates in SQLite.
+    for setting in s.options {
+        if !setting.name.starts_with("workflow:") {continue}
+        let w=std.json.decode<WorkflowInstance>(setting.value) ?? continue
+        if w.template.version!=2 || w.tasks.is_empty() || setting.name!="workflow:${w.tasks[0]}" {continue}
+        for p in mut s.projects {
+            if p.id!=w.project || workflow_definition(p,w).is_empty() {continue}
+            for i in 1..w.tasks.len() {
+                let n=workflow_parent(w.template,i) ?? continue
+                let k=spot(p,w.tasks[i]) ?? continue
+                if workflow_graph_receipt(p,w,n).is_some() {p.tasks[k].graph_ready_parent=.Some(w.tasks[n])}
             }
         }
     }

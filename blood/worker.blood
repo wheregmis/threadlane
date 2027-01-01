@@ -80,7 +80,7 @@ fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> 
     if t.agent_spec is .Some(spec) && !spec.builtin {
         return build_custom_command(spec, t, cwd, also)
     }
-    let edit = (!t.tree.is_empty() || t.workspace_mode == "inplace" || t.workspace_mode == "copy") && !advisory(t.delegated)
+    let edit = (!t.tree.is_empty() || t.workspace_mode == "inplace" || t.workspace_mode == "copy") && !advisory(t.delegated) && !workflow_ticket_observe(t)
     let sandbox = if edit { "workspace-write" } else { "read-only" }
     let resume = !t.session.is_empty()
     let seen = open.clone()
@@ -94,12 +94,17 @@ fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> 
             "opencode2", "run", "--standalone", "--format", "json", "--auto", "--agent", "threadlane-runner"])
         _ => std.sys.argv_command(["agy", "--disable-slash-commands", "--output-format", "stream-json"])
     }
-    if !t.delegated.is_empty() && t.agent == CODEX {
+    if (!t.delegated.is_empty() || workflow_ticket_observe(t)) && t.agent == CODEX {
         if !(t.sandbox.mode is .Off) {
             for a in ["--ignore-user-config", "--ignore-rules", "-c", "sandbox_workspace_write.network_access=false", "-c", "approval_policy=\"never\""] { std.sys.arg(mut cmd, a) }
         } else {
             for a in ["--ignore-user-config", "-c", "approval_policy=\"never\""] { std.sys.arg(mut cmd, a) }
         }
+    }
+    if workflow_ticket_observe(t) {
+        // Do not give a read-only observation plugin/MCP/hook execution.
+        // An older provider rejecting these flags fails, never falls back.
+        for a in workflow_observer_flags() {std.sys.arg(mut cmd,a)}
     }
     if edit && t.agent == CLAUDE {
         let disallowed = denied_with(t.sandbox.commands, "Bash(", ":*)")
@@ -258,9 +263,9 @@ fn decode_ticket(raw: str) -> Option<Ticket> {
     if scoped_existing && !t.existing { return .None }
     if !t.revision.is_empty() && (!t.existing || !valid_merge_oid(t.revision) || t.verified_until <= 0 || !t.session.is_empty() || !t.also.is_empty() || t.node != "Local") { return .None }
     if t.verified_until != 0 && (t.agent != CODEX || !t.session.is_empty() || t.publish || !t.delegated.is_empty() || !t.review) { return .None }
-    if t.base.starts_with(WORKFLOW_PIN) || t.base.starts_with(WORKFLOW_REPAIR_PIN) {
+    if t.base.starts_with(WORKFLOW_PIN) || t.base.starts_with(WORKFLOW_REPAIR_PIN) || t.base.starts_with(WORKFLOW_OBSERVE_PIN) {
         let input=t.workflow_input ?? return .None
-        if !workflow_input_shape(input) || t.base!=workflow_marker(input) || input.node!=t.node || input.tree!=t.tree || t.agent>=AGENTS.len() || input.actor!=AGENTS[t.agent] || input.model!=t.model || input.place!=t.place || t.publish || !t.review || (t.existing!=input.repair.is_some()) || !t.revision.is_empty() || t.session!=input.repair_session || (input.repair.is_some() && local_text_digest(t.asked)!=input.repair_prompt) || !t.delegated.is_empty() || !t.deeds.is_empty() || !t.also.is_empty() || !t.mapped.is_empty() || !t.bases.is_empty() || (!t.workspace_mode.is_empty() && t.workspace_mode!="worktree") {return .None}
+        if (input.observe==.Some(true) && (custom_ok || t.agent!=CODEX || !(t.sandbox.mode is .Strict) || !t.sandbox.paths.allow_write.is_empty() || !t.sandbox.env.filter_secrets || !t.sandbox.env.allow.is_empty())) || !workflow_input_shape(input) || t.base!=workflow_marker(input) || input.node!=t.node || input.tree!=t.tree || t.agent>=AGENTS.len() || input.actor!=AGENTS[t.agent] || input.model!=t.model || input.place!=t.place || t.publish || !t.review || (t.existing!=input.repair.is_some()) || !t.revision.is_empty() || t.session!=input.repair_session || (input.repair.is_some() && local_text_digest(t.asked)!=input.repair_prompt) || !t.delegated.is_empty() || !t.deeds.is_empty() || !t.also.is_empty() || !t.mapped.is_empty() || !t.bases.is_empty() || (!t.workspace_mode.is_empty() && t.workspace_mode!="worktree") {return .None}
     } else if t.workflow_input.is_some() {return .None}
     else if t.base.starts_with(REPAIR_BASE) {
         let pin=t.base[REPAIR_BASE.len()..t.base.len()].clone()
@@ -539,6 +544,17 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         }
     }
     let author_proof=if !advisory(t.delegated) && ws_mode is .Worktree && t.also.is_empty() && !root.is_empty() { review_checkout_proof(home,cwd,t.tree) } else { ReviewProof {} }
+    let observer_program=""
+    let observer_identity=""
+    if workflow_ticket_observe(t) && !workflow_observer_config_ok(home,root,place) {
+        return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"Graph observer requires the controlled Codex profile without project MCP, hooks or system overrides. No provider started."})) {0u8} else {2u8}
+    }
+    if workflow_ticket_observe(t) {
+        let capability=workflow_observer_probe(home,dir)
+        observer_program=capability.program.clone()
+        observer_identity=capability.identity.clone()
+        if observer_program.is_empty() {return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"Graph observation blocked: ${capability.problem} No provider started; no writer fallback."})) {0u8} else {2u8}}
+    }
     let workflow_start=if t.workflow_input.is_some() {workflow_worker_start(home,cwd,t,author_proof)} else {""}
     if t.workflow_input.is_some() && workflow_start.is_empty() {
         return if save_projects("$dir/result",std.json.encode(workspace_problem("Exact workflow initial checkout could not be verified."))) {0u8} else {2u8}
@@ -570,13 +586,18 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     for path in t.sandbox.paths.allow_write {
         if valid_sandbox_path(path) { write_also.push(expand_sandbox_path(path, home)) }
     }
-    let edit = !root.is_empty() && !advisory(t.delegated)
+    let edit = !root.is_empty() && !advisory(t.delegated) && !workflow_ticket_observe(t)
     let settings = if t.agent == CLAUDE && t.review {
         let exe = own_path()
         hook_settings(exe, dir, edit, open, write_also)
     } else { "" }
     if !note.is_empty() { t.prompt = "$note${t.prompt}" }
     let cmd = turn(t, settings, place, open, write_also)
+    if !observer_program.is_empty() {
+        let args:Vec<str>=[observer_program.clone()]
+        for a in cmd.args {args.push(a.clone())}
+        cmd=std.sys.argv_command(args)
+    }
     if !t.budget_off {
         let budget = build_budget(read_resources(place), BuildPolicy { seats: t.build_slots, unattended: t.unattended, heavy: t.heavy })
         cmd = budget_command(cmd, budget)
@@ -603,6 +624,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let limit = (if t.hours >= 1 && t.hours <= 24 { t.hours } else { 2 }) * 3600000000000
     let started_at = unix_now()
     let bare = is_custom || (t.agent != CLAUDE && t.agent != OPENCODE) || ((effective_sandbox.mode is .Off) && !(effective_sandbox.network.mode is .Proxy))
+    if !observer_program.is_empty() && observer_executable_identity(observer_program)!=observer_identity {
+        return if save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"Qualified Codex executable changed before graph observation launch. No provider started."})) {0u8} else {2u8}
+    }
     let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, edit, limit, also, t.delegated, selected.folder, effective_sandbox) } else {
         if is_custom && t.agent_spec is .Some(spec) {
             let env_pol = effective_sandbox.env.clone()
@@ -619,8 +643,8 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             std.sys.in_dir(mut cmd, custom_dir)
             supervise(cmd, dir, t.agent, limit)
         } else {
-            if !t.delegated.is_empty() || !selected.name.is_empty() || !effective_sandbox.env.allow.is_empty() || !effective_sandbox.env.deny.is_empty() || !effective_sandbox.env.filter_secrets {
-                let args = filtered_env_with(t.agent, !t.delegated.is_empty(), !selected.name.is_empty(), effective_sandbox.env)
+            if workflow_ticket_observe(t) || !t.delegated.is_empty() || !selected.name.is_empty() || !effective_sandbox.env.allow.is_empty() || !effective_sandbox.env.deny.is_empty() || !effective_sandbox.env.filter_secrets {
+                let args = filtered_env_with(t.agent, !t.delegated.is_empty() || workflow_ticket_observe(t), !selected.name.is_empty(), effective_sandbox.env)
                 if !selected.name.is_empty() { args.push("${FOLDER_VARS[t.agent]}=${selected.folder}") }
                 args.push(cmd.program.clone())
                 for a in cmd.args { args.push(a.clone()) }
@@ -669,7 +693,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         if !selected.name.is_empty() { reply.session = "" }
         reply.output = "The CLI created a different session.\n${reply.output}"
     }
-    if !root.is_empty() && !advisory(t.delegated) {
+    if !root.is_empty() && !advisory(t.delegated) && !workflow_ticket_observe(t) {
         if ws_mode is .Worktree {
             checkpoint(mut reply, parts, checkpoint_subject(t.tree, reply.output))
         } else if (ws_mode is .InPlace) && (vcs is .Git { has_head: true, .. }) {

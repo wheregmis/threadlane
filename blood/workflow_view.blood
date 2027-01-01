@@ -57,7 +57,19 @@ fn edit_workflow_step(mut s: State, action: str, i: u64) {
     let d = s.view.workflow_draft.clone() ?? return
     if s.view.page != .Workflows || d.project != s.projects[s.project].id || linked(s).is_some() { return }
     let n = d.template.stages.len()
-    if action == "add" {
+    if action=="fanout" {
+        if d.template.version!=1 || n>WORKFLOW_STAGES-2 {return}
+        d.template.version=2
+        for j in 1..n {d.template.stages[j].after=[j-1]}
+        for title in ["Inspect behavior","Inspect regressions"] {d.template.stages.push(WorkflowStage {title:title.clone(),agent:"Codex",instruction:"Inspect the pinned writer result without changing files. Report actual evidence and limitations.",after:[n-1],observe:.Some(true)})}
+    } else if action=="linear" {
+        if d.template.version!=2 {return}
+        d.template.version=1
+        let kept:Vec<WorkflowStage>=[]
+        for stage in d.template.stages {if stage.observe.is_none() {kept.push(WorkflowStage {title:stage.title.clone(),instruction:stage.instruction.clone(),agent:stage.agent.clone()})}}
+        d.template.stages=move kept
+    } else if d.template.version==2 {return}
+    else if action == "add" {
         if n >= WORKFLOW_STAGES { return }
         let default_template = software_workflow_for(s.team)
         let default_agent = default_template.stages[0].agent.clone()
@@ -137,15 +149,17 @@ fn workflows_page(s: State, mut v: ui.View<Msg>) {
 priv fn workflow_card(s: State, p: Project, w: WorkflowInstance, local: bool, mut v: ui.View<Msg>) {
     let id = w.tasks[0]
     let next = workflow_next(p, w)
+    let ended=0u64
+    for i in 0..w.tasks.len() {if (w.template.version==2 && workflow_graph_receipt(p,w,i).is_some()) || (w.template.version==1 && spot(p,w.tasks[i]) is .Some(k) && finished(p,k)) {ended+=1}}
     let valid = workflow_matches(p, w)
     v.col("workflow$id", ui.Box { w: .Fill, gap: 10.0, style: framed(mut v, 14.0) }) { mut v =>
         v.row("heading", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
             v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                 para(mut v, "title", w.template.name, strong(mut v))
-                para(mut v, "meta", "W-$id · Template v${w.template.version} · ${next}/${w.tasks.len()} stages ended", meta(mut v))
+                para(mut v, "meta", "W-$id · Template v${w.template.version} · ${ended}/${w.tasks.len()} stages ended", meta(mut v))
             }
             if local && p.gone_as == 0 {
-                button(mut v,"export","square.and.arrow.up","Export YAML",.Quiet,.WorkflowStep("export-template",id))
+                if w.template.version==1 {button(mut v,"export","square.and.arrow.up","Export YAML",.Quiet,.WorkflowStep("export-template",id))}
                 button(mut v, "copy", "", "Reuse template", .Quiet, .WorkflowNew(id))
             }
         }
@@ -164,7 +178,8 @@ priv fn workflow_card(s: State, p: Project, w: WorkflowInstance, local: bool, mu
             }
             if saved && p.gone_as == 0 && !pending_link(p,id) {
                 para(mut v,"saved","Saved template · zero runs · no queued stages",meta(mut v))
-                if s.link_review is .Some(link) && binding_target(link.request) == id {
+                if w.template.version==2 {para(mut v,"manual-graph","Manual graph · start eligible stages from this card.",meta(mut v))}
+                else if s.link_review is .Some(link) && binding_target(link.request) == id {
                     para(mut v,"preview","${link.repo} · ${link.preview}",body(mut v))
                     v.row("confirm",ui.Box { gap:8.0 }) { mut v =>
                         button(mut v,"approve","","Approve and enable R-${link.request.id}",.Accent,.WorkflowStep("enable-link:$id",link.request.id))
@@ -188,13 +203,24 @@ priv fn workflow_card(s: State, p: Project, w: WorkflowInstance, local: bool, mu
             } else { para(mut v, "reason", wrong, meta(mut v)) }
         }
         rule(mut v, "divider")
+        let leaves:Vec<u64>=[]
         for i in 0..w.tasks.len() {
-            let k = spot(p, w.tasks[i])
-            let status = if k is .Some(at) { if away(p, at) > 0 { "Archived or removed" } else { state(p, at) } } else { "Missing" }
-            let stage = w.template.stages[i]
-            workflow_node(mut v, "stage$i", WorkflowNode { number: "${i + 1}", title: stage.title.clone(), detail: "${workflow_actor_words(s.team, stage.agent, s, p.id)} · T-${w.tasks[i]}", status, open: if k is .Some(at) { .Some(Msg.Open(s.project, at)) } else { .None } })
-            if local && s.desktop && p.gone_as==0 && valid {verifier_workflow_stage(mut v,s,p,w,i)}
-            workflow_arrow(mut v, "next$i")
+            if workflow_observe(w.template,i) {leaves.push(i);continue}
+            workflow_stage_node_view(s,p,w,i,mut v)
+            if w.template.version==1 && local && s.desktop && p.gone_as==0 && valid {verifier_workflow_stage(mut v,s,p,w,i)}
+            workflow_arrow(mut v,"next$i")
+        }
+        if w.template.version==2 {
+            para(mut v,"fanout","Parallel read-only observations · shared exact writer head",strong(mut v))
+            if leaves.len()==2 && v.width()>760.0 {
+                v.row("siblings",ui.Box {w:.Fill,gap:8.0}) {mut v=>
+                    for i in leaves {workflow_stage_node_view(s,p,w,i,mut v)}
+                }
+            } else {
+                for i in leaves {workflow_stage_node_view(s,p,w,i,mut v)}
+            }
+            workflow_arrow(mut v,"join-arrow")
+            para(mut v,"join","Fan-in: every read-only stage must finish on the exact writer head before independent review.",meta(mut v))
         }
         let review: Option<u64> = if w.review > 0 { spot(p, w.review) } else { .None }
         let stale=review.is_some() && workflow_review_stale(p,w)
@@ -209,6 +235,13 @@ priv fn workflow_card(s: State, p: Project, w: WorkflowInstance, local: bool, mu
         if valid && stale { para(mut v,"stale-review","Earlier review is stale or its source is unverified. Inspect current stage evidence before requesting another review.",face(mut v,12.0,ui.FACE_REGULAR,AMBER)) }
 
     }
+}
+
+priv fn workflow_stage_node_view(s:State,p:Project,w:WorkflowInstance,i:u64,mut v:ui.View<Msg>) {
+    let k=spot(p,w.tasks[i])
+    let status=if k is .Some(at) {if away(p,at)>0 {"Archived or removed"} else if w.template.version==2 && workflow_graph_receipt(p,w,i).is_some() {"Exact receipt"} else {state(p,at)}} else {"Missing"}
+    let stage=w.template.stages[i]
+    workflow_node(mut v,"stage$i",WorkflowNode {number:"${i+1}",title:stage.title.clone(),detail:"${workflow_actor_words(s.team,stage.agent,s,p.id)} · T-${w.tasks[i]}${if workflow_observe(w.template,i) {" · Read-only · after stage ${(workflow_parent(w.template,i)??0)+1}"} else {""}}",status,open:if k is .Some(at) {.Some(Msg.Open(s.project,at))} else {.None}})
 }
 
 priv struct WorkflowNode { number: str, title: str, detail: str, status: str, open: Option<Msg> = .None }
@@ -252,15 +285,17 @@ priv fn workflow_editor(s: State, d: WorkflowDraft, mut v: ui.View<Msg>) {
         for m in s.team { actors.push(m.name.clone()) }
         for agent in AGENTS { if !actors.contains(agent) { actors.push(agent.clone()) } }
         para(mut v, "agents", "Available Team roles first, then raw providers: ${std.text.join(actors, ", ")}. Use exact Team role names; roles use their current provider, model and machine.", meta(mut v))
+        if d.template.version==1 {button(mut v,"fanout","point.3.connected.trianglepath.dotted","Add parallel inspections",.Secondary,.WorkflowStep("fanout",0))}
+        else {para(mut v,"graph-note","Parallel read-only inspections share the last writer. Start each eligible stage independently; review joins all current receipts. No automatic merge.",meta(mut v));button(mut v,"linear","","Return to ordered stages",.Quiet,.WorkflowStep("linear",0))}
         for i in 0..d.template.stages.len() {
             let stage = d.template.stages[i]
             v.col("edit-stage$i", ui.Box { w: .Fill, gap: 7.0, style: framed(mut v, 12.0) }) { mut v =>
                 v.row("heading", ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
                     v.text("number", "Stage ${i + 1}", strong(mut v))
                     push(mut v)
-                    if i > 0 { row_button(mut v, "up", "Up", "Move stage ${i + 1} up", .WorkflowStep("up", i)) }
-                    if i + 1 < d.template.stages.len() { row_button(mut v, "down", "Down", "Move stage ${i + 1} down", .WorkflowStep("down", i)) }
-                    if d.template.stages.len() > 1 { row_button(mut v, "remove", "Remove", "Remove stage ${i + 1}", .WorkflowStep("remove", i)) }
+                    if d.template.version==1 && i > 0 { row_button(mut v, "up", "Up", "Move stage ${i + 1} up", .WorkflowStep("up", i)) }
+                    if d.template.version==1 && i + 1 < d.template.stages.len() { row_button(mut v, "down", "Down", "Move stage ${i + 1} down", .WorkflowStep("down", i)) }
+                    if d.template.version==1 && d.template.stages.len() > 1 { row_button(mut v, "remove", "Remove", "Remove stage ${i + 1}", .WorkflowStep("remove", i)) }
                 }
                 if narrow(mut v) {
                     workflow_field(mut v, "stage-name", WorkflowInput { hint: "Stage title", value: stage.title.clone(), field: "title", index: i })
@@ -273,12 +308,13 @@ priv fn workflow_editor(s: State, d: WorkflowDraft, mut v: ui.View<Msg>) {
                 }
                 workflow_agent_choices(s.team, mut v, stage.agent, "agent", i)
                 para(mut v, "stage-route$i", workflow_actor_words(s.team, stage.agent, s, d.project, false, ""), meta(mut v))
+                if workflow_observe(d.template,i) {para(mut v,"edge","Read-only observation · after stage ${(workflow_parent(d.template,i) ?? 0)+1}",meta(mut v))}
                 workflow_field(mut v, "stage-instruction", WorkflowInput { hint: "Stage instructions", value: stage.instruction.clone(), field: "instruction", index: i })
                 if !stage.instruction.is_empty() { para(mut v, "instruction-preview", short_label(stage.instruction, 800), meta(mut v)) }
             }
-            workflow_arrow(mut v, "arrow$i")
+            if d.template.version==1 || !workflow_observe(d.template,i) {workflow_arrow(mut v, "arrow$i")}
         }
-        if d.template.stages.len() < WORKFLOW_STAGES { button(mut v, "add", "plus", "Add stage", .Secondary, .WorkflowStep("add", 0)) }
+        if d.template.version==1 && d.template.stages.len() < WORKFLOW_STAGES { button(mut v, "add", "plus", "Add stage", .Secondary, .WorkflowStep("add", 0)) }
         v.col("review-box", ui.Box { w: .Fill, gap: 7.0, style: framed(mut v, 12.0) }) { mut v =>
             v.text("heading", "Independent review", strong(mut v))
             workflow_field(mut v, "reviewer", WorkflowInput { hint: "Reviewer agent or role", value: d.template.reviewer.clone(), field: "reviewer", index: 0 })

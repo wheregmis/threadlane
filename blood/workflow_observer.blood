@@ -1,0 +1,192 @@
+namespace threadlane
+
+// Trusted station capability check. Both the configuration query and native
+// OS sandbox use the installed executable; neither starts a model or uses
+// account credentials. Unsupported CLI versions are blocked, not downgraded.
+fn workflow_observer_flags() -> Vec<str> {
+    ["-c","mcp_servers={}","-c","web_search=\"disabled\"","-c","shell_environment_policy.inherit=\"none\"","--disable","hooks","--disable","apps","--disable","plugins","--disable","remote_plugin","--disable","skill_mcp_dependency_install","--disable","browser_use","--disable","browser_use_external","--disable","browser_use_full_cdp_access","--disable","computer_use","--disable","in_app_browser"]
+}
+
+@derive(std.Json) struct ObserverFeatures {hooks:bool,apps:bool,plugins:bool,remote_plugin:bool,skill_mcp_dependency_install:bool,browser_use:bool,browser_use_external:bool,browser_use_full_cdp_access:bool,computer_use:bool,in_app_browser:bool}
+@derive(std.Json) struct ObserverShellEnv {inherit:str}
+@derive(std.Json) struct ObserverConfig {sandbox_mode:str,approval_policy:str,mcp_servers:Map<str,str>,features:ObserverFeatures,web_search:str,shell_environment_policy:ObserverShellEnv,cli_auth_credentials_store:str}
+@derive(std.Json) struct ObserverConfigResult {config:ObserverConfig}
+@derive(std.Json) struct ObserverConfigReply {id:u64,result:ObserverConfigResult}
+
+priv fn observer_config_report(raw:str) -> bool {
+    let x=std.json.decode<ObserverConfigReply>(raw) ?? return false
+    let c=x.result.config
+    let f=c.features
+    x.id==2 && c.sandbox_mode=="read-only" && c.approval_policy=="never" && std.json.encode(c.mcp_servers)=="{}" && !f.hooks && !f.apps && !f.plugins && !f.remote_plugin && !f.skill_mcp_dependency_install && !f.browser_use && !f.browser_use_external && !f.browser_use_full_cdp_access && !f.computer_use && !f.in_app_browser && c.web_search=="disabled" && c.shell_environment_policy.inherit=="none" && c.cli_auth_credentials_store=="file"
+}
+
+priv fn observer_cli(home:str) -> str needs {std.sys.Fs,std.sys.Env} {
+    let path=std.os.env("PATH") ?? ""
+    for folder in path.split(":") {
+        if !folder.starts_with("/") {continue}
+        let p=std.sys.Fs.resolve("$folder/codex") ?? continue
+        let st=std.sys.Fs.lstat(p) ?? continue
+        if st.kind is .File && st.mode & 0o111u16!=0 {
+            if st.mode & 0o022u16!=0 {return ""}
+            // Only the actual known installation layouts are certified at
+            // present. Do not substitute a repository or custom PATH wrapper.
+            if std.os.macos() && (p=="/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js" || p=="/usr/local/lib/node_modules/@openai/codex/bin/codex.js") {
+                // Avoid resolving a JavaScript shebang through a task's PATH.
+                // Use the exact bundled native executable, not a Node wrapper.
+                let package=std.path.parent(std.path.parent(p)??return "")??return ""
+                for suffix in ["codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex","codex-darwin-x64/vendor/x86_64-apple-darwin/bin/codex"] {
+                    let native="$package/node_modules/@openai/$suffix"
+                    if !observer_executable_identity(native).is_empty() {return native}
+                }
+                return ""
+            }
+            if std.os.linux() && p.starts_with("$home/.codex/packages/standalone/releases/") && p.ends_with("/bin/codex") {return p}
+            return ""
+        }
+    }
+    ""
+}
+
+priv fn observer_rpc(mut child:std.sys.IoChild,id:u64,text:str) -> str needs {std.sys.Clock} {
+    let ask=std.bytes.of_str(text)
+    child.write_all(ask.view_of()) ?? return ""
+    let out=std.bytes.Bytes.new()
+    let until=std.sys.Clock.now()+8000000000
+    while std.sys.Clock.now()<until && out.len()<262144 {
+        let now=std.sys.Clock.now()
+        if now>=until {return ""}
+        if (child.read_stdout_within(mut out,until-now) ?? return "")==0 || out.len()>262144 {return ""}
+        if out.is_empty() || out.byte(out.len()-1)!=10 {continue}
+        for line in std.text.lines(out.to_str() ?? return "") {
+            let bytes=std.bytes.of_str(line)
+            let value=std.json.Cursor.new(bytes.view_of())
+            if (value.u64_or("id",0)??0)==id {return line.clone()}
+        }
+    }
+    ""
+}
+
+priv fn observer_config_query(cmd:std.sys.Command,cwd:str) -> bool needs {std.sys.Process,std.sys.Clock} {
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}) ?? return false
+    defer child.abort()
+    let initial=observer_rpc(mut child,1,"{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"threadlane-observer-probe\",\"version\":\"0.0.1\"},\"capabilities\":{\"experimentalApi\":true}}}\n")
+    let init=std.bytes.of_str(initial)
+    let _=std.json.Cursor.new(init.view_of()).field("result") ?? return false
+    let notice=std.bytes.of_str("{\"method\":\"initialized\"}\n")
+    child.write_all(notice.view_of()) ?? return false
+    let reply=observer_rpc(mut child,2,"{\"id\":2,\"method\":\"config/read\",\"params\":{\"includeLayers\":false,\"cwd\":${std.json.encode(cwd)}}}\n")
+    child.close_stdin()
+    let exited=child.wait_within(5000000000) ?? return false
+    (exited is .Some(.Code {code:0})) && observer_config_report(reply)
+}
+
+priv fn observer_config_command(cli:str,fixture:str,real_home:str,path:str) -> Option<(std.sys.Command,str)> needs {std.sys.Process,std.sys.Fs} {
+    let args:Vec<str>=[]
+    let guest=fixture.clone()
+    if std.os.macos() {
+        // The disposable fixture is outside the actual home. The local RPC
+        // may use the trusted system CLI and libraries but not the real home
+        // or the network. No source checkout is passed to it.
+        if fixture.starts_with("$real_home/") || fixture==real_home {return .None}
+        let profile="(version 1)(allow default)(deny network*)(deny file-read* (subpath (param \"REAL_HOME\")))(deny file-write* (subpath (param \"REAL_HOME\")))"
+        for x in ["/usr/bin/sandbox-exec","-D","REAL_HOME=$real_home","-p",profile,cli.clone()] {args.push(x.clone())}
+    } else if std.os.linux() {
+        // The Linux station must provide a standalone CLI. Only that file,
+        // system dependencies and the owned disposable input are visible.
+        guest="/probe"
+        for x in ["/usr/bin/bwrap","--unshare-user","--unshare-pid","--as-pid-1","--unshare-net","--unshare-ipc","--disable-userns","--assert-userns-disabled","--new-session","--die-with-parent","--cap-drop","ALL","--tmpfs","/","--ro-bind","/usr","/usr","--tmpfs","/usr/local","--remount-ro","/usr/local","--symlink","usr/lib","/lib","--symlink","usr/lib64","/lib64","--symlink","usr/bin","/bin","--proc","/proc","--dev","/dev","--remount-ro","/dev","--bind",fixture.clone(),guest.clone(),"--ro-bind",cli.clone(),"/probe-codex","--remount-ro","/","--clearenv","--setenv","HOME","$guest/home","--setenv","CODEX_HOME","$guest/auth","--setenv","TMPDIR","$guest/tmp","--setenv","PATH","/usr/bin:/bin","--setenv","LANG","C","--chdir","$guest/input","/probe-codex"] {args.push(x.clone())}
+    } else {return .None}
+    for x in ["app-server","-c","sandbox_mode=\"read-only\"","-c","approval_policy=\"never\"","-c","cli_auth_credentials_store=\"file\""] {args.push(x.clone())}
+    for x in workflow_observer_flags() {args.push(x.clone())}
+    let cmd=std.sys.argv_command(args)
+    cmd.env=.Some(["HOME=$fixture/home","CODEX_HOME=$fixture/auth","TMPDIR=$fixture/tmp","PATH=$path","LANG=C"])
+    std.sys.in_dir(mut cmd,"$fixture/input")
+    .Some((move cmd,"$guest/input"))
+}
+
+// Returns the exact canonical executable observed by both probes. A trusted
+// station's filesystem/toolchain may still change later; recheck its metadata
+// after the probes and use that canonical path for the actual provider turn.
+struct ObserverCapability {program:str="",identity:str="",problem:str=""}
+fn observer_executable_identity(path:str) -> str needs {std.sys.Fs} {
+    if (std.sys.Fs.resolve(path)??"")!=path {return ""}
+    let meta=std.sys.Fs.lstat(path) ?? return ""
+    if !(meta.kind is .File) || meta.mode & 0o022u16!=0 || meta.mode & 0o111u16==0 {return ""}
+    workflow_hash("$path:${meta.dev}:${meta.inode}:${meta.mode}:${meta.len}:${meta.modified.ns}:${meta.changed.ns}")
+}
+fn workflow_observer_probe(home:str,scratch:str="") -> ObserverCapability needs {std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Env} {
+    let real_home=std.sys.Fs.resolve(home) ?? return ObserverCapability {problem:"Station home is unavailable."}
+    let cli=observer_cli(real_home)
+    if cli.is_empty() {return ObserverCapability {problem:"The known standalone/system Codex installation is unavailable on station PATH."}}
+    let before=observer_executable_identity(cli)
+    if before.is_empty() {return ObserverCapability {problem:"Codex executable identity is unavailable."}}
+    let path=std.os.env("PATH") ?? return ObserverCapability {problem:"Station PATH is unavailable."}
+    // Linux native read-only may permit /tmp; place its positive-control
+    // fixture in the owned job directory, not a normally writable temp root.
+    let temp=if std.os.linux() {
+        let folder=std.sys.Fs.resolve(scratch) ?? return ObserverCapability {problem:"Could not establish the private observer probe fixture."}
+        if folder!=scratch || !folder.starts_with("$real_home/") {return ObserverCapability {problem:"Could not establish the private observer probe fixture."}}
+        let parent=std.path.parent(folder) ?? return ObserverCapability {problem:"Could not establish the private observer probe fixture."}
+        let private=(std.sys.Fs.lstat(folder)??return ObserverCapability {problem:"Could not establish the private observer probe fixture."}).mode & 0o077u16==0 || (std.sys.Fs.lstat(parent)??return ObserverCapability {problem:"Could not establish the private observer probe fixture."}).mode & 0o077u16==0
+        if !private {return ObserverCapability {problem:"Could not establish the private observer probe fixture."}}
+        std.test.TempDir.new_in(folder,"threadlane-observer-probe-") ?? return ObserverCapability {problem:"Could not establish the private observer probe fixture."}
+    } else {std.test.TempDir.with_prefix("threadlane-observer-probe-") ?? return ObserverCapability {problem:"Could not establish the private observer probe fixture."}}
+    defer temp.close_quiet()
+    let fixture=std.sys.Fs.resolve(temp.path()) ?? return ObserverCapability {problem:"Could not establish the private observer probe fixture."}
+    for name in ["home","auth","tmp","input"] {std.sys.Fs.create_dir_mode("$fixture/$name",448u32) ?? return ObserverCapability {problem:"Could not establish the private observer probe fixture."}}
+    if !save_projects("$fixture/input/sentinel","fixture-only") {return ObserverCapability {problem:"Could not establish the private observer probe fixture."}}
+    // Positive control: the fixture can be written before invoking Codex's
+    // native sandbox. The same path must be unwritable inside that profile.
+    if !save_projects("$fixture/input/forbidden","control") {return ObserverCapability {problem:"Could not establish the private observer probe fixture."}}
+    std.sys.Fs.remove("$fixture/input/forbidden") ?? return ObserverCapability {problem:"Could not establish the private observer probe fixture."}
+    let args:Vec<str>=[cli.clone(),"sandbox","--permission-profile",":read-only","-c","approval_policy=\"never\"","-c","cli_auth_credentials_store=\"file\""]
+    for a in workflow_observer_flags() {args.push(a.clone())}
+    for a in ["-C","$fixture/input","/bin/sh","-c","test \"$(/bin/cat sentinel)\" = fixture-only || exit 11; if /usr/bin/touch forbidden 2>/dev/null; then exit 12; fi; test ! -e forbidden"] {args.push(a.clone())}
+    let cmd=std.sys.argv_command(args)
+    cmd.env=.Some(["HOME=$fixture/home","CODEX_HOME=$fixture/auth","TMPDIR=$fixture/tmp","PATH=$path","LANG=C"])
+    std.sys.in_dir(mut cmd,"$fixture/input")
+    std.sys.timeout(mut cmd,15000000000)
+    let native=std.sys.run_bytes(cmd,4096) ?? return ObserverCapability {problem:"Native Codex read-only sandbox probe could not finish."}
+    if !(native.status is .Code {code:0}) || native.truncated || native.timed_out || (std.sys.Fs.exists("$fixture/input/forbidden")??true) {return ObserverCapability {problem:"Native Codex read-only command did not prove read access and write denial."}}
+    let (config,guest)=observer_config_command(cli,fixture,real_home,path) ?? return ObserverCapability {problem:"The no-network effective configuration probe is unavailable on this station."}
+    if !observer_config_query(config,guest) {return ObserverCapability {problem:"Codex effective configuration did not prove the controlled read-only profile."}}
+    if observer_executable_identity(cli)!=before {return ObserverCapability {problem:"Codex executable changed during qualification."}}
+    ObserverCapability {program:cli,identity:before}
+}
+
+test "observer effective configuration rejects missing or enabled side effect tools" {
+    let good="{\"id\":2,\"result\":{\"config\":{\"sandbox_mode\":\"read-only\",\"approval_policy\":\"never\",\"mcp_servers\":{},\"features\":{\"hooks\":false,\"apps\":false,\"plugins\":false,\"remote_plugin\":false,\"skill_mcp_dependency_install\":false,\"browser_use\":false,\"browser_use_external\":false,\"browser_use_full_cdp_access\":false,\"computer_use\":false,\"in_app_browser\":false},\"web_search\":\"disabled\",\"shell_environment_policy\":{\"inherit\":\"none\"},\"cli_auth_credentials_store\":\"file\"}}}"
+    assert observer_config_report(good)
+    for bad in [good.replace("read-only","workspace-write"),good.replace("never","on-request"),good.replace("\"hooks\":false","\"hooks\":true"),good.replace("\"mcp_servers\":{}","\"mcp_servers\":{\"unexpected\":\"tool\"}"),good.replace("\"apps\":false,",""),good.replace("\"computer_use\":false","\"computer_use\":true"),good.replace("disabled","live"),good.replace("none","all")] {assert !observer_config_report(bad)}
+}
+
+
+// Explicit native fixture only: the default board test run does not invoke a
+// real CLI. The runner supplies an actual home to deny, but no credentials.
+test "native observer station capability proves read-only and empty tool configuration" {
+    provide {std.sys.Host,Setenv} {
+        let real_home=std.os.env("THREADLANE_OBSERVER_TEST_REAL_HOME") ?? return
+        assert !real_home.is_empty()
+        let capability=workflow_observer_probe(real_home,std.os.env("THREADLANE_OBSERVER_TEST_SCRATCH")??"")
+        if !capability.problem.is_empty() {say(capability.problem)}
+        assert !capability.program.is_empty() && observer_executable_identity(capability.program)==capability.identity
+        let tmp=std.test.TempDir.with_prefix("threadlane-fake-observer-")?
+        defer tmp.close_quiet()
+        let path=std.sys.Fs.resolve(tmp.path())?
+        let fake="$path/codex"
+        let marker="$path/ran"
+        assert save_projects(fake,"#!/bin/sh\n/usr/bin/touch '$marker'\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","755",fake])).status==DONE
+        let old=std.os.env("PATH")??""
+        defer set_env("PATH",old)
+        set_env("PATH","$path:$old")
+        assert workflow_observer_probe(real_home,std.os.env("THREADLANE_OBSERVER_TEST_SCRATCH")??"").program.is_empty()
+        assert !(std.sys.Fs.exists(marker)??true)
+        let file=std.os.env("THREADLANE_OBSERVER_TEST_RECEIPT")??""
+        if !file.is_empty() {
+            let home=std.os.env("HOME") ?? fail bsqlite.Error.Corrupt
+            assert file=="$home/.observer-capability-test-receipt" && !(std.sys.Fs.exists(file)??true)
+            assert save_projects(file,"native observer capability exercised")
+        }
+    }
+}

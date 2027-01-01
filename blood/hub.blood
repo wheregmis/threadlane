@@ -202,7 +202,7 @@ fn unmet(p: Project, k: u64) -> str {
     if k < p.tasks.len() {
         for id in p.tasks[k].after {
             let .Some(other) = spot(p, id) else { continue }
-            if !finished(p, other) && !review_dependency(p, k, other) { names.push("T-$id") }
+            if !finished(p, other) && !review_dependency(p, k, other) && !(p.tasks[k].graph_ready_parent==.Some(id) && p.tasks[k].workflow_stage==.Some(true)) { names.push("T-$id") }
         }
     }
     std.text.join(names, ", ")
