@@ -591,9 +591,13 @@ static int base_name_is(const char *path, const char *name) {
     return slash && !strcmp(slash + 1, name);
 }
 
-/* Host-side sealed invocation. It hashes the actually opened descriptors and
- * binds those same descriptors into bubblewrap, so the helper, guard, Git,
- * loader and bwrap bytes used by the sandbox cannot be swapped after checks. */
+/* Disposable fixture-only host invocation. It hashes opened descriptors and
+ * binds those exact files into bubblewrap, but it is still reached through a
+ * mutable outer launcher path and mounts directories by canonical path.
+ * Production publication candidate invocation remains inactive/unavailable in
+ * Blood until a write-sealed helper snapshot executable and opened directory
+ * identities can be passed through the exec ABI. Do not relax the sandbox or
+ * treat this fixture mode as immutable production invocation authority. */
 static int host_sandbox(int argc, char **argv) {
     if (argc != 14) return 2;
     const char *launcher_sha = argv[2], *guard_path = argv[3], *guard_sha = argv[4];

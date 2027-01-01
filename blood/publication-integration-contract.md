@@ -90,16 +90,19 @@ slice that prepares, but never adopts or publishes, an isolated candidate:
   never written.
 - `PUBLICATION_CANDIDATE_ENABLED` is `false`. There is no CLI, relay action,
   owner UI, worker ticket, approval consumption, adoption, publication, merge
-  or onboarding caller. The candidate launcher is not compiled into the
-  installed helper provisioning profile yet.
+  or onboarding caller. Default verifier provisioning is reader-only; the
+  candidate launcher is compiled only through the explicit opt-in profile,
+  and production candidate invocation remains unavailable until its immutable
+  invocation/directory-identity prerequisites are implemented.
 - Native synthetic fixtures cover clean and content-conflict branches, exact
   parents, original source/refs/files unchanged, retained conflicts and no
   replay, dirty/unowned/forked/symlink/locked/missing-target/external-helper
   refusal, target-only unsupported symlink/gitlink manifests, candidate
   parent/source mount escapes, tampered candidate config, missing guard proof,
   altered helper/guard barrier refusal, hardlink/symlink sentinel-safe atomic
-  conflict replacement, exclusive receipt identity/no-clobber and
-  arbitrary-operation denial.
+  conflict replacement, exclusive receipt identity/no-clobber,
+  arbitrary-operation denial, and disposable fixture `--sandbox` invocation
+  checks. They are not production invocation authority.
 
 ## Second unactivated Linux source slice: owner admission and sealed helper profile
 
@@ -108,77 +111,117 @@ no CLI, relay action, owner UI, worker ticket, approval consumption, adoption,
 publication, merge or onboarding caller. `PUBLICATION_CANDIDATE_ENABLED` stays
 `false`.
 
-- `blood/publication_candidate.blood` now contains a private
+- `blood/publication_candidate.blood` contains a private
   `publication_candidate_admit` entry for a bounded owner-managed prepare
-  request. It requires a native owner gesture origin, an active ordinary
-  single-repository task, the exact latest completed owner-started author run
-  with matching actor/role/model/station, the exact author outcome head and
-  `ReviewProof`, and the existing exact clean station capture. It binds an
-  explicit direct owner decision from the existing decision journal (exact
-  canonical question, `allow`, not automatic/reviewer, delivered, current
-  scope, not expired or superseded) and rechecks current project, role,
-  machine, pause, guest and switched-off scope. It verifies the repository
-  origin and exact push destination (refusing forks and ambiguous origins),
-  freshly reads and fetches the exact remote target branch commit, verifies
-  the fetched object and live target again, and rechecks the source before
-  and after the fetch. A per-task reservation in the board database is
-  inserted transactionally only after all checks, then the database, owner
-  scope, source proof and live target are rechecked before moving the
-  isolated preparation into `publication_candidate_prepare_locked`. Failed
-  and completed reservations and candidate directories are retained; replay
-  of the same or another request for that tree is refused. Reservation
-  options are station-local, not an Option action, and are retired on space
-  import and recovery restore. Results still mark the candidate unverified,
-  unreviewed, unadopted and without publication authority.
-- `blood/host-git-linux/candidate.c` adds a sealed host-side `--sandbox`
-  invocation mode. It self-checks the running launcher against its pinned
-  SHA-256 pin, opens the protected guard, system Git, loader and bwrap with
-  no-follow descriptor validation and pinned SHA-256 checks, and passes those
-  exact descriptors to bubblewrap (`--ro-bind-fd`) while executing the
-  verified bwrap descriptor. No mutable path lookup is repeated at bind
-  time, and the host helper writes nothing outside the allocated candidate.
-  `publication_candidate_tools_problem` and every helper operation barrier
-  still validate the protected profile and installed identities before and
-  after invocation.
-- `scripts/provision-verifier-linux.py` source-provisions the separate
-  `threadlane-candidate-launcher` alongside the reader launcher/guard in the
-  same exact-build private folder and includes its pinned SHA-256 in an
-  optional `candidate` profile field. The worker `VerifyProvision` schema and
-  validation accept and validate that optional field; old profiles without
-  it remain verifier-compatible but have no candidate authority. No live
-  worker, release, station profile or installed helper was changed or
-  activated by this slice.
+  request. It requires exact native Desktop decision provenance from the
+  existing decision journal (`decisions.source == "Desktop"`, exact canonical
+  question, `allow`, not automatic/reviewer, delivered, current scope, not
+  expired or superseded); there is no caller-supplied origin enum, denylist or
+  generic Option path. It requires an active ordinary single-repository task,
+  the exact latest completed owner-started author run with matching
+  actor/role/model/station, the exact author outcome head and `ReviewProof`,
+  and the existing exact clean station capture. It binds durable hashed
+  Space, station, board and installed helper profile identities in the
+  request, binding, reservation and receipt, and refuses cross-Space, wrong
+  station, changed board or changed profile identities before any network or
+  reservation. The repository origin is normalized only from accepted
+  credential-free canonical GitHub forms to one canonical `git@github.com:`
+  form and bound by digest; userinfo/tokens, alternate transports, queries,
+  fragments and extra path segments are refused rather than silently
+  stripped. It requires an owner-pinned `PublicationRemoteTransport`
+  (pinned Git and optional pinned SSH with hashes) and runs it under a
+  scrubbed `env -i` policy with hooks, fsmonitor, credential helper, signing
+  and protocol policy fixed. Ambient `GIT_SSH_COMMAND`, global config and the
+  generic `merge_git` transport are never used for remote publication
+  admission. When no installed pinned transport profile is present, live
+  remote admission fails closed and is deferred.
+- Every task turn except the exact completed author run, including a live or
+  claimed run, queued continuation, pending publication or unknown status, is
+  refused in the same admission transaction. All durable checks and the
+  reservation absence check are prechecked before any network observation.
+  Remote origin, target branch and fetched object are freshly verified through
+  the pinned transport. Reservation insertion is an atomic transaction that
+  recomputes the trusted station clock and rereads exact revocation, actor,
+  board and reservation state; after the last external observation a final
+  transaction recomputes the trusted clock and rereads revocation, actor,
+  board and reservation equality before preparation mutation. Failed and
+  completed reservations and candidate directories are retained; replay of
+  the same or another request for that tree is refused. Copied/imported or
+  restored reservations are retired into protected
+  `publication-candidate-retired:` history keys rather than deleted, and the
+  original board/source history is left untouched. Results still mark the
+  candidate unverified, unreviewed, unadopted and without publication
+  authority.
+- `blood/host-git-linux/candidate.c` keeps its source-only `--sandbox`
+  fixture invocation for disposable native tests. Production publication
+  candidate invocation remains inactive/unavailable: the current Blood exec
+  ABI cannot pass verified file descriptors or prove an immutable outer
+  invocation and actual directory identity, so `PUBLICATION_CANDIDATE_INVOCATION_SEALED`
+  is `false` and production admission refuses the installed candidate helper
+  before any operation. Prerequisites are a write-sealed helper snapshot
+  execution path and directory mounts bound by opened directory descriptors
+  (not mutable launcher or directory paths); the sandbox must not be relaxed
+  to compensate. Only disposable locally constructed fixture profiles
+  (`fixture_only`) exercise the preparation phase, and installed station
+  profiles reject that fixture flag. `publication_candidate_tools_problem`
+  and every helper operation barrier still validate protected profile and
+  installed identities.
+- `scripts/provision-verifier-linux.py` is reader-only by default and does
+  not compile or require the candidate helper. An explicit
+  `--include-publication-candidate` opt-in compiles
+  `threadlane-candidate-launcher` and includes the optional pinned
+  `candidate` profile field in the same exact-build private folder. The
+  worker `VerifyProvision` schema accepts old profiles without the field;
+  optional candidate validation is separate from normal reader verifier
+  provisioning and an absent, stale or invalid optional candidate profile
+  never disables normal verifier provisioning, checks or stations. Even an
+  opt-in candidate profile has no production invocation authority until the
+  prerequisites above are implemented. No live worker, release, station
+  profile or installed helper was changed or activated by this slice.
 - Native Linux fixtures cover clean and conflict candidate binding, exact
-  request/receipt/reservation identity, missing/non-owner/automatic/
-  undelivered/widened/expired/revoked/archived/paused/unlinked/pull-base/
-  non-ordinary/actor/station/role-scope refusals, moved remote target, fork
-  and ambiguous push destinations, dirty source, stale proof, unsupported
-  target manifest, transactional post-reservation recheck via a competing
-  board write, retained refused reservation and no replay. The C helper test
-  script also proves actual sealed host invocation, descriptor-bound tool
-  identity, tampered/symlink guard refusal and no source/outer write.
+  request/receipt/reservation identity, exact native Desktop provenance spoof
+  refusal, missing/invalid owner-pinned transport and credential/ambient
+  transport spoof refusal, cross-Space/wrong-station/wrong-board/profile
+  identity refusal, missing/non-owner/automatic/undelivered/widened/expired/
+  revoked/archived/paused/unlinked/pull-base/non-ordinary/actor/station/role-
+  scope refusals, expiry/revocation/concurrent-reservation mutation during
+  transport I/O, moved remote target, fork and ambiguous push destinations,
+  dirty source, stale proof, unsupported target manifest, transactional
+  post-reservation recheck via a competing board write, retained refused
+  reservation and no replay, and copied-receipt retirement with preserved
+  history in Space import and recovery restore. The worker fixture also
+  proves invalid optional candidate profiles do not disable reader
+  provisioning. The C helper test script proves the disposable fixture
+  host invocation, descriptor-bound tool identity, tampered/symlink guard
+  refusal and no source/outer write.
 
 Concrete remaining requirements before any activation or publication:
 
-1. Wire a real native owner gesture/action, preview and exact decision card to
+1. Implement the production immutable candidate invocation prerequisite:
+   execute a write-sealed helper snapshot and bind actual source, candidate
+   parent, candidate and empty directory identities by opened descriptors,
+   with no mutable launcher path or path-based directory mounts; add native
+   negative fixtures before setting `PUBLICATION_CANDIDATE_INVOCATION_SEALED`.
+2. Install and pin an owner-controlled publication remote transport profile
+   (and enable the candidate helper profile through the explicit opt-in
+   provisioner) only through an independently verified owner-only station
+   install with compatibility/rollback. No live helper or profile has been
+   installed by this slice.
+3. Wire a real native owner gesture/action, preview and exact decision card to
    the private admission entry, and prove that linked, phone, agent, raw
    option, CLI and relay paths cannot allocate it. The current slice has no
    caller and no live approval consumption.
-2. Run the source provisioning profile update through an independently
-   verified owner-only station install (and retain compatibility/rollback),
-   with no live worker or release change until reviewed. No live helper has
-   been installed or provisioned by this slice.
-3. Implement an authorized editor mount/materialization that exposes only
+4. Implement an authorized editor mount/materialization that exposes only
    candidate source files and never `.git`, plus a trusted checkpoint that
    owns staging and merge metadata, validates exact parent identity and
    rejects unresolved/control modifications. Conflict shapes beyond the tested
    content conflict (for example delete/modify, rename/rename or add/add) need
    explicit native coverage before activation.
-4. Implement separate explicit owner-authorized adoption with expected old
+5. Implement separate explicit owner-authorized adoption with expected old
    head/target and current proof revalidation, fast-forward only, no force
    push, preserving recoverable history, discarding old publication consent
    and requiring fresh independent review/tests/publication consent.
-5. Wire the conflict halt to this workflow, bounded stop/cleanup retention for
+6. Wire the conflict halt to this workflow, bounded stop/cleanup retention for
    failed/stopped candidates, and obtain fresh pinned native testing and
    independent review before publication.
 

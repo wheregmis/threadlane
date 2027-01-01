@@ -208,9 +208,9 @@ priv fn settle_import(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fail
         forget_imported_comments(mut tx,0,"","")?
         retire_restored_handoffs(mut tx)?
         retire_copied_review_corrections(mut tx)?
+        publication_retire_copied_receipts(mut tx)?
         let _=tx.exec("DELETE FROM options WHERE name LIKE 'mission:%'")?
         let _=tx.exec("DELETE FROM options WHERE name LIKE 'auto-workflow:%'")?
-        let _=tx.exec("DELETE FROM options WHERE name LIKE 'publication-candidate-%'")?
     }?
     ""
 }
@@ -437,6 +437,10 @@ test "spaces keep boards apart, and one can move to another computer" {
         set_option(mut db,auto_key,auto_grant)?
         let mission=std.json.encode(Mission {project:1,goal:"Copied",tasks:[id],limit:2,deadline:9000})
         set_option(mut db,mission_key(1),mission)?
+        let pub_reserved="{\"request\":\"copied-publication-request\",\"state\":\"reserved\"}"
+        let pub_active="${PUBLICATION_RESERVATION_PREFIX}copied"
+        let pub_retired="${PUBLICATION_RETIRED_PREFIX}copied:${workflow_hash(pub_reserved)}"
+        set_option(mut db,pub_active.clone(),pub_reserved.clone())?
         let _ = db.exec("INSERT INTO findings(project,issue,source,binding,queued,child) VALUES(1,42,1,'pending receipt',0,0),(1,43,2,'queued receipt',7,8)")?
         // The folder leads to its space, and otherwise the last one shown counts.
         assert pick_space(root, "", "/code/web/src") == .Some("Work") && pick_space(root, "", "/code/website") == .Some(MAIN) && pick_space(root, "wORK", "/") == .Some("Work")
@@ -450,6 +454,9 @@ test "spaces keep boards apart, and one can move to another computer" {
         assert copy.query("SELECT nonce FROM workflow_owner_check_authorization")?.is_empty() && db.query("SELECT nonce FROM workflow_owner_check_authorization")?.len()==1
         assert text_at(read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt("review-correction-retired:$run")])?,0,0)=="1" && read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt("review-correction-retired:$run")])?.is_empty()
         assert read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(correction_key(run))])?.is_empty() && read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(correction_key(run))])?.len()==1
+        assert read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(pub_active.clone())])?.is_empty()
+        assert text_at(read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(pub_retired.clone())])?,0,0)==pub_reserved
+        assert text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(pub_active.clone())])?,0,0)==pub_reserved
         let copied=State {home:space_home(root,"Client"),projects:[]}
         let _=sync(mut copy,mut copied)?
         // Generic linked or raw desktop options are not the typed review
@@ -466,8 +473,11 @@ test "spaces keep boards apart, and one can move to another computer" {
             act(mut copy,mut copied,.Option(workflow_input_key(run),"forged"),source)?
             act(mut copy,mut copied,.Option(workflow_receipt_key(run),"forged"),source)?
             act(mut copy,mut copied,.Option("workflow-enrolled:$id","forged"),source)?
+            act(mut copy,mut copied,.Option(pub_retired.clone(),"forged"),source)?
+            act(mut copy,mut copied,.Option(pub_active.clone(),"forged"),source)?
         }
         let _=sync(mut copy,mut copied)?
+        assert option_of(copied,pub_retired.clone())==pub_reserved && option_of(copied,pub_active.clone()).is_empty()
         assert option_of(copied,retired_key)=="1" && option_of(copied,outcome_key)==original_outcome && option_of(copied,correction_key(run)).is_empty()
         assert option_of(copied,"review-correction-history:$id").is_empty() && option_of(copied,workflow_input_key(run)).is_empty() && option_of(copied,workflow_receipt_key(run)).is_empty() && option_of(copied,"workflow-enrolled:$id").is_empty()
         assert !finished(copied.projects[0],0) && retry_rejected_reviews(mut copy,copied)?==0

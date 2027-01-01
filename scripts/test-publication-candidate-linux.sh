@@ -112,9 +112,10 @@ guest_guard=$guard
 test "$(sha256sum "$repo/.git/config" | cut -d' ' -f1)" = "$config_before"
 test "$(sha256sum "$repo/a.txt" | cut -d' ' -f1)" = "$content_before"
 test ! -e "$root/private" || test "$(cat "$root/private")" = 'synthetic sentinel'
-# Sealed host invocation: the executing launcher self-checks and opens the
-# exact guard/Git/loader/bwrap descriptors it passes to bubblewrap. The
-# descriptor identity, not a second path lookup, is what enters the sandbox.
+# Disposable fixture host invocation: the executing launcher self-checks and
+# opens the exact guard/Git/loader/bwrap descriptors it passes to bubblewrap.
+# This fixture mode is not production invocation authority; its outer path and
+# directory mounts remain mutable paths until the documented prerequisites.
 launcher_sha=$(sha256sum "$launcher" | cut -d' ' -f1)
 guard_sha=$(sha256sum "$guard" | cut -d' ' -f1)
 git_sha=$(sha256sum /usr/bin/git | cut -d' ' -f1)
@@ -159,4 +160,4 @@ if "$launcher" --sandbox "$launcher_sha" "$root/guard-link.so" "$guard_sha" "$gi
 test "$(sha256sum "$repo/.git/config" | cut -d' ' -f1)" = "$config_before"
 test "$(sha256sum "$repo/a.txt" | cut -d' ' -f1)" = "$content_before"
 test ! -e "$root/private" || test "$(cat "$root/private")" = 'synthetic sentinel'
-printf 'PASS: fixed publication candidate launcher, exact mount identity, private config/guard handshake, sealed descriptor invocation and operation allowlist\n'
+printf 'PASS: fixed publication candidate launcher, exact mount identity, private config/guard handshake, fixture descriptor invocation and operation allowlist\n'
