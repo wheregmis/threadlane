@@ -1607,7 +1607,7 @@ test "hub claim serializes preexisting queued Chat tasks across workers" {
         hub_step(mut db,mut s)?
         let i=run_in(s.projects[0],one) ?? fail bsqlite.Error.Io
         let j=run_in(s.projects[0],two) ?? fail bsqlite.Error.Io
-        let first=s.projects[0].runs[i]
+        let first=s.projects[0].runs[i].clone()
         assert !first.job.is_empty() && read_ticket(first.job).is_some()
         assert s.projects[0].runs[j].job.is_empty() && s.projects[0].runs[j].waiting.contains("earlier project Chat")
         hub_step(mut db,mut s)?
