@@ -513,3 +513,30 @@ test "missing or unreadable SSH tickets preserve reservations and refuse unbound
         assert taken(restart,"office","")==2
     }
 }
+
+test "legacy verified done remains review-only and cannot release dependent work" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,std.sys.Env.Test,std.sys.Process.Test} {
+        let dir="/links/office/.job-legacy-done"
+        std.sys.Fs.make_dir_all(dir)?;std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _=run_sql(mut db,"INSERT INTO machines(node,pool) VALUES('office','')",[])?
+        add_project(mut db,"/code")?
+        let task=add_task(mut db,1,"Original",TASK,[])?;
+        let dependent=add_task(mut db,1,"Dependent",TASK,[task])?;
+        let id=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"office",status:"",prompt:"Go",tree:"T-1-original"})?
+        let _=run_sql(mut db,"UPDATE runs SET job=?,status='$APPROVED' WHERE id=?",[txt(dir),num(id)])?
+        assert save_projects("$dir/ticket",std.json.encode(Ticket {node:"office",agent:CODEX,tree:"T-1-original",review:true,prompt:"Go"}))
+        let q=request_for(dir,"office",".job-legacy-done") ?? fail bsqlite.Error.Corrupt
+        let actual=Update {node:"office",id:q.id.clone(),legacy_digest:q.legacy_digest.clone(),legacy_state:"result",result:std.json.encode(Reply {status:DONE,output:"Agent reported completed work.\n```threadlane\n{\"tasks\":[{\"title\":\"Unexpected task\"}]}\n```",changes:"Retained edits",session:"old-session"})}
+        assert receive_legacy_update(dir,q,actual)
+        let s=State {projects:[],home:"/board",links:"/links"}
+        hub_step(mut db,mut s)?
+        assert s.projects[0].runs.len()==1 && s.projects[0].tasks.len()==2
+        let original=spot(s.projects[0],task) ?? fail bsqlite.Error.Corrupt
+        let next=spot(s.projects[0],dependent) ?? fail bsqlite.Error.Corrupt
+        assert !s.projects[0].runs[0].live && s.projects[0].runs[0].status=="Legacy result needs review" && s.projects[0].runs[0].changes=="Retained edits"
+        assert !finished(s.projects[0],original) && unmet(s.projects[0],next)=="T-$task"
+        assert legacy_receipt_valid(dir,"office",actual.result)
+    }
+}

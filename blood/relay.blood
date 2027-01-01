@@ -1020,6 +1020,7 @@ test "legacy remote ticket-only and prior claims hold without forwarding or fabr
         // A raw old ticket in a current ordinary envelope cannot create work.
         assert worker_sync(Exchange {node:"office",id:".job-reencoded",ticket:std.json.encode(valid)},cfg,"/spool",["Codex"]).is_none()
         assert !(std.sys.Fs.exists("/spool/.job-reencoded")??true)
+        std.sys.Fs.make_dir_all("/spool")?
         let fresh=Ticket {retry_mode:.Some(0),..valid.clone()}
         let positive=worker_sync(Exchange {node:"office",id:".job-fresh",ticket:std.json.encode(fresh)},Station {node:"office",workspace:""}, "/spool",["Codex"]) ?? fail bsqlite.Error.Corrupt
         assert positive.result.contains(NO_START) && (std.sys.Fs.exists("/spool/.job-fresh/ticket")??false)

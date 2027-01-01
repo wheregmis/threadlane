@@ -749,10 +749,28 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     // of no delivery; even a historical claimed marker plus a local result
     // is not exact proof of a legacy remote terminal. Missing tickets also
     // remain reserved; only a new hash-bound remote receipt can settle them.
-    if s.ssh.contains(r.node) && legacy_spool(dir,r.node) && !legacy_receipt_valid(dir,r.node,raw) {
-        if r.stop && !(std.sys.Fs.exists("$dir/stop")??true) {let _=save_projects("$dir/stop","")}
-        let note=if r.stop {STOP_UNCONFIRMED.clone()} else {legacy_spool_words(dir)}
-        if r.waiting!=note {let _=run_sql(mut db,"UPDATE runs SET waiting=? WHERE id=? AND live=1 AND job=? AND tries=?",[txt(note),num(r.id),txt(dir),num(r.tries)])?}
+    if s.ssh.contains(r.node) && legacy_spool(dir,r.node) {
+        if !legacy_receipt_valid(dir,r.node,raw) {
+            if r.stop && !(std.sys.Fs.exists("$dir/stop")??true) {let _=save_projects("$dir/stop","")}
+            let note=if r.stop {STOP_UNCONFIRMED.clone()} else {legacy_spool_words(dir)}
+            if r.waiting!=note {let _=run_sql(mut db,"UPDATE runs SET waiting=? WHERE id=? AND live=1 AND job=? AND tries=?",[txt(note),num(r.id),txt(dir),num(r.tries)])?}
+            return
+        }
+        // Exact remote terminal is historical evidence, not permission to
+        // interpret old action blocks, auto-retry, approve a review or route
+        // dependent work. Retain original raw ticket/result/receipt in spool.
+        let .Some(guard)=result_guard(s.home,r,dir) else {return}
+        defer guard.release()
+        let reply=std.json.decode<Reply>(raw) ?? return
+        let _=db.transaction_immediate {mut tx =>
+            if !claim_current(mut tx,r)? || !legacy_receipt_valid(dir,r.node,raw) {return false}
+            let status=if reply.status==STOPPED {STOPPED.clone()} else {"Legacy result needs review"}
+            let output="Original worker reported ${reply.status}. This legacy receipt was stored without automatic actions or retry. Review retained work before continuing.\n\n${reply.output}"
+            let session=if reply.session.is_empty() {r.session.clone()} else {reply.session.clone()}
+            let won=run_sql(mut tx,"UPDATE runs SET waiting='',failure='legacy-reconciled',status=?,output=?,session=?,changes=?,job='',request='',question='',live=0 WHERE id=? AND live=1 AND job=? AND tries=?",[txt(status),txt(output),txt(session),txt(reply.changes),num(r.id),txt(dir),num(r.tries)])?==1
+            if won {set_option(mut tx,retry_wait_key(r.id),"")?}
+            won
+        }?
         return
     }
     if !raw.is_empty() {
