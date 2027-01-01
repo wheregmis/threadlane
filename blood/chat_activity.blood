@@ -327,7 +327,7 @@ test "chat working status never invents activity for a queued or stopped worker"
 // Run at both phone-width and desktop-width. Physical iPhone behavior is
 // not claimed by this headless/native fixture.
 test "Chat activity stays compact and expandable without hiding messages or decisions" {
-    for width in [390.0f32,1100.0] {
+    for width in [390.0f32,1240.0] {
         let live=Run {id:1,task:0,agent:"Claude",status:RUNNING,live:true,job:"/fixture/job",prompt:"Can you check the report?",output:"I am checking the report.\n› Read /fixture/report.md\n› Bash git status --short\nThe report is ready for review.",todo:[Todo {text:"Read the report",state:TODO_UNDERWAY}]}
         let desktop=width>500.0
         let s=State {desktop,space:MAIN,spaces:[Space {name:MAIN,host:if desktop {""} else {"your Mac"}}],projects:[Project {id:1,directory:"/fixture",tasks:[Task {id:1,kind:CHAT,text:"Chat"}],runs:[live]}],view:View {page:.Chat}}
@@ -338,7 +338,8 @@ test "Chat activity stays compact and expandable without hiding messages or deci
         let _=scene.step_with(h.s,mut sh,ui.OutlineText {},draw)
         assert visible_copy(scene,"I am checking the report.",width,1000.0)
         assert visible_copy(scene,"The report is ready for review.",width,1000.0)
-        assert visible_copy(scene,"2 recorded actions · Last: Command · git status",width,1000.0)
+        let (ax,ay)=find_label(scene,"Show activity details, 2 recorded actions, last: Command · git status",1000.0) ?? {assert false;return}
+        assert ax>0.0 && ax<width && ay>0.0 && ay<1000.0
         assert visible_copy(scene,"Working…",width,1000.0)
         assert visible_copy(scene,"Read the report",width,1000.0)
         assert !visible_copy(scene,"git status --short",width,1000.0)
