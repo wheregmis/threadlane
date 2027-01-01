@@ -291,6 +291,10 @@ fn answer_call(mut db: bsqlite.Database, mut s: State, mut last: str, line: str)
     let machines = std.json.encode(both)
     if machines != last && save_projects("${s.home}/machines.json", machines) { last = move machines }
     let part = news_for(mut db, s.home, c) ?? return (7u8, "")
+    // A .27 client cannot decode a v47 envelope. When its linear-only
+    // board passed the graph gate, the response is still precisely v46
+    // semantics; advertise that exact version. Do not widen older profiles.
+    if c.version==46 {part.version=46}
     part.done = move done
     (0u8, std.json.encode(part))
 }
@@ -763,7 +767,10 @@ test "FAR graph boards require current peers without dropping linear board compa
         let last=""
         assert FAR_VERSION==47 && compatible_far(46)
         let old=Call {version:46}
-        assert answer_call(mut db,mut host,mut last,std.json.encode(old)).0==0u8
+        let (oldcode,oldraw)=answer_call(mut db,mut host,mut last,std.json.encode(old))
+        assert oldcode==0u8
+        let oldpart=std.json.decode<Parcel>(oldraw)?
+        assert oldpart.version==46 && oldpart.schema==SCHEMA_VERSION
         let t=WorkflowTemplate {version:2,name:"Graph fixture",reviewer:"Reviewer",stages:[
             WorkflowStage {title:"Build",instruction:"Build",agent:"Codex"},
             WorkflowStage {title:"Inspect A",instruction:"Inspect",agent:"Codex",after:[0],observe:.Some(true)},
