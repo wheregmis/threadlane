@@ -371,16 +371,23 @@ test "remote linked mapping is all or none and preserves worktrees across discon
         let tmp = std.test.TempDir.with_prefix("threadlane-remote-beside-")?
         defer tmp.close_quiet()
         let home = real_path(tmp.path())
+        // The disposable fixture contains no LFS content or real hook policy.
+        // Do not inherit the developer's template hooks when publishing to its
+        // two local bare origins with a deliberately restricted fake-tool PATH.
+        let hooks="$home/fixture-hooks"
+        std.sys.Fs.make_dir_all(hooks)?
         for name in ["app","api"] {
             let from = "$home/hub-$name"
             let to = "$home/worker-$name"
             std.sys.Fs.make_dir_all(from)?
             assert git(from,["init","--quiet","--initial-branch=main"]).status == DONE
+            assert git(from,["config","core.hooksPath",hooks.clone()]).status == DONE
             assert save_projects("$from/$name.txt","$name base\n")
             assert git(from,["add","."]).status == DONE && git(from,["commit","--quiet","-m","initial $name"]).status == DONE
             assert git(home,["clone","--quiet",from.clone(),to.clone()]).status == DONE
             assert git(home,["clone","--bare","--quiet",from.clone(),"$home/upstream-$name"]).status == DONE
             for dir in [from.clone(),to.clone()] {
+                assert git(dir,["config","core.hooksPath",hooks.clone()]).status == DONE
                 if git(dir,["remote","get-url","origin"]).status == DONE { assert git(dir,["remote","set-url","origin","https://github.com/fixture/$name.git"]).status == DONE }
                 else { assert git(dir,["remote","add","origin","https://github.com/fixture/$name.git"]).status == DONE }
             }
