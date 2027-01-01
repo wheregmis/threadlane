@@ -4,6 +4,8 @@ namespace threadlane
 // mounted workers too. Neither a provider transcript nor a branch name is a
 // proof of a workflow handoff.
 const WORKFLOW_PIN: str = "workflow-stage:"
+// A prior worker rejects this distinct continuation marker before launch.
+const WORKFLOW_REPAIR_PIN: str = "workflow-repair:"
 
 @derive(std.Json) struct WorkflowPoint {
     task: u64 = 0
@@ -32,6 +34,9 @@ const WORKFLOW_PIN: str = "workflow-stage:"
     tree: str
     base: str = ""
     parent: Option<WorkflowPoint> = .None
+    @std.Json(omit_empty) repair: Option<WorkflowPoint> = .None
+    @std.Json(omit_empty) repair_session: str = ""
+    @std.Json(omit_empty) repair_prompt: str = ""
 }
 
 @derive(std.Json) struct WorkflowReceipt {
@@ -47,7 +52,7 @@ fn workflow_hash(raw: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.
 fn workflow_digest_ok(raw: str) -> bool { raw.len()==64 && valid_merge_oid(raw) }
 fn workflow_input_key(run:u64) -> str { "workflow-input:$run" }
 fn workflow_receipt_key(run:u64) -> str { "workflow-receipt:$run" }
-fn workflow_marker(input:WorkflowStageInput) -> str { "$WORKFLOW_PIN${workflow_hash(std.json.encode(input))}" }
+fn workflow_marker(input:WorkflowStageInput) -> str { let prefix=if input.repair.is_some() {WORKFLOW_REPAIR_PIN} else {WORKFLOW_PIN};"$prefix${workflow_hash(std.json.encode(input))}" }
 
 fn workflow_proof_ok(head:str,proof:ReviewProof) -> bool {
     valid_merge_oid(head) && valid_merge_oid(proof.base) && workflow_digest_ok(proof.identity)
@@ -59,6 +64,9 @@ fn workflow_point(r:WorkflowReceipt) -> WorkflowPoint {
 
 fn workflow_input_shape(x:WorkflowStageInput) -> bool {
     if x.project==0 || x.workflow==0 || x.task==0 || x.run==0 || x.stage>=WORKFLOW_STAGES || !workflow_digest_ok(x.definition) || (x.node!="Local" && !ssh_label(x.node)) || !safe_component(x.job,".job-") || agent_index(x.actor)>=AGENTS.len() || x.role=="Reviewer" || !valid_model(x.model) || (x.node=="Local" && !x.place.is_empty() || x.node!="Local" && !valid_label(x.place)) || !valid_label(x.tree) { return false }
+    if x.repair is .Some(old) {
+        if old.task!=x.task || old.run==0 || old.run>=x.run || old.node!=x.node || old.tree!=x.tree || !valid_merge_oid(old.start) || !workflow_proof_ok(old.head,old.proof) || old.start==old.head || !workflow_digest_ok(old.digest) || x.repair_session.is_empty() || x.repair_session.len()>4096 || x.repair_session.starts_with("-") || !workflow_digest_ok(x.repair_prompt) {return false}
+    } else if !x.repair_session.is_empty() || !x.repair_prompt.is_empty() {return false}
     if x.stage==0 { return x.workflow==x.task && x.parent.is_none() && (x.base.is_empty() || valid_ref(x.base)) && !x.base.starts_with("pull/") }
     let parent=x.parent ?? return false
     x.base.is_empty() && parent.task>0 && parent.task!=x.task && parent.run>0 && parent.run<x.run && parent.node==x.node && valid_label(parent.tree) && parent.tree!=x.tree && valid_merge_oid(parent.start) && workflow_proof_ok(parent.head,parent.proof) && workflow_digest_ok(parent.digest)
@@ -66,6 +74,7 @@ fn workflow_input_shape(x:WorkflowStageInput) -> bool {
 
 fn workflow_receipt_shape(r:WorkflowReceipt) -> bool {
     if !workflow_input_shape(r.input) || !valid_merge_oid(r.start) || !workflow_proof_ok(r.head,r.proof) { return false }
+    if r.input.repair is .Some(old) {if r.start!=old.start || std.json.encode(r.proof)!=std.json.encode(old.proof) {return false}}
     if r.input.parent is .Some(p) { return r.start==p.head && r.proof.base==p.proof.base }
     true
 }
@@ -149,6 +158,23 @@ fn workflow_for(s:State,p:Project,task:u64) -> Option<WorkflowInstance> {
     .None
 }
 
+// A workflow repair is not a fresh retry and not a generic mutable session.
+// Match the previously completed exact stage and all earlier current receipts.
+fn workflow_correction_source(s:State,p:Project,k:u64,c:ReviewCorrection) -> Option<WorkflowReceipt> {
+    let w=workflow_for(s,p,p.tasks[k].id) ?? return .None
+    if w.template.version!=1 {return .None}
+    let old=std.json.decode<WorkflowReceipt>(option_of(s,workflow_receipt_key(c.author))) ?? return .None
+    let x=old.input
+    if !workflow_receipt_shape(old) || old.digest!=c.digest || old.head!=c.head || std.json.encode(old.proof)!=std.json.encode(c.proof) || x.project!=p.id || x.workflow!=w.tasks[0] || x.stage>=w.tasks.len() || w.tasks[x.stage]!=c.task || x.task!=p.tasks[k].id || x.run!=c.author || x.node!=c.node || x.tree!=c.tree || x.actor!=c.agent || x.role!=c.role || x.definition!=workflow_definition(p,w) {return .None}
+    if !workflow_receipt_chain(p,w,x.stage) {return .None}
+    if x.stage>0 {
+        let previous=current_workflow_receipt(p,w,x.stage-1) ?? return .None
+        let point:Option<WorkflowPoint>=.Some(workflow_point(previous))
+        if std.json.encode(x.parent)!=std.json.encode(point) {return .None}
+    }
+    .Some(old)
+}
+
 fn workflow_dispatch_input(s:State,p:Project,r:Run,tree:str,job:str) -> (Option<WorkflowStageInput>,str) {
     if r.publish || advisory(r.delegated) { return (.None,"") }
     let k=r.task
@@ -156,7 +182,14 @@ fn workflow_dispatch_input(s:State,p:Project,r:Run,tree:str,job:str) -> (Option<
     let def=workflow_definition(p,w)
     if def.is_empty() { return (.None,"Workflow dependencies or definition changed. Create a fresh exact workflow.") }
     if !task_outcome_eligible(p.tasks[k],r) {return (.None,"Exact workflow stage requires an ordinary bounded objective and checks. Use the separate independent Review action for reviewer roles.")}
-    if !role_eligible(s,r.node,p.id) || !p.others.is_empty() || (!workspace_mode_of(s,p.id).is_empty() && workspace_mode_of(s,p.id)!="worktree") || !r.session.is_empty() || !r.delegated.is_empty() || r.tries>0 { return (.None,"Exact workflow stages require a fresh single-repository worktree on an owned station. Start a fresh stage; no mutable continuation.") }
+    let correction=local_correction(s,r)
+    let old:Option<WorkflowReceipt>=.None
+    if correction is .Some(c) {
+        if !local_correction_hold(s,p,r,c).is_empty() {return (.None,"The exact rejected workflow source changed. Review the correction evidence.")}
+        old=workflow_correction_source(s,p,k,c)
+        if old.is_none() {return (.None,"The frozen workflow review or predecessor receipt changed. No correction started.")}
+    }
+    if !role_eligible(s,r.node,p.id) || !p.others.is_empty() || (!workspace_mode_of(s,p.id).is_empty() && workspace_mode_of(s,p.id)!="worktree") || (correction.is_none() && !r.session.is_empty()) || !r.delegated.is_empty() || r.tries>0 { return (.None,"Exact workflow stages require a fresh single-repository worktree on an owned station. Start a fresh stage; no mutable continuation.") }
     let index=0u64
     for i in 0..w.tasks.len() { if w.tasks[i]==p.tasks[k].id {index=i;break} }
     let parent:Option<WorkflowPoint>=.None
@@ -171,8 +204,39 @@ fn workflow_dispatch_input(s:State,p:Project,r:Run,tree:str,job:str) -> (Option<
     let pinned=if actor.role.is_empty() {placement_for(s,p.id,"","Local")} else {route_for(s,p.id,actor.role)}
     if actor.agent!=r.agent || actor.role!=r.role || model!=r.model || (!pinned.is_empty() && pinned!=r.node) {return (.None,"This run does not match the workflow's configured role, provider, model or worker. Start it from Workflows.")}
     let input=WorkflowStageInput { project:p.id,workflow:w.tasks[0],stage:index,task:p.tasks[k].id,run:r.id,definition:def,job:std.path.file_name(job) ?? "",actor:r.agent.clone(),role:r.role.clone(),model:r.model.clone(),place:if r.node=="Local" {""} else {place_on(s,r.node,p.id)},node:r.node.clone(),tree:tree.clone(),base:if index==0 {base_of(p,k)} else {""},parent }
+    if old is .Some(receipt) {
+        if receipt.input.stage!=index || receipt.input.place!=input.place || receipt.input.base!=input.base || receipt.input.model!=input.model || std.json.encode(receipt.input.parent)!=std.json.encode(input.parent) {return (.None,"The correction no longer has its original workflow placement or predecessor.")}
+        input.repair=.Some(workflow_point(receipt))
+        input.repair_session=r.session.clone()
+        let c=correction ?? return (.None,"Missing exact review correction.")
+        input.repair_prompt=c.prompt_digest.clone()
+    }
     if !workflow_input_shape(input) {return (.None,"Workflow source is not an exact supported worktree input.")}
     (.Some(input),"")
+}
+
+priv fn workflow_repair_current(mut db:bsqlite.Database,x:WorkflowStageInput) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    let raw=text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(correction_key(x.run))])?,0,0)
+    let previous=x.repair ?? return raw.is_empty()
+    let c=std.json.decode<ReviewCorrection>(raw) ?? return false
+    if c.correction!=x.run || c.task!=x.task || c.author!=previous.run || c.head!=previous.head || c.digest!=previous.digest || c.node!=x.node || c.tree!=x.tree || c.session!=x.repair_session || c.prompt_digest!=x.repair_prompt || c.agent!=x.actor || c.role!=x.role || std.json.encode(c.proof)!=std.json.encode(previous.proof) {return false}
+    let old=std.json.decode<WorkflowReceipt>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(workflow_receipt_key(c.author))])?,0,0)) ?? return false
+    let a=old.input
+    if !workflow_receipt_shape(old) || std.json.encode(workflow_point(old))!=std.json.encode(previous) || old.digest!=stored_review_author_digest(mut db,c.author)? || a.project!=x.project || a.workflow!=x.workflow || a.stage!=x.stage || a.task!=x.task || a.definition!=x.definition || a.actor!=x.actor || a.role!=x.role || a.model!=x.model || a.place!=x.place || a.base!=x.base || std.json.encode(a.parent)!=std.json.encode(x.parent) {return false}
+    let authors=read_sql(mut db,"SELECT routine_result,output,session FROM runs WHERE id=? AND task=? AND live=0 AND stop=0 AND publish=0",[num(c.author),num(x.task)])?
+    if authors.len()!=1 || text_at(authors,0,0)!="complete" || stage_paused(text_at(authors,0,1)) || text_at(authors,0,2)!=c.session {return false}
+    let by=read_sql(mut db,"SELECT t.base,t.gone,r.output,r.prompt,r.node,r.changes FROM tasks t JOIN runs r ON r.task=t.id WHERE t.id=? AND t.project=? AND r.id=? AND r.live=0 AND r.stop=0 AND r.publish=0 AND r.status=? AND r.role='Reviewer' AND r.delegated='review'",[num(c.child),num(x.project),num(c.reviewer),txt(DONE)])?
+    if by.len()!=1 || text_at(by,0,0)!=local_review_pin_text(c.head,c.tree,c.proof) || text_at(by,0,2)!=c.feedback || !text_at(by,0,3).starts_with(review_source_line(x.task,c.author)) || text_at(by,0,4)!=x.node || !text_at(by,0,5).is_empty() || review_result(c.feedback)!="Changes requested" {return false}
+    let row=read_sql(mut db,"SELECT live,session,prompt FROM runs WHERE id=? AND task=?",[num(x.run),num(x.task)])?
+    if row.len()!=1 || text_at(row,0,1)!=x.repair_session || !text_at(row,0,2).starts_with(LOCAL_CORRECTION_PREFIX) || local_text_digest(text_at(row,0,2))!=c.prompt_digest {return false}
+    // A completed repair legitimately replaces the task's current verdict.
+    // While active, the exact rejected review must still be the current one.
+    if num_at(row,0,0)==1 {
+        let link=std.json.decode<AutoReviewOutcome>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt("auto-review-outcome:${x.task}")])?,0,0)) ?? return false
+        if !link.required || link.run!=c.author || link.queued!=c.child || link.reviewer_run!=c.reviewer || link.verdict!="Not ready" || link.head!=c.head || link.reviewed_head!=c.head || link.author_digest!=c.digest || std.json.encode(link.proof)!=std.json.encode(c.proof) || num_at(by,0,1)!=0 {return false}
+        if num_at(read_sql(mut db,"SELECT COALESCE(MAX(id),0) FROM runs WHERE task=? AND publish=0",[num(c.child)])?,0,0)!=c.reviewer {return false}
+    }
+    true
 }
 
 // Re-read canonical durable evidence in the dispatch/finish transaction. A
@@ -186,7 +250,7 @@ fn workflow_input_current(mut db:bsqlite.Database,input:WorkflowStageInput) -> b
     let _=load_options(mut db,mut state)?
     let off=std.json.decode<Vec<str>>(text_at(read_sql(mut db,"SELECT off FROM projects WHERE id=? AND gone=0",[num(input.project)])?,0,0)) ?? []
     for _ in 0..WORKFLOW_STAGES {
-        if !workflow_input_shape(x) {return false}
+        if !workflow_input_shape(x) || (x.repair.is_some() && w.template.version!=1) || !workflow_repair_current(mut db,x)? {return false}
         if w.project!=x.project || w.tasks[0]!=x.workflow || x.stage>=w.tasks.len() || w.tasks[x.stage]!=x.task || definition!=x.definition {return false}
         let latest=num_at(read_sql(mut db,"SELECT COALESCE(MAX(id),0) FROM runs WHERE task=? AND publish=0",[num(x.task)])?,0,0)
         if latest!=x.run {return false}
@@ -248,7 +312,7 @@ fn workflow_result(mut db:bsqlite.Database,r:Run,mut reply:Reply) needs {std.sys
     let live=read_sql(mut db,"SELECT id FROM runs WHERE id=? AND live=1 AND stop=0 AND job=? AND tree=? AND node=? AND tries=?",[num(r.id),txt(r.job),txt(r.tree),txt(r.node),num(r.tries)])?
     let ok=false
     if receipt is .Some(saved) {
-        if !live.is_empty() && workflow_receipt_shape(saved) && saved.digest.is_empty() && std.json.encode(saved.input)==raw && saved.input.run==r.id && saved.input.job==(std.path.file_name(r.job) ?? "") && saved.input.node==r.node && saved.input.tree==r.tree && (saved.start==saved.head)==reply.changes.trim().is_empty() && (saved.start==saved.head || reply.revision==saved.head && std.json.encode(reply.review_proof)==std.json.encode(saved.proof)) && workflow_input_current(mut db,saved.input)? {ok=true}
+        if !live.is_empty() && workflow_receipt_shape(saved) && saved.digest.is_empty() && std.json.encode(saved.input)==raw && saved.input.run==r.id && saved.input.job==(std.path.file_name(r.job) ?? "") && saved.input.node==r.node && saved.input.tree==r.tree && (saved.input.repair.is_none() || reply.session.is_empty() || reply.session==saved.input.repair_session) && (saved.start==saved.head)==reply.changes.trim().is_empty() && (saved.start==saved.head || reply.revision==saved.head && std.json.encode(reply.review_proof)==std.json.encode(saved.proof)) && workflow_input_current(mut db,saved.input)? {ok=true}
     }
     if !ok {
         reply.workflow_receipt=.None
@@ -266,12 +330,21 @@ fn workflow_bound(mut db:bsqlite.Database,run:u64) -> bool needs {std.sys.Fs} fa
     !text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(workflow_input_key(run))])?,0,0).is_empty()
 }
 
-fn settle_workflow_stage(mut db:bsqlite.Database,s:State,r:Run,dir:str,reply:Reply) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
+fn settle_workflow_stage(mut db:bsqlite.Database,s:State,r:Run,dir:str,reply:Reply) -> bool needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
     if !workflow_bound(mut db,r.id)? {return false}
     if r.job!=dir {return true}
     let won=db.transaction_immediate {mut tx =>
         if !claim_current(mut tx,r)? {return false}
         let terminal=reply.clone()
+        let current=State {home:s.home.clone(),links:s.links.clone(),projects:[]}
+        let raw=text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(correction_key(r.id))])?,0,0)
+        let repair:Option<ReviewCorrection>=match try std.json.decode<ReviewCorrection>(raw) {.Ok(c)=>.Some(c),.Err(_)=>.None}
+        if repair is .Some(c) {
+            let _=sync(mut tx,mut current,true)?
+            let i=project_of(current,r.id) ?? return false
+            let reason=local_correction_hold(current,current.projects[i],r,c)
+            if !reason.is_empty() {terminal.status="Workflow correction evidence unverified";terminal.output="The original correction no longer has current authority: $reason\n${terminal.output}"}
+        }
         workflow_result(mut tx,r,mut terminal)?
         if terminal.status==DONE && terminal.output.contains("```threadlane") {
             terminal.status="Workflow action needs a separate task"
@@ -282,7 +355,8 @@ fn settle_workflow_stage(mut db:bsqlite.Database,s:State,r:Run,dir:str,reply:Rep
         }
         finish(mut tx,r,terminal)?
         if terminal.status==DONE && terminal.workflow_receipt.is_some() && !terminal.changes.trim().is_empty() {
-            record_change_review(mut tx,s,r,terminal.changes,terminal.revision,terminal.review_proof)?
+            if repair.is_some() {resubmit_review_after_correction(mut tx,current,r,terminal)?}
+            else {record_change_review(mut tx,s,r,terminal.changes,terminal.revision,terminal.review_proof)?}
         }
         true
     }?
@@ -308,6 +382,11 @@ fn workflow_source_matches(home:str,cwd:str,tree:str,start:str,head:str,proof:Re
 fn workflow_worker_checkout(home:str,cwd:str,t:Ticket,stop:str) -> Reply needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
     let input=t.workflow_input ?? return workspace_problem("Missing exact workflow input.")
     if !workflow_input_shape(input) || t.base!=workflow_marker(input) || t.tree!=input.tree || t.node!=input.node {return workspace_problem("Invalid exact workflow input.")}
+    if input.repair is .Some(old) {
+        if !t.existing || t.session!=input.repair_session || !workflow_source_matches(home,cwd,old.tree,old.start,old.head,old.proof) {return workspace_problem("Rejected workflow checkout is missing, changed or dirty. No correction started.")}
+        if input.parent is .Some(parent) {if !workflow_source_matches(home,cwd,parent.tree,parent.start,parent.head,parent.proof) {return workspace_problem("Preceding workflow checkout changed. No correction started.")}}
+        return existing_copy(home,cwd,t.tree)
+    }
     // A fresh task attempt must not reconstruct a deleted or existing branch.
     if (std.sys.Fs.exists(tree_path(home,t.tree)) ?? true) || (std.sys.Fs.exists("${tree_path(home,t.tree)}.threadlane-preparing") ?? true) || git(cwd,["rev-parse","--verify","--quiet","refs/heads/${branch(t.tree)}"]).status==DONE {return workspace_problem("Workflow attempt already has a checkout or partial branch. Inspect it and start a fresh stage.")}
     if input.parent is .Some(parent) {
@@ -329,6 +408,11 @@ fn workflow_worker_checkout(home:str,cwd:str,t:Ticket,stop:str) -> Reply needs {
 fn workflow_worker_start(home:str,cwd:str,t:Ticket,proof:ReviewProof) -> str needs {std.sys.Fs,std.sys.Process} {
     let input=t.workflow_input ?? return ""
     let head=clean_revision(home,cwd,t.tree)
+    if input.repair is .Some(old) {
+        if head!=old.head || std.json.encode(proof)!=std.json.encode(old.proof) || !workflow_source_matches(home,cwd,t.tree,old.start,old.head,old.proof) {return ""}
+        if input.parent is .Some(parent) {if old.start!=parent.head || proof.base!=parent.proof.base || !workflow_source_matches(home,cwd,parent.tree,parent.start,parent.head,parent.proof) {return ""}}
+        return old.start.clone()
+    }
     if !workflow_source_matches(home,cwd,t.tree,head,head,proof) {return ""}
     if input.parent is .Some(parent) {
         if head!=parent.head || proof.base!=parent.proof.base || !workflow_source_matches(home,cwd,parent.tree,parent.start,parent.head,parent.proof) {return ""}
@@ -340,6 +424,9 @@ fn workflow_worker_finish(home:str,cwd:str,t:Ticket,start:str,proof:ReviewProof,
     let input=t.workflow_input ?? return .None
     let head=clean_revision(home,cwd,t.tree)
     if !workflow_source_matches(home,cwd,t.tree,start,head,proof) || !valid_merge_oid(start) || git(cwd,["merge-base","--is-ancestor",start.clone(),head.clone()]).status!=DONE {return .None}
+    if input.repair is .Some(old) {
+        if start!=old.start || std.json.encode(proof)!=std.json.encode(old.proof) || git(cwd,["merge-base","--is-ancestor",old.head.clone(),head.clone()]).status!=DONE {return .None}
+    }
     if input.parent is .Some(parent) {
         if start!=parent.head || proof.base!=parent.proof.base || !workflow_source_matches(home,cwd,parent.tree,parent.start,parent.head,parent.proof) {return .None}
     }
@@ -602,5 +689,191 @@ test "workflow provenance is not acceptance evidence without complete checks" {
             else if i==4 || i==5 {assert stage_paused(settled.output)}
             else {assert settled.status=="Workflow checks unverified"}
         }
+    }
+}
+
+test "exact workflow repair preserves consumed predecessor and refuses dirty or rewritten source" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Setenv} {
+        let tmp=std.test.TempDir.with_prefix("threadlane-flow-repair-")?
+        defer tmp.close_quiet()
+        let home=tmp.path()
+        let repo="$home/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        assert git(repo,["init","--quiet","-b","main"]).status==DONE
+        assert save_projects("$repo/base.txt","base")
+        assert git(repo,["add","."]).status==DONE && git(repo,["commit","-m","base"]).status==DONE
+        let def=workflow_hash("private fixture definition")
+        let a=WorkflowStageInput {project:1,workflow:5,stage:0,task:5,run:1,definition:def.clone(),job:".job-first",actor:"Codex",node:"Local",tree:"prior-stage",base:"current"}
+        let first=Ticket {node:"Local",agent:CODEX,prompt:"fixture",review:true,tree:a.tree.clone(),base:workflow_marker(a),workflow_input:.Some(a.clone())}
+        let made=workflow_worker_checkout(home,repo,first,"")
+        assert made.status==DONE
+        let proof=review_checkout_proof(home,repo,a.tree)
+        let start=workflow_worker_start(home,repo,first,proof)
+        assert valid_merge_oid(start)
+        assert save_projects("${made.output}/base.txt","preceding stage")
+        assert git(made.output,["add","."]).status==DONE && git(made.output,["commit","-m","preceding"]).status==DONE
+        let previous=workflow_worker_finish(home,repo,first,start,proof,"fixture diff") ?? fail bsqlite.Error.Corrupt
+        previous.digest=workflow_hash("accepted prior stage")
+        let b=WorkflowStageInput {project:1,workflow:5,stage:1,task:6,run:2,definition:def,job:".job-original",actor:"Codex",node:"Local",tree:"original-author",parent:.Some(workflow_point(previous))}
+        let second=Ticket {node:"Local",agent:CODEX,prompt:"fixture",review:true,tree:b.tree.clone(),base:workflow_marker(b),workflow_input:.Some(b.clone())}
+        let author=workflow_worker_checkout(home,repo,second,"")
+        assert author.status==DONE
+        let author_proof=review_checkout_proof(home,repo,b.tree)
+        let author_start=workflow_worker_start(home,repo,second,author_proof)
+        assert author_start==previous.head
+        assert save_projects("${author.output}/fix.txt","rejected code")
+        assert git(author.output,["add","."]).status==DONE && git(author.output,["commit","-m","rejected"]).status==DONE
+        let rejected=workflow_worker_finish(home,repo,second,author_start,author_proof,"fixture diff") ?? fail bsqlite.Error.Corrupt
+        rejected.digest=workflow_hash("accepted source evidence")
+        let prompt="$LOCAL_CORRECTION_PREFIX synthetic reviewer feedback"
+        let correction=WorkflowStageInput {run:3,job:".job-correction",repair:.Some(workflow_point(rejected)),repair_session:"original-session",repair_prompt:local_text_digest(prompt),..b.clone()}
+        let t=Ticket {node:"Local",agent:CODEX,prompt:prompt.clone(),asked:prompt.clone(),review:true,existing:true,session:"original-session",tree:b.tree.clone(),base:workflow_marker(correction),workflow_input:.Some(correction.clone()),budget_off:true,owner_at:unix_now().to_u64()}
+        assert decode_ticket(std.json.encode(t)).is_some()
+        assert decode_ticket(std.json.encode(Ticket {base:"$WORKFLOW_PIN${workflow_hash(std.json.encode(correction))}",..t.clone()})).is_none()
+        assert decode_ticket(std.json.encode(Ticket {workflow_input:.None,..t.clone()})).is_none()
+        assert decode_ticket(std.json.encode(Ticket {session:"different",..t.clone()})).is_none()
+        assert decode_ticket(std.json.encode(Ticket {asked:"altered",..t.clone()})).is_none()
+        assert workflow_worker_checkout(home,repo,t,"").output==author.output
+        let exact_start=workflow_worker_start(home,repo,t,author_proof)
+        assert exact_start==previous.head && exact_start==rejected.start && exact_start!=rejected.head
+        let unchanged=workflow_worker_finish(home,repo,t,exact_start,author_proof,"original cumulative diff") ?? fail bsqlite.Error.Corrupt
+        assert unchanged.head==rejected.head && unchanged.start==rejected.start && workflow_receipt_shape(unchanged)
+        // Actual native worker checkpoint with a no-change fake provider:
+        // cumulative original stage diff remains nonempty and the exact
+        // original session/proof/head are returned for a fresh review.
+        let oldpath=std.os.env("PATH") ?? ""
+        let oldhome=std.os.env("HOME") ?? ""
+        defer set_env("PATH",oldpath)
+        defer set_env("HOME",oldhome)
+        assert save_projects("$home/codex","#!/bin/sh\ncat <<'FIXTURE'\n{\"type\":\"thread.started\",\"thread_id\":\"original-session\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Reviewed original source.\\n```task-outcome\\n{\\\"outcome\\\":\\\"complete\\\",\\\"remaining\\\":[],\\\"checks\\\":[\\\"Checked fixture\\\"]}\\n```\"}}\nFIXTURE\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700","$home/codex"])).status==DONE
+        set_env("PATH","$home:/usr/bin:/bin")
+        set_env("HOME",home)
+        let job="$home/.job-correction"
+        std.sys.Fs.make_dir_all(job)?
+        assert save_projects("$job/ticket",std.json.encode(t))
+        scope {
+            let answer=fork {
+                let current=Live {project:0,index:0,dir:job.clone()}
+                for _ in 0..200u64 {
+                    pending(mut current)
+                    if !current.request.is_empty() || (std.sys.Fs.exists("$job/result") ?? false) {break}
+                    std.sys.Clock.sleep(std.time.millis(50))
+                }
+                if !current.request.is_empty() {assert save_projects("${current.request}/answer","allow")}
+                else if !(std.sys.Fs.exists("$job/result") ?? false) {assert save_projects("$job/stop","")}
+                current.question
+            }
+            let code=work(job,"Local",repo)
+            let _=std.tasks.Task.join_ok(move answer)
+            assert code==0
+        }
+        let reply=std.json.decode<Reply>(std.sys.Fs.read_text("$job/result")?) ?? fail bsqlite.Error.Corrupt
+        assert reply.status==DONE && !reply.changes.trim().is_empty() && reply.revision==rejected.head && std.json.encode(reply.review_proof)==std.json.encode(author_proof)
+        let observed=reply.workflow_receipt ?? fail bsqlite.Error.Corrupt
+        assert observed.start==previous.head && observed.head==rejected.head && observed.digest.is_empty()
+        assert save_projects("${author.output}/fix.txt","dirty")
+        assert workflow_worker_checkout(home,repo,t,"").status!=DONE
+        assert save_projects("${author.output}/fix.txt","rejected code")
+        assert save_projects("${made.output}/base.txt","dirty predecessor")
+        assert workflow_worker_checkout(home,repo,t,"").status!=DONE
+        assert save_projects("${made.output}/base.txt","preceding stage")
+        assert workflow_worker_checkout(home,repo,t,"").status==DONE
+        assert save_projects("${author.output}/fix.txt","corrected code")
+        assert git(author.output,["add","."]).status==DONE && git(author.output,["commit","-m","corrected"]).status==DONE
+        let corrected=workflow_worker_finish(home,repo,t,exact_start,author_proof,"cumulative corrected diff") ?? fail bsqlite.Error.Corrupt
+        assert corrected.head!=rejected.head && corrected.start==previous.head && workflow_receipt_shape(corrected)
+        assert std.json.encode(corrected.input.parent)==std.json.encode(b.parent)
+        // Replacing the rejected history, even with a valid clean commit,
+        // is not a correction of the source actually reviewed.
+        assert git(author.output,["reset","--hard",previous.head.clone()]).status==DONE
+        assert save_projects("${author.output}/fix.txt","rewritten history")
+        assert git(author.output,["add","."]).status==DONE && git(author.output,["commit","-m","rewritten"]).status==DONE
+        assert workflow_worker_finish(home,repo,t,exact_start,author_proof,"different history").is_none()
+    }
+}
+
+test "workflow rejected author correction rebinds exact receipt and blocks downstream until fresh approval" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/repo")?
+        set_mode(mut db,1,3)?
+        assert save_member(mut db,[],Member {name:"Reviewer",agent:"Codex",mode:3})?.is_empty()
+        let template=software_workflow()
+        template.stages.push(WorkflowStage {title:"Final verify",agent:"Codex",instruction:"Check the exact repaired source."})
+        let w=insert_workflow(mut db,1,template,"Build")?
+        let s=State {home:"/board",projects:[]}
+        let p0=enqueue(mut db,w.tasks[0],Run {task:0,agent:"Codex",status:"",node:"Local",tree:"prior"})?
+        let _=run_sql(mut db,"UPDATE runs SET job=? WHERE id=?",[txt("/board/.job-prior"),num(p0)])?
+        let _=sync(mut db,mut s)?
+        let start="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let base_proof=ReviewProof {base:start.clone(),identity:workflow_hash("prior identity")}
+        let preceding=WorkflowStageInput {project:1,workflow:w.tasks[0],stage:0,task:w.tasks[0],run:p0,definition:workflow_definition(s.projects[0],w),job:".job-prior",actor:"Codex",node:"Local",tree:"prior"}
+        assert bind_workflow_input(mut db,preceding)?
+        finish(mut db,s.projects[0].runs[0],Reply {status:DONE,output:workflow_complete("Verified prior"),workflow_receipt:.Some(WorkflowReceipt {input:preceding,start:start.clone(),head:start.clone(),proof:base_proof})})?
+        let _=sync(mut db,mut s)?
+        let previous=current_workflow_receipt(s.projects[0],w,0) ?? fail bsqlite.Error.Corrupt
+        let a=enqueue(mut db,w.tasks[1],Run {task:1,agent:"Codex",status:"",node:"Local",tree:"author"})?
+        let _=run_sql(mut db,"UPDATE runs SET job=? WHERE id=?",[txt("/board/.job-original"),num(a)])?
+        let _=sync(mut db,mut s)?
+        let source=WorkflowStageInput {project:1,workflow:w.tasks[0],stage:1,task:w.tasks[1],run:a,definition:workflow_definition(s.projects[0],w),job:".job-original",actor:"Codex",node:"Local",tree:"author",parent:.Some(workflow_point(previous))}
+        let head="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let proof=ReviewProof {base:start.clone(),identity:workflow_hash("original author identity")}
+        assert bind_workflow_input(mut db,source)?
+        let author=s.projects[0].runs[run_in(s.projects[0],a) ?? fail bsqlite.Error.Corrupt]
+        finish(mut db,author,Reply {status:DONE,session:"original-session",output:workflow_complete("Original work"),changes:"Rejected diff",revision:head.clone(),review_proof:proof.clone(),workflow_receipt:.Some(WorkflowReceipt {input:source,start:start.clone(),head:head.clone(),proof:proof.clone()})})?
+        let _=sync(mut db,mut s)?
+        let old=current_workflow_receipt(s.projects[0],w,1) ?? fail bsqlite.Error.Corrupt
+        let author=s.projects[0].runs[run_in(s.projects[0],a) ?? fail bsqlite.Error.Corrupt]
+        let reviewer=change_reviewer(s,author,author.changes) ?? fail bsqlite.Error.Corrupt
+        let child=queue_change_review(mut db,s,author,reviewer,head,proof)?
+        save_review_outcome(mut db,s.projects[0],author,head,"Queued",child,true,true,proof)?
+        let _=sync(mut db,mut s)?
+        let by=s.projects[0].runs[last_work(s.projects[0],spot(s.projects[0],child) ?? fail bsqlite.Error.Corrupt) ?? fail bsqlite.Error.Corrupt]
+        let feedback="Not ready\nChecks: fixture failed\nfile:1 Fix the rejected source."
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,output=? WHERE id=?",[txt(DONE),txt(feedback),num(by.id)])?
+        record_task_verdict(mut db,by,Reply {status:DONE,revision:head.clone(),output:feedback})?
+        let _=sync(mut db,mut s)?
+        assert retry_rejected_reviews(mut db,s)?==1 && retry_rejected_reviews(mut db,s)?==0
+        let _=sync(mut db,mut s)?
+        let k=spot(s.projects[0],w.tasks[1]) ?? fail bsqlite.Error.Corrupt
+        let next=spot(s.projects[0],w.tasks[2]) ?? fail bsqlite.Error.Corrupt
+        let run=s.projects[0].runs[last_work(s.projects[0],k) ?? fail bsqlite.Error.Corrupt].clone()
+        assert !finished(s.projects[0],k) && !unmet(s.projects[0],next).is_empty()
+        let (f,problem)=workflow_dispatch_input(s,s.projects[0],run,run.tree,"/board/.job-repair")
+        assert problem.is_empty()
+        let input=f ?? fail bsqlite.Error.Corrupt
+        assert input.repair.is_some() && input.repair_session=="original-session" && input.repair_prompt==local_text_digest(run.prompt)
+        assert std.json.encode(input.parent)==std.json.encode(old.input.parent)
+        run.job="/board/.job-repair"
+        let _=run_sql(mut db,"UPDATE runs SET job=? WHERE id=?",[txt(run.job),num(run.id)])?
+        assert bind_workflow_input(mut db,input)?
+        set_option(mut db,workflow_receipt_key(p0),"{}")?
+        assert !workflow_input_current(mut db,input)?
+        set_option(mut db,workflow_receipt_key(p0),std.json.encode(previous))?
+        let _=run_sql(mut db,"UPDATE runs SET prompt=? WHERE id=?",[txt("altered correction"),num(run.id)])?
+        assert !workflow_input_current(mut db,input)?
+        let _=run_sql(mut db,"UPDATE runs SET prompt=? WHERE id=?",[txt(run.prompt),num(run.id)])?
+        assert workflow_input_current(mut db,input)?
+        let fresh="cccccccccccccccccccccccccccccccccccccccc"
+        let terminal=Reply {status:DONE,output:workflow_complete("Corrected"),revision:fresh.clone(),review_proof:proof.clone(),changes:"Corrected cumulative diff",workflow_receipt:.Some(WorkflowReceipt {input:input.clone(),start:start.clone(),head:fresh.clone(),proof:proof.clone()})}
+        let _=sync(mut db,mut s)?
+        assert settle_workflow_stage(mut db,s,run,run.job,terminal)?
+        let _=sync(mut db,mut s)?
+        let repaired=current_workflow_receipt(s.projects[0],w,1) ?? fail bsqlite.Error.Corrupt
+        let link=s.projects[0].tasks[k].review_link ?? fail bsqlite.Error.Corrupt
+        assert repaired.head==fresh && repaired.start==previous.head && repaired.input.run==run.id && workflow_receipt_chain(s.projects[0],w,2)
+        assert link.run==run.id && link.head==fresh && link.queued!=child && !finished(s.projects[0],k)
+        let review=s.projects[0].runs[last_work(s.projects[0],spot(s.projects[0],link.queued) ?? fail bsqlite.Error.Corrupt) ?? fail bsqlite.Error.Corrupt]
+        let good="Ready\nChecks: fixture passed\nExact corrected source approved."
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,output=? WHERE id=?",[txt(DONE),txt(good),num(review.id)])?
+        record_task_verdict(mut db,review,Reply {status:DONE,revision:fresh,output:good})?
+        let _=sync(mut db,mut s)?
+        assert finished(s.projects[0],k) && unmet(s.projects[0],next).is_empty() && workflow_input_current(mut db,input)?
+        let _=enqueue(mut db,w.tasks[0],Run {task:0,agent:"Codex",status:QUEUED,node:"Local",tree:"new-prior"})?
+        let _=sync(mut db,mut s)?
+        assert !workflow_receipt_chain(s.projects[0],w,2) && !workflow_input_current(mut db,input)?
     }
 }

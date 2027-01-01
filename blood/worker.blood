@@ -258,9 +258,9 @@ fn decode_ticket(raw: str) -> Option<Ticket> {
     if scoped_existing && !t.existing { return .None }
     if !t.revision.is_empty() && (!t.existing || !valid_merge_oid(t.revision) || t.verified_until <= 0 || !t.session.is_empty() || !t.also.is_empty() || t.node != "Local") { return .None }
     if t.verified_until != 0 && (t.agent != CODEX || !t.session.is_empty() || t.publish || !t.delegated.is_empty() || !t.review) { return .None }
-    if t.base.starts_with(WORKFLOW_PIN) {
+    if t.base.starts_with(WORKFLOW_PIN) || t.base.starts_with(WORKFLOW_REPAIR_PIN) {
         let input=t.workflow_input ?? return .None
-        if !workflow_input_shape(input) || t.base!=workflow_marker(input) || input.node!=t.node || input.tree!=t.tree || t.agent>=AGENTS.len() || input.actor!=AGENTS[t.agent] || input.model!=t.model || input.place!=t.place || t.publish || !t.review || t.existing || !t.revision.is_empty() || !t.session.is_empty() || !t.delegated.is_empty() || !t.deeds.is_empty() || !t.also.is_empty() || !t.mapped.is_empty() || !t.bases.is_empty() || (!t.workspace_mode.is_empty() && t.workspace_mode!="worktree") {return .None}
+        if !workflow_input_shape(input) || t.base!=workflow_marker(input) || input.node!=t.node || input.tree!=t.tree || t.agent>=AGENTS.len() || input.actor!=AGENTS[t.agent] || input.model!=t.model || input.place!=t.place || t.publish || !t.review || (t.existing!=input.repair.is_some()) || !t.revision.is_empty() || t.session!=input.repair_session || (input.repair.is_some() && local_text_digest(t.asked)!=input.repair_prompt) || !t.delegated.is_empty() || !t.deeds.is_empty() || !t.also.is_empty() || !t.mapped.is_empty() || !t.bases.is_empty() || (!t.workspace_mode.is_empty() && t.workspace_mode!="worktree") {return .None}
     } else if t.workflow_input.is_some() {return .None}
     else if t.base.starts_with(REPAIR_BASE) {
         let pin=t.base[REPAIR_BASE.len()..t.base.len()].clone()

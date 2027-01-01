@@ -119,7 +119,7 @@ fn retry_rejected_reviews(mut db:bsqlite.Database,s:State) -> u64 needs {std.sys
                 let old=std.json.decode<ReviewCorrection>(option_of(current,correction_history(task))) ?? ReviewCorrection {}
                 if old.author==c.author && old.reviewer==c.reviewer {return 0u64}
                 let reason=correction_policy(current,project,at,c)
-                if workflow_bound(mut tx,c.author)? {reason="This exact workflow stage requires an owner-directed stage retry to preserve its workflow receipt."}
+                if workflow_bound(mut tx,c.author)? && workflow_correction_source(current,project,at,c).is_none() {reason="The exact workflow source or predecessor receipt changed. No automatic correction was started."}
                 if !reason.is_empty() {if saved.reason!=reason {saved.reason=reason;set_option(mut tx,"auto-review-outcome:$task",std.json.encode(saved))?};return 0u64}
                 c.rounds=if old.correction==c.author && old.head==c.head {old.rounds+1} else {1}
                 if c.rounds>=3 {
