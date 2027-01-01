@@ -397,15 +397,22 @@ test "recovery accepts the one historical runs layout and distinguishes schema f
         }
         assert historical!=expected && snapshot_schema_matches(historical,expected)
         // Every other raw schema field remains exact.
-        for (kind,name) in [("table","runs"),("index","runs_task"),("trigger","run_changed")] {
+        for (kind,name,old,new) in [
+            ("table","runs","delegated TEXT NOT NULL DEFAULT ''","delegated TEXT NOT NULL DEFAULT 'work'"),
+            ("index","runs_task","runs(task)","runs(agent)"),
+            ("trigger","run_changed","NEW.status <> OLD.status","NEW.status = OLD.status")
+        ] {
             let altered=historical.clone()
             for i in 0..altered.len() {
                 if altered[i][0]==kind && altered[i][1]==name {
-                    altered[i][3]=altered[i][3]+" "
+                    altered[i][3]=altered[i][3].replace(old,new)
                 }
             }
             assert altered!=historical && !snapshot_schema_matches(altered,expected)
         }
+        let extra=historical.clone()
+        extra.push(["table","unknown","unknown","CREATE TABLE unknown(id INTEGER PRIMARY KEY)"].to_vec())
+        assert !snapshot_schema_matches(extra,expected)
         let path="$root/legacy.db"
         {
             let db=bsqlite.Database.open_rw(path)?
