@@ -1030,6 +1030,16 @@ not included in the write. The worker checks the attached repository, draft stat
 metadata again immediately before editing; if they changed, review the fresh card. This uses an
 explicit one-time owner decision, not a standing title grant, and neither pushes nor merges.
 
+If publication reports a conflict with the exact current base, the trusted worker has fetched
+both commits and has stopped before pushing. A normal agent sandbox protects the project's Git
+metadata, so asking the agent to fetch, merge or rebase the task branch is not an integration
+mechanism. Copying files from a fresh clone does not establish the required Git ancestry. Preserve
+the existing author's checkout and unpublished commits. The current recovery is an owner-controlled
+Git integration on the original worker, followed by conflict resolution, tests and fresh review of
+the resulting commit before a new publication request. Threadlane does not yet perform this
+integration for the agent; an intentionally conflicting WIP draft remains a separate explicit
+publication choice, not a resolution or merge.
+
 When a task moves to another worker, the original draft stays attached to
 its first publishing branch. Check the PR address, branch, old and new commits
 and base in the Inbox. The worker verifies the checkout, GitHub access and
