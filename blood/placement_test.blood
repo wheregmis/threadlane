@@ -428,6 +428,9 @@ test "healthy reconnect uses fresh health and short debounce while flapping neve
         s.options.push(Choose { name: "paused:office", value: "1" })
         assert choose(s, 0, 0).reason.contains("paused")
         s.options = s.options.slice(0, s.options.len() - 1)
+        // Flapping updates waiting and the durable revision. Refresh before
+        // admission, then replay the stale pre-dispatch snapshot exactly once.
+        let _=sync(mut db,mut s)?
         dispatch(mut db, s, 0, 0)?
         dispatch(mut db, s, 0, 0)?
         let after = std.sys.Fs.list("/pool/office") ?? fail bsqlite.Error.Io

@@ -509,8 +509,9 @@ test "remote linked mapping is all or none and preserves worktrees across discon
         let legacy_at = run_in(actual.projects[index],legacy) ?? fail bsqlite.Error.Io
         dispatch(mut db,actual,index,legacy_at)?
         let _ = sync(mut db,mut actual)?
-        if !actual.projects[index].runs[legacy_at].waiting.contains("no verified original multi-repository mapping") { std.sys.Stdio.write_out("legacy fixture wait: ${actual.projects[index].runs[legacy_at].waiting}; tries=${actual.projects[index].runs[legacy_at].tries}\n")? }
-        assert actual.projects[index].runs[legacy_at].job.is_empty() && actual.projects[index].runs[legacy_at].waiting.contains("no verified original multi-repository mapping")
+        // The new pre-upgrade retry guard holds before mapping lookup: an
+        // old sessionless retry cannot acquire a new mapping or a new job.
+        assert actual.projects[index].runs[legacy_at].job.is_empty() && actual.projects[index].runs[legacy_at].waiting.contains("Previous retry has no exact execution evidence")
         let unauthorized = Ticket {publish:true,deeds:[Deed {act:"pull_request",title:"Linked work",text:"Two repositories."}],github_receipt:.Some(GithubReceipt {project:1,run:9,node:"office",agent:"Codex",role:"Developer",tree:t.tree.clone(),repo:"fixture/app",repos:["fixture/app"],scopes:["open"],digest:"test",nonce:"test",expires:9999}),..t.clone()}
         assert receipt_ticket_problem(unauthorized).contains("ordinary approval")
         assert worker_sync(Exchange {node:"office",id:".job-grant",ticket:std.json.encode(unauthorized)},cfg,root,["Codex"]).is_none()

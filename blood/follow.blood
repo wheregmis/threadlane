@@ -592,10 +592,17 @@ test "portable PR reviews wait for their role worker and dispatch once" {
         assert review_pull(mut db, mut s, 0, "https://github.com/acme/repo/pull/7", "Reviewer")? == 2
         assert text_at(read_sql(mut db, "SELECT waiting FROM runs WHERE id = ? AND job = '' AND node = ''", [num(r.id)])?, 0, 0).contains("not available")
         s.nodes = ["Local-test", "Office-Linux"]
-        s.projects[0].runs[1].session="old-review"
-        s.projects[0].runs[1].tries=1
-        s.projects[0].runs[1].node="Office-Linux"
+        // A synthetic legacy started review cannot resume as a new
+        // provider/checkout without its trusted retry evidence.
         let _=run_sql(mut db,"UPDATE runs SET session='old-review',tries=1,node='Office-Linux' WHERE id=?",[num(r.id)])?
+        let _=sync(mut db,mut s)?
+        dispatch(mut db, s, 0, 1)?
+        assert text_at(read_sql(mut db,"SELECT waiting FROM runs WHERE id=? AND job=''",[num(r.id)])?,0,0).contains("Previous retry has no exact execution evidence")
+        // Restore this isolated fixture's originally queued fresh review to
+        // independently exercise the permitted first dispatch path. This is
+        // not a production resume or automatic reset of prior effects.
+        let _=run_sql(mut db,"UPDATE runs SET session='',tries=0,node='',waiting='' WHERE id=?",[num(r.id)])?
+        let _=sync(mut db,mut s)?
         dispatch(mut db, s, 0, 1)?
         let job = text_at(read_sql(mut db, "SELECT job FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)
         let ticket = read_ticket(job) ?? fail bsqlite.Error.Io
