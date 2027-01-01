@@ -351,9 +351,9 @@ fn add_project(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } fails {
     }?
 }
 
-fn add_task(mut db: bsqlite.Database, project: u64, title: str, kind: u64, after: Vec<u64>, goal: u64 = 0) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = run_sql(mut db, "INSERT INTO tasks(project, title, chat, after, goal, rev) SELECT ?, ?, ?, ?, ?, 0",
-        [num(project), txt(title), num(kind), txt(std.json.encode(after)), num(goal)])?
+fn add_task(mut db: bsqlite.Database, project: u64, title: str, kind: u64, after: Vec<u64>, goal: u64 = 0, base: str = "") -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = run_sql(mut db, "INSERT INTO tasks(project, title, chat, after, goal, rev, base) SELECT ?, ?, ?, ?, ?, 0, ?",
+        [num(project), txt(title), num(kind), txt(std.json.encode(after)), num(goal), txt(base)])?
     db.last_insert_rowid().to_u64()
 }
 

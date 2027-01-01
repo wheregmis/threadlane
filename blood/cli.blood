@@ -6,8 +6,8 @@ const COMMANDS: [str; 62] = ["recovery","queue", "withdraw", "benchmark", "workf
 const HELP: str = "Threadlane
 
   threadlane                                 Open the desktop app
-  threadlane add TITLE [--after T-1,T-2] [--base BRANCH]
-                                             Add a task for this folder
+  threadlane add TITLE [--after T-1,T-2] [--base BRANCH|latest|current]
+                                             Add a task for this folder, overriding its default base if specified
   threadlane goal TEXT AGENT [--on MACHINE]  Give a goal to a lead. Auto can start an eligible plan
   threadlane chat TEXT AGENT [--on MACHINE]  Talk to the lead about this folder. It can also change and start tasks
   threadlane workflow template [json|yaml] | preview TEMPLATE GOAL | create TEMPLATE GOAL
