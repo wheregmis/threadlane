@@ -262,6 +262,7 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
     if agent >= AGENTS.len() { return Choice { reason: "Unknown agent ${r.agent}" } }
     if !r.publish && find_member(s.team, r.role) is .Some(m) && m.most > 0 && taken(s, "", r.role) >= m.most { return Choice { reason: "${m.name} already has ${m.most} run${if m.most == 1 { "" } else { "s" }}" } }
     let p = s.projects[i]
+    if local_correction(s,r) is .Some(c) {let hold=local_correction_hold(s,p,r,c);if !hold.is_empty() {return Choice {reason:hold}}}
     if r.delegated=="review" && review_pin(p.tasks[r.task].base).is_none() {
         let (head,tree,proof)=local_review_pin(p.tasks[r.task].base) ?? return Choice {reason:"Review has no immutable author commit. Publish or refresh the exact work first."}
         if p.tasks[r.task].after.len()!=1 || !p.others.is_empty() { return Choice {reason:"Local review requires one original author worktree."} }
@@ -615,6 +616,12 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                     ticket.base = if fields.len() == 3 { "$REPAIR_BASE${fields[1]}" } else { REPAIR_BASE.clone() }
                     ticket.existing = true
                 }
+            }
+            if local_correction(s,r) is .Some(c) {
+                ticket.base="$REPAIR_BASE${local_review_pin_text(c.head,c.tree,c.proof)}"
+                ticket.existing=true
+                ticket.revision=""
+                ticket.verified_until=0
             }
             let encoded=std.json.encode(ticket)
             let err = if decode_ticket(encoded).is_none() { INVALID_TICKET.clone() }
@@ -980,6 +987,8 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     if s.supervised == 0 || s.sleep.last < s.supervised || s.sleep.last - s.supervised >= 60000000000 {
         s.supervised = s.sleep.last
         if retry_unqueued_reviews(mut db,s)?>0 { let _=sync(mut db,mut s)? }
+        if retry_rejected_reviews(mut db,s)?>0 {let _=sync(mut db,mut s)?}
+        if retry_invalid_reviews(mut db,s)?>0 {let _=sync(mut db,mut s)?}
         supervise_stalls(mut db, s)?
         let _ = sync(mut db, mut s)?
     }
