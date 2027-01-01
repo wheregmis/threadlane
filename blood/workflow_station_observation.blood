@@ -127,11 +127,72 @@ priv fn verifier_tombstone_matches(job:str,marker:VerifyTombstone) -> bool needs
     (raw.to_str() ?? "")==std.json.encode(marker)
 }
 
+// Absence is a real lstat ENOENT, not a broken symlink or denied lookup.
+priv fn verifier_path_missing(path:str) -> bool needs {std.sys.Fs} {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(_) => false
+        .Err(e) => e.kind is .NotFound
+    }
+}
+
+// Descriptor-relative, no-follow recursive removal of the exact owned input
+// trees. Reject aliases, special files and hardlinks before cleanup, and
+// repeat the same check while unlinking. The supervisor lock serializes all
+// legitimate station access; no protection claimed against malicious UID.
+priv fn verifier_clean_dir(dir:std.os.DirFd,mut left:u64,depth:u64,remove:bool) -> bool needs {std.os.Libc} {
+    if depth>64 {return false}
+    let entries=dir.list_dir() ?? return false
+    for e in entries {
+        if left==0 || !host_git_name(e.name) {return false}
+        left-=1
+        let name=std.bytes.of_str(e.name)
+        let st=dir.fstatat_bytes(name.view_of(),std.os.AT_SYMLINK_NOFOLLOW) ?? return false
+        let mode=std.sys.stat_mode(st) & 0o170000u16
+        if mode==0o040000u16 {
+            let child=dir.open_dir_at_nofollow(e.name) ?? return false
+            let actual=child.borrow().fstat() ?? {child.close_quiet();return false}
+            if std.sys.stat_ino(actual)!=std.sys.stat_ino(st) || std.sys.stat_dev(actual)!=std.sys.stat_dev(st) ||
+                !verifier_clean_dir(child,mut left,depth+1,remove) {child.close_quiet();return false}
+            child.close_quiet()
+            if remove {dir.unlink_at(e.name,std.os.AT_REMOVEDIR) ?? return false}
+        } else if mode==0o100000u16 && std.sys.stat_nlink(st)==1 {
+            if remove {dir.unlink_at(e.name,0) ?? return false}
+        } else {return false}
+    }
+    true
+}
+
+priv fn verifier_clean_child(parent:std.os.DirFd,leaf:str,remove:bool) -> bool needs {std.os.Libc} {
+    if !safe_component(leaf,VERIFIER_ID) {return false}
+    let name=std.bytes.of_str(leaf)
+    let st=match try parent.fstatat_bytes(name.view_of(),std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(v) => v
+        .Err(e) => return e.code==std.os.ENOENT
+    }
+    if std.sys.stat_mode(st) & 0o170000u16!=0o040000u16 {return false}
+    let dir=parent.open_dir_at_nofollow(leaf) ?? return false
+    let actual=dir.borrow().fstat() ?? {dir.close_quiet();return false}
+    let left=HOST_GIT_STORE_ENTRIES
+    if std.sys.stat_ino(actual)!=std.sys.stat_ino(st) || std.sys.stat_dev(actual)!=std.sys.stat_dev(st) ||
+        !verifier_clean_dir(dir,mut left,0,remove) {dir.close_quiet();return false}
+    dir.close_quiet()
+    if remove {parent.unlink_at(leaf,std.os.AT_REMOVEDIR) ?? return false}
+    true
+}
+
+priv fn verifier_write_tombstone(path:str,marker:VerifyTombstone) -> bool needs {std.sys.Fs} {
+    let file=std.sys.AtomicFile.create(path,384u32) ?? return false
+    let bytes=std.bytes.of_str(std.json.encode(marker))
+    if (try file.write_all(bytes.view_of())) is .Err(_) {file.abort();return false}
+    file.commit_durable(.Stable) ?? return false
+    true
+}
+
 // Only a quiescent complete terminal observed journal may be acknowledged.
 // Retain compact immutable request+observation+tombstone; remove precisely
 // the three known child snapshots only after the marker is durable. Retry
 // after interruption finishes cleanup, never allocates or reruns work.
-priv fn verifier_ack_observation(q:Exchange,root:str) -> bool needs {std.sys.Fs} {
+priv fn verifier_ack_observation(q:Exchange,root:str) -> bool needs {std.sys.Fs,std.os.Libc} {
     let f=q.verifier ?? return false
     if !verifier_frame_shape(q,f) || f.op!="ack" || !host_git_canonical_dir(root) ||
         (std.sys.Fs.lstat(root) ?? return false).mode & 0o077u16!=0 {return false}
@@ -140,18 +201,24 @@ priv fn verifier_ack_observation(q:Exchange,root:str) -> bool needs {std.sys.Fs}
     defer lock.release()
     let o=verifier_observation_at(q,root) ?? return false
     let job="$root/${q.id}"
+    let dir=std.os.DirFd.open_dir_nofollow(job) ?? return false
+    defer dir.close_quiet()
+    for c in o.commands {if !verifier_clean_child(dir,"$VERIFIER_ID${c.token}",false) {return false}}
     let marker=verifier_tombstone(q,o)
-    if std.sys.Fs.exists("$job/tombstone") ?? return false {
+    if !verifier_path_missing("$job/tombstone") {
         if !verifier_tombstone_matches(job,marker) {return false}
-    } else if !save_projects("$job/tombstone",std.json.encode(marker)) {return false}
+    } else if !verifier_write_tombstone("$job/tombstone",marker) {return false}
     for c in o.commands {
-        let child="$job/$VERIFIER_ID${c.token}"
-        if std.sys.Fs.exists(child) ?? return false {
-            if !host_git_canonical_dir(child) {return false}
-            std.sys.Fs.remove_tree(child) ?? return false
-        }
+        if !verifier_clean_child(dir,"$VERIFIER_ID${c.token}",true) {return false}
     }
+    dir.sync() ?? return false
     true
+}
+
+priv fn verifier_spool_room(entries:Vec<std.sys.DirEntry>) -> bool {
+    let count=0u64
+    for entry in entries {if entry.name.starts_with(VERIFIER_ID) {count+=1}}
+    count<VERIFIER_SPOOL_LIMIT
 }
 
 // One dedicated live or unacknowledged attempt per station spool. Be
@@ -159,11 +226,10 @@ priv fn verifier_ack_observation(q:Exchange,root:str) -> bool needs {std.sys.Fs}
 // occupies one bounded tombstone slot; never recreate that nonce.
 priv fn verifier_station_slot(root:str) -> bool needs {std.sys.Fs} {
     let entries=std.sys.Fs.list(root) ?? return false
-    let count=0u64
+    if !verifier_spool_room(entries) {return false}
     for entry in entries {
         if !entry.name.starts_with(VERIFIER_ID) {continue}
-        count+=1
-        if count>=VERIFIER_SPOOL_LIMIT || !safe_component(entry.name,VERIFIER_ID) {return false}
+        if !safe_component(entry.name,VERIFIER_ID) {return false}
         let job="$root/${entry.name}"
         if !host_git_canonical_dir(job) {return false}
         let raw=std.sys.Fs.read_regular_bounded_nofollow("$job/request",8192) ?? return false
@@ -174,7 +240,7 @@ priv fn verifier_station_slot(root:str) -> bool needs {std.sys.Fs} {
         if !valid_exchange(q,q.node) {return false}
         let o=verifier_observation_at(q,root) ?? return false
         if !verifier_tombstone_matches(job,verifier_tombstone(q,o)) {return false}
-        for c in o.commands {if std.sys.Fs.exists("$job/$VERIFIER_ID${c.token}") ?? true {return false}}
+        for c in o.commands {if !verifier_path_missing("$job/$VERIFIER_ID${c.token}") {return false}}
     }
     true
 }
@@ -335,8 +401,35 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
         assert owner_state(mut db,nonce)?=="observed"
         assert !verifier_station_slot(root)
         let ack=owner_frame(mut db,nonce,"ack")? ?? fail bsqlite.Error.Corrupt
+        let held=std.sys.Fs.try_lock_path("$root/supervisor.lock")?
+        let .Some(lock)=move held else {fail bsqlite.Error.Corrupt}
+        assert !verifier_ack_observation(ack,root)
+        lock.release()
+        let job="$root/${q.id}"
+        let child="$job/$VERIFIER_ID${o.commands[0].token}"
+        let outside="$fixture/outside"
+        std.sys.Fs.create_dir_mode(outside,448u32)?
+        assert save_projects("$outside/sentinel","untouched")
+        // Top directory alias, dangling top alias, then nested alias.
+        // No ACK marker may be written before all children are safe.
+        std.sys.Fs.rename(child,"$child.saved")?
+        for target in [outside.clone(),"$fixture/missing"] {
+            assert execute(std.sys.argv_command(["/usr/bin/ln","-s",target.clone(),child.clone()])).status==DONE
+            assert !verifier_ack_observation(ack,root) && verifier_path_missing("$job/tombstone")
+            assert std.sys.Fs.read_text("$outside/sentinel")?=="untouched"
+            std.sys.Fs.remove(child)?
+        }
+        std.sys.Fs.rename("$child.saved",child)?
+        assert execute(std.sys.argv_command(["/usr/bin/ln","-s",outside.clone(),"$child/input/alias"])).status==DONE
+        assert !verifier_ack_observation(ack,root) && verifier_path_missing("$job/tombstone")
+        assert std.sys.Fs.read_text("$outside/sentinel")?=="untouched"
+        std.sys.Fs.remove("$child/input/alias")?
         assert verifier_ack_observation(ack,root)
         assert verifier_ack_observation(ack,root)
+        assert verifier_station_slot(root)
+        assert execute(std.sys.argv_command(["/usr/bin/ln","-s","$fixture/missing",child.clone()])).status==DONE
+        assert !verifier_station_slot(root) && !verifier_ack_observation(ack,root)
+        std.sys.Fs.remove(child)?
         assert verifier_station_slot(root)
         let marker="$root/${q.id}/tombstone"
         let exact_marker=std.sys.Fs.read_text(marker) ?? fail bsqlite.Error.Corrupt
@@ -349,6 +442,12 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
         let orphan="$root/$VERIFIER_ID${workflow_hash("uncertain")}"
         std.sys.Fs.create_dir_mode(orphan,448u32)?
         assert !verifier_station_slot(root)
+        let cap="$fixture/cap"
+        std.sys.Fs.create_dir_mode(cap,448u32)?
+        for i in 0..VERIFIER_SPOOL_LIMIT-1 {std.sys.Fs.create_dir_mode("$cap/$VERIFIER_ID${workflow_hash("$i")}",448u32)?}
+        assert verifier_spool_room(std.sys.Fs.list(cap)?)
+        std.sys.Fs.create_dir_mode("$cap/$VERIFIER_ID${workflow_hash("last")}",448u32)?
+        assert !verifier_spool_room(std.sys.Fs.list(cap)?)
         assert !owner_record_observation(mut db,a,nonce,o,unix_now().to_u64(),.Executor,a.owner_scope)?
         assert read_sql(mut db,"SELECT id FROM runs",[])?.len()==1
         assert host_check_db_current(mut db,a)?
