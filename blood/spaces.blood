@@ -202,6 +202,7 @@ priv fn settle_import(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fail
         // A role-only rule was confirmed for the original board, not a copy.
         forget_imported_comments(mut tx,0,"","")?
         retire_restored_handoffs(mut tx)?
+        let _=tx.exec("DELETE FROM options WHERE name LIKE 'auto-workflow:%'")?
     }?
     ""
 }

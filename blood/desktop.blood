@@ -389,6 +389,15 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
         }
         .Period(n) => { s.view.period = n; show_usage(mut s); s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)?; s.view.digest = weekly_digest(mut db, digest_bounds(s.view.use_now))? }
         .Option(name, value) => {
+            if name.starts_with("auto-workflow:") {
+                if !s.desktop || from_agent() || source != "Desktop" || far_of(s.home).is_some() || (value!="off" && !value.starts_with("on:")) { return }
+                let id=std.json.decode<u64>(name[14..name.len()]) ?? return
+                let w=get_workflow(mut db,id)? ?? return
+                if i>=s.projects.len() || s.projects[i].id!=w.project {return}
+                let enabled=value.starts_with("on:")
+                s.view.notice=set_workflow_auto(mut db,s,id,enabled,if enabled {value[3..value.len()].clone()} else {""})?
+                return
+            }
             if name.starts_with("memory-paused:") && (!s.desktop || from_agent() || source != "Desktop" || far_of(s.home).is_some() || i >= s.projects.len() || !s.team.any(|m| name == memory_pause(s.projects[i].id,m.name))) { return }
             if name.starts_with("permission-review:") { save_reviewer(mut db,mut s,name,value,source)?; return }
             if name.starts_with("permission-note:") { return }

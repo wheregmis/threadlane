@@ -963,6 +963,7 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     }
     drain_findings(mut db,s)?
     let _ = sync(mut db,mut s)?
+    if drain_workflow_auto(mut db,s)? { let _ = sync(mut db,mut s)? }
     if deliver_followups(mut db, s)? { let _ = sync(mut db, mut s)? }
     report_goals(mut db, s)?
     let _ = sync(mut db, mut s)?

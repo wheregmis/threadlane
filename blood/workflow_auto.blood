@@ -1,0 +1,206 @@
+namespace threadlane
+
+// A private owner grant for a single immutable V1 workflow. Typed event waits
+// are persisted alongside the grant; there is no timer or model-driven retry.
+// The ordinary run scheduler owns capacity, provider quota and approval waits.
+@derive(std.Json) enum WorkflowEvent { FirstStage, ProjectPaused, ExactReceipt, ManualReview, Run, OwnerApproval, ManualRetry, Admission, Worker, Stale }
+
+fn workflow_event_words(event:WorkflowEvent) -> str {
+    match event {
+        .FirstStage => "first-stage"
+        .ProjectPaused => "project-paused"
+        .ExactReceipt => "receipt-wait"
+        .ManualReview => "manual-review"
+        .Run => "run-wait"
+        .OwnerApproval => "approval-wait"
+        .ManualRetry => "manual-retry"
+        .Admission => "admission-wait"
+        .Worker => "worker-wait"
+        .Stale => "stale"
+    }
+}
+
+@derive(std.Json) struct WorkflowAuto {
+    workflow: u64 = 0,
+    project: u64 = 0,
+    definition: str = "",
+    phase: WorkflowEvent = .FirstStage,
+    stage: u64 = 0,
+    receipt: u64 = 0,
+    queued: u64 = 0,
+    detail: str = "",
+}
+
+fn workflow_auto_key(id:u64) -> str { "auto-workflow:$id" }
+
+fn workflow_auto_enabled(s:State,w:WorkflowInstance) -> bool {
+    if w.tasks.is_empty() {return false}
+    let a=std.json.decode<WorkflowAuto>(option_of(s,workflow_auto_key(w.tasks[0]))) ?? return false
+    a.workflow==w.tasks[0] && a.project==w.project
+}
+
+fn workflow_auto_words(s:State,w:WorkflowInstance) -> str {
+    if w.tasks.is_empty() {return "Manual stages"}
+    let a=std.json.decode<WorkflowAuto>(option_of(s,workflow_auto_key(w.tasks[0]))) ?? return "Manual · automatic stage progression is off"
+    "Automatic · ${workflow_event_words(a.phase)} · ${a.detail}"
+}
+
+fn set_workflow_auto(mut db:bsqlite.Database,s:State,id:u64,enabled:bool,expected:str="") -> str needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
+    db.transaction_immediate { mut tx =>
+        let fresh=s.clone()
+        let _=sync(mut tx,mut fresh,true)?
+        let w=get_workflow(mut tx,id)? ?? return "Workflow missing."
+        if w.tasks.is_empty() || w.tasks[0]!=id {return "Workflow missing."}
+        if !enabled {set_option(mut tx,workflow_auto_key(id),"")?;return "Automatic progression turned off. Existing queued work is unchanged."}
+        if w.template.version!=1 {return "Automatic progression currently requires a linear version 1 workflow."}
+        for p in fresh.projects {
+            if p.id!=w.project {continue}
+            let definition=workflow_definition(p,w)
+            if definition.is_empty() || definition!=expected || !p.others.is_empty() {return "Automatic progression requires the displayed, unchanged single-repository workflow; look again."}
+            if !option_of(fresh,workflow_auto_key(id)).is_empty() {return "Automatic progression already enabled. Turn it off before reauthorizing."}
+            set_option(mut tx,workflow_auto_key(id),std.json.encode(WorkflowAuto {workflow:id,project:p.id,definition,detail:"Start the first stage yourself. Later stages require an exact completed receipt."}))?
+            return "Automatic progression enabled. Normal approval and final review remain required."
+        }
+        "Workflow project missing."
+    }?
+}
+
+// Reducer runs under the same write lock as enqueue. A restarted or competing
+// hub observes the queued run, never reissues a completed/failed attempt.
+fn workflow_auto_wait(mut db:bsqlite.Database,old:WorkflowAuto,phase:WorkflowEvent,stage:u64,receipt:u64,queued:u64,detail:str) needs {std.sys.Fs} fails {bsqlite.Error} {
+    let next=WorkflowAuto {phase:phase.clone(),stage,receipt,queued,detail:detail.clone(),..old.clone()}
+    if std.json.encode(next)!=std.json.encode(old) {set_option(mut db,workflow_auto_key(old.workflow),std.json.encode(next))?}
+}
+
+fn advance_workflow_auto(mut db:bsqlite.Database,s:State,id:u64) -> bool needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
+    db.transaction_immediate { mut tx =>
+        let fresh=s.clone()
+        let _=sync(mut tx,mut fresh,true)?
+        let a=std.json.decode<WorkflowAuto>(option_of(fresh,workflow_auto_key(id))) ?? return false
+        if a.workflow!=id || a.definition.is_empty() || (a.phase is .Stale || a.phase is .ManualReview) {return false}
+        let w=get_workflow(mut tx,id)? ?? return false
+        let found:Option<u64>=.None
+        for j in 0..fresh.projects.len() {if fresh.projects[j].id==a.project {found=.Some(j);break}}
+        let i=found ?? return false
+        let p=fresh.projects[i].clone()
+        if w.template.version!=1 || p.id!=a.project || p.id!=w.project || w.tasks.is_empty() || w.tasks[0]!=id || workflow_definition(p,w)!=a.definition || !p.others.is_empty() {
+            workflow_auto_wait(mut tx,a,.Stale,a.stage,a.receipt,a.queued,"Definition changed; turn automation off and inspect the workflow.")?;return false
+        }
+        let next=workflow_next(p,w)
+        if p.paused || p.gone_as>0 {workflow_auto_wait(mut tx,a,.ProjectPaused,next,a.receipt,a.queued,"Resume the project to continue.")?;return false}
+        if next>0 && (!workflow_receipt_chain(p,w,next) || !workflow_work_problem(p,w,next).is_empty()) {
+            workflow_auto_wait(mut tx,a,.ExactReceipt,next,0,0,"Current exact completion receipt is missing or stale. Inspect and repeat the affected stage manually.")?;return false
+        }
+        let receipt=if next>0 {(current_workflow_receipt(p,w,next-1) ?? return false).input.run} else {0u64}
+        if next==w.tasks.len() {workflow_auto_wait(mut tx,a,.ManualReview,next,receipt,0,"Stages completed; request and inspect independent review. No automatic publish, merge or release.")?;return false}
+        let k=spot(p,w.tasks[next]) ?? return false
+        // Any current attempt, including a failed or cancelled run, blocks automatic
+        // retries; a person starts a fresh attempt after inspecting evidence.
+        if p.runs.any(|r|r.task==k) {
+            let at=last_run(p,k) ?? {workflow_auto_wait(mut tx,a,.ManualRetry,next,receipt,0,"An attempt was withdrawn. Retry manually.")?;return false}
+            let r=p.runs[at]
+            let phase=if r.live {if !r.request.is_empty() {WorkflowEvent.OwnerApproval} else {WorkflowEvent.Run}} else {WorkflowEvent.ManualRetry}
+            workflow_auto_wait(mut tx,a,phase,next,receipt,r.id,if r.live {"Waiting for the existing run and its exact completion; normal scheduler and approvals apply."} else {"An attempt ended without a current exact completion. Retry manually."})?;return false
+        }
+        if next==0 {workflow_auto_wait(mut tx,a,.FirstStage,0,0,0,"Start the first stage yourself.")?;return false}
+        if w.review>0 {workflow_auto_wait(mut tx,a,.ManualReview,next,receipt,0,"An earlier independent review exists; inspect changed work and start manually.")?;return false}
+        let wrong=workflow_launch_problem(fresh,p,w,false)
+        if !wrong.is_empty() {workflow_auto_wait(mut tx,a,.Admission,next,receipt,0,wrong)?;return false}
+        fresh.project=i
+        let actor=cast(fresh.team,w.template.stages[next].agent,"") ?? return false
+        let prior=current_workflow_receipt(p,w,next-1) ?? return false
+        if !appoint(mut fresh,w.template.stages[next].agent,"") || !model_ready(mut fresh) {workflow_auto_wait(mut tx,a,.Admission,next,receipt,0,"Stage agent or model unavailable.")?;return false}
+        let target=if actor.role.is_empty() {placement_for(fresh,p.id,"","Local")} else {route_for(fresh,p.id,actor.role)}
+        if (!target.is_empty() && target!=prior.input.node) || !role_eligible(fresh,prior.input.node,p.id) || is_paused(fresh,prior.input.node) {
+            workflow_auto_wait(mut tx,a,.Worker,next,receipt,0,"Exact handoff needs the same eligible, unpaused worker.")?;return false
+        }
+        // Owner approval is never invented. Queue an ordinary run, respecting
+        // current permission mode and the existing reviewer policy for starts.
+        let run=Run {task:k,agent:actor.agent.clone(),role:actor.role.clone(),model:picked(fresh),status:QUEUED,node:prior.input.node.clone(),tree:"*",prompt:p.tasks[k].text.clone(),approved:mode_for(fresh.team,p,actor.role)>0}
+        if run.approved && routine_prompt(run.prompt) && permission_policy(fresh,p.id).scopes.contains("starts") {run.approved=false}
+        if !task_outcome_eligible(p.tasks[k],run) {workflow_auto_wait(mut tx,a,.Admission,next,receipt,0,"Stage is not eligible for exact structured work.")?;return false}
+        let queued=enqueue(mut tx,w.tasks[next],run,.Now,"workflow automatic")?
+        if queued==0 {return false}
+        workflow_auto_wait(mut tx,a,.Run,next,receipt,queued,"Queued once. Normal placement, capacity, quota and approval gates apply.")?
+        true
+    }?
+}
+
+fn drain_workflow_auto(mut db:bsqlite.Database,s:State) -> bool needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
+    let changed=false
+    for option in s.options {
+        if !option.name.starts_with("auto-workflow:") {continue}
+        let a=std.json.decode<WorkflowAuto>(option.value) ?? continue
+        if option.name!=workflow_auto_key(a.workflow) || a.phase is .Stale || a.phase is .ManualReview {continue}
+        if advance_workflow_auto(mut db,s,a.workflow)? {changed=true}
+    }
+    changed
+}
+
+test "automatic workflow waits for exact receipts, admits once, and retains manual review" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,std.sys.Env.Test,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/repo")?
+        set_mode(mut db,1,0)?
+        let w=insert_workflow(mut db,1,software_workflow(),"Build")?
+        let id=w.tasks[0]
+        let s=State {home:"/board",projects:[]}
+        let _=sync(mut db,mut s)?
+        assert !drain_workflow_auto(mut db,s)?
+        // Only the owning desktop can grant the exact definition it displayed.
+        let expected=workflow_definition(s.projects[0],w)
+        let msg=Msg.Option(workflow_auto_key(id),"on:$expected")
+        s.desktop=true
+        act(mut db,mut s,msg,"Linked client")?
+        act(mut db,mut s,msg,"Phone")?
+        std.sys.Env.Test.set(AGENT_MARK,"1")
+        act(mut db,mut s,msg)?
+        std.sys.Env.Test.set(AGENT_MARK,"")
+        let _=sync(mut db,mut s)?
+        assert !workflow_auto_enabled(s,w)
+        act(mut db,mut s,.Option(workflow_auto_key(id),"on:stale"))?
+        let _=sync(mut db,mut s)?
+        assert !workflow_auto_enabled(s,w)
+        act(mut db,mut s,msg)?
+        let _=sync(mut db,mut s)?
+        assert workflow_auto_enabled(s,w) && s.view.notice.contains("enabled")
+        assert !advance_workflow_auto(mut db,s,id)?
+        assert db.query("SELECT id FROM runs")?.is_empty()
+        let run=enqueue(mut db,id,Run {task:0,agent:"Codex",status:QUEUED,node:"Local",tree:"stage-build"})?
+        let _=run_sql(mut db,"UPDATE runs SET job='/board/.job-auto-build' WHERE id=?",[num(run)])?
+        let _=sync(mut db,mut s)?
+        let p=s.projects[0]
+        let input=WorkflowStageInput {project:1,workflow:id,stage:0,task:id,run,definition:workflow_definition(p,w),job:".job-auto-build",actor:"Codex",node:"Local",tree:"stage-build"}
+        assert bind_workflow_input(mut db,input)?
+        let sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let r=p.runs[0]
+        finish(mut db,r,Reply {status:DONE,output:workflow_complete("Built"),workflow_receipt:.Some(WorkflowReceipt {input,start:sha.clone(),head:sha,proof:fixture_review_proof()})})?
+        let _=sync(mut db,mut s)?
+        assert workflow_receipt_chain(s.projects[0],w,1)
+        set_paused(mut db,1,true)?
+        assert !advance_workflow_auto(mut db,s,id)?
+        assert db.query("SELECT id FROM runs")?.len()==1
+        set_paused(mut db,1,false)?
+        assert advance_workflow_auto(mut db,s,id)?
+        // A stale hub view and a fresh one both see the same durable run.
+        assert !advance_workflow_auto(mut db,s,id)?
+        let fresh=State {home:"/board",projects:[]}
+        let _=sync(mut db,mut fresh)?
+        assert !advance_workflow_auto(mut db,fresh,id)?
+        assert fresh.projects[0].runs.len()==2
+        let queued=fresh.projects[0].runs[1]
+        assert queued.task==1 && queued.status==QUEUED && !queued.approved && !queued.publish
+        assert queued.node=="Local" && queued.tree=="*"
+        // A partial/failed run must never be silently retried.
+        finish(mut db,queued,Reply {status:"Failed",output:"Checks unavailable"})?
+        assert !advance_workflow_auto(mut db,fresh,id)?
+        let _=sync(mut db,mut fresh)?
+        assert workflow_auto_words(fresh,w).contains("manual-retry")
+        assert db.query("SELECT id FROM runs")?.len()==2
+        assert set_workflow_auto(mut db,fresh,id,false)?.contains("off")
+        let _=sync(mut db,mut fresh)?
+        assert !workflow_auto_enabled(fresh,w) && !advance_workflow_auto(mut db,fresh,id)?
+    }
+}

@@ -792,15 +792,19 @@ the inherited changes). An edited or archived stage, a project pinned to
 another computer, or a rerun of a predecessor that invalidates an existing
 downstream worktree stops progression. Create a new workflow in that case.
 
-This is a **human-stepped foundation**, not a CI or merge gate. A completed
-agent run does not prove tests passed or that a review is clean; inspect the
-evidence before advancing. Fixes, re-review, PR creation, CI and merge remain
-the existing explicit Threadlane actions and GitHub changes still ask.
-Nothing launches when previewing or creating; no workflow automatically
-advances, pushes, merges, or deploys. The workflow is local to this board;
-the desktop shows its tasks, stage timeline and dependency graph. Linked
-boards are read-only on the Workflows page; open the board on its own computer
-to edit or advance its workflows. There is not yet an automatic workflow runner.
+The owning desktop can opt a single unchanged, linear v1 workflow into
+**automatic progression**. Start its first stage yourself. The hub waits for
+an exact current completion receipt before queueing the next untouched stage,
+and retains its durable wait state across restarts. A receipt pins the inherited
+checkout; it is not proof that tests passed or a review is clean. A paused
+project or unavailable worker waits; failed, partial or withdrawn attempts
+require manual retry. Changed workflow definitions require fresh authorization.
+Normal run approvals, worker placement, capacity and quota gates still apply.
+Final independent review, publication, merge and release remain manual. Turning
+automation off prevents new queue entries, not those already queued. Imported
+or recovered copies cannot inherit an automatic progression grant. Nothing
+launches when previewing or creating; linked boards remain read-only on the
+Workflows page; open the board on its owning desktop to opt in.
 
 ## Agent-managed project settings
 

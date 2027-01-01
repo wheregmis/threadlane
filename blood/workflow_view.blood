@@ -145,6 +145,11 @@ priv fn workflow_card(s: State, p: Project, w: WorkflowInstance, local: bool, mu
         }
         para(mut v, "goal", short_label(w.goal, 180), body(mut v))
         if local {
+            if valid && w.template.version==1 && p.gone_as==0 {
+                para(mut v,"automatic-state",workflow_auto_words(s,w),meta(mut v))
+                button(mut v,"automatic-toggle","",if workflow_auto_enabled(s,w) {"Turn automatic progression off"} else {"Enable automatic progression"},.Secondary,.Option(workflow_auto_key(id),if workflow_auto_enabled(s,w) {"off"} else {"on:${workflow_definition(p,w)}"}))
+                para(mut v,"automatic-scope","Starts later stages only after an exact completion receipt; not a test-pass verdict. First stage, independent review and publication are manual. Normal approvals apply.",meta(mut v))
+            }
             let saved = valid && !workflow_started(p,w)
             if valid {
                 for line in s.intake {
