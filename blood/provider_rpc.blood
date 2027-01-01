@@ -27,10 +27,10 @@ fn rpc_step(mut t: RpcTurn,line:str) {
     if kind.is_empty() || kind=="extension_ui_request" || kind=="host_tool_request" || kind=="host_uri_request" {t.failed=true;return}
     if kind=="response" && value(row,"id")=="turn" {
         if value(row,"command")!="prompt" || !(row.bool_or("success",false) ?? false) {t.failed=true;return}
-        let data=row.field("data") ?? {t.failed=true;return}
         if t.provider is .Pi {
+            let data=row.field("data") ?? {t.failed=true;return}
             if value(data,"disposition")!="started" {t.failed=true;return}
-        } else if !(data.bool_or("agentInvoked",true) ?? false) {t.failed=true;return}
+        } else if !((row.field("data") ?? row).bool_or("agentInvoked",true) ?? false) {t.failed=true;return}
         t.acknowledged=true
     }
     if kind=="agent_start" {t.started=true;t.assistant_ended=false;t.assistant_failed=false}
@@ -68,7 +68,7 @@ fn rpc_identity(line:str,expected_session:str,expected_model:str,provider:RpcPro
     let id=value(data,"sessionId")
     let actual="${value(model,"provider")}/${value(model,"id")}"
     if id.is_empty() || id.starts_with("-") || (!expected_session.is_empty() && id!=expected_session) || actual!=expected_model || expected_model.is_empty() || actual.contains("unknown") {return ""}
-    if data.bool_or("isStreaming",true) ?? true {return ""}
+    if (data.bool_or("isStreaming",true) ?? true) || (data.bool_or("isCompacting",false) ?? true) {return ""}
     if provider is .Omp && !(data.bool_or("isSettled",false) ?? false) {return ""}
     id
 }
@@ -83,6 +83,7 @@ fn rpc_line(mut child:std.sys.IoChild,mut pending:std.bytes.Bytes,dir:str,until:
     while std.sys.Clock.now()<until && !(std.sys.Fs.exists("$dir/stop") ?? false) {
         let n=pending.len()
         for i in 0..n {if pending.byte(i)==10 {
+            if i>1048576 {return ""}
             let line=std.bytes.to_str(pending.view_of()[0..i]) ?? return ""
             pending.consume(i+1)
             return line
@@ -128,7 +129,8 @@ fn supervise_rpc(cmd:std.sys.Command,dir:str,provider:RpcProvider,prompt:str,ses
     defer {let descendants=family(child.pid().to_u64());child.abort();for pid in move descendants {std.sys.Process.kill(pid,9) ?? {}}}
     let pending=std.bytes.Bytes.new()
     let until=std.sys.Clock.now()+limit
-    let state_until=std.sys.Clock.now()+20000000000
+    let state_limit=std.sys.Clock.now()+20000000000
+    let state_until=if until<state_limit {until} else {state_limit}
     let fail=Reply {status:NO_START,output:"Provider RPC identity or capability could not be verified. No prompt was sent."}
     if !rpc_write(mut child,RpcRequest {id:"state",type:"get_state"}) {return fail}
     let identity=rpc_identity(rpc_response(mut child,mut pending,dir,state_until,"state"),session,model,provider)
@@ -146,7 +148,10 @@ fn supervise_rpc(cmd:std.sys.Command,dir:str,provider:RpcProvider,prompt:str,ses
     // Snapshot cumulative stats on both sides of this turn, never charge the
     // entire resumed conversation as a new run. Missing stats stay unknown.
     if !rpc_write(mut child,RpcRequest {id:"before",type:"get_session_stats"}) {return fail}
-    let before=rpc_stats(rpc_response(mut child,mut pending,dir,state_until,"before"),identity)
+    let before_raw=rpc_response(mut child,mut pending,dir,state_until,"before")
+    if before_raw.is_empty() {return fail}
+    let before=rpc_stats(before_raw,identity)
+    if std.sys.Clock.now()>=until || (std.sys.Fs.exists("$dir/stop") ?? false) {return fail}
     if !rpc_write(mut child,RpcRequest {id:"turn",type:"prompt",message:prompt.clone()}) {return Reply {status:"RPC outcome unknown",output:"Prompt delivery was uncertain; do not retry automatically.",session:identity}}
     let _=save_projects("$dir/progress",AGENT_BEGAN)
     let turn=RpcTurn {provider}
@@ -166,9 +171,10 @@ fn supervise_rpc(cmd:std.sys.Command,dir:str,provider:RpcProvider,prompt:str,ses
     let row=std.json.Cursor.new(answer.view_of())
     let body=if value(row,"command")=="get_last_assistant_text" && (row.bool_or("success",false) ?? false) {value(row.field("data") ?? row,"text")} else {""}
     if body.is_empty() {return Reply {status:"RPC outcome unknown",output:"Settled answer unavailable.",session:identity}}
-    let after:Option<Used>=if rpc_write(mut child,RpcRequest {id:"after",type:"get_session_stats"}) {
-        rpc_stats(rpc_response(mut child,mut pending,dir,until,"after"),identity)
-    } else {.None}
+    if !rpc_write(mut child,RpcRequest {id:"after",type:"get_session_stats"}) {return Reply {status:"RPC outcome unknown",output:"Final provider state could not be verified.",session:identity}}
+    let after_raw=rpc_response(mut child,mut pending,dir,until,"after")
+    if after_raw.is_empty() {return Reply {status:"RPC outcome unknown",output:"Final provider state could not be verified.",session:identity}}
+    let after=rpc_stats(after_raw,identity)
     Reply {status:DONE,output:body,session:identity,used:rpc_usage(before,after)}
 }
 
