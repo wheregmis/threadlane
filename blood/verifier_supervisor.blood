@@ -49,13 +49,19 @@ priv fn verifier_provision_ok(p:VerifyProvision,node:str,build:str) -> bool need
     host_git_linux_hash(HOST_GIT_LINUX_BWRAP,false)==t.bwrap_hash
 }
 
-priv fn verifier_read_provision(home:str,node:str,build:str) -> Option<VerifyProvision> needs {std.sys.Fs,std.sys.Process} {
+priv fn verifier_provision_file(home:str,node:str) -> Option<(VerifyProvision,str)> needs {std.sys.Fs} {
     if !host_git_canonical_dir(home) || !home.starts_with("/home/") || !ssh_label(node) {return .None}
     let path="$home/.threadlane-verifier.json"
     let st=std.sys.Fs.lstat(path) ?? return .None
     if !(st.kind is .File) || st.nlink!=1 || st.mode & 0o077u16!=0 || (std.sys.Fs.resolve(path) ?? "")!=path {return .None}
     let raw=std.sys.Fs.read_regular_bounded_nofollow(path,16384) ?? return .None
-    let p=std.json.decode<VerifyProvision>(raw.to_str() ?? return .None) ?? return .None
+    let text=raw.to_str() ?? return .None
+    let p=std.json.decode<VerifyProvision>(text) ?? return .None
+    .Some((p,text))
+}
+
+priv fn verifier_read_provision(home:str,node:str,build:str) -> Option<VerifyProvision> needs {std.sys.Fs,std.sys.Process} {
+    let (p,_)=verifier_provision_file(home,node) ?? return .None
     if !verifier_provision_ok(p,node,build) {return .None}
     .Some(p)
 }
@@ -66,9 +72,19 @@ priv fn verifier_station_profile(f:VerifyFrame,p:VerifyProvision) -> bool {
     r.clang_hash==p.clang_hash && r.toolchain_profile==verifier_toolchain_profile(p.clang_hash,p.provision)
 }
 
+// Persist the directory entries, not just files inside a newly created
+// directory. An fsync failure leaves an unknown reservation, never a launch.
+priv fn verifier_sync_dir(path:str) -> bool needs {std.os.Libc} {
+    let fd=std.os.DirFd.open_dir_nofollow(path) ?? return false
+    defer fd.close_quiet()
+    fd.sync() ?? return false
+    true
+}
+
 // These fixed private directories are not taken from a frame or CLI option.
-// Create only on a valid dedicated start; poll/cancel/ack don't allocate.
-priv fn verifier_station_dirs(home:str,create:bool=false) -> bool needs {std.sys.Fs} {
+// Create only on a valid dedicated start or exact missing-nonce cancellation;
+// poll and acknowledgement never allocate.
+priv fn verifier_station_dirs(home:str,create:bool=false) -> bool needs {std.sys.Fs,std.os.Libc} {
     for path in ["$home/.threadlane-verifier-jobs","$home/.threadlane-verifier-empty"] {
         if verifier_path_missing(path) {
             if !create {return false}
@@ -76,7 +92,7 @@ priv fn verifier_station_dirs(home:str,create:bool=false) -> bool needs {std.sys
         }
         if !host_git_canonical_dir(path) || (std.sys.Fs.lstat(path) ?? return false).mode & 0o077u16!=0 {return false}
     }
-    (std.sys.Fs.list("$home/.threadlane-verifier-empty") ?? return false).is_empty()
+    (!create || verifier_sync_dir(home)) && (std.sys.Fs.list("$home/.threadlane-verifier-empty") ?? return false).is_empty()
 }
 
 priv fn verifier_dedicated_reply(q:Exchange,state:str) -> VerifyDedicatedReply {
@@ -113,11 +129,11 @@ priv fn verifier_poll(q:Exchange,root:str) -> VerifyDedicatedReply needs {std.sy
     move reply
 }
 
-priv fn verifier_start_station(q:Exchange,cfg:Station,p:VerifyProvision,home:str) -> VerifyDedicatedReply needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Random} {
+priv fn verifier_start_station(q:Exchange,cfg:Station,p:VerifyProvision,home:str) -> VerifyDedicatedReply needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Random,std.os.Libc} {
     let f=q.verifier ?? return verifier_dedicated_reply(q,"unknown")
     let root="$home/.threadlane-verifier-jobs"
     let empty="$home/.threadlane-verifier-empty"
-    if !verifier_station_profile(f,p) || !verifier_station_dirs(home,true) {return verifier_dedicated_reply(q,"unknown")}
+    if !verifier_station_profile(f,p) || !verifier_provision_ok(p,q.node,WORKER_BUILD) || !verifier_station_dirs(home,true) {return verifier_dedicated_reply(q,"unknown")}
     let held=std.sys.Fs.try_lock_path("$root/supervisor.lock") ?? return verifier_dedicated_reply(q,"unknown")
     let .Some(lock)=move held else {return verifier_dedicated_reply(q,"busy")}
     defer lock.release()
@@ -126,6 +142,7 @@ priv fn verifier_start_station(q:Exchange,cfg:Station,p:VerifyProvision,home:str
     if !verifier_start_ok(q,cfg,home,root,empty,p.reader,p.toolchain,p.provision,p.build) {return verifier_dedicated_reply(q,"blocked")}
     if !verifier_station_slot(root) {return verifier_dedicated_reply(q,"busy")}
     std.sys.Fs.create_dir_mode(job,448u32) ?? return verifier_dedicated_reply(q,"unknown")
+    if !verifier_sync_dir(root) {return verifier_dedicated_reply(q,"unknown")}
     if !verifier_write_durable("$job/request",std.json.encode(f.request)) {return verifier_dedicated_reply(q,"unknown")}
     let random=std.sys.Random.bytes(32) ?? return verifier_dedicated_reply(q,"unknown")
     let cap=std.enc.hex_str(random.view_of())
@@ -141,10 +158,33 @@ priv fn verifier_start_station(q:Exchange,cfg:Station,p:VerifyProvision,home:str
     verifier_dedicated_reply(q,"starting")
 }
 
-priv fn verifier_cancel_station(q:Exchange,root:str) -> VerifyDedicatedReply needs {std.sys.Fs,std.sys.Clock} {
+priv fn verifier_cancel_station(q:Exchange,root:str) -> VerifyDedicatedReply needs {std.sys.Fs,std.sys.Clock,std.os.Libc} {
     let f=q.verifier ?? return verifier_dedicated_reply(q,"unknown")
-    if !verifier_read_request(q,root) {return verifier_dedicated_reply(q,"unknown")}
     let job="$root/${q.id}"
+    // The owner may cancel after sending start but before the station ever
+    // saw it. Serialize exact absence with start, reserve one bounded slot,
+    // then persist a terminal no-start under the same owned job lock. Any
+    // delayed start for this nonce can only poll the canceled request.
+    if verifier_path_missing(job) {
+        let station_held=std.sys.Fs.try_lock_path("$root/supervisor.lock") ?? return verifier_dedicated_reply(q,"unknown")
+        let .Some(station_lock)=move station_held else {return verifier_dedicated_reply(q,"busy")}
+        defer station_lock.release()
+        if verifier_path_missing(job) {
+            let now=unix_now()
+            if now<f.request.issued || now>=f.request.expires {return verifier_dedicated_reply(q,"unknown")}
+            if !verifier_station_slot(root) {return verifier_dedicated_reply(q,"busy")}
+            std.sys.Fs.create_dir_mode(job,448u32) ?? return verifier_dedicated_reply(q,"unknown")
+            if !verifier_sync_dir(root) {return verifier_dedicated_reply(q,"unknown")}
+            let job_held=std.sys.Fs.try_lock_path("$job/lock") ?? return verifier_dedicated_reply(q,"unknown")
+            let .Some(job_lock)=move job_held else {return verifier_dedicated_reply(q,"unknown")}
+            defer job_lock.release()
+            if !verifier_write_durable("$job/request",std.json.encode(f.request)) ||
+                !verifier_write_durable("$job/stop",f.digest) ||
+                !verifier_write_terminal(q,root,VerifyExecution {state:"canceled"}) {return verifier_dedicated_reply(q,"unknown")}
+            return verifier_poll(q,root)
+        }
+    }
+    if !verifier_read_request(q,root) {return verifier_dedicated_reply(q,"unknown")}
     if verifier_terminal_at(q,root).is_some() {return verifier_poll(q,root)}
     if verifier_path_missing("$job/stop") && !verifier_write_durable("$job/stop",f.digest) {return verifier_dedicated_reply(q,"unknown")}
     let held=std.sys.Fs.try_lock_path("$job/lock") ?? return verifier_dedicated_reply(q,"unknown")
@@ -165,8 +205,12 @@ fn verifier_dedicated(q:Exchange,cfg:Station,p:VerifyProvision,home:str) -> Opti
     if cfg.node!=q.node || !verifier_frame_shape(q,f) || !verifier_station_profile(f,p) {return .None}
     let root="$home/.threadlane-verifier-jobs"
     if f.op=="start" {return .Some(verifier_start_station(q,cfg,p,home))}
+    if f.op=="cancel" {
+        let now=unix_now()
+        if !verifier_station_dirs(home,now>=f.request.issued && now<f.request.expires) {return .Some(verifier_dedicated_reply(q,"unknown"))}
+        return .Some(verifier_cancel_station(q,root))
+    }
     if !verifier_station_dirs(home) {return .Some(verifier_dedicated_reply(q,"unknown"))}
-    if f.op=="cancel" {return .Some(verifier_cancel_station(q,root))}
     if f.op=="ack" {
         if !verifier_ack_observation(q,root) {return .Some(verifier_dedicated_reply(q,"unknown"))}
     }
@@ -204,6 +248,7 @@ fn verifier_job(node:str,nonce:str) -> u8 needs {std.sys.Fs,std.sys.Process,std.
     // Claim once before running. A crash after the claim remains unknown;
     // no new start/reissue or capability reuse may launch this nonce.
     std.sys.Fs.create_dir_mode("$job/claimed",448u32) ?? return 2u8
+    if !verifier_sync_dir(job) {return 2u8}
     let result=verifier_run_claimed(q,cfg,home,root,"$home/.threadlane-verifier-empty",p.reader,p.toolchain,p.provision,p.build)
     if !verifier_write_terminal(q,root,result) {return 2u8}
     0u8
@@ -215,7 +260,8 @@ fn verifier_job(node:str,nonce:str) -> u8 needs {std.sys.Fs,std.sys.Process,std.
 fn verifier_stdio(node:str) -> u8 needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Stdio,std.sys.Random,std.os.Libc,std.sys.ProcSys} {
     if from_agent() || !ssh_label(node) {return 2u8}
     let home=std.os.env("HOME") ?? return 2u8
-    let p=verifier_read_provision(home,node,WORKER_BUILD) ?? return NOT_SET_UP
+    let (p,loaded)=verifier_provision_file(home,node) ?? return NOT_SET_UP
+    if !verifier_provision_ok(p,node,WORKER_BUILD) {return NOT_SET_UP}
     let exe=std.sys.Fs.resolve(own_path()) ?? return 2u8
     let built=stamp(exe)
     loop {
@@ -226,6 +272,11 @@ fn verifier_stdio(node:str) -> u8 needs {std.sys.Fs,std.sys.Process,std.sys.Cloc
             if buf.byte(buf.len()-1)==10 {break}
         }
         if stamp(exe)!=built {return 5u8}
+        // A long-lived dedicated connection must not preserve an old
+        // revoked or changed station provision. The new start path also
+        // revalidates actual installed helper/compiler pins before allocating.
+        let (_,fresh)=verifier_provision_file(home,node) ?? return NOT_SET_UP
+        if fresh!=loaded {return NOT_SET_UP}
         reap()
         let q=std.json.decode<Exchange>(buf.to_str() ?? return 2u8) ?? return 2u8
         let cfg=read_station(home,node) ?? return NOT_SET_UP

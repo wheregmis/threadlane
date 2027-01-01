@@ -404,6 +404,63 @@ priv fn verifier_fixture_ack(worker:str,home:str,q:Exchange,root:str) -> bool ne
     reply.state=="acknowledged" && reply.terminal.is_some()
 }
 
+// In the disposable fixture, exercise the same persistent dedicated stream
+// across a protected provision rewrite/removal. Restore only our dummy file.
+priv fn verifier_fixture_provision_change(worker:str,home:str,q:Exchange,remove:bool) -> bool needs {std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    let path="$home/.threadlane-verifier.json"
+    let original=std.sys.Fs.read_text(path) ?? return false
+    let profile=std.json.decode<VerifyProvision>(original) ?? return false
+    let cmd=std.sys.argv_command([worker.clone(),"--verify-stdio",q.node.clone()])
+    cmd.env=.Some(["HOME=$home","PATH=/usr/bin:/bin","LANG=C"])
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}) ?? return false
+    let first=verifier_rpc(mut child,q)
+    if first.is_none() {child.abort();return false}
+    let changed=if remove {(try std.sys.Fs.remove(path)) is .Ok(_)} else {
+        profile.provision=workflow_hash("changed private fixture provision")
+        verifier_write_durable(path,std.json.encode(profile))
+    }
+    if !changed {child.abort();return false}
+    let rejected=verifier_rpc(mut child,q)
+    child.close_stdin()
+    let gone=child.wait_within(5000000000) ?? .None
+    child.abort()
+    let restored=verifier_write_durable(path,original)
+    restored && rejected.is_none() && (gone is .Some(.Code {code:n}) && n==NOT_SET_UP)
+}
+
+// These short-budget and explicit-child requests are private fixture frames,
+// never a production owner grant or a substitute for the real owner journal.
+priv fn verifier_fixture_request(q:Exchange,label:str,seconds:u64) -> Exchange needs {std.sys.Clock} {
+    let f=q.verifier.clone() ?? return q.clone()
+    f.request.nonce=workflow_hash(label)
+    f.request.issued=unix_now()
+    f.request.expires=f.request.issued+120
+    f.request.seconds=seconds
+    f.op="start"
+    f.digest=workflow_hash(std.json.encode(f.request))
+    Exchange {id:"$VERIFIER_ID${f.request.nonce}",node:q.node.clone(),verifier:.Some(f)}
+}
+
+priv fn verifier_fixture_op(q:Exchange,op:str) -> Exchange {
+    let f=q.verifier.clone() ?? return q.clone()
+    f.op=op.clone()
+    Exchange {verifier:.Some(f),..q.clone()}
+}
+
+// Hold and consume the actual spawned verifier child through every return.
+// This only exercises an owned disposable subprocess, never a guessed pid.
+priv fn verifier_fixture_abort_owned(cmd:std.sys.Command,worker:str,home:str,poll:Exchange,used:str,job:str) -> bool needs {std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Null,stdout:.Capture,stderr:.Capture,own_group:true,reset_sigpipe:true}) ?? return false
+    defer child.abort()
+    let until=std.sys.Clock.now()+90000000000
+    while verifier_path_missing(used) && std.sys.Clock.now()<until {
+        let current=verifier_native_exchange(worker,home,poll) ?? return false
+        if current.terminal.is_some() || (current.state!="starting" && current.state!="running") {return false}
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    !verifier_path_missing(used) && !verifier_path_missing("$job/claimed") && (child.try_wait() ?? .None).is_none()
+}
+
 // Explicit native fixture only. The caller provisions compiled private
 // reader helpers, a known compiler package and a fresh /home fixture root.
 // No runtime configuration or existing station home is read or changed.
@@ -430,7 +487,7 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
             let name="fixture_$member"
             std.sys.Fs.create_dir_mode("$repo/$member",448u32)?
             assert save_projects("$repo/$member/package.blood","Package {name:\"$name\",version:\"0.0.1\",entry:\"$name.main\"}")
-            let pause=if member=="two" {"std.sys.Clock.sleep(std.time.millis(5000))"} else {""}
+            let pause=if member=="two" {"let delay=std.sys.argv_command([\"/usr/bin/sleep\",\"5\"]);let _=std.sys.run_bytes(delay,4096)?"} else {""}
             assert save_projects("$repo/$member/main.blood","namespace $name\npub fn main() -> u8 {0u8}\ntest \"tiny $member\" { provide {std.sys.Host} { assert 1u64+1u64==2u64;$pause } }\n")
         }
         assert !(std.sys.Fs.exists("$repo/package.blood") ?? true)
@@ -469,6 +526,7 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
         let build=workflow_hash("synthetic fixture supervisor build") // fallback only
         if !worker.is_empty() {
             let cmd=std.sys.argv_command([worker.clone(),"--worker-build"])
+            cmd.stdout=.Capture;cmd.stderr=.Capture
             cmd.env=.Some(["HOME=$home","PATH=/usr/bin:/bin","LANG=C"])
             let out=execute(cmd)
             let stamped=std.json.decode<WorkerBuild>(out.output) ?? fail bsqlite.Error.Corrupt
@@ -578,6 +636,12 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
         else {
             let repeated=verifier_native_exchange(worker,home,q) ?? fail bsqlite.Error.Corrupt
             assert repeated.state=="acknowledged"
+            // Actual saved profile changes and removal revoke a connection
+            // that already served a valid request, not merely a new process.
+            assert verifier_fixture_provision_change(worker,home,poll,false)
+            assert verifier_fixture_provision_change(worker,home,poll,true)
+            let restored=verifier_native_exchange(worker,home,poll) ?? fail bsqlite.Error.Corrupt
+            assert restored.state=="acknowledged"
             let n2=workflow_hash("private fixture cancel nonce")
             let now2=unix_now().to_u64()
             let preview2=owner_preview(a,n2,now2,.DesktopGesture,a.owner_scope) ?? fail bsqlite.Error.Corrupt
@@ -645,6 +709,76 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
             assert execute(late).status!=DONE && verifier_path_missing("$job3/claimed")
             let ack3=owner_frame(mut db,n3,"ack")? ?? fail bsqlite.Error.Corrupt
             assert verifier_fixture_ack(worker,home,ack3,root) && verifier_station_slot(root)
+
+            // The owner cancels before a sent start even reached the station.
+            // Exact absent nonce must seal canceled under the station/job lock,
+            // have no grant or claim, and refuse the delayed start even after ACK.
+            let n4=workflow_hash("private fixture absent nonce")
+            let now4=unix_now().to_u64()
+            let preview4=owner_preview(a,n4,now4,.DesktopGesture,a.owner_scope) ?? fail bsqlite.Error.Corrupt
+            assert owner_approve(mut db,preview4,n4,now4,.DesktopGesture,a.owner_scope)?
+            assert owner_claim(mut db,a,n4,now4,.Executor,a.owner_scope)?
+            let q4=owner_start(mut db,a,n4,now4,.Executor,a.owner_scope)? ?? fail bsqlite.Error.Corrupt
+            let job4="$root/${q4.id}"
+            assert verifier_path_missing(job4)
+            assert owner_revoke(mut db,a,n4,unix_now().to_u64(),.DesktopGesture)?
+            let cancel4=owner_frame(mut db,n4,"cancel")? ?? fail bsqlite.Error.Corrupt
+            let absent=verifier_native_exchange(worker,home,cancel4) ?? fail bsqlite.Error.Corrupt
+            assert absent.state=="canceled" && absent.terminal.is_some() && absent.observation.is_none()
+            assert verifier_path_missing("$job4/grant") && verifier_path_missing("$job4/claimed")
+            assert owner_record_terminal(mut db,a,n4,absent,unix_now().to_u64(),.Executor,a.owner_scope)?
+            let ack4=owner_frame(mut db,n4,"ack")? ?? fail bsqlite.Error.Corrupt
+            assert verifier_fixture_ack(worker,home,ack4,root) && verifier_station_slot(root)
+            let delayed=verifier_native_exchange(worker,home,q4) ?? fail bsqlite.Error.Corrupt
+            assert delayed.state=="acknowledged" && verifier_path_missing("$job4/grant") && verifier_path_missing("$job4/claimed")
+
+            // Actual fixed supervisor, deliberately short synthetic budget.
+            // The member's bounded sleep outlasts this budget; no observation
+            // or worktree advancement is manufactured from a timeout.
+            let timed=verifier_fixture_request(q,"private fixture short budget",5)
+            let timed_start=verifier_native_exchange(worker,home,timed) ?? fail bsqlite.Error.Corrupt
+            assert timed_start.state=="starting" || timed_start.state=="running"
+            let timed_poll=verifier_fixture_op(timed,"poll")
+            let end=verifier_native_terminal(worker,home,timed_poll) ?? fail bsqlite.Error.Corrupt
+            assert end.state=="timed-out" && end.terminal.is_some() && end.observation.is_none()
+            let timed_f=timed.verifier ?? fail bsqlite.Error.Corrupt
+            assert !verifier_path_missing("$root/${timed.id}/$VERIFIER_ID${verifier_command_token(timed_f.digest,"test")}/used")
+            let timed_ack=verifier_fixture_op(timed,"ack")
+            let until3=std.sys.Clock.now()+5000000000
+            let timeout_acked=false
+            while !timeout_acked && std.sys.Clock.now()<until3 {timeout_acked=verifier_fixture_ack(worker,home,timed_ack,root);if !timeout_acked {std.sys.Clock.sleep(std.time.millis(50))}}
+            assert timeout_acked && verifier_station_slot(root)
+
+            // Last, simulate an abrupt supervisor loss using the exact
+            // owned child handle, never a guessed pid. The actual later
+            // test command has started; its parent death kills the Linux
+            // namespace, but a missing terminal must remain unknown.
+            let lost=verifier_fixture_request(q,"private fixture known child loss",60)
+            let lost_f=lost.verifier ?? fail bsqlite.Error.Corrupt
+            let lost_job="$root/${lost.id}"
+            let lost_cap=workflow_hash("private fixture exact owned child capability")
+            assert verifier_station_slot(root) && verifier_path_missing(lost_job)
+            std.sys.Fs.create_dir_mode(lost_job,448u32)?
+            assert verifier_write_durable("$lost_job/request",std.json.encode(lost_f.request))
+            let lost_grant=VerifyLaunchGrant {nonce:lost_f.request.nonce.clone(),digest:lost_f.digest.clone(),build:build.clone(),profile:lost_f.request.profile.clone(),capability_hash:workflow_hash(lost_cap)}
+            assert verifier_write_durable("$lost_job/grant",std.json.encode(lost_grant))
+            let cmd=std.sys.argv_command([worker.clone(),"--verify-job","office",lost_f.request.nonce.clone()])
+            cmd.env=.Some(["HOME=$home","PATH=/usr/bin:/bin","LANG=C","$VERIFIER_CAP_ENV=$lost_cap"])
+            let lost_poll=verifier_fixture_op(lost,"poll")
+            let lost_used="$lost_job/$VERIFIER_ID${verifier_command_token(lost_f.digest,"test")}/used"
+            assert verifier_fixture_abort_owned(cmd,worker,home,lost_poll,lost_used,lost_job)
+            let unknown_until=std.sys.Clock.now()+5000000000
+            let unknowable=false
+            while !unknowable && std.sys.Clock.now()<unknown_until {
+                let current=verifier_native_exchange(worker,home,lost_poll) ?? fail bsqlite.Error.Corrupt
+                assert current.terminal.is_none() && current.observation.is_none()
+                unknowable=current.state=="unknown"
+                if !unknowable {std.sys.Clock.sleep(std.time.millis(50))}
+            }
+            assert unknowable && verifier_path_missing("$lost_job/terminal") && !verifier_station_slot(root)
+            let not_replayed=verifier_native_exchange(worker,home,lost) ?? fail bsqlite.Error.Corrupt
+            assert not_replayed.state=="unknown" && not_replayed.terminal.is_none()
+            assert !verifier_fixture_ack(worker,home,verifier_fixture_op(lost,"ack"),root)
         }
         let orphan="$root/$VERIFIER_ID${workflow_hash("uncertain")}"
         std.sys.Fs.create_dir_mode(orphan,448u32)?
