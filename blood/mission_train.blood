@@ -41,7 +41,7 @@ const TRAIN_FREE_KB:u64=2097152
 const TRAIN_BRANCH:str="threadlane-mission-candidate"
 const TRAIN_POLICY:str="(version 1)\n(deny default)\n(allow process-exec (literal (param \"GIT\")))\n(allow process-fork)\n(allow file-read-metadata)\n(allow sysctl-read)\n(allow file-read* (literal \"/\") (subpath \"/System/Library\") (subpath \"/usr/lib\") (subpath (param \"XCODE\")) (subpath \"/private/var/db/dyld\") (subpath (param \"SOURCE\")) (subpath (param \"CANDIDATE\")) (literal \"/dev/null\"))\n(allow file-write* (subpath (param \"CANDIDATE\")) (literal \"/dev/null\"))\n(deny network*)"
 struct TrainSize {bytes:u64=0,entries:u64=0}
-fn train_size(path:str,depth:u64,mut total:TrainSize)->bool needs {std.sys.Fs} {
+priv fn train_size(path:str,depth:u64,mut total:TrainSize)->bool needs {std.sys.Fs} {
     if depth>32 || total.entries>=TRAIN_ENTRIES {return false}
     let meta=std.sys.Fs.lstat(path) ?? return false
     total.entries+=1
@@ -54,7 +54,7 @@ fn train_size(path:str,depth:u64,mut total:TrainSize)->bool needs {std.sys.Fs} {
     total.bytes+=meta.len
     true
 }
-fn train_tree_bytes(repo:str,head:str)->Option<u64> needs {std.sys.Fs,std.sys.Process} {
+priv fn train_tree_bytes(repo:str,head:str)->Option<u64> needs {std.sys.Fs,std.sys.Process} {
     let raw=mission_git_read(repo,"sizes",head) ?? return .None
     if raw.is_empty() {return .Some(0)}
     if !raw.ends_with("\0") {return .None}
@@ -74,7 +74,7 @@ fn train_tree_bytes(repo:str,head:str)->Option<u64> needs {std.sys.Fs,std.sys.Pr
     }
     .Some(bytes)
 }
-fn train_preflight(home:str,repo:str,preview:MissionPreview)->str needs {std.sys.Fs,std.sys.Process} {
+priv fn train_preflight(home:str,repo:str,preview:MissionPreview)->str needs {std.sys.Fs,std.sys.Process} {
     if !std.os.macos() || host_git_mac_exe().is_empty() {return "Confined candidate execution is unavailable on this host."}
     if !host_git_canonical_dir(home) || !host_git_canonical_dir(repo) || !host_git_canonical_dir("$repo/.git") || (std.sys.Fs.exists("$repo/.git/objects/info/alternates") ?? true) {return "A canonical local repository without alternates is required."}
     let size=TrainSize {}
@@ -90,7 +90,7 @@ fn train_preflight(home:str,repo:str,preview:MissionPreview)->str needs {std.sys
     if free_kb(home)<TRAIN_FREE_KB+estimated/1024 {return "Insufficient free disk space; 2 GiB must remain after the bounded estimate."}
     ""
 }
-fn train_command(source:str,candidate:str,args:Vec<str>)->std.sys.Command needs {std.sys.Fs} {
+priv fn train_command(source:str,candidate:str,args:Vec<str>)->std.sys.Command needs {std.sys.Fs} {
     let exe=host_git_mac_exe()
     if exe.is_empty() {return std.sys.argv_command(["/usr/bin/false"])}
     let developer=host_git_mac_developer(exe)
@@ -105,7 +105,7 @@ fn train_command(source:str,candidate:str,args:Vec<str>)->std.sys.Command needs 
 // Closed fixed operation set. The caller cannot pass Git flags, commands
 // or arbitrary paths to execute. Candidate Git config is fresh, with no
 // source config, templates or global/system configuration.
-fn train_git(source:str,candidate:str,kind:str,oid:str="")->Reply needs {std.sys.Fs,std.sys.Process} {
+priv fn train_git(source:str,candidate:str,kind:str,oid:str="")->Reply needs {std.sys.Fs,std.sys.Process} {
     if !std.os.macos() || !host_git_canonical_dir(source) || !host_git_canonical_dir(candidate) || source==candidate || source.starts_with("$candidate/") || candidate.starts_with("$source/") {return workspace_problem("Invalid isolated candidate directories.")}
     let exe=host_git_mac_exe()
     if exe.is_empty() {return workspace_problem("Confined Git unavailable.")}
@@ -148,7 +148,7 @@ fn train_git(source:str,candidate:str,kind:str,oid:str="")->Reply needs {std.sys
 // All object bytes cross only descriptor-relative nofollow opens. The
 // full absolute directory walk is anchored at /; intermediate symlink
 // replacement cannot redirect a read or exclusive write outside that tree.
-fn train_open_path(dir:std.os.DirFd,parts:Vec<str>,i:u64)->Option<std.os.DirFd> needs {std.os.Libc} {
+priv fn train_open_path(dir:std.os.DirFd,parts:Vec<str>,i:u64)->Option<std.os.DirFd> needs {std.os.Libc} {
     let name=parts[i]
     if name.is_empty() || name=="." || name==".." || name.contains("/") {return .None}
     let next=dir.open_dir_at_nofollow(name) ?? return .None
@@ -156,13 +156,13 @@ fn train_open_path(dir:std.os.DirFd,parts:Vec<str>,i:u64)->Option<std.os.DirFd> 
     defer next.close_quiet()
     train_open_path(next,parts,i+1)
 }
-fn train_open_dir(path:str)->Option<std.os.DirFd> needs {std.os.Libc} {
+priv fn train_open_dir(path:str)->Option<std.os.DirFd> needs {std.os.Libc} {
     if !path.starts_with("/") || path=="/" {return .None}
     let root=std.os.DirFd.open_dir_nofollow("/") ?? return .None
     defer root.close_quiet()
     train_open_path(root,path[1..path.len()].clone().split("/"),0)
 }
-fn train_create_candidate(home:str,leaf:str)->bool needs {std.os.Libc} {
+priv fn train_create_candidate(home:str,leaf:str)->bool needs {std.os.Libc} {
     if !host_git_name(leaf) {return false}
     let root=train_open_dir(home) ?? return false
     defer root.close_quiet()
@@ -182,7 +182,7 @@ fn train_create_candidate(home:str,leaf:str)->bool needs {std.os.Libc} {
     let created=directory.borrow().fstat() ?? return false
     std.sys.stat_mode(created)&0o077u16==0 && (directory.list_dir() ?? return false).is_empty()
 }
-fn train_copy_object(from:std.os.DirFd,to:std.os.DirFd,name:str,mut total:TrainSize)->bool needs {std.os.Libc,std.sys.Fs} {
+priv fn train_copy_object(from:std.os.DirFd,to:std.os.DirFd,name:str,mut total:TrainSize)->bool needs {std.os.Libc,std.sys.Fs} {
     if total.entries>=TRAIN_ENTRIES {return false}
     let raw=std.bytes.of_str(name)
     let visible=from.fstatat_bytes(raw.view_of(),std.os.AT_SYMLINK_NOFOLLOW) ?? return false
@@ -213,7 +213,7 @@ fn train_copy_object(from:std.os.DirFd,to:std.os.DirFd,name:str,mut total:TrainS
     total.bytes+=before.len
     true
 }
-fn train_import_objects_bound(src:str,dst:str,mut budget:HostGitBudget)->bool needs {std.os.Libc,std.sys.Fs,std.sys.Clock} {
+priv fn train_import_objects_bound(src:str,dst:str,mut budget:HostGitBudget)->bool needs {std.os.Libc,std.sys.Fs,std.sys.Clock} {
     let source=train_open_dir(src) ?? return false
     defer source.close_quiet()
     let target=train_open_dir(dst) ?? return false
@@ -241,7 +241,7 @@ fn train_import_objects_bound(src:str,dst:str,mut budget:HostGitBudget)->bool ne
     }
     copied.entries>0
 }
-fn train_import_objects(source:str,candidate:str)->bool needs {std.sys.Fs,std.sys.Clock,std.os.Libc} {
+priv fn train_import_objects(source:str,candidate:str)->bool needs {std.sys.Fs,std.sys.Clock,std.os.Libc} {
     let reader=HostGitReader {root:source.clone(),common:"$source/.git",work:source.clone(),empty:candidate.clone()}
     let budget=host_git_budget()
     let before=host_git_storage_snapshot(reader,mut budget)
@@ -251,7 +251,7 @@ fn train_import_objects(source:str,candidate:str)->bool needs {std.sys.Fs,std.sy
     if !train_import_objects_bound(src,dst,mut budget) {return false}
     host_git_storage_snapshot(reader,mut budget)==before
 }
-fn train_initialize(source:str,candidate:str,train:MissionTrain)->str needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc} {
+priv fn train_initialize(source:str,candidate:str,train:MissionTrain)->str needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc} {
     let initial=train_git(source,candidate,"init")
     if initial.status!=DONE {return "Confined initialization failed: ${initial.output}"}
     if !train_import_objects(source,candidate) {return "Bounded object import refused changed or unsupported storage."}
@@ -262,7 +262,7 @@ fn train_initialize(source:str,candidate:str,train:MissionTrain)->str needs {std
     if train_git(source,candidate,"checkout",train.base).status!=DONE || train_git(source,candidate,"head").output!=train.base || train_git(source,candidate,"branch").output!="refs/heads/$TRAIN_BRANCH" {return "Cannot establish the exact isolated candidate branch."}
     ""
 }
-fn train_begin(mut db:bsqlite.Database,preview:MissionPreview,train:MissionTrain,now:u64)->bool needs {std.sys.Fs} fails {bsqlite.Error} {
+priv fn train_begin(mut db:bsqlite.Database,preview:MissionPreview,train:MissionTrain,now:u64)->bool needs {std.sys.Fs} fails {bsqlite.Error} {
     db.transaction_immediate {mut tx=>
         let m=std.json.decode<Mission>(text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(mission_key(preview.project))])?,0,0)) ?? return false
         if !preview.problem.is_empty() || preview.sources.is_empty() || m.revision!=preview.revision || m.phase!="active" || now>=m.deadline || m.train.is_some() || train.id!=preview.revision || train.project!=preview.project || train.base!=preview.base || std.json.encode(train.sources)!=std.json.encode(preview.sources) || train.status!="preparing" || !train.steps.is_empty() || train.pending.is_some() || train.receipt.is_some() {return false}
@@ -272,10 +272,10 @@ fn train_begin(mut db:bsqlite.Database,preview:MissionPreview,train:MissionTrain
         true
     }?
 }
-fn train_step_matches(step:MissionTrainStep,source:MissionCandidate,previous:str)->bool {
+priv fn train_step_matches(step:MissionTrainStep,source:MissionCandidate,previous:str)->bool {
     step.task==source.task && step.run==source.exact.run && step.incoming==source.exact.head && step.previous==previous
 }
-fn train_transition_ok(current:MissionTrain,next:MissionTrain)->bool {
+priv fn train_transition_ok(current:MissionTrain,next:MissionTrain)->bool {
     if current.id!=next.id || current.project!=next.project || current.directory!=next.directory || current.base!=next.base || std.json.encode(current.sources)!=std.json.encode(next.sources) || current.steps.len()>next.steps.len() || next.steps.len()>current.steps.len()+1 {return false}
     for i in 0..current.steps.len() {if std.json.encode(current.steps[i])!=std.json.encode(next.steps[i]) {return false}}
     if current.status=="preparing" {return (next.status=="integrating" && next.head==current.base || next.status=="failed") && next.steps.is_empty() && next.pending.is_none() && next.receipt.is_none()}
@@ -301,7 +301,7 @@ fn train_transition_ok(current:MissionTrain,next:MissionTrain)->bool {
 }
 // Immutable prefix CAS: only this owner-invoked train can append its next
 // step. A restart or second click never repeats a preparing/failed clone.
-fn train_set(mut db:bsqlite.Database,previous:MissionTrain,next:MissionTrain)->bool needs {std.sys.Fs} fails {bsqlite.Error} {
+priv fn train_set(mut db:bsqlite.Database,previous:MissionTrain,next:MissionTrain)->bool needs {std.sys.Fs} fails {bsqlite.Error} {
     db.transaction_immediate {mut tx=>
         let m=std.json.decode<Mission>(text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(mission_key(previous.project))])?,0,0)) ?? return false
         let current=m.train ?? return false
@@ -314,12 +314,12 @@ fn train_set(mut db:bsqlite.Database,previous:MissionTrain,next:MissionTrain)->b
         m.phase=="active"
     }?
 }
-fn train_fail(mut db:bsqlite.Database,current:MissionTrain,reason:str)->str needs {std.sys.Fs} fails {bsqlite.Error} {
+priv fn train_fail(mut db:bsqlite.Database,current:MissionTrain,reason:str)->str needs {std.sys.Fs} fails {bsqlite.Error} {
     let next=MissionTrain {status:"failed",problem:reason.clone(),..current.clone()}
     let _=train_set(mut db,current,next)?
     "$reason Any partial candidate is retained; no merge or verification claimed."
 }
-fn train_sources_current(mut db:bsqlite.Database,home:str,repo:str,train:MissionTrain)->bool needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc} fails {bsqlite.Error} {
+priv fn train_sources_current(mut db:bsqlite.Database,home:str,repo:str,train:MissionTrain)->bool needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc} fails {bsqlite.Error} {
     let m=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(train.project))])?,0,0)) ?? return false
     let recorded=m.train ?? return false
     if m.phase!="active" || unix_now().to_u64()>=m.deadline || std.json.encode(recorded)!=std.json.encode(train) {return false}
@@ -331,7 +331,7 @@ fn train_sources_current(mut db:bsqlite.Database,home:str,repo:str,train:Mission
     }
     true
 }
-fn train_merge_step(mut db:bsqlite.Database,repo:str,before:MissionTrain,source:MissionCandidate)->Option<MissionTrain> needs {std.sys.Fs,std.sys.Process} fails {bsqlite.Error} {
+priv fn train_merge_step(mut db:bsqlite.Database,repo:str,before:MissionTrain,source:MissionCandidate)->Option<MissionTrain> needs {std.sys.Fs,std.sys.Process} fails {bsqlite.Error} {
     if before.status!="integrating" || before.pending.is_some() || before.steps.len()>=before.sources.len() || std.json.encode(source)!=std.json.encode(before.sources[before.steps.len()]) {return .None}
     let directory=before.directory
     if train_git(repo,directory,"head").output!=before.head || train_git(repo,directory,"branch").output!="refs/heads/$TRAIN_BRANCH" {let _=train_fail(mut db,before,"Candidate head changed.")?;return .None}
