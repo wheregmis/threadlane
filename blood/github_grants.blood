@@ -126,6 +126,11 @@ fn receipt_effect_ok(mut db: bsqlite.Database, s: State, p: Project, r: Run, ind
     receipt_scope_allowed(mut db, s, p, r, repo, scope)?
 }
 
+fn receipt_batch_question(r:Run,question:str)->bool {
+    let first=question.split("\n").get(0)??""
+    first.starts_with("Do this on GitHub in ") && first.ends_with(" from ${r.node}?")
+}
+
 fn receipt_scope_words(r:Run,rc:GithubReceipt)->str { "${rc.repo} · ${std.text.join(rc.scopes, ", ")} · ${r.prompt}" }
 
 // Earlier versions already journaled the initial grant with this exact scope
@@ -140,8 +145,7 @@ priv fn receipt_initial_delivered(mut db:bsqlite.Database,r:Run,rc:GithubReceipt
         let id=num_at(rows,i,0)
         let path=text_at(rows,i,1)
         let question=text_at(rows,i,2)
-        let first=question.split("\n").get(0)??""
-        if (before==0 || id<before) && (std.path.parent(path)??"")==r.job && (std.path.file_name(path)??"").starts_with(".ask-") && first.starts_with("Do this on GitHub in ") && first.ends_with(" from ${r.node}?") {matches+=1}
+        if (before==0 || id<before) && (std.path.parent(path)??"")==r.job && (std.path.file_name(path)??"").starts_with(".ask-") && receipt_batch_question(r,question) {matches+=1}
     }
     matches==1
 }
@@ -168,7 +172,7 @@ fn publish_question_allowed(mut db: bsqlite.Database, s: State, r: Run, question
     if !r.approved { return false }
     if read_only_github_request(r) { return true }
     if reviewer_selected(s,p,r) { return false }
-    if !question.starts_with("Do this on GitHub in ") || !question.contains(" from ${r.node}?") { return false }
+    if !receipt_batch_question(r,question) { return false }
     let .Some(rc) = load_receipt(mut db, r.id)? else {
         // Legacy in-flight local grant: only the original three narrow scopes.
         if r.node != "Local" { return false }

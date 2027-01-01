@@ -633,6 +633,11 @@ test "remote receipt is scoped expiring and hub recheck denies revoked authority
         assert (std.sys.Fs.read_text("$ask/answer")??"")=="allow"
         let _=sync(mut db,mut s)?
         assert !s.projects[0].runs[1].approved && s.projects[0].runs[1].request.is_empty()
+        // A lost/reappearing already-delivered token cannot regenerate allow.
+        std.sys.Fs.remove("$ask/answer")?
+        watch(mut db,s,s.projects[0].runs[1],false)?
+        assert (std.sys.Fs.read_text("$ask/answer")??"").starts_with("deny\nGitHub permission")
+        assert text_at(read_sql(mut db,"SELECT answer FROM decisions WHERE run=? AND request=? AND delivered=1",[num(live.id),txt(ask.clone())])?,0,0)=="allow"
         let replay="$job/.ask-repeated-effect"
         std.sys.Fs.make_dir_all(replay.clone())?
         assert save_projects("$replay/question",recheck)
@@ -714,6 +719,58 @@ test "remote receipt is scoped expiring and hub recheck denies revoked authority
         let _=sync(mut db,mut s)?
         assert s.projects[0].runs[1].request.is_empty()
         assert num_at(read_sql(mut db,"SELECT COUNT(*) FROM decisions WHERE run=? AND answer='allow' AND delivered=1",[num(live.id)])?,0,0)==2
+    }
+}
+
+test "remote receipt initial delivery cannot create proof from stale or revoked request" {
+    provide {std.sys.Host} {
+        let tmp=std.test.TempDir.with_prefix("threadlane-receipt-initial-")?
+        defer tmp.close_quiet()
+        let home=tmp.path().clone()
+        let dir="$home/code"
+        assert execute(std.sys.argv_command(["git","init","-q",dir.clone()])).status==DONE
+        assert git(dir,["remote","add","origin","https://github.com/acme/repo.git"]).status==DONE
+        let db=open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,dir)?
+        set_mode(mut db,1,2)?
+        let s=State {projects:[],home:home.clone()}
+        let _=sync(mut db,mut s)?
+        for k in 0..2u64 {
+            assert change_github(mut db,s,s.projects[0],"acme/repo","issue",true)?
+            let _=sync(mut db,mut s)?
+            let task=add_task(mut db,1,"Remote $k",TASK,[])?
+            let author_id=enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"Office-Linux",tree:"T-$task-copy"})?
+            let _=sync(mut db,mut s)?
+            let author=s.projects[0].runs[run_in(s.projects[0],author_id)??fail bsqlite.Error.Corrupt]
+            hand_over(mut db,s,author,"$home/old",Reply {status:DONE,output:""},Answer {plan:Plan {github:[Deed {act:"issue",title:"Bug $k",text:"Detail"}]}})?
+            let publish_id=num_at(read_sql(mut db,"SELECT id FROM runs WHERE task=? AND publish=1 AND live=1",[num(task)])?,0,0)
+            let job="$home/jobs/test-$k"
+            std.sys.Fs.make_dir_all(job.clone())?
+            let _=run_sql(mut db,"UPDATE runs SET job=? WHERE id=?",[txt(job.clone()),num(publish_id)])?
+            let _=sync(mut db,mut s)?
+            let r=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
+            let rc=bound_receipt(r)??fail bsqlite.Error.Corrupt
+            let first="$job/.ask-initial"
+            std.sys.Fs.make_dir_all(first.clone())?
+            assert save_projects("$first/question","Do this on GitHub in acme/repo from Office-Linux?\n1. Open an issue")
+            watch(mut db,s,r,false)?
+            assert text_at(read_sql(mut db,"SELECT answer FROM decisions WHERE run=? AND request=? AND delivered=0",[num(publish_id),txt(first.clone())])?,0,0)=="allow"
+            if k==0 {std.sys.Fs.remove_tree(first)?}
+            else {assert change_github(mut db,s,s.projects[0],"acme/repo","issue",false)?}
+            deliver(mut db,s)?
+            if k==0 {assert num_at(read_sql(mut db,"SELECT delivered FROM decisions WHERE run=? AND request=?",[num(publish_id),txt(first.clone())])?,0,0)==2}
+            else {assert (std.sys.Fs.read_text("$first/answer")??"").starts_with("deny\nGitHub permission")}
+            let _=sync(mut db,mut s)?
+            let check="$job/.ask-effect"
+            std.sys.Fs.make_dir_all(check.clone())?
+            assert save_projects("$check/question",receipt_recheck_question(0,rc))
+            let r=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
+            watch(mut db,s,r,false)?
+            deliver(mut db,s)?
+            assert (std.sys.Fs.read_text("$check/answer")??"").starts_with("deny\nGitHub permission")
+            assert num_at(read_sql(mut db,"SELECT COUNT(*) FROM decisions WHERE run=? AND answer='allow' AND delivered=1",[num(publish_id)])?,0,0)==0
+        }
     }
 }
 

@@ -895,6 +895,10 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
                 // Rechecks do not consume or recreate the launch bit. A
                 // denied out-of-order request has not approved the batch.
                 let _=run_sql(mut tx,"UPDATE runs SET request='',question='',status='$APPROVED' WHERE id=?",[num(r.id)])?
+            } else if !read_sql(mut tx,"SELECT 1 FROM decisions d JOIN runs r ON r.id=d.run WHERE d.run=? AND d.request=? AND d.question=? AND d.delivered<>0 AND r.rev=? AND r.publish=1 AND r.live=1 AND r.stop=0 AND r.job=?",[num(r.id),txt(job.request.clone()),txt(job.question.clone()),num(r.rev),txt(dir)])?.is_empty() && (std.path.parent(job.request)??"")==dir && !(std.sys.Fs.exists("${job.request}/answer")??true) && (std.sys.Fs.read_text("${job.request}/question")??"")==job.question {
+                // A previously settled token must never regenerate an allow.
+                // Keep the historical decision intact and decline the replay.
+                let _=save_projects("${job.request}/answer",GITHUB_RECHECK_DENIED)
             }
         }?
         return
@@ -948,10 +952,11 @@ const GITHUB_RECHECK_DENIED:str="deny\nGitHub permission expired, revoked or act
 
 // Use the durable decision journal so the answer is never a second grant.
 // Recheck the exact live run, current rules and receipt just before writing
-// to its worker question. An already-written answer is historical evidence.
-priv fn deliver_github_recheck(mut db:bsqlite.Database,s:State,id:u64,run_id:u64,path:str,question:str) needs {std.sys.Fs,std.sys.Process,std.sys.Clock} fails {bsqlite.Error} {
+// to its worker question. An already-written answer is historical evidence
+// of the local spool commit point, not proof of the remote external effect.
+priv fn deliver_github_receipt(mut db:bsqlite.Database,s:State,id:u64,run_id:u64,path:str,question:str,recheck:bool) needs {std.sys.Fs,std.sys.Process,std.sys.Clock} fails {bsqlite.Error} {
     db.transaction_immediate {mut tx =>
-        let rows=read_sql(mut tx,"SELECT answer FROM decisions WHERE id=? AND run=? AND request=? AND question=? AND delivered=0",[num(id),num(run_id),txt(path),txt(question)])?
+        let rows=read_sql(mut tx,"SELECT answer,source,scope FROM decisions WHERE id=? AND run=? AND request=? AND question=? AND delivered=0",[num(id),num(run_id),txt(path),txt(question)])?
         if rows.len()!=1 {return}
         let current=State {home:s.home.clone(),links:s.links.clone(),projects:[]}
         let _=sync(mut tx,mut current,true)?
@@ -972,8 +977,20 @@ priv fn deliver_github_recheck(mut db:bsqlite.Database,s:State,id:u64,run_id:u64
             let _=run_sql(mut tx,"UPDATE decisions SET delivered=2 WHERE id=?",[num(id)])?
             return
         }
-        let earlier=read_sql(mut tx,"SELECT 1 FROM decisions WHERE run=? AND question=? AND request<>? AND id<? LIMIT 1",[num(run_id),txt(question),txt(path),num(id)])?
-        let allowed=text_at(rows,0,0)=="allow" && earlier.is_empty() && publish_question_allowed(mut tx,current,run,question,id)?
+        let allowed=false
+        if text_at(rows,0,0)=="allow" {
+            if recheck {
+                let earlier=read_sql(mut tx,"SELECT 1 FROM decisions WHERE run=? AND question=? AND request<>? AND id<? LIMIT 1",[num(run_id),txt(question),txt(path),num(id)])?
+                allowed=earlier.is_empty() && publish_question_allowed(mut tx,current,run,question,id)?
+            } else if run.node!="Local" && !run.approved && text_at(rows,0,1)==GRANT_SOURCE && receipt_batch_question(run,question) {
+                // The initial approval bit was consumed when journaled. Its
+                // exact receipt and scope still must be valid at delivery.
+                let p=current.projects[pi]
+                if bound_receipt(run) is .Some(rc) && load_receipt(mut tx,run_id)? is .Some(durable) {
+                    allowed=std.json.encode(rc)==std.json.encode(durable) && text_at(rows,0,2)==receipt_scope_words(run,rc) && !reviewer_selected(current,p,run) && receipt_current(mut tx,current,p,run,rc)?
+                }
+            }
+        }
         let answer=if allowed {"allow"} else {GITHUB_RECHECK_DENIED.clone()}
         if !save_projects("$path/answer",answer) {return}
         let _=run_sql(mut tx,"UPDATE decisions SET delivered=1,answer=? WHERE id=?",[txt(answer),num(id)])?
@@ -987,8 +1004,12 @@ fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock
         let question=text_at(rows,i,4)
         let id=num_at(rows,i,0)
         let run_id=num_at(rows,i,3)
-        if is_receipt_recheck(question) && !read_sql(mut db,"SELECT 1 FROM runs WHERE id=? AND publish=1",[num(run_id)])?.is_empty() {
-            deliver_github_recheck(mut db,s,id,run_id,path,question)?
+        let pub=read_sql(mut db,"SELECT node FROM runs WHERE id=? AND publish=1",[num(run_id)])?
+        let recheck=is_receipt_recheck(question)
+        if !pub.is_empty() && (recheck || text_at(pub,0,0)!="Local" && text_at(rows,i,5)==GRANT_SOURCE) {
+            // Never fall back to generic delivery because a receipt has
+            // disappeared or the initial request expired.
+            deliver_github_receipt(mut db,s,id,run_id,path,question,recheck)?
             continue
         }
         if text_at(rows,i,5) == PERMISSION_SOURCE {
