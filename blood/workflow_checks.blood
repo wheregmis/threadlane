@@ -4,7 +4,7 @@ namespace threadlane
 // subprocess launcher or auto-advance caller exists. These shape/current-DB
 // gates must be invoked by a later authenticated owner/executor integration;
 // matching data alone is not an authorization or verified command execution.
-const HOST_CHECK_VERSION: str = "blood-0.0.28-local-v1"
+const HOST_CHECK_VERSION: str = VERIFIER_RECIPE
 const HOST_CHECK_BYTES: u64 = 1048576
 
 @derive(std.Json) struct HostCheckProfile {
@@ -13,10 +13,15 @@ const HOST_CHECK_BYTES: u64 = 1048576
     generation: u64 = 0
     owner_scope: str = ""
     source: WorkflowReceipt
+    // Hub-local project directory is never sent; named station mapping binds the source.
     directory: str = ""
-    blood: str = ""
+    repo: str = ""
+    tree_oid: str = ""
+    build: str = ""
+    endpoint_hash: str = ""
     blood_hash: str = ""
     clang_hash: str = ""
+    toolchain_hash: str = ""
 }
 
 @derive(std.Json) struct HostCheckResult {
@@ -37,21 +42,8 @@ const HOST_CHECK_BYTES: u64 = 1048576
     version_text: str = ""
 }
 
-@derive(std.Json) struct HostCheckReceipt {
-    profile: HostCheckProfile
-    state: str = "claimed"
-    job: str = ""
-    at: u64 = 0
-    settled: u64 = 0
-    results: Vec<HostCheckResult> = []
-    reason: str = ""
-}
-
-fn host_check_profile_key(p:HostCheckProfile) -> str { "workflow-host-check:${p.source.input.run}" }
-fn host_check_cancel_key(p:HostCheckProfile) -> str { "workflow-host-cancel:${p.source.input.run}" }
-
 fn host_check_profile_ok(p:HostCheckProfile) -> bool {
-    p.version==HOST_CHECK_VERSION && p.generation>0 && workflow_digest_ok(p.owner_scope) && p.source.input.node=="Local" && workflow_receipt_shape(p.source) && workflow_digest_ok(p.source.digest) && p.directory.starts_with("/") && p.blood.starts_with("/") && workflow_digest_ok(p.blood_hash) && workflow_digest_ok(p.clang_hash)
+    p.version==HOST_CHECK_VERSION && p.generation>0 && workflow_digest_ok(p.owner_scope) && ssh_label(p.source.input.node) && workflow_receipt_shape(p.source) && workflow_digest_ok(p.source.digest) && p.directory.starts_with("/") && outside_repo(p.repo) && valid_merge_oid(p.tree_oid) && valid_merge_oid(p.build) && workflow_digest_ok(p.endpoint_hash) && p.blood_hash==LINUX_VERIFY_BLOOD && workflow_digest_ok(p.clang_hash) && workflow_digest_ok(p.toolchain_hash)
 }
 
 // Read the compiler's own machine-readable output; missing fields, empty
@@ -128,18 +120,6 @@ fn host_check_result(kind:str,raw:str,code:i64,timed_out:bool,truncated:bool) ->
     HostCheckResult {kind:kind.clone(),exit:code,hash:workflow_hash(raw),bytes:raw.len(),timeout:timed_out,truncated,valid:ok && code==0 && !timed_out && !truncated && raw.len()<=HOST_CHECK_BYTES,picked,executed,passed,target,selection_hash}
 }
 
-fn host_check_receipt_shape(r:HostCheckReceipt,p:HostCheckProfile) -> bool {
-    if !host_check_profile_ok(p) || std.json.encode(r.profile)!=std.json.encode(p) || r.state!="passed" || r.at==0 || r.settled<r.at || r.results.len()!=4 || !r.reason.is_empty() {return false}
-    let kinds=["version","check","lint","test"]
-    for i in 0..kinds.len() {
-        let c=r.results[i]
-        if c.kind!=kinds[i] || !c.valid || c.exit!=0 || c.timeout || c.truncated || c.bytes==0 || c.bytes>HOST_CHECK_BYTES || !workflow_digest_ok(c.hash) || !workflow_digest_ok(c.stderr_hash) || !workflow_digest_ok(c.argv_hash) {return false}
-        if c.kind=="version" && !c.version_text.starts_with("blood 0.0.28 (") {return false}
-        if c.kind=="test" && (c.picked==0 || c.picked!=c.executed || c.picked!=c.passed || c.target.is_empty() || !workflow_digest_ok(c.selection_hash)) {return false}
-    }
-    true
-}
-
 // Scope and current database source are checked for the future claim/settle
 // transaction. This does not verify live checkout/executable identity or
 // independent review. Historical data alone does not authorize progression.
@@ -151,7 +131,7 @@ fn host_check_source(mut db:bsqlite.Database,id:u64,stage:u64) -> Option<(Workfl
     let run=num_at(read_sql(mut db,"SELECT COALESCE(MAX(id),0) FROM runs WHERE task=? AND publish=0",[num(w.tasks[stage])])?,0,0)
     let row=read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(workflow_receipt_key(run))])?
     let source=std.json.decode<WorkflowReceipt>(text_at(row,0,0)) ?? return .None
-    if source.input.project!=w.project || source.input.workflow!=id || source.input.stage!=stage || source.input.task!=w.tasks[stage] || source.input.run!=run || source.input.node!="Local" || !workflow_receipt_shape(source) || source.digest.is_empty() || source.digest!=stored_review_author_digest(mut db,run)? || !workflow_input_current(mut db,source.input)? {return .None}
+    if source.input.project!=w.project || source.input.workflow!=id || source.input.stage!=stage || source.input.task!=w.tasks[stage] || source.input.run!=run || !ssh_label(source.input.node) || !workflow_receipt_shape(source) || source.digest.is_empty() || source.digest!=stored_review_author_digest(mut db,run)? || !workflow_input_current(mut db,source.input)? {return .None}
     let rows=read_sql(mut db,"SELECT routine_result,output FROM runs WHERE id=? AND status=? AND live=0 AND stop=0",[num(run),txt(DONE)])?
     if rows.len()!=1 || text_at(rows,0,0)!="complete" || stage_paused(text_at(rows,0,1)) {return .None}
     .Some((source,text_at(project,0,0)))
@@ -160,39 +140,8 @@ fn host_check_source(mut db:bsqlite.Database,id:u64,stage:u64) -> Option<(Workfl
 fn host_check_db_current(mut db:bsqlite.Database,p:HostCheckProfile) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
     if !host_check_profile_ok(p) {return false}
     let (source,dir)=host_check_source(mut db,p.source.input.workflow,p.source.input.stage)? ?? return false
-    dir==p.directory && std.json.encode(source)==std.json.encode(p.source)
-}
-
-// Inert transaction reducers for a future authenticated owner/executor.
-// One active Local claim per board, one immutable capture per producer run.
-// An interruption leaves the claim parked: no silent retry or reset.
-fn host_check_claim(mut db:bsqlite.Database,p:HostCheckProfile,job:str,at:u64) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
-    db.transaction_immediate {mut tx =>
-        if !host_check_db_current(mut tx,p)? || !safe_component(job,".verify-") || at==0 {return false}
-        let key=host_check_profile_key(p)
-        if !read_sql(mut tx,"SELECT 1 FROM options WHERE name=? OR (name='workflow-host-active' AND value<>'')",[txt(key)])?.is_empty() {return false}
-        let receipt=HostCheckReceipt {profile:p.clone(),job:job.clone(),at}
-        set_option(mut tx,key,std.json.encode(receipt))?
-        set_option(mut tx,"workflow-host-active",key)?
-        true
-    }?
-}
-
-fn host_check_settle(mut db:bsqlite.Database,r:HostCheckReceipt) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
-    db.transaction_immediate {mut tx =>
-        let key=host_check_profile_key(r.profile)
-        let active=text_at(read_sql(mut tx,"SELECT value FROM options WHERE name='workflow-host-active'",[])? ,0,0)
-        let old=std.json.decode<HostCheckReceipt>(text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)) ?? return false
-        if active!=key || old.state!="claimed" || old.job!=r.job || old.at!=r.at || std.json.encode(old.profile)!=std.json.encode(r.profile) || r.settled<r.at {return false}
-        let saved=r.clone()
-        if text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(host_check_cancel_key(r.profile))])?,0,0)=="1" {saved.state="cancelled";saved.reason="Cancelled by the owner."}
-        if saved.state=="passed" && (!host_check_db_current(mut tx,r.profile)? || !host_check_receipt_shape(r,r.profile)) {
-            saved.state="failed"
-            saved.reason="Check receipt or current exact stage is no longer valid."
-        }
-        if saved.state!="passed" && saved.state!="failed" && saved.state!="cancelled" {return false}
-        set_option(mut tx,key,std.json.encode(saved))?
-        set_option(mut tx,"workflow-host-active","")?
-        true
-    }?
+    let state=State {}
+    let _=load_options(mut db,mut state)?
+    let endpoint=option_of(state,"ssh-endpoint:${source.input.node}")
+    dir==p.directory && std.json.encode(source)==std.json.encode(p.source) && !cloud_machine(state,source.input.node) && !endpoint.is_empty() && endpoint_valid(endpoint) && workflow_hash(endpoint)==p.endpoint_hash
 }

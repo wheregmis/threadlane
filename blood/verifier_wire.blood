@@ -17,7 +17,7 @@ namespace threadlane
 // also reject 51 responses to ordinary frames (not a bidirectional downgrade).
 // The receipt field hashes the full durable producer receipt, identity is its
 // station proof, and tree is a Git object ID (not a worktree name or path).
-const VERIFIER_RECIPE: str = "blood-0.0.28-local-v1"
+const VERIFIER_RECIPE: str = LINUX_VERIFY_PROFILE
 const VERIFIER_ID: str = ".verify-"
 
 @derive(std.Json) struct VerifyRequest {
@@ -72,7 +72,7 @@ fn verifier_request_shape(r: VerifyRequest) -> bool {
     valid_merge_oid(r.tree) && valid_merge_oid(r.build) && workflow_digest_ok(r.profile) &&
     r.recipe==VERIFIER_RECIPE && r.issued>0 && r.expires>r.issued &&
     r.expires<=253402300799 && r.expires-r.issued<=300 &&
-    r.seconds>0 && r.seconds<=900 && r.output_bytes>0 && r.output_bytes<=1048576
+    r.seconds>0 && r.seconds<=900 && r.output_bytes>0 && r.output_bytes<=LINUX_VERIFY_CAPTURE
 }
 
 fn verifier_frame_shape(q: Exchange, f: VerifyFrame) -> bool {
