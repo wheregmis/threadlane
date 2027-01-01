@@ -266,7 +266,7 @@ fn verifier_hub_sync_once(mut db:bsqlite.Database,home:str) needs {std.sys.Fs,st
     else {owner_mark_remote(mut db,nonce,reply.state,unix_now().to_u64())?}
 }
 
-fn verifier_hub_sync() -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock} {
+fn verifier_hub_sync() -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
     if from_agent() {return 2u8}
     let home=base_dir()
     if home.is_empty() {return 2u8}
@@ -275,7 +275,7 @@ fn verifier_hub_sync() -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.s
     defer lock.release()
     let db=open_store(home) ?? return 2u8
     defer bsqlite.Database.close(move db)
-    verifier_hub_sync_once(mut db,home) catch { _ => return 2u8 }
+    verifier_hub_sync_once(mut db,home) catch { e => std.sys.Stdio.eprintln("Verifier journal: ${bsqlite.error_text(e)}");return 2u8 }
     0u8
 }
 
