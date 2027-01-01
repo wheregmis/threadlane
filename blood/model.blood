@@ -320,6 +320,8 @@ struct State {
     fresh: u64 = 0
     // The time of the last tick, for what counts down.
     now: i64 = 0
+    // Validated read-only machine and provider overview from a linked host, never serialized back.
+    usage_overview: UsageOverview = UsageOverview {}
     // Whether the window is light now, which follows the system when the person chose that.
     light: bool = false
     // Agents with a role.

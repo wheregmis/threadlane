@@ -1,0 +1,175 @@
+namespace threadlane
+
+test "host usage overview reuses capacity quota and recorded use without private data" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Clock.sleep(std.time.seconds(10000))
+        for dir in ["/board", "/links/office-secret", "/links/desk"] { std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io }
+        std.sys.Env.Test.set("THREADLANE_BLOOD_HOME", "/board")
+        std.sys.Env.Test.set("THREADLANE_RELAY_HOME", "/isolated-missing")
+        let now = unix_now()
+        save_capacity("/board/jobs", "Local", Resources { cpu: 5, cores: 32, memory: 24000000, disk: 80000000 }, now)
+        save_capacity("/links/office-secret", "office-secret", Resources { cpu: 5, cores: 8, memory: 8000000, disk: 80000000 }, now - 100)
+        assert save_projects(stamp_path("/links/office-secret", "office-secret"), std.json.encode(["Claude"].to_vec()))
+        assert save_projects(stamp_path("/links/desk", "desk"), std.json.encode(["Codex"].to_vec()))
+        assert save_projects(plan_path("/board", "Local", CODEX), std.json.encode([Reading { profile: 42, at: now - 60, windows: [Window { name: "5 hours", percent: 40, resets: now + 7200 }, Window { name: "Week", percent: 100, resets: now + 100000 }] }].to_vec()))
+        assert save_projects(plan_path("/board", "Local", CLAUDE), std.json.encode([Reading { profile: 7, at: now - 2000, windows: [Window { name: "Week", percent: 80, resets: now + 5000 }] }].to_vec()))
+        let local_runs = [
+            Run { id: 1, task: 0, agent: "Codex", node: "Local", status: RUNNING, live: true, job: "/board/jobs/.job-1", used: Used { input: 1000, output: 200, cost: 5000 } }
+            Run { id: 2, task: 0, agent: "Claude", node: "office-secret", status: DONE, used: Used { input: 500, output: 100, cost: 2500 } }
+            Run { id: 3, task: 0, agent: "Claude", node: "Local", status: QUEUED, live: true, job: "/board/jobs/.job-2" }
+            Run { id: 4, task: 0, agent: "Codex", node: "Local", status: APPROVED, live: true, job: "/board/jobs/.job-3", waiting: "Waiting for a free slot on Local" }
+        ].to_vec()
+        let s = State {
+            home: "/board"
+            links: "/links"
+            nodes: ["Local", "office-secret", "desk"]
+            ssh: ["office-secret", "desk"]
+            machines: ["Codex, Claude", "Claude", "Offline"]
+            options: [
+                Choose { name: "slots:Local", value: "4" }
+                Choose { name: "machine-name:office-secret", value: "Office" }
+                Choose { name: "codex-credits", value: "Local" }
+                Choose { name: "limit:Codex@Local", value: "${now + 300}" }
+                Choose { name: "policy", value: "PRIVATE-OPTION" }
+            ]
+            team: [Member { name: "Private Role", agent: "Codex", about: "PRIVATE TEAM" }]
+            projects: [
+                Project { id: 1, directory: "/secret/path", title: "Secret Project", tasks: [Task { id: 1, text: "Private task text" }], runs: local_runs }
+                Project { id: 2, title: "Unrelated private project", tasks: [Task { id: 2, text: "Another secret" }], runs: [Run { id: 9, task: 0, agent: "OpenCode", node: "Local", status: DONE, used: Used { input: 7 } }] }
+            ]
+            live: [
+                Live { project: 0, index: 0, dir: "/board/jobs/.job-1" }
+                Live { project: 0, index: 2, dir: "/board/jobs/.job-2" }
+                Live { project: 0, index: 3, dir: "/board/jobs/.job-3" }
+            ]
+        }
+        let overview = build_usage_overview(s)
+        assert overview.version == USAGE_OVERVIEW_VERSION && overview.machines.len() == 3
+        let local = overview.machines[0]
+        assert local.name == "This computer" && local.transport == "Local" && local.connection == "online"
+        assert local.health == "Resources available" && local.capacity_fresh
+        assert local.configured == 4 && local.effective == 4 && local.running == 1 && local.reserved == 1 && local.waiting == 1 && local.available == 2
+        assert !local.lease_known && local.sampled == now
+        assert local.providers.len() == 2
+        let codex = local.providers[0]
+        assert codex.name == "Codex" && codex.quota_supported && codex.quotas.len() == 1
+        assert codex.quotas[0].title == "Profile 1" && codex.quotas[0].at == now - 60 && codex.quotas[0].windows.len() == 2
+        assert codex.cooldown_until == (now + 300).to_u64() && codex.credits_exhausted
+        assert codex.has_usage && codex.tokens == 1200 && codex.cost == 5000 && codex.runs == 1
+        let claude = local.providers[1]
+        assert claude.name == "Claude" && claude.quotas.len() == 1 && claude.quotas[0].at == now - 2000
+        assert claude.quotas[0].windows[0].name == "Week" && claude.quotas[0].windows[0].percent == 80
+        assert !claude.has_usage && claude.tokens == 0 && claude.cost == 0 && claude.runs == 0
+        let office = overview.machines[1]
+        assert office.name == "Office" && office.transport == "SSH" && office.connection == "online"
+        assert office.health == "Resource readings stale or unavailable" && !office.capacity_fresh
+        assert office.effective == 1 && office.sampled == now - 100 && office.providers.len() == 1
+        assert office.providers[0].name == "Claude" && office.providers[0].quotas.is_empty() && office.providers[0].has_usage
+        assert office.providers[0].tokens == 600 && office.providers[0].cost == 2500 && office.providers[0].runs == 1
+        let desk = overview.machines[2]
+        assert desk.name == "desk" && desk.transport == "SSH" && desk.connection == "offline" && desk.health == "Connection offline"
+        assert desk.providers_known && desk.providers_stale && desk.providers.len() == 1 && desk.providers[0].name == "Codex"
+        // The compact view model keeps freshness states explicit; it never turns missing data into zero.
+        assert overview_quota_state(codex.quotas[0], now) == "observed"
+        assert overview_left(codex.quotas[0].windows[0], now) == "60% left"
+        assert overview_left(codex.quotas[0].windows[1], now) == "limit reached"
+        assert overview_reset(codex.quotas[0].windows[0], now) == "resets in 2h"
+        assert overview_quota_state(claude.quotas[0], now) == "stale"
+        assert overview_left(claude.quotas[0].windows[0], now) == "20% left"
+        assert overview_quota_state(UsageQuotaGroup {}, now) == "unavailable"
+        assert overview_usage_words(1200000, 404000) == "1.2M tokens · est. $$0.40"
+        assert overview_usage_words(0, 0) == "unavailable"
+        let raw = std.json.encode(overview)
+        for secret in ["Secret Project", "Private task text", "PRIVATE TEAM", "PRIVATE-OPTION", "office-secret", "/secret/path", "Unrelated private project", "Another secret"] {
+            assert !raw.contains(secret)
+        }
+        assert !raw.contains("\"projects\"") && !raw.contains("\"team\"") && !raw.contains("\"options\"") && !raw.contains("\"profile\"")
+        assert !raw.contains("secret@example.com")
+    }
+}
+
+test "stored usage overview validates wire data and keeps old or malformed input unavailable" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/phone") ?? fail bsqlite.Error.Io
+        assert stored_usage_overview("/phone").machines.is_empty()
+        let good = UsageOverview {
+            version: USAGE_OVERVIEW_VERSION
+            machines: [UsageMachine {
+                name: "Office"
+                transport: "SSH"
+                connection: "online"
+                health: "Resources available"
+                configured: 2
+                effective: 1
+                capacity_fresh: true
+                sampled: 100
+                running: 0
+                reserved: 0
+                waiting: 0
+                available: 1
+                providers_known: true
+                providers: [UsageProvider { name: "Claude", quota_supported: true, quotas: [UsageQuotaGroup { at: 90, windows: [Window { name: "Week", percent: 25, resets: 200 }] }] }]
+            }]
+        }
+        assert save_projects("/phone/usage-overview.json", std.json.encode(good))
+        assert std.json.encode(stored_usage_overview("/phone")) == std.json.encode(good)
+        for bad in [
+            "{\"version\":2,\"machines\":[]}"
+            "{\"version\":1,\"machines\":[{\"name\":\"Office\",\"transport\":\"SSH\",\"connection\":\"bogus\"}]}"
+            "{\"version\":1,\"machines\":[{\"name\":\"Office\",\"transport\":\"SSH\",\"connection\":\"online\",\"health\":\"ok\",\"providers_known\":true,\"providers\":[{\"name\":\"Unknown\"}]}]}"
+            "{\"version\":1,\"machines\":[{\"name\":\"Office\",\"transport\":\"SSH\",\"connection\":\"online\",\"health\":\"ok\",\"providers_known\":true,\"providers\":[{\"name\":\"Claude\",\"quotas\":[{\"at\":1,\"windows\":[{\"name\":\"Week\",\"percent\":101,\"resets\":1}]}]}]}]}"
+            "{\"version\":1,\"machines\":[{\"name\":\"Office\",\"transport\":\"SSH\",\"connection\":\"online\",\"health\":\"ok\",\"providers_known\":true,\"providers\":[{\"name\":\"Claude\",\"quotas\":[{\"at\":1,\"windows\":[{\"name\":\"Week\",\"percent\":1,\"resets\":1},{\"name\":\"Week\",\"percent\":1,\"resets\":1},{\"name\":\"Week\",\"percent\":1,\"resets\":1},{\"name\":\"Week\",\"percent\":1,\"resets\":1},{\"name\":\"Week\",\"percent\":1,\"resets\":1},{\"name\":\"Week\",\"percent\":1,\"resets\":1},{\"name\":\"Week\",\"percent\":1,\"resets\":1},{\"name\":\"Week\",\"percent\":1,\"resets\":1},{\"name\":\"Week\",\"percent\":1,\"resets\":1}]}]}]}]}"
+        ] {
+            assert save_projects("/phone/usage-overview.json", bad)
+            assert stored_usage_overview("/phone").machines.is_empty()
+        }
+    }
+}
+
+test "additive usage overview stays optional across existing FAR and relay peers" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Clock.sleep(std.time.seconds(100))
+        for dir in ["/there", "/there/jobs", "/here", "/legacy", "/oldphone", "/links"] { std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io }
+        std.sys.Env.Test.set("THREADLANE_BLOOD_HOME", "/there")
+        std.sys.Env.Test.set("THREADLANE_RELAY_HOME", "/isolated-missing")
+        std.sys.Env.Test.set("PATH", "/no-agent-bin")
+        let there = open_store("/there")?
+        defer bsqlite.Database.close(move there)
+        add_project(mut there, "/code")?
+        let here = open_store("/here")?
+        defer bsqlite.Database.close(move here)
+        let host = State { projects: [], home: "/there", links: "/links" }
+        let last = ""
+        let c = Call {}
+        let (code, raw) = answer_call(mut there, mut host, mut last, std.json.encode(c))
+        assert code == 0u8 && (std.sys.Fs.exists("/there/usage-overview.json") ?? false)
+        let part = std.json.decode<Parcel>(raw) ?? fail bsqlite.Error.Corrupt
+        assert part.version == FAR_VERSION && part.schema == SCHEMA_VERSION
+        assert part.files.any(|f| f.name == USAGE_OVERVIEW_FILE)
+        let client = Call {}
+        take_part(mut here, "/here", mut client, part)?
+        let loaded = stored_usage_overview("/here")
+        assert loaded.machines.len() == 1 && loaded.machines[0].name == "This computer" && loaded.machines[0].providers_known
+        // The new client acknowledges the file; unchanged bytes are not sent again.
+        let (code2, raw2) = answer_call(mut there, mut host, mut last, std.json.encode(client))
+        assert code2 == 0u8
+        let again = std.json.decode<Parcel>(raw2) ?? fail bsqlite.Error.Corrupt
+        assert !again.files.any(|f| f.name == USAGE_OVERVIEW_FILE)
+        // An older host simply omits the optional file; the board still works and the overview stays unavailable.
+        let no_overview = Parcel { version: again.version, schema: again.schema, sheets: [], files: [], more: false, done: "" }
+        let old_store = open_store("/legacy")?
+        defer bsqlite.Database.close(move old_store)
+        let old_call = Call {}
+        take_part(mut old_store, "/oldphone", mut old_call, no_overview)?
+        assert stored_usage_overview("/oldphone").machines.is_empty()
+        // Older clients ignore files outside their own FAR_FILES, while their envelopes remain compatible.
+        let extra = Parcel { version: FAR_VERSION, schema: SCHEMA_VERSION, sheets: [], files: [Table { name: "future-private.json", hash: "h", cols: [], rows: [["secret"]] }], more: false, done: "" }
+        let extra_store = open_store("/here")?
+        defer bsqlite.Database.close(move extra_store)
+        let ec = Call {}
+        take_part(mut extra_store, "/here", mut ec, extra)?
+        assert !(std.sys.Fs.exists("/here/future-private.json") ?? true)
+        assert compatible_far(38) && compatible_far(46) && compatible_far(47) && FAR_VERSION == 47
+        assert compatible_relay(38) && compatible_relay(RELAY_VERSION) && RELAY_VERSION == 53
+    }
+}

@@ -76,6 +76,8 @@ priv fn sync_copy(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sy
     if !s.projects.is_empty() && s.projects[0].id == 0 { s.projects = [] }
     let changed = sync(mut db, mut s) catch { e => { if s.projects.is_empty() { s.projects.push(Project {}) }; fail e } }
     if s.projects.is_empty() { s.projects.push(Project {}) }
+    s.now = unix_now()
+    if far_of(s.home) is .Some(_) { s.usage_overview = stored_usage_overview(s.home) }
     changed
 }
 
@@ -197,8 +199,10 @@ priv fn take_line(mut p: Phone, line: str) -> bool needs { std.sys.Fs, std.sys.E
         return true
     }
     try {
+        let overview_changed = part.files.any(|f| f.name == USAGE_OVERVIEW_FILE)
         take_part(mut p.db, p.a.s.home, mut p.call, part)?
         let changed = sync_copy(mut p.db, mut p.a.s)?
+        if overview_changed { changed = true }
         p.next_call = if part.more { 0 } else { std.sys.Clock.now() + 700000000 }
         for n in 0..p.a.s.spaces.len() { if !p.a.s.spaces[n].trouble.is_empty() { p.a.s.spaces[n].trouble = ""; changed = true } }
         if linking && !part.more {
@@ -481,13 +485,144 @@ fn phone_projects(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn overview_tag(mut v: ui.View<Msg>, key: str, words: str, color: u32) {
+    let st = v.style(ui.Style {
+        bg: .Some(wash(v, CARD, color, 0.16)), border_w: 1.0, border: .Some(wash(v, CARD, color, 0.36))
+        radius: 5.0, pad: ui.Insets.xy(6.0, 2.0)
+    })
+    v.row(key, ui.Box { w: .Hug, style: st }) { mut v =>
+        v.text("label", words, face(mut v, 11.0, ui.FACE_MEDIUM, INK))
+    }
+}
+
+priv fn overview_connection_words(connection: str) -> str {
+    if connection == "online" { "Online" } else if connection == "offline" { "Offline" } else { "Unknown" }
+}
+
+priv fn overview_connection_color(connection: str) -> u32 {
+    if connection == "online" { GREEN } else if connection == "offline" { MUTED } else { AMBER }
+}
+
+priv fn phone_machine_freshness(m: UsageMachine, now: i64) -> (str, bool) {
+    if now <= 0 { return ("Status freshness unavailable", false) }
+    let sampled_age = if m.sampled > 0 && m.sampled <= now { now - m.sampled } else { -1 }
+    let beat_age = if m.heartbeat > 0 && m.heartbeat <= now { now - m.heartbeat } else { -1 }
+    if m.connection == "offline" {
+        if beat_age >= 0 { return ("Offline · last heartbeat ${overview_span(beat_age)} ago", false) }
+        if sampled_age >= 0 { return ("Offline · last sample ${overview_span(sampled_age)} ago", false) }
+        return ("Offline · last check time unknown", false)
+    }
+    if m.connection != "online" { return ("Status unknown", false) }
+    if sampled_age < 0 { return ("Status unknown · no recent resource sample", false) }
+    if !m.capacity_fresh || sampled_age > PRESSURE_AGE { return ("Status stale · sample ${overview_span(sampled_age)} ago", false) }
+    if m.transport != "Local" {
+        if beat_age < 0 { return ("Status stale · heartbeat time unknown", false) }
+        if beat_age > 20 { return ("Status stale · heartbeat ${overview_span(beat_age)} ago", false) }
+    }
+    let age = if beat_age >= 0 && beat_age < sampled_age { beat_age } else { sampled_age }
+    ("Updated ${overview_span(age)} ago", true)
+}
+
+priv fn phone_usage_provider(p: UsageProvider, now: i64, mut v: ui.View<Msg>) {
+    v.col("provider-${p.name}", ui.Box { gap: 2.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text_box("name", p.name, .Fill, .Hug, face(mut v, 13.0, ui.FACE_SEMIBOLD, INK))
+            if p.credits_exhausted { overview_tag(mut v, "credits", "Credits exhausted", AMBER) }
+            if now > 0 && p.cooldown_until > now.to_u64() { overview_tag(mut v, "cooldown", "Cooldown", AMBER) }
+        }
+        if p.credits_exhausted { para(mut v, "credit-note", "Workspace credits exhausted · scope shared or unknown", meta(mut v)) }
+        if now > 0 && p.cooldown_until > now.to_u64() {
+            para(mut v, "cooldown-note", "Provider cooldown · ends in ${overview_span(p.cooldown_until.to_i64() - now)}", meta(mut v))
+        }
+        if !p.quota_supported {
+            para(mut v, "quota", "Quota unsupported", meta(mut v))
+        } else if p.quotas.is_empty() {
+            para(mut v, "quota", "Quota unavailable · no reading yet", meta(mut v))
+        } else {
+            for n in 0..p.quotas.len() {
+                if n >= USAGE_OVERVIEW_QUOTAS { break }
+                let g = p.quotas[n]
+                let state = overview_quota_state(g, now)
+                let prefix = if g.title.is_empty() { "" } else { "${g.title} · " }
+                let state_words = match state {
+                    "observed" => "Observed ${overview_ago(now, g.at)}"
+                    "stale" => "Stale · seen ${overview_ago(now, g.at)}"
+                    _ => "Quota unavailable"
+                }
+                para(mut v, "quota-state$n", "$prefix$state_words", face(mut v, 12.0, ui.FACE_MEDIUM, if state == "stale" { AMBER } else { MUTED }))
+                if state == "unavailable" { continue }
+                for k in 0..g.windows.len() {
+                    if k >= USAGE_OVERVIEW_WINDOWS { break }
+                    let w = g.windows[k]
+                    let line = "${w.name}: ${overview_left(w, now)} · ${overview_reset(w, now)}"
+                    para(mut v, "quota-window$n-$k", line, if state == "stale" { meta(mut v) } else { body(mut v) })
+                }
+            }
+        }
+        if p.has_usage {
+            para(mut v, "usage", "Recorded ${overview_usage_words(p.tokens, p.cost)} · ${p.runs} run${if p.runs == 1 { "" } else { "s" }}", meta(mut v))
+        } else {
+            para(mut v, "usage", "Recorded usage unavailable", meta(mut v))
+        }
+    }
+}
+
+priv fn phone_usage_machine(m: UsageMachine, index: u64, now: i64, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style {
+        bg: .Some(rgb(v, CARD)), border_w: 1.0, border: .Some(rgb(v, LINE))
+        radius: 10.0, pad: ui.Insets.all(11.0)
+    })
+    v.col("machine$index", ui.Box { style: card, gap: 4.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            icon(mut v, "icon", if m.transport == "Local" { "laptopcomputer" } else { "server.rack" }, 15.0, if m.connection == "offline" { FAINT } else { INK })
+            v.text_box("name", m.name, .Fill, .Hug, face(mut v, 13.0, ui.FACE_SEMIBOLD, INK))
+            overview_tag(mut v, "connection", overview_connection_words(m.connection), overview_connection_color(m.connection))
+        }
+        para(mut v, "transport", "${m.transport}${if m.paused { " · Paused" } else { "" }}", meta(mut v))
+        let health = if m.connection == "offline" { "Connection offline" } else if m.paused { "Paused · ${m.health}" } else { m.health }
+        para(mut v, "health", health, muted(mut v))
+        let (fresh_words, fresh) = phone_machine_freshness(m, now)
+        para(mut v, "fresh", fresh_words, face(mut v, 12.0, ui.FACE_REGULAR, if fresh { FAINT } else { AMBER }))
+        if m.connection == "offline" {
+            para(mut v, "slots", "Slots unavailable while offline · max ${m.configured} configured", meta(mut v))
+        } else {
+            para(mut v, "slots", "Slots: ${m.running} running · ${m.reserved} reserved · ${m.available} available", body(mut v))
+            let limit = "Limit ${m.effective} allowed now · max ${m.configured} configured${if m.waiting > 0 { " · ${m.waiting} waiting" } else { "" }}"
+            para(mut v, "limit", limit, meta(mut v))
+            if !m.capacity_fresh { para(mut v, "fallback", "Resource readings stale or unavailable; the slot limit is a fallback.", meta(mut v)) }
+        }
+        if m.providers_stale { para(mut v, "providers-stale", "Installed providers from the last advertised roster.", meta(mut v)) }
+        if !m.providers_known {
+            para(mut v, "providers", "Installed providers unavailable", meta(mut v))
+        } else if m.providers.is_empty() {
+            para(mut v, "providers", "No agent CLIs found", meta(mut v))
+        } else {
+            for n in 0..m.providers.len() {
+                rule(mut v, "provider-rule$n")
+                phone_usage_provider(m.providers[n], now, mut v)
+            }
+        }
+    }
+}
+
 priv fn phone_settings_page(s: State, mut v: ui.View<Msg>) {
     let trouble = if linked(s) is .Some(x) { x.trouble.clone() } else { "" }
     if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
-    v.scroll("settings", ui.Box { h: .Fill, w: .Fill, gap: 24.0 }) { mut v =>
+    v.scroll("settings", ui.Box { h: .Fill, w: .Fill, gap: 18.0 }) { mut v =>
         group(mut v, "mac", "Your Mac", "") { mut v =>
             option(mut v, "link", if trouble.is_empty() { "Connected" } else { "Not connected" }, "Agents, limits and the team are set in Threadlane on the Mac.") { mut v =>
                 button(mut v, "drop", "", "Disconnect", .Secondary, .DropSpace(MAIN))
+            }
+        }
+        v.col("usage-overview", ui.Box { gap: 8.0 }) { mut v =>
+            v.text("title", "Machines and usage", face(mut v, 14.0, ui.FACE_SEMIBOLD, INK))
+            para(mut v, "about", "Read-only from your Mac. Unknown, stale and unsupported readings are labeled.", meta(mut v))
+            if s.usage_overview.machines.is_empty() {
+                para(mut v, "empty", "Usage overview unavailable. Connect to your Mac, or update Threadlane there.", muted(mut v))
+            } else {
+                if !trouble.is_empty() { para(mut v, "last-known", "Not connected to your Mac. Last overview received; freshness is shown below.", meta(mut v)) }
+                for i in 0..s.usage_overview.machines.len() { phone_usage_machine(s.usage_overview.machines[i], i, s.now, mut v) }
+                para(mut v, "note", "Slot counts and health come from your Mac. Recorded tokens cover this Mac's runs and are not provider limits; cost estimates are API-equivalent, not billed.", meta(mut v))
             }
         }
         para(mut v, "version", "Threadlane $VERSION", meta(mut v))
@@ -587,5 +722,228 @@ test "the keyboard closes on an empty return key and gives its room to the page"
         }
         close_keys(mut p)
         assert !in_field(p.surf.window) && p.a.s.projects[0].draft==draft
+    }
+}
+
+priv fn usage_phone_state() -> State {
+    let now = 1000000i64
+    let s = State {
+        space: MAIN
+        now
+        spaces: [Space { name: MAIN, host: "your Mac" }]
+        projects: [Project { id: 1, directory: "/code/shop", title: "Shop" }]
+        view: View { page: .Settings }
+        usage_overview: UsageOverview {
+            version: USAGE_OVERVIEW_VERSION
+            machines: [
+                UsageMachine {
+                    name: "This computer"
+                    transport: "Local"
+                    connection: "online"
+                    health: "Resources available"
+                    configured: 4
+                    effective: 4
+                    capacity_fresh: true
+                    sampled: now - 12
+                    running: 2
+                    reserved: 1
+                    waiting: 0
+                    available: 1
+                    providers_known: true
+                    providers: [
+                        UsageProvider { name: "Codex", quota_supported: true, quotas: [UsageQuotaGroup { title: "Profile 1", at: now - 120, windows: [Window { name: "5 hours", percent: 40, resets: now + 7200 }, Window { name: "Week", percent: 100, resets: now + 100000 }] }], cooldown_until: (now + 1800).to_u64(), credits_exhausted: true, has_usage: true, tokens: 1200000, cost: 404000, runs: 14 }
+                        UsageProvider { name: "Claude", quota_supported: true, quotas: [UsageQuotaGroup { at: now - 2000, windows: [Window { name: "Week", percent: 75, resets: now + 5000 }] }], has_usage: false }
+                        UsageProvider { name: "OpenCode", quota_supported: false, has_usage: true, tokens: 5000, cost: 0, runs: 1 }
+                    ]
+                }
+                UsageMachine {
+                    name: "Office"
+                    transport: "SSH"
+                    connection: "online"
+                    health: "Low disk space"
+                    configured: 2
+                    effective: 0
+                    capacity_fresh: true
+                    sampled: now - 20
+                    heartbeat: now - 4
+                    running: 0
+                    reserved: 0
+                    waiting: 1
+                    available: 0
+                    providers_known: true
+                    providers: [UsageProvider { name: "OpenCode", quota_supported: false, has_usage: false }]
+                }
+                UsageMachine {
+                    name: "Quiet"
+                    transport: "Relay"
+                    connection: "offline"
+                    health: "Connection offline"
+                    configured: 2
+                    effective: 1
+                    sampled: now - 400
+                    heartbeat: now - 90
+                    providers_known: false
+                }
+            ]
+        }
+    }
+    move s
+}
+
+priv fn usage_phone_look(s: State, mut scene: ui.Scene<Msg>, mut sh: ui.Window) needs { ui.WindowHost } {
+    for _ in 0..2u64 {
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw)
+    }
+}
+
+priv fn usage_phone_find(mut s: State, mut scene: ui.Scene<Msg>, mut sh: ui.Window, words: str, width: f32, height: f32) -> bool needs { ui.WindowHost } {
+    for _ in 0..120u64 {
+        if visible_copy(scene, words, width, height) { return true }
+        let _ = scene.input_with(mut s, .Wheel { x: width / 2.0, y: height * 0.55, dy: 160.0, precise: true }, |a, mut v| draw(a, mut v), |mut a, move msg, move cmds| { on(mut a, msg, mut cmds); cmds })
+        usage_phone_look(s, mut scene, mut sh)
+    }
+    visible_copy(scene, words, width, height)
+}
+
+test "linked iPhone settings shows compact read-only machine and provider usage in both themes" {
+    for (width, height) in [(320.0f32, 812.0f32), (390.0f32, 844.0f32)] {
+        for light in [false, true] {
+            provide { ui.WindowHost } {
+                let s = usage_phone_state()
+                s.light = light
+                assert linked(s) is .Some(_)
+                let sh = ui.Window.open(width, height, "Threadlane", if light { .Light } else { .Dark }, .Headless)
+                defer sh.close()
+                let scene = ui.Scene.open<Msg>(4096, width, height)
+                usage_phone_look(s, mut scene, mut sh)
+                assert find_label(scene, "Disconnect", height).is_some()
+                for words in [
+                    "Your Mac", "Connected", "Disconnect",
+                    "Machines and usage",
+                    "This computer", "Online", "Resources available", "Updated 12s ago",
+                    "Slots: 2 running · 1 reserved · 1 available", "Limit 4 allowed now · max 4 configured",
+                    "Codex", "Credits exhausted", "Provider cooldown · ends in 30m",
+                    "Profile 1 · Observed 2m ago", "5 hours: 60% left · resets in 2h", "Week: limit reached · resets in 1d 3h",
+                    "Recorded 1.2M tokens · est. $$0.40 · 14 runs",
+                    "Claude", "Stale · seen 33m ago", "Week: 25% left · resets in 1h 23m", "Recorded usage unavailable",
+                    "OpenCode", "Quota unsupported",
+                    "Office", "Low disk space", "Updated 4s ago", "Limit 0 allowed now · max 2 configured · 1 waiting",
+                    "Quiet", "Offline", "Offline · last heartbeat 1m ago", "Installed providers unavailable",
+                    "Recorded tokens cover this Mac's runs and are not provider limits",
+                    "Threadlane $VERSION"
+                ] {
+                    assert usage_phone_find(mut s, mut scene, mut sh, words, width, height)
+                    assert !visible_copy(scene, "PRIVATE", width, height)
+                }
+            }
+        }
+    }
+}
+
+test "linked iPhone settings labels a missing usage overview without inventing limits" {
+    for (width, height) in [(320.0f32, 812.0f32), (390.0f32, 844.0f32)] {
+        provide { ui.WindowHost } {
+            let s = usage_phone_state()
+            s.usage_overview = UsageOverview {}
+            let sh = ui.Window.open(width, height, "Threadlane", .Dark, .Headless)
+            defer sh.close()
+            let scene = ui.Scene.open<Msg>(4096, width, height)
+            usage_phone_look(s, mut scene, mut sh)
+            assert usage_phone_find(mut s, mut scene, mut sh, "Usage overview unavailable. Connect to your Mac, or update Threadlane there.", width, height)
+            assert find_label(scene, "Disconnect", height).is_some()
+        }
+    }
+}
+
+test "linked phone receives additive usage projection and keeps local disconnect read-only" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Net.Live } {
+        std.sys.Clock.sleep(std.time.seconds(100))
+        for dir in ["/there", "/there/jobs", "/links"] { std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io }
+        std.sys.Env.Test.set("THREADLANE_BLOOD_HOME", "/there")
+        std.sys.Env.Test.set("THREADLANE_RELAY_HOME", "/isolated-missing")
+        std.sys.Env.Test.set("PATH", "/no-agent-bin")
+        let there = open_store("/there")?
+        defer bsqlite.Database.close(move there)
+        add_project(mut there, "/code")?
+        let mac = State { projects: [], home: "/there", links: "/links" }
+        let _ = sync(mut there, mut mac)?
+        let tie = Tie { code: "CDEF2345GHJK6789", board: "one" }
+        let (s, db) = open_copy(tie)?
+        s.spaces = []
+        s.linking = MAIN
+        let p = Phone { a: Hands { s }, surf: ui.ios.Surface.new<Msg>(4096, .Dark), db, tie }
+        defer close_phone(move p)
+        assert !take_line(mut p, "ok") && p.greeted
+        let last = ""
+        let (_, first) = answer_call(mut there, mut mac, mut last, std.json.encode(p.call))
+        assert take_line(mut p, first) && linked(p.a.s) is .Some(_) && p.a.s.usage_overview.machines.len() == 1
+        assert p.a.s.usage_overview.machines[0].name == "This computer" && p.a.s.usage_overview.machines[0].providers_known
+        // A projection-only update (fresh capacity, no DB row change) still repaints the copy.
+        save_capacity("/there/jobs", "Local", Resources { cpu: 5, cores: 8, memory: 8000000, disk: 80000000 }, unix_now())
+        let (_, second) = answer_call(mut there, mut mac, mut last, std.json.encode(p.call))
+        assert take_line(mut p, second) && p.a.s.usage_overview.machines[0].capacity_fresh && p.a.s.usage_overview.machines[0].effective == 2
+        // The overview adds no board action or wish; opening Settings stays local.
+        p.a.s.view.page = .Settings
+        press_here(mut p.a, .Go(.Settings), mut ui.Cmds.new<Msg>())
+        assert p.a.later.is_empty() && p.wish.is_empty() && p.a.s.asked is .None
+        // Disconnect remains the existing phone-local action and sends nothing to the Mac.
+        press_here(mut p.a, .DropSpace(MAIN), mut ui.Cmds.new<Msg>())
+        assert p.a.later.len() == 1 && p.wish.is_empty() && p.sent == false && !for_board(.DropSpace(MAIN))
+        do_later(mut p, .DropSpace(MAIN))
+        assert p.tie.code.is_empty() && p.a.s.linking.is_empty() && p.a.s.usage_overview.machines.is_empty()
+        assert !(std.sys.Fs.exists(tie_file()) ?? true)
+        assert p.a.s.view.notice.is_empty() && p.a.s.asked is .None
+    }
+}
+
+test "linked iPhone settings labels stale machine status and fallback capacity honestly" {
+    for (width, height) in [(320.0f32, 812.0f32), (390.0f32, 844.0f32)] {
+        provide { ui.WindowHost } {
+            let s = usage_phone_state()
+            s.usage_overview = UsageOverview {
+                version: USAGE_OVERVIEW_VERSION
+                machines: [
+                    UsageMachine {
+                        name: "Stale"
+                        transport: "SSH"
+                        connection: "online"
+                        health: "Resource readings stale or unavailable"
+                        configured: 2
+                        effective: 1
+                        capacity_fresh: false
+                        sampled: s.now - 125
+                        running: 1
+                        reserved: 0
+                        waiting: 0
+                        available: 1
+                        providers_known: true
+                        providers: [UsageProvider { name: "Claude", quota_supported: true, quotas: [] }]
+                    }
+                    UsageMachine {
+                        name: "Unknown"
+                        transport: "Relay"
+                        connection: "unknown"
+                        health: "Resource readings unavailable"
+                        configured: 1
+                        capacity_fresh: false
+                        providers_known: false
+                    }
+                ]
+            }
+            let sh = ui.Window.open(width, height, "Threadlane", .Dark, .Headless)
+            defer sh.close()
+            let scene = ui.Scene.open<Msg>(4096, width, height)
+            usage_phone_look(s, mut scene, mut sh)
+            for words in [
+                "Stale", "Online", "Resource readings stale or unavailable", "Status stale · sample 2m ago",
+                "Slots: 1 running · 0 reserved · 1 available",
+                "Resource readings stale or unavailable; the slot limit is a fallback.",
+                "Claude", "Quota unavailable · no reading yet", "Recorded usage unavailable",
+                "Unknown", "Status unknown", "Installed providers unavailable"
+            ] {
+                assert usage_phone_find(mut s, mut scene, mut sh, words, width, height)
+            }
+        }
     }
 }

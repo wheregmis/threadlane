@@ -1,0 +1,362 @@
+namespace threadlane
+
+// A read-only summary for a linked client, built from the same host capacity,
+// queue and quota projections that the desktop already uses. It deliberately
+// carries no raw State, paths, logs, roster errors, account labels or project data.
+const USAGE_OVERVIEW_FILE: str = "usage-overview.json"
+const USAGE_OVERVIEW_VERSION: u64 = 1
+const USAGE_OVERVIEW_MACHINES: u64 = 64
+const USAGE_OVERVIEW_PROVIDERS: u64 = 16
+const USAGE_OVERVIEW_QUOTAS: u64 = 16
+const USAGE_OVERVIEW_WINDOWS: u64 = 8
+
+@derive(std.Json) struct UsageQuotaGroup {
+    title: str = ""
+    at: i64 = 0
+    windows: Vec<Window> = []
+}
+
+@derive(std.Json) struct UsageProvider {
+    name: str = ""
+    quota_supported: bool = true
+    quotas: Vec<UsageQuotaGroup> = []
+    cooldown_until: u64 = 0
+    credits_exhausted: bool = false
+    has_usage: bool = false
+    tokens: u64 = 0
+    cost: u64 = 0
+    runs: u64 = 0
+}
+
+@derive(std.Json) struct UsageMachine {
+    name: str = ""
+    transport: str = ""
+    connection: str = "unknown"
+    health: str = ""
+    paused: bool = false
+    configured: u64 = 0
+    effective: u64 = 0
+    capacity_fresh: bool = false
+    sampled: i64 = 0
+    heartbeat: i64 = 0
+    running: u64 = 0
+    reserved: u64 = 0
+    waiting: u64 = 0
+    available: u64 = 0
+    lease_known: bool = false
+    lease_running: u64 = 0
+    providers_known: bool = false
+    providers_stale: bool = false
+    providers: Vec<UsageProvider> = []
+}
+
+@derive(std.Json) struct UsageOverview {
+    version: u64 = USAGE_OVERVIEW_VERSION
+    machines: Vec<UsageMachine> = []
+}
+
+@derive(Copy) priv struct OverviewUse { runs: u64 = 0, used: Used = Used {} }
+
+priv fn overview_is_agent(name: str) -> bool {
+    for a in AGENTS { if a == name { return true } }
+    false
+}
+
+priv fn overview_transport(s: State, node: str) -> str {
+    if node == "Local" { return "Local" }
+    if cloud_machine(s, node) { return "Relay" }
+    if s.ssh.contains(node) { return "SSH" }
+    "Shared folder"
+}
+
+/// Only the built-in provider names the host roster advertises. None means unknown.
+priv fn overview_roster(label: str) -> Option<Vec<str>> {
+    if label == "No agent CLIs found" { return .Some([]) }
+    if label.is_empty() || label == "Offline" || label.ends_with("…") || label.contains("...") { return .None }
+    let out: Vec<str> = []
+    for entry in label.split(", ") {
+        let name = entry.trim()
+        if name.is_empty() || !valid_label(name.replace(" ", "-")) { return .None }
+        if overview_is_agent(name) && !out.contains(name) { out.push(name.clone()) }
+    }
+    .Some(move out)
+}
+
+priv fn overview_stale_roster(s: State, node: str) -> (bool, Vec<str>) needs { std.sys.Fs } {
+    let path = stamp_path(route(s, node), node)
+    if !(std.sys.Fs.exists(path) ?? false) { return (false, []) }
+    let raw = std.sys.Fs.read_text(path) ?? return (false, [])
+    let names = std.json.decode<Vec<str>>(raw) ?? return (false, [])
+    if names.len() > 32 { return (false, []) }
+    let out: Vec<str> = []
+    for name in names {
+        if overview_is_agent(name) && !out.contains(name) { out.push(name.clone()) }
+    }
+    (true, move out)
+}
+
+priv fn overview_stamp_seconds(path: str) -> i64 needs { std.sys.Fs } {
+    let meta = std.sys.Fs.stat(path) ?? return 0
+    meta.modified.ns / 1000000000
+}
+
+priv fn overview_reason(reason: str) -> str {
+    match reason {
+        "Resources available" | "Resource readings unavailable" | "Resource readings stale or unavailable"
+        | "Low disk space" | "Low available memory" | "CPU or memory pressure" | "High CPU utilization"
+        | "Disk pressure" | "Waiting for pressure to recover" => reason.clone()
+        _ => "Resource readings unavailable"
+    }
+}
+
+priv fn overview_quotas(limits: Limits, supported: bool) -> Vec<UsageQuotaGroup> {
+    let out: Vec<UsageQuotaGroup> = []
+    if !supported { return move out }
+    if !limits.profiles.is_empty() {
+        let n = 0u64
+        for row in limits.profiles {
+            if out.len() >= USAGE_OVERVIEW_QUOTAS { break }
+            n += 1
+            let kept: Vec<Window> = []
+            let w = 0u64
+            for item in row.windows {
+                if w >= USAGE_OVERVIEW_WINDOWS { break }
+                if overview_window_ok(item) { kept.push(item.clone()); w += 1 }
+            }
+            if !kept.is_empty() && row.at > 0 { out.push(UsageQuotaGroup { title: "Profile $n", at: row.at, windows: kept }) }
+        }
+        return move out
+    }
+    if limits.at > 0 {
+        let kept: Vec<Window> = []
+        let w = 0u64
+        for item in limits.windows {
+            if w >= USAGE_OVERVIEW_WINDOWS { break }
+            if overview_window_ok(item) { kept.push(item.clone()); w += 1 }
+        }
+        if !kept.is_empty() { out.push(UsageQuotaGroup { at: limits.at, windows: kept }) }
+    }
+    move out
+}
+
+priv fn overview_window_ok(w: Window) -> bool {
+    if !overview_text(w.name, 48) || w.percent > 100 { return false }
+    w.resets >= 0
+}
+
+fn overview_cooldown(s: State, node: str, a: u64, now: i64) -> u64 {
+    if now <= 0 || a >= AGENTS.len() { return 0 }
+    let prefix = limit_shared_key(AGENTS[a], node)
+    let until = 0u64
+    let raw = option_of(s, prefix)
+    let v = std.json.decode<u64>(raw) ?? 0
+    if v > now.to_u64() && v > until { until = v }
+    for o in s.options {
+        if !o.name.starts_with("$prefix/") { continue }
+        let candidate = std.json.decode<u64>(o.value) ?? 0
+        if candidate > now.to_u64() && candidate > until { until = candidate }
+    }
+    if a == OPENCODE {
+        let candidate = std.json.decode<u64>(option_of(s, GO_ALLOWANCE_HOLD)) ?? 0
+        if candidate > now.to_u64() && candidate > until { until = candidate }
+    }
+    until
+}
+
+priv fn overview_usage_key(node: str, agent: str) -> str { "$node\t$agent" }
+
+priv fn overview_machine_name(raw: str) -> str {
+    if overview_text(raw, 128) { raw.clone() } else { "Unnamed machine" }
+}
+
+fn build_usage_overview(s: State) -> UsageOverview needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let now = unix_now()
+    let limits = stored_limits(s.home, s.nodes)
+    let totals = Map.new<str, OverviewUse>()
+    for project in s.projects {
+        for r in project.runs {
+            if r.node.is_empty() || r.used.input + r.used.output + r.used.cost == 0 { continue }
+            let key = overview_usage_key(r.node, r.agent)
+            let old = totals.lookup(key) ?? OverviewUse {}
+            let next = OverviewUse { runs: old.runs + 1, used: both(old.used, r.used) }
+            let _ = totals.insert(key, next)
+        }
+    }
+    let machines: Vec<UsageMachine> = []
+    for i in 0..s.nodes.len() {
+        if machines.len() >= USAGE_OVERVIEW_MACHINES { break }
+        let node = s.nodes[i]
+        let label = if i < s.machines.len() { s.machines[i].clone() } else { "Checking…" }
+        let connection = "unknown"
+        let providers_known = false
+        let providers_stale = false
+        let names: Vec<str> = []
+        if node == "Local" {
+            if i < s.machines.len() {
+                match overview_roster(label) {
+                    .Some(found) => { connection = "online"; providers_known = true; names = move found }
+                    .None => { connection = "offline" }
+                }
+            }
+        } else if i < s.machines.len() {
+            match overview_roster(label) {
+                .Some(found) => { connection = "online"; providers_known = true; names = move found }
+                .None => {
+                    connection = if label == "Checking…" || label.ends_with("…") || label.contains("...") { "unknown" } else { "offline" }
+                    let (known, stale_names) = overview_stale_roster(s, node)
+                    if known { providers_known = true; providers_stale = true; names = move stale_names }
+                }
+            }
+        }
+        let raw_cap = stored_capacity(resource_pool(s, node), node)
+        let cap = effective_slots(s, node)
+        let tickets = ticket_counts(s, node)
+        let leases = lease_running(node)
+        let lease_known = leases is .Some(_)
+        let lease_n = leases ?? 0u64
+        let occupied = tickets.running + tickets.reserved
+        let used_slots = if lease_known && lease_n > occupied { lease_n } else { occupied }
+        let available = if cap.slots > used_slots { cap.slots - used_slots } else { 0u64 }
+        let providers: Vec<UsageProvider> = []
+        for name in names {
+            let a = agent_index(name)
+            if a >= AGENTS.len() { continue }
+            if providers.len() >= USAGE_OVERVIEW_PROVIDERS { break }
+            let supported = a < 2
+            let lim = if i * AGENTS.len() + a < limits.len() { limits[i * AGENTS.len() + a].clone() } else { Limits {} }
+            let quotas = overview_quotas(lim, supported)
+            let use = totals.lookup(overview_usage_key(node, AGENTS[a])) ?? OverviewUse {}
+            providers.push(UsageProvider {
+                name: AGENTS[a].clone()
+                quota_supported: supported
+                quotas
+                cooldown_until: overview_cooldown(s, node, a, now)
+                credits_exhausted: a == CODEX && option_of(s, "codex-credits") != ""
+                has_usage: use.runs > 0 && (use.used.input + use.used.output + use.used.cost > 0)
+                tokens: use.used.input + use.used.output
+                cost: use.used.cost
+                runs: use.runs
+            })
+        }
+        let heartbeat = if node == "Local" { 0 } else { overview_stamp_seconds(stamp_path(route(s, node), node)) }
+        let health = if connection == "offline" { "Connection offline" } else { overview_reason(cap.reason) }
+        machines.push(UsageMachine {
+            name: if node == "Local" { "This computer" } else { overview_machine_name(task_machine_name(s.options, node)) }
+            transport: overview_transport(s, node)
+            connection
+            health
+            paused: is_paused(s, node)
+            configured: slots_of(s, node)
+            effective: cap.slots
+            capacity_fresh: cap.sampled > 0
+            sampled: if raw_cap.sampled > 0 && raw_cap.sampled <= now { raw_cap.sampled } else { 0 }
+            heartbeat: if heartbeat > 0 && heartbeat <= now { heartbeat } else { 0 }
+            running: tickets.running
+            reserved: tickets.reserved
+            waiting: tickets.waiting
+            available
+            lease_known
+            lease_running: lease_n
+            providers_known
+            providers_stale
+            providers
+        })
+    }
+    UsageOverview { version: USAGE_OVERVIEW_VERSION, machines }
+}
+
+/// Write the additive projection on the host. Unchanged bytes are not rewritten.
+fn save_usage_overview(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if s.home.is_empty() || far_of(s.home) is .Some(_) { return }
+    let encoded = std.json.encode(build_usage_overview(s))
+    let path = "${s.home}/$USAGE_OVERVIEW_FILE"
+    if (std.sys.Fs.read_text(path) ?? "") == encoded { return }
+    let _ = save_projects(path, encoded)
+}
+
+fn overview_text(text: str, limit: u64) -> bool {
+    if text.is_empty() || text.len() > limit { return false }
+    for b in std.bytes.of_str(text).view_of() { if b < 32 || b == 127 { return false } }
+    true
+}
+
+priv fn overview_window_valid(w: Window) -> bool {
+    overview_text(w.name, 48) && w.percent <= 100 && w.resets >= 0
+}
+
+priv fn overview_quota_valid(q: UsageQuotaGroup) -> bool {
+    if q.at < 0 || q.windows.len() > USAGE_OVERVIEW_WINDOWS { return false }
+    if !q.title.is_empty() && !overview_text(q.title, 32) { return false }
+    for w in q.windows { if !overview_window_valid(w) { return false } }
+    true
+}
+
+priv fn overview_provider_valid(p: UsageProvider) -> bool {
+    if !overview_is_agent(p.name) || p.quotas.len() > USAGE_OVERVIEW_QUOTAS { return false }
+    for q in p.quotas { if !overview_quota_valid(q) { return false } }
+    true
+}
+
+priv fn overview_machine_valid(m: UsageMachine) -> bool {
+    if !overview_text(m.name, 128) { return false }
+    if !one_of(["Local", "Relay", "SSH", "Shared folder"], m.transport) { return false }
+    if !one_of(["online", "offline", "unknown"], m.connection) { return false }
+    if !overview_text(m.health, 128) || m.providers.len() > USAGE_OVERVIEW_PROVIDERS { return false }
+    if m.configured > 1024 || m.effective > 1024 || m.running > 1000000 || m.reserved > 1000000 || m.waiting > 1000000 || m.available > 1024 { return false }
+    if m.providers_stale && !m.providers_known { return false }
+    for p in m.providers { if !overview_provider_valid(p) { return false } }
+    true
+}
+
+/// Read only the validated additive projection; absent or malformed means unavailable.
+fn stored_usage_overview(home: str) -> UsageOverview needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("${home}/$USAGE_OVERVIEW_FILE") ?? return UsageOverview {}
+    let found = std.json.decode<UsageOverview>(raw) ?? return UsageOverview {}
+    if found.version != USAGE_OVERVIEW_VERSION || found.machines.len() > USAGE_OVERVIEW_MACHINES { return UsageOverview {} }
+    for m in found.machines { if !overview_machine_valid(m) { return UsageOverview {} } }
+    found
+}
+
+priv fn overview_span(seconds: i64) -> str {
+    if seconds <= 0 { return "now" }
+    if seconds < 60 { return "${seconds}s" }
+    if seconds < 3600 { return "${seconds / 60}m" }
+    if seconds < 86400 {
+        let h = seconds / 3600
+        let m = (seconds % 3600) / 60
+        return if m > 0 { "${h}h ${m}m" } else { "${h}h" }
+    }
+    let d = seconds / 86400
+    let h = (seconds % 86400) / 3600
+    if h > 0 { "${d}d ${h}h" } else { "${d}d" }
+}
+
+fn overview_ago(now: i64, at: i64) -> str {
+    if now <= 0 || at <= 0 || at > now { return "time unknown" }
+    let age = now - at
+    if age < 5 { "just now" } else { "${overview_span(age)} ago" }
+}
+
+fn overview_quota_state(group: UsageQuotaGroup, now: i64) -> str {
+    if group.at <= 0 || group.at > now || group.windows.is_empty() { return "unavailable" }
+    if now - group.at > 900 { "stale" } else { "observed" }
+}
+
+fn overview_left(w: Window, now: i64) -> str {
+    if w.percent >= 100 { return "limit reached" }
+    if w.resets > 0 && w.resets <= now { return "window ended" }
+    "${100 - w.percent}% left"
+}
+
+fn overview_reset(w: Window, now: i64) -> str {
+    if w.resets <= 0 { return "reset unknown" }
+    if w.resets <= now { return "reset time passed" }
+    "resets in ${overview_span(w.resets - now)}"
+}
+
+fn overview_usage_words(tokens: u64, cost: u64) -> str {
+    if tokens > 0 && cost > 0 { return "${token_words(tokens)} tokens · est. ${money_words(cost)}" }
+    if tokens > 0 { return "${token_words(tokens)} tokens · cost estimate unavailable" }
+    if cost > 0 { return "tokens unavailable · est. ${money_words(cost)}" }
+    "unavailable"
+}
