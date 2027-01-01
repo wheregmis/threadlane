@@ -617,7 +617,7 @@ test "workspace filters duplicate repositories, closed and draft rows and refuse
         let _=run_sql(mut db,"UPDATE projects SET gone=1 WHERE id=1",[])?
         assert !workspace_scope_current(mut db,s,1,repo,true,fix_scope)?
         let _=run_sql(mut db,"UPDATE projects SET gone=0 WHERE id=1",[])?
-        let _=db.exec("CREATE TEMP TRIGGER refuse_new_run BEFORE INSERT ON runs BEGIN SELECT RAISE(IGNORE); END")?
+        let _=db.exec("CREATE TRIGGER refuse_new_run BEFORE INSERT ON runs BEGIN SELECT RAISE(IGNORE); END")?
         workspace_work(mut db,mut s,1,open.url,head,base,true,.Some(got.clone()))?
         assert read_sql(mut db,"SELECT id FROM tasks",[])?.is_empty() && s.view.notice.contains("could not be queued")
         let _=db.exec("DROP TRIGGER refuse_new_run")?
