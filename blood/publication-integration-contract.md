@@ -1,4 +1,4 @@
-# Trusted exact-base publication integration (not implemented)
+# Trusted exact-base publication integration (first component unactivated)
 
 A publication conflict is not a provider failure. The trusted worker has
 verified that the exact author and remote base commits are available, and ordinary publication must
@@ -47,6 +47,70 @@ writable candidate Git mount. Extending either requires a separately pinned
 candidate-only operation set, sealed launcher/guard and exact mount identity,
 network/executable confinement, bounded lifecycle and native negative tests.
 Neither is an authorized or installed cross-platform conflict editor today.
+
+## First unactivated Linux candidate preparation component
+
+The repository now contains a private, deliberately unactivated first Linux
+slice that prepares, but never adopts or publishes, an isolated candidate:
+
+- `blood/host-git-linux/candidate.c` is a separate source-only candidate
+  launcher version (`threadlane-publication-candidate-linux-v1`) reusing the
+  pinned pre-main guard, Git, loader and bwrap identities. It requires a
+  canonical `/home` source mounted read-only, a canonical private allocation
+  root mounted read-only, exactly one candidate directory mounted writable,
+  read-only namespace/tools and the exact guard handshake. Its fixed operation
+  allowlist uses Git plumbing only (`merge-tree`, `read-tree`,
+  `commit-tree`, `update-ref`, tree/ancestry/entry/blob reads) with a fresh,
+  strictly validated config, scrubbed environment, Landlock exec restriction,
+  seccomp exec denial, no network, no hooks/filters/external helpers and no
+  arbitrary Git command, shell or path input.
+- `blood/publication_candidate.blood` contains the private admission and
+  preparation entry point. It verifies the existing exact task-owned branch,
+  start/head/base and `ReviewProof` through the existing confined station
+  capture (including clean manifest, object store, admin and origin digest),
+  refuses dirty/stale/unowned/forked/symlinked sources, missing target commit,
+  busy task-tree lock, existing candidate or receipt (no replay), and allocates
+  an exclusive private candidate. Immutable objects are imported with
+  descriptor-relative no-follow exclusive writes. Clean results are verified
+  two-parent commits with exact ordered parents `(author head, target SHA)`,
+  tree and containment. Conflicts retain the original author `HEAD`, exact
+  target `MERGE_HEAD`, unmerged index stages, conflict-marker files from the
+  exact conflict tree, named conflict paths and a durable receipt marked
+  unverified, unreviewed, unadopted and without publication authority.
+  Source identity is rechecked before and after preparation; the original
+  worktree, branch and refs are never written.
+- `PUBLICATION_CANDIDATE_ENABLED` is `false`. There is no CLI, relay action,
+  owner UI, worker ticket, approval consumption, adoption, publication, merge
+  or onboarding caller. The candidate launcher is not compiled into the
+  installed helper provisioning profile yet.
+- Native synthetic fixtures cover clean and content-conflict branches, exact
+  parents, original source/refs/files unchanged, retained conflicts and no
+  replay, dirty/unowned/forked/symlink/locked/missing-target/external-helper
+  refusal, candidate parent/source mount escapes, tampered candidate config,
+  missing guard proof and arbitrary-operation denial.
+
+Concrete remaining requirements before any activation or publication:
+
+1. Bind a native owner-authorized action to an active owner-managed task/run
+   and actor identity, existing approval scope, repository/station proof and
+   fresh live target (`ls-remote`/preflight) with bounded target refresh and
+   fail-closed handling of changed target/actor/owner/fork/ambiguous cases.
+2. Extend sealed provisioning/install/pinning to compile, hash and install
+   the separate candidate helper alongside the reader profile; no live worker
+   or release has been modified.
+3. Implement an authorized editor mount/materialization that exposes only
+   candidate source files and never `.git`, plus a trusted checkpoint that
+   owns staging and merge metadata, validates exact parent identity and
+   rejects unresolved/control modifications. Conflict shapes beyond the tested
+   content conflict (for example delete/modify, rename/rename or add/add) need
+   explicit native coverage before activation.
+4. Implement separate explicit owner-authorized adoption with expected old
+   head/target and current proof revalidation, fast-forward only, no force
+   push, preserving recoverable history, discarding old publication consent
+   and requiring fresh independent review/tests/publication consent.
+5. Wire the conflict halt to this workflow, bounded stop/cleanup retention for
+   failed/stopped candidates, and obtain fresh pinned native testing and
+   independent review before publication.
 
 Acceptance must demonstrate actual conflicting and clean synthetic branches,
 exact two-parent integration, original branch/files/refs unchanged, stale base
