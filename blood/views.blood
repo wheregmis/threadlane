@@ -1978,10 +1978,10 @@ test "posted review receipt is visible from the author on desktop and phone" {
     let pin="pull/7/$head/$base/acme/repo"
     let author=Run {id:1,task:0,agent:"OpenCode",node:"office",tree:"author",status:DONE,changes:"file"}
     let verdict="Ready\nChecks: fixture passed\nLooks good."
-    let reviewer=Run {id:2,task:1,agent:"Codex",role:"Reviewer",node:"Local",delegated:"review",status:DONE,output:verdict.clone()}
+    let reviewer=Run {id:2,task:1,agent:"Codex",role:"Reviewer",node:"Local",delegated:"review",status:DONE,output:verdict.clone(),prompt:VERDICT_FORM.clone()}
     let deed=Deed {act:"verdict",to:"acme/repo",number:7,at:head.clone(),base:base.clone(),method:"Approved",text:verdict.clone()}
     let publish=Run {id:3,task:1,agent:"Codex",node:"Local",publish:true,status:DONE,output:"$REVIEW_POSTED$url",plan:std.json.encode(Plan {github:[deed]})}
-    let link=AutoReviewOutcome {run:1,queued:2,head:head.clone(),reviewed_head:head.clone(),reviewer_run:2,required:true,verdict:"Ready",author_digest:review_author_digest(author)}
+    let link=AutoReviewOutcome {run:1,queued:2,public_pin:pin.clone(),public_run:2,head:head.clone(),reviewed_head:head.clone(),reviewer_run:2,required:true,verdict:"Ready",author_digest:review_author_digest(author)}
     let s=State {desktop:true,view:View {page:.Tasks},task:.Some(0),projects:[Project {id:1,directory:"/dev/threadlane",tasks:[Task {id:1,text:"Author",review_link:.Some(link)},Task {id:2,text:"Reviewer",base:pin,review_parent:.Some(1)}],runs:[author,reviewer,publish]}]}
     assert start_detail(s.projects[0],0,state(s.projects[0],0)).contains("GitHub review posted")
     for width in [860.0f32,390.0f32] {
