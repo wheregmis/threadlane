@@ -1,0 +1,134 @@
+name: Owner local Mac release
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Exact reviewed current main SHA
+        type: string
+        required: true
+      linux_run_id:
+        description: Successful first-attempt Linux-only Blood validation run ID for this SHA
+        type: string
+        required: true
+      stage_id:
+        description: Owner draft staging release ID
+        type: string
+        required: true
+      mac_id:
+        description: Stable Mac archive asset ID
+        type: string
+        required: true
+      blood_mac_id:
+        description: Blood mirror Mac archive asset ID
+        type: string
+        required: true
+      receipt_id:
+        description: Owner local Mac receipt asset ID
+        type: string
+        required: true
+      mac_sha:
+        description: Owner-verified stable Mac archive SHA-256
+        type: string
+        required: true
+      blood_mac_sha:
+        description: Owner-verified Blood mirror Mac archive SHA-256
+        type: string
+        required: true
+      receipt_sha:
+        description: Owner-verified local Mac receipt SHA-256
+        type: string
+        required: true
+      publish:
+        description: Explicitly sign and publish after verification (false is verification only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+# Use the same publication lock as the normal Blood workflow.
+concurrency:
+  group: blood-${{ github.ref }}-${{ inputs.publish && 'publish' || 'local-verify' }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify owner local Mac and official Linux package evidence
+    if: github.repository == 'wheregmis/threadlane' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == '1' && inputs.sha == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      verified_sha: ${{ steps.verify.outputs.verified_sha }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify exact authenticated artifacts without executing them
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.sha }}
+          LINUX_RUN: ${{ inputs.linux_run_id }}
+          STAGE: ${{ inputs.stage_id }}
+          MAC: ${{ inputs.mac_id }}
+          BLOOD_MAC: ${{ inputs.blood_mac_id }}
+          RECEIPT: ${{ inputs.receipt_id }}
+          MAC_SHA: ${{ inputs.mac_sha }}
+          BLOOD_MAC_SHA: ${{ inputs.blood_mac_sha }}
+          RECEIPT_SHA: ${{ inputs.receipt_sha }}
+        run: |
+          set -eu
+          python3 -B scripts/test_local_release.py
+          verified=$(python3 -B scripts/local-release-verify.py assemble \
+            --sha "$SOURCE_SHA" --linux-run-id "$LINUX_RUN" --stage-id "$STAGE" \
+            --mac-id "$MAC" --blood-mac-id "$BLOOD_MAC" --receipt-id "$RECEIPT" \
+            --mac-sha "$MAC_SHA" --blood-mac-sha "$BLOOD_MAC_SHA" --receipt-sha "$RECEIPT_SHA" \
+            --output package)
+          echo "verified_sha=$verified" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: verified-local-release
+          path: package
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Sign and publish verified package
+    if: inputs.publish && github.repository == 'wheregmis/threadlane' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == '1' && inputs.sha == github.sha
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          path: source
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: verified-local-release
+          path: package
+      - name: Revalidate exact verified package and current main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_SHA: ${{ needs.verify.outputs.verified_sha }}
+        run: |
+          python3 -B source/scripts/local-release-verify.py recheck --directory package --expected "$VERIFIED_SHA"
+          source/scripts/pack-blood.sh --manifest package
+      - run: cargo install --locked cargo-packager --version 0.11.8
+      - name: Sign and publish
+        working-directory: package
+        env:
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY }}
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cargo packager signer sign threadlane-release.json
+          cargo packager signer sign threadlane-blood-update.json
+          gh release download v0.1.84 --pattern 'threadlane-update.json*'
+          python3 ../source/scripts/publish_blood.py

@@ -9,6 +9,10 @@ on:
         description: Publish a release after all platform checks pass
         type: boolean
         default: false
+      local_mac_stage:
+        description: Validate and package both Linux platforms for an owner local-Mac release (never publishes)
+        type: boolean
+        default: false
       worker_target:
         description: Platform for validation-only developer worker artifact
         type: choice
@@ -45,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(github.event_name == 'workflow_dispatch' && ((inputs.publish || inputs.worker_target == 'all' || inputs.worker_target == '') && '["linux-x86_64","linux-arm64","macos-arm64"]' || format('["{0}"]', inputs.worker_target)) || '["linux-x86_64"]') }}
+        platform: ${{ fromJSON(github.event_name == 'workflow_dispatch' && (inputs.publish && '["linux-x86_64","linux-arm64","macos-arm64"]' || inputs.local_mac_stage && '["linux-x86_64","linux-arm64"]' || (inputs.worker_target == 'all' || inputs.worker_target == '') && '["linux-x86_64","linux-arm64","macos-arm64"]' || format('["{0}"]', inputs.worker_target)) || '["linux-x86_64"]') }}
     runs-on: ${{ matrix.platform == 'macos-arm64' && 'macos-15' || matrix.platform == 'linux-arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     steps:
@@ -132,6 +136,7 @@ jobs:
       - run: python3 -B scripts/test_provision_verifier_linux.py
       - run: python3 -B scripts/test-blood-cache.py
       - run: python3 -B scripts/test_publish_blood.py
+      - run: python3 -B scripts/test_local_release.py
       - run: scripts/test-ios-scroll-velocity.sh
       - name: Test macOS installer signature continuity
         if: runner.os == 'macOS'
@@ -152,7 +157,7 @@ jobs:
           python3 scripts/test-draft-publication.py blood/threadlane
           python3 scripts/test-draft-handoff.py blood/threadlane
       - uses: actions/upload-artifact@v7.0.2
-        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+        if: github.event_name == 'workflow_dispatch' && (inputs.publish || inputs.local_mac_stage) && github.ref == 'refs/heads/main'
         with:
           name: blood-${{ matrix.platform }}
           path: package
