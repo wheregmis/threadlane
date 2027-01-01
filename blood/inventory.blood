@@ -39,7 +39,7 @@ const INVENTORY_FORM: str = "\nReturn one JSON object before any normal threadla
 
 // Accept a complete report, not JSON fragments extracted from free prose.
 // The only alternative presentation is a single complete Markdown JSON fence.
-fn inventory_report(raw:str) -> Option<InventoryReport> {
+priv fn inventory_body(raw:str) -> Option<str> {
     let text=raw.trim()
     let start="```json\n"
     let end="\n```"
@@ -47,7 +47,46 @@ fn inventory_report(raw:str) -> Option<InventoryReport> {
         text=text[start.len()..text.len()-end.len()].trim()
     }
     if !text.starts_with("{") || !text.ends_with("}") {return .None}
+    .Some(text)
+}
+
+fn inventory_report(raw:str) -> Option<InventoryReport> {
+    let text=inventory_body(raw) ?? return .None
+    let bytes=std.bytes.of_str(text)
+    let fields=std.json.Cursor.new(bytes.view_of())
+    if !["items","review","handoff","issue","evidence","blocked"].any(|name| fields.field(name).is_some()) {return .None}
     std.json.decode<InventoryReport>(text)
+}
+
+// Missing fields are useful partial reports, but cannot authorize a separate
+// action. Pending labels still use the existing label/approval gate.
+fn inventory_action_shape(raw:str) -> bool {
+    let text=inventory_body(raw) ?? return false
+    let bytes=std.bytes.of_str(text)
+    let fields=std.json.Cursor.new(bytes.view_of())
+    fields.field("items").is_some() && fields.field("review").is_some() && (fields.field("handoff").is_some() || (fields.field("issue").is_some() && fields.field("evidence").is_some()))
+}
+
+fn inventory_action_problem(mut db:bsqlite.Database,r:Run,a:Answer) -> str needs {std.sys.Fs} fails {bsqlite.Error} {
+    // Classify with the existing exact scan and retained stable evidence,
+    // never with agent-provided counts or a guessed receipt.
+    if r.prompt.split(SCAN_MARK).len()!=2 {return "A current complete issue scan is required before requesting actions."}
+    let (_,_,output)=inventory_classify(mut db,r,Reply {status:DONE,output:a.message})?
+    let record=inventory_record(output) ?? return "Cannot verify inventory coverage before requesting actions."
+    if !record.scan.complete || !record.report.blocked.trim().is_empty() || record.report.review.trim().is_empty() {return "Finish the current inventory and review evidence before requesting actions."}
+    let ids=inventory_ids(record.scan)
+    let seen=Set.new<u64>()
+    for item in record.report.items {
+        if !ids.contains(item.issue) || seen.contains(item.issue) || item.checked.trim().is_empty() || !item.skipped.trim().is_empty() {return "Each current issue requires one checked disposition before requesting actions."}
+        if record.scan.unlabelled.contains(item.issue) {
+            let requested=a.proposals.any(|proposal| proposal.number==item.issue && !proposal.reason.trim().is_empty()) || a.plan.github.any(|deed| (deed.act=="label" || deed.act=="label_unlabelled") && deed.number==item.issue)
+            if item.labels!="pending" || (item.proposal==0 && !requested) {return "Unlabelled issues need their actual pending approval or reasoned triage evidence before requesting actions."}
+        } else if item.labels!="verified" {return "Verify labels on each checked issue before requesting actions."}
+        let _=seen.insert(item.issue)
+    }
+    if seen.len()!=ids.len() {return "Finish checking every current issue before requesting actions."}
+    if record.report.issue>0 && (!ids.contains(record.report.issue) || record.report.evidence.trim().is_empty()) || record.report.issue==0 && record.report.handoff.trim().is_empty() {return "Complete the workflow handoff disposition before requesting actions."}
+    ""
 }
 
 fn inventory_goal(goal: str) -> bool {
@@ -256,8 +295,54 @@ test "inventory accepts only one complete raw or fenced JSON report" {
     let fenced="```json\n$raw\n```"
     assert std.json.encode(inventory_report(raw)??InventoryReport {})==raw
     assert std.json.encode(inventory_report(" \n$fenced\n ")??InventoryReport {})==raw
-    for bad in ["Inventory:\n$raw","$raw\nDone","$raw $raw","```json\n$raw\n```\n```json\n$raw\n```","```text\n$raw\n```","[$raw]","```json\n$raw","issue:42,checked:yes"] {
+    assert inventory_action_shape(raw) && !inventory_action_shape("{\"review\":\"checked\"}")
+    for bad in ["{}","{\"unknown\":1}","Inventory:\n$raw","$raw\nDone","$raw $raw","```json\n$raw\n```\n```json\n$raw\n```","```text\n$raw\n```","[$raw]","```json\n$raw","issue:42,checked:yes"] {
         assert inventory_report(bad).is_none()
+    }
+}
+
+test "inventory permits only one complete trailing action envelope" {
+    let raw=std.json.encode(InventoryReport {review:"CI checked",handoff:"owned"})
+    let plan="```threadlane\n{}\n```"
+    let good=match read_inventory_answer("$raw\n$plan",[]) {.Ok(x)=>move x,.Err(_)=>fail bsqlite.Error.Io}
+    assert good.problem.is_empty() && good.message==raw
+    for bad in ["$raw\n```threadlane\n{}","$raw\n$plan\nExtra","$raw\n$plan\n$plan","$raw\n```threadlane\n{invalid}\n```","$raw\n$plan\n```json\n$raw\n```"] {
+        assert read_inventory_answer(bad,[]) is .Err(_)
+    }
+    // The exact existing read and owner decision paths can explain why
+    // evidence is needed before any final inventory report is possible.
+    let read="Checking PRs\n```threadlane\n{\"github\":[{\"act\":\"gh\",\"args\":[\"pr\",\"list\"]}]}\n```"
+    let a=match read_inventory_answer(read,[]) {.Ok(x)=>move x,.Err(_)=>fail bsqlite.Error.Io}
+    assert a.problem.is_empty() && reads_github(a.plan.github)
+    let ask="Need an owner choice\n```threadlane\n{\"ask\":\"Choose a repository?\",\"owner\":true}\n```"
+    let a=match read_inventory_answer(ask,[]) {.Ok(x)=>move x,.Err(_)=>fail bsqlite.Error.Io}
+    assert a.problem.is_empty() && a.plan.owner && just_asks(a.plan)
+}
+
+test "inventory action admission refuses missing coverage and malformed exact envelopes" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        let db=open_store("/format-coverage")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let _=insert_routine(mut db,Routine {project:1,rule:"every 1h",agent:"Codex",node:"Local"},"Open issue inventory",1)?
+        let s=State {projects:[],home:"/format-coverage",reads:Reads {known:true}}
+        let _=sync(mut db,mut s)?
+        let scan=InventoryScan {pages:[[42u64,43].to_vec()],complete:true}
+        let partial=std.json.encode(InventoryReport {items:[InventoryItem {issue:42,checked:"Checked",labels:"verified"}],review:"CI checked",handoff:"owned"})
+        let full=std.json.encode(InventoryReport {items:[InventoryItem {issue:42,checked:"Checked",labels:"verified"},InventoryItem {issue:43,checked:"Checked",labels:"verified"}],review:"CI checked",handoff:"owned"})
+        let action="```threadlane\n${std.json.encode(Plan {tasks:[Step {title:"Do not queue"}]})}\n```"
+        for output in ["{}\n$action","{\"unknown\":1}\n$action","{\"review\":\"CI checked\"}\n$action","$partial\n$action","$full\n$full\n$action","$full\n$action\nextra"] {
+            assert wake(mut db,s,s.routines[0],scan)?
+            let _=sync(mut db,mut s)?
+            let r=s.projects[0].runs[s.projects[0].runs.len()-1]
+            settle_lead(mut db,s,r,"/format-coverage/job",Reply {status:DONE,output:output.clone()})?
+            let _=sync(mut db,mut s)?
+            let done=s.projects[0].runs[s.projects[0].runs.len()-1]
+            let record=inventory_record(done.output) ?? fail bsqlite.Error.Io
+            assert !done.live && unfinished(done) && record.report.blocked.lower().contains("no actions")
+            assert s.projects[0].tasks.len()==1 && s.live.is_empty() && read_sql(mut db,"SELECT id FROM decisions",[])?.is_empty()
+        }
+        assert s.projects[0].runs.len()==6
     }
 }
 
