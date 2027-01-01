@@ -493,6 +493,45 @@ priv fn verifier_fixture_abort_owned(cmd:std.sys.Command,worker:str,home:str,pol
     !verifier_path_missing(used) && !verifier_path_missing("$job/claimed") && (child.try_wait() ?? .None).is_none()
 }
 
+// Bounded fixture event waits: never guess completion from elapsed time.
+// The test observes the exact command claim and live dedicated RPC until
+// cancellation is meaningful, the durable ACK, or the unknown terminal gap.
+priv fn verifier_fixture_wait_running(worker:str,home:str,poll:Exchange,used:str) -> bool needs {std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    let until=std.sys.Clock.now()+90000000000
+    let running_since=0u64
+    while std.sys.Clock.now()<until {
+        let current=verifier_native_exchange(worker,home,poll) ?? return false
+        if current.terminal.is_some() || (current.state!="starting" && current.state!="running") {return false}
+        if !verifier_path_missing(used) && current.state=="running" {
+            let now=std.sys.Clock.now()
+            if running_since==0 {running_since=now}
+            if now-running_since>=500000000 {return true}
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+priv fn verifier_fixture_wait_ack(worker:str,home:str,q:Exchange,root:str) -> bool needs {std.sys.Process,std.sys.Clock,std.sys.Fs,std.os.Libc} {
+    let until=std.sys.Clock.now()+5000000000
+    while std.sys.Clock.now()<until {
+        if verifier_fixture_ack(worker,home,q,root) {return true}
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+priv fn verifier_fixture_wait_unknown(worker:str,home:str,poll:Exchange) -> bool needs {std.sys.Process,std.sys.Clock} {
+    let until=std.sys.Clock.now()+5000000000
+    while std.sys.Clock.now()<until {
+        let current=verifier_native_exchange(worker,home,poll) ?? return false
+        if current.terminal.is_some() || current.observation.is_some() {return false}
+        if current.state=="unknown" {return true}
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
 // Explicit native fixture only. The caller provisions compiled private
 // reader helpers, a known compiler package and a fresh /home fixture root.
 // No runtime configuration or existing station home is read or changed.
@@ -717,14 +756,7 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
             assert started2.state=="starting" || started2.state=="running"
             let poll2=owner_frame(mut db,n2,"poll")? ?? fail bsqlite.Error.Corrupt
             let used="$root/${q2.id}/$VERIFIER_ID${verifier_command_token(f2.digest,"test")}/used"
-            let until=std.sys.Clock.now()+90000000000
-            while verifier_path_missing(used) && std.sys.Clock.now()<until {
-                let running=verifier_native_exchange(worker,home,poll2) ?? fail bsqlite.Error.Corrupt
-                assert running.terminal.is_none() && (running.state=="starting" || running.state=="running")
-                std.sys.Clock.sleep(std.time.millis(250))
-            }
-            assert !verifier_path_missing(used)
-            std.sys.Clock.sleep(std.time.millis(500))
+            assert verifier_fixture_wait_running(worker,home,poll2,used)
             assert owner_revoke(mut db,a,n2,unix_now().to_u64(),.DesktopGesture)?
             let cancel=owner_frame(mut db,n2,"cancel")? ?? fail bsqlite.Error.Corrupt
             let stopping=verifier_native_exchange(worker,home,cancel) ?? fail bsqlite.Error.Corrupt
@@ -736,13 +768,7 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
             let ack2=owner_frame(mut db,n2,"ack")? ?? fail bsqlite.Error.Corrupt
             // Terminal commit precedes release of the job lock by a few
             // instructions; retry ACK only, never the start.
-            let until2=std.sys.Clock.now()+5000000000
-            let acknowledged=false
-            while !acknowledged && std.sys.Clock.now()<until2 {
-                acknowledged=verifier_fixture_ack(worker,home,ack2,root)
-                if !acknowledged {std.sys.Clock.sleep(std.time.millis(50))}
-            }
-            assert acknowledged && verifier_station_slot(root)
+            assert verifier_fixture_wait_ack(worker,home,ack2,root) && verifier_station_slot(root)
             assert verifier_fixture_owner_ack(mut db,a,n2,worker,home,ack2,root)?
 
             // Simulate the durable start marker before process claim (not a
@@ -842,10 +868,7 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
             for kind in ["check","lint","test"] {assert verifier_path_missing("$root/${dirty.id}/$VERIFIER_ID${verifier_command_token(dirty_f.digest,kind)}")}
             assert save_projects(source_path,original)
             let dirty_ack=verifier_fixture_op(dirty,"ack")
-            let dirty_until=std.sys.Clock.now()+5000000000
-            let dirty_acked=false
-            while !dirty_acked && std.sys.Clock.now()<dirty_until {dirty_acked=verifier_fixture_ack(worker,home,dirty_ack,root);if !dirty_acked {std.sys.Clock.sleep(std.time.millis(50))}}
-            assert dirty_acked && verifier_station_slot(root)
+            assert verifier_fixture_wait_ack(worker,home,dirty_ack,root) && verifier_station_slot(root)
 
             // Actual fixed supervisor, deliberately short synthetic budget.
             // The member's bounded sleep outlasts this budget; no observation
@@ -859,10 +882,7 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
             let timed_f=timed.verifier ?? fail bsqlite.Error.Corrupt
             assert !verifier_path_missing("$root/${timed.id}/$VERIFIER_ID${verifier_command_token(timed_f.digest,"test")}/used")
             let timed_ack=verifier_fixture_op(timed,"ack")
-            let until3=std.sys.Clock.now()+5000000000
-            let timeout_acked=false
-            while !timeout_acked && std.sys.Clock.now()<until3 {timeout_acked=verifier_fixture_ack(worker,home,timed_ack,root);if !timeout_acked {std.sys.Clock.sleep(std.time.millis(50))}}
-            assert timeout_acked && verifier_station_slot(root)
+            assert verifier_fixture_wait_ack(worker,home,timed_ack,root) && verifier_station_slot(root)
 
             // Last, simulate an abrupt supervisor loss using the exact
             // owned child handle, never a guessed pid. The actual later
@@ -882,15 +902,7 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
             let lost_poll=verifier_fixture_op(lost,"poll")
             let lost_used="$lost_job/$VERIFIER_ID${verifier_command_token(lost_f.digest,"test")}/used"
             assert verifier_fixture_abort_owned(cmd,worker,home,lost_poll,lost_used,lost_job)
-            let unknown_until=std.sys.Clock.now()+5000000000
-            let unknowable=false
-            while !unknowable && std.sys.Clock.now()<unknown_until {
-                let current=verifier_native_exchange(worker,home,lost_poll) ?? fail bsqlite.Error.Corrupt
-                assert current.terminal.is_none() && current.observation.is_none()
-                unknowable=current.state=="unknown"
-                if !unknowable {std.sys.Clock.sleep(std.time.millis(50))}
-            }
-            assert unknowable && verifier_path_missing("$lost_job/terminal") && !verifier_station_slot(root)
+            assert verifier_fixture_wait_unknown(worker,home,lost_poll) && verifier_path_missing("$lost_job/terminal") && !verifier_station_slot(root)
             let not_replayed=verifier_native_exchange(worker,home,lost) ?? fail bsqlite.Error.Corrupt
             assert not_replayed.state=="unknown" && not_replayed.terminal.is_none()
             assert !verifier_fixture_ack(worker,home,verifier_fixture_op(lost,"ack"),root)
