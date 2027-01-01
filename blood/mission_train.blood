@@ -39,7 +39,7 @@ const TRAIN_BYTES:u64=536870912
 const TRAIN_ENTRIES:u64=16384
 const TRAIN_FREE_KB:u64=2097152
 const TRAIN_BRANCH:str="threadlane-mission-candidate"
-const TRAIN_POLICY:str="(version 1)\n(deny default)\n(allow process-exec (literal \"/Applications/Xcode.app/Contents/Developer/usr/bin/git\"))\n(allow process-fork)\n(allow file-read-metadata)\n(allow sysctl-read)\n(allow file-read* (literal \"/\") (subpath \"/System/Library\") (subpath \"/usr/lib\") (subpath \"/Applications/Xcode.app/Contents/Developer\") (subpath \"/private/var/db/dyld\") (subpath (param \"SOURCE\")) (subpath (param \"CANDIDATE\")) (literal \"/dev/null\"))\n(allow file-write* (subpath (param \"CANDIDATE\")) (literal \"/dev/null\"))\n(deny network*)"
+const TRAIN_POLICY:str="(version 1)\n(deny default)\n(allow process-exec (literal (param \"GIT\")))\n(allow process-fork)\n(allow file-read-metadata)\n(allow sysctl-read)\n(allow file-read* (literal \"/\") (subpath \"/System/Library\") (subpath \"/usr/lib\") (subpath (param \"XCODE\")) (subpath \"/private/var/db/dyld\") (subpath (param \"SOURCE\")) (subpath (param \"CANDIDATE\")) (literal \"/dev/null\"))\n(allow file-write* (subpath (param \"CANDIDATE\")) (literal \"/dev/null\"))\n(deny network*)"
 struct TrainSize {bytes:u64=0,entries:u64=0}
 fn train_size(path:str,depth:u64,mut total:TrainSize)->bool needs {std.sys.Fs} {
     if depth>32 || total.entries>=TRAIN_ENTRIES {return false}
@@ -75,7 +75,7 @@ fn train_tree_bytes(repo:str,head:str)->Option<u64> needs {std.sys.Fs,std.sys.Pr
     .Some(bytes)
 }
 fn train_preflight(home:str,repo:str,preview:MissionPreview)->str needs {std.sys.Fs,std.sys.Process} {
-    if !std.os.macos() || (std.sys.Fs.resolve(HOST_GIT_EXE) ?? "")!=HOST_GIT_EXE {return "Confined candidate execution is unavailable on this host."}
+    if !std.os.macos() || host_git_mac_exe().is_empty() {return "Confined candidate execution is unavailable on this host."}
     if !host_git_canonical_dir(home) || !host_git_canonical_dir(repo) || !host_git_canonical_dir("$repo/.git") || (std.sys.Fs.exists("$repo/.git/objects/info/alternates") ?? true) {return "A canonical local repository without alternates is required."}
     let size=TrainSize {}
     if !train_size("$repo/.git",0,mut size) {return "Source repository exceeds the bounded candidate size or uses unsupported files."}
@@ -90,8 +90,11 @@ fn train_preflight(home:str,repo:str,preview:MissionPreview)->str needs {std.sys
     if free_kb(home)<TRAIN_FREE_KB+estimated/1024 {return "Insufficient free disk space; 2 GiB must remain after the bounded estimate."}
     ""
 }
-fn train_command(source:str,candidate:str,args:Vec<str>)->std.sys.Command {
-    let words:Vec<str>=["/usr/bin/env","-i","PATH=/usr/bin:/bin","HOME=/nonexistent","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null","GIT_NO_REPLACE_OBJECTS=1","GIT_NO_LAZY_FETCH=1","GIT_TERMINAL_PROMPT=0","/usr/bin/sandbox-exec","-D","SOURCE=$source","-D","CANDIDATE=$candidate","-p",TRAIN_POLICY]
+fn train_command(source:str,candidate:str,args:Vec<str>)->std.sys.Command needs {std.sys.Fs} {
+    let exe=host_git_mac_exe()
+    if exe.is_empty() {return std.sys.argv_command(["/usr/bin/false"])}
+    let developer=host_git_mac_developer(exe)
+    let words:Vec<str>=["/usr/bin/env","-i","PATH=/usr/bin:/bin","HOME=/nonexistent","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null","GIT_NO_REPLACE_OBJECTS=1","GIT_NO_LAZY_FETCH=1","GIT_TERMINAL_PROMPT=0","/usr/bin/sandbox-exec","-D","GIT=$exe","-D","XCODE=$developer","-D","SOURCE=$source","-D","CANDIDATE=$candidate","-p",TRAIN_POLICY]
     for arg in args {words.push(arg.clone())}
     let cmd=std.sys.argv_command(words)
     cmd.stdout=.Capture
@@ -104,7 +107,9 @@ fn train_command(source:str,candidate:str,args:Vec<str>)->std.sys.Command {
 // source config, templates or global/system configuration.
 fn train_git(source:str,candidate:str,kind:str,oid:str="")->Reply needs {std.sys.Fs,std.sys.Process} {
     if !std.os.macos() || !host_git_canonical_dir(source) || !host_git_canonical_dir(candidate) || source==candidate || source.starts_with("$candidate/") || candidate.starts_with("$source/") {return workspace_problem("Invalid isolated candidate directories.")}
-    let words:Vec<str>=[HOST_GIT_EXE,"-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-c","protocol.allow=never","-c","commit.gpgsign=false","-c","maintenance.auto=false","-c","gc.auto=0","-c","user.name=Threadlane","-c","user.email=threadlane@localhost"]
+    let exe=host_git_mac_exe()
+    if exe.is_empty() {return workspace_problem("Confined Git unavailable.")}
+    let words:Vec<str>=[exe,"-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-c","protocol.allow=never","-c","commit.gpgsign=false","-c","maintenance.auto=false","-c","gc.auto=0","-c","user.name=Threadlane","-c","user.email=threadlane@localhost"]
     if kind=="init" {
         if !(std.sys.Fs.list(candidate) ?? return workspace_problem("Cannot read candidate folder.")).is_empty() {return workspace_problem("Candidate folder is not empty. No initialization repeated.")}
         words.push("-C");words.push(candidate.clone())
@@ -461,7 +466,7 @@ test "mission creates an isolated unverified candidate and never repeats a durab
         assert num_at(db.query("SELECT COUNT(*) FROM runs")?,0,0)==2
         // Even the fixed Git executable cannot write the authored repository
         // through the candidate sandbox, and arbitrary executables are denied.
-        let denied=execute(train_command(repo,train.directory,[HOST_GIT_EXE,"-C",repo.clone(),"config","core.missionMarker","forbidden"]))
+        let denied=execute(train_command(repo,train.directory,[host_git_mac_exe(),"-C",repo.clone(),"config","core.missionMarker","forbidden"]))
         assert denied.status!=DONE && git(repo,["config","--get","core.missionMarker"]).status!=DONE
         let shell=execute(train_command(repo,train.directory,["/bin/sh","-c","touch '${train.directory}/bad-marker'"]))
         assert shell.status!=DONE && !(std.sys.Fs.exists("${train.directory}/bad-marker") ?? true)

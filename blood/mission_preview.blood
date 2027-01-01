@@ -112,8 +112,9 @@ fn mission_depends(rows:Vec<MissionCandidate>,later:u64,earlier:u64)->bool {
 // shell. Only these exact structured reads can reach Git.
 fn mission_git_read(repo:str,kind:str,a:str="",b:str="")->Option<str> needs {std.sys.Fs,std.sys.Process} {
     if !std.os.macos() || !host_git_canonical_dir(repo) || !host_git_canonical_dir("$repo/.git") {return .None}
-    let exe=HOST_GIT_EXE
-    if (std.sys.Fs.resolve(exe) ?? "")!=exe || !((std.sys.Fs.lstat(exe) ?? return .None).kind is .File) {return .None}
+    let exe=host_git_mac_exe()
+    if exe.is_empty() {return .None}
+    let developer=host_git_mac_developer(exe)
     let args:Vec<str>=match kind {
         "diff"=>if valid_merge_oid(a) && valid_merge_oid(b) {["diff-tree","--no-commit-id","--no-ext-diff","--no-textconv","--no-renames","-r","--name-only","-z",a.clone(),b.clone(),"--"]} else {[]}
         "ancestor"=>if valid_merge_oid(a) && valid_merge_oid(b) {["merge-base","--is-ancestor",a.clone(),b.clone()]} else {[]}
@@ -122,7 +123,7 @@ fn mission_git_read(repo:str,kind:str,a:str="",b:str="")->Option<str> needs {std
         _=>[]
     }
     if args.is_empty() {return .None}
-    let words:Vec<str>=["/usr/bin/env","-i","PATH=/usr/bin:/bin","HOME=/nonexistent","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null","GIT_NO_LAZY_FETCH=1","GIT_NO_REPLACE_OBJECTS=1","GIT_OPTIONAL_LOCKS=0","GIT_TERMINAL_PROMPT=0","/usr/bin/sandbox-exec","-D","ROOT=$repo","-D","COMMON=$repo/.git","-D","WORK=$repo","-D","EMPTY=/nonexistent","-p",HOST_GIT_POLICY,exe,"-C",repo.clone(),"-c","protocol.allow=never","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","-c","core.commitGraph=false","-c","core.multiPackIndex=false"]
+    let words:Vec<str>=["/usr/bin/env","-i","PATH=/usr/bin:/bin","HOME=/nonexistent","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null","GIT_NO_LAZY_FETCH=1","GIT_NO_REPLACE_OBJECTS=1","GIT_OPTIONAL_LOCKS=0","GIT_TERMINAL_PROMPT=0","/usr/bin/sandbox-exec","-D","GIT=$exe","-D","XCODE=$developer","-D","ROOT=$repo","-D","COMMON=$repo/.git","-D","WORK=$repo","-D","EMPTY=/nonexistent","-p",HOST_GIT_POLICY,exe,"-C",repo.clone(),"-c","protocol.allow=never","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","-c","core.commitGraph=false","-c","core.multiPackIndex=false"]
     for arg in args {words.push(arg.clone())}
     let cmd=std.sys.argv_command(words)
     cmd.stdout=.Capture
@@ -259,7 +260,7 @@ fn mission_preview_panel(s:State,p:Project,m:Mission,mut v:ui.View<Msg>) {
             }
         }
     }
-    let shown=if m.job is .Some(job) && job.status=="complete" && job.revision==m.revision {job.result.clone()} else {s.mission_preview.clone()}
+    let shown=if m.job is .Some(job) && job.status=="complete" && mission_job_state_current(s,p,m,job) {job.result.clone()} else {s.mission_preview.clone()}
     if shown is .Some(preview) && preview.project==p.id {
         if preview.revision!=m.revision {para(mut v,"stale-preview","Mission changed. Reopen preview.",meta(mut v))}
         else if !preview.problem.is_empty() {para(mut v,"preview-problem",preview.problem,meta(mut v))}
@@ -371,6 +372,67 @@ test "mission preview reads real Git diffs, sequences dependencies and creates n
         let retried=mission_job_claim(mut db,1,retry_nonce,now+MISSION_JOB_START)? ?? fail bsqlite.Error.Corrupt
         assert mission_job_claim(mut db,1,retry_nonce,now+MISSION_JOB_START)?.is_none()
         assert mission_job_finish(mut db,retried,valid,now+MISSION_JOB_START)?
+        // The opt-in binary fixture is built from this exact source with only
+        // the held gate flipped in a separate private worktree. No production
+        // or live user board is used; the regular service test remains above.
+        let binary=std.os.env("THREADLANE_MISSION_E2E_BINARY") ?? ""
+        if !binary.is_empty() {
+            let issued=unix_now().to_u64()
+            let detached_nonce=workflow_hash("detached actual process")
+            let request=mission_job_prepare(mut db,1,revision,input,detached_nonce,issued,.DesktopGesture)?.job ?? fail bsqlite.Error.Corrupt
+            let wrong="$home/wrong-board"
+            std.sys.Fs.create_dir_mode(wrong,448u32)?
+            assert mission_job_spawn(wrong,binary,request)
+            std.sys.Clock.sleep(std.time.millis(200))
+            assert !(std.sys.Fs.exists("$wrong/threadlane.db") ?? true)
+            let pending=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(1))])?,0,0)) ?? fail bsqlite.Error.Corrupt
+            assert (pending.job ?? fail bsqlite.Error.Corrupt).status=="pending"
+            assert mission_job_spawn(home,binary,request)
+            let receipt:Option<MissionJob>=.None
+            for _ in 0..480u64 {
+                let saved=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(1))])?,0,0)) ?? fail bsqlite.Error.Corrupt
+                let job=saved.job ?? fail bsqlite.Error.Corrupt
+                if job.status=="complete" || job.status=="blocked" {receipt=.Some(job.clone());break}
+                std.sys.Clock.sleep(std.time.millis(250))
+            }
+            let done=receipt ?? fail bsqlite.Error.Corrupt
+            let _=dbg("Detached worker: ${done.status} ${done.problem}")
+            assert done.status=="complete" && done.nonce==detached_nonce && done.claimed>=issued
+            assert std.json.encode(done.result ?? fail bsqlite.Error.Corrupt)==std.json.encode(valid)
+            assert !(std.sys.Fs.exists("$home/.threadlane-mission-candidates") ?? true)
+            assert mission_job_spawn(home,binary,request)
+            std.sys.Clock.sleep(std.time.millis(200))
+            let after=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(1))])?,0,0)) ?? fail bsqlite.Error.Corrupt
+            let prior:Option<MissionJob>=.Some(done.clone())
+            assert std.json.encode(after.job)==std.json.encode(prior)
+            assert num_at(db.query("SELECT COUNT(*) FROM runs")?,0,0)==2
+        }
+        // Current and stale UI are based on the actual loaded board, including
+        // changed dependencies with unchanged mission revision.
+        let _=sync(mut db,mut s)?
+        s.now=unix_now()
+        let current=mission_of(s,1) ?? fail bsqlite.Error.Corrupt
+        let completed=current.job ?? fail bsqlite.Error.Corrupt
+        // The non-detached synthetic transition used a future fixture clock.
+        if s.now.to_u64()<completed.created {s.now=completed.created.to_i64()}
+        assert mission_job_state_current(s,s.projects[0],current,completed)
+        let stale_state=s.clone()
+        let bi=spot(stale_state.projects[0],b) ?? fail bsqlite.Error.Corrupt
+        stale_state.projects[0].tasks[bi].after=[a]
+        assert !mission_job_state_current(stale_state,stale_state.projects[0],current,completed)
+        s.desktop=true
+        s.view.mission_details=true
+        let scene=ui.Scene.open<Msg>(4096,1000.0,1600.0)
+        let sh=ui.Window.headless(.Dark)
+        let _=scene.step_with(s,mut sh,ui.OutlineText {},draw)
+        assert visible_copy(scene,"Source preview · complete",1000.0,1600.0)
+        assert visible_copy(scene,"Read-only integration order",1000.0,1600.0)
+        s.projects[0].tasks[spot(s.projects[0],b) ?? fail bsqlite.Error.Corrupt].after=[a]
+        scene.invalidate()
+        let _=scene.step_with(s,mut sh,ui.OutlineText {},draw)
+        assert visible_copy(scene,"Source preview · stale",1000.0,1600.0)
+        assert !visible_copy(scene,"Read-only integration order",1000.0,1600.0)
+
 
 
         let _=run_sql(mut db,"UPDATE tasks SET after=? WHERE id=?",[txt(std.json.encode([a].to_vec())),num(b)])?

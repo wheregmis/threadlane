@@ -37,6 +37,32 @@ fn mission_job_inflight(job:MissionJob,now:u64)->bool {
     if job.status=="pending" {return now-job.created<MISSION_JOB_START && now<job.expires}
     now<job.expires
 }
+// Presentation is based on the current board snapshot, not merely the
+// mission revision: new attempts/dependency edits can stale a prior receipt.
+fn mission_job_state_current(s:State,p:Project,m:Mission,job:MissionJob)->bool {
+    if p.id!=job.project || p.directory!=job.repo || !p.others.is_empty() || p.gone_as!=0 || m.revision!=job.revision || s.now<0 || s.now.to_u64()<job.created || s.now.to_u64()>=job.expires || s.now.to_u64()>=m.deadline || (m.phase!="active" && m.phase!="paused") {return false}
+    if job.pins.is_empty() || job.pins.len()>8 {return false}
+    for pin in job.pins {
+        let k=spot(p,pin.task) ?? return false
+        if p.tasks[k].gone!=0 || p.tasks[k].after!=pin.after || m.corrections.any(|c| c.task==pin.task && c.status=="requested") {return false}
+        let path=mission_path_state(s,pin.task)
+        if !path.valid || !mission_member(m,path) || path.ids!=pin.ancestry {return false}
+        let exact=mission_exact_state(s,p,k) ?? return false
+        if !mission_same(exact,pin.exact) || !m.checkpoints.any(|c| mission_same(c,exact)) || !m.touches.any(|t| t.task==pin.task && t.paths==pin.declared) {return false}
+    }
+    true
+}
+// Same dedicated detached process path used by the native gesture and the
+// disposable binary E2E. The child's board and minimal environment are explicit;
+// never inherit provider/API credentials or a different active space.
+fn mission_job_spawn(home:str,executable:str,job:MissionJob)->bool needs {std.sys.Fs,std.sys.Process} {
+    if !host_git_canonical_dir(home) || !workflow_digest_ok(job.nonce) {return false}
+    let exe=std.sys.Fs.resolve(executable) ?? return false
+    let meta=std.sys.Fs.lstat(exe) ?? return false
+    if !(meta.kind is .File) || meta.mode&0o111u16==0 {return false}
+    let cmd=std.sys.argv_command(["/usr/bin/env","-i","HOME=$home","THREADLANE_BLOOD_HOME=$home","PATH=/usr/bin:/bin",exe,"--mission-preview-job","${job.project}:${job.nonce}"])
+    detached(cmd)
+}
 priv fn mission_job_ids(input:str)->Option<Vec<u64>> {
     if input.len()>300 {return .None}
     let ids:Vec<u64>=[]
@@ -173,5 +199,5 @@ fn mission_preview_native(mut db:bsqlite.Database,mut s:State) needs {std.sys.Fs
     let request=mission_job_prepare(mut db,draft.project,draft.revision,draft.text,nonce,unix_now().to_u64(),.DesktopGesture)?
     let job=request.job ?? {s.view.notice=request.problem.clone();return}
     let _=load_options(mut db,mut s)?
-    s.view.notice=if own_process("--mission-preview-job","${job.project}:${job.nonce}") {"Reading exact sources in the background."} else {"Could not start the preview worker. The intent will not replay automatically."}
+    s.view.notice=if mission_job_spawn(s.home,own_path(),job) {"Reading exact sources in the background."} else {"Could not start the preview worker. The intent will not replay automatically."}
 }
