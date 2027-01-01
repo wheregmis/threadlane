@@ -30,7 +30,8 @@ priv fn link_pinned_review_task(mut db: bsqlite.Database, s:State, project: u64,
     let by=p.runs[last_work(p,at) ?? return false]
     if by.id<=author.id || by.role!="Reviewer" || by.stop || (!by.live && by.status!=DONE) || (!by.delegated.is_empty() && by.delegated!="review") || !by.prompt.ends_with(VERDICT_FORM) {return false}
     let key="auto-review-outcome:$owner"
-    let saved=std.json.decode<AutoReviewOutcome>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)) ?? return false
+    let raw_saved=text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)
+    let saved=std.json.decode<AutoReviewOutcome>(raw_saved) ?? return false
     if !saved.required || saved.head!=head || saved.run!=author.id || saved.author_digest.is_empty() || saved.author_digest!=review_author_digest(author) || stored_review_author_digest(mut db,author.id)?!=saved.author_digest {return false}
     let others=read_sql(mut db,"SELECT name,value FROM options WHERE name LIKE 'auto-review-outcome:%'",[])?
     for i in 0..others.len() {
@@ -44,12 +45,12 @@ priv fn link_pinned_review_task(mut db: bsqlite.Database, s:State, project: u64,
     if saved.reviewer_run>0 && saved.public_pin.is_empty() && saved.public_run==0 && spot(p,saved.queued) is .Some(old_at) && review_pin(p.tasks[old_at].base) is .Some((old_repo,old_number,old_head,_)) {
         let old=p.runs[last_work(p,old_at) ?? return false]
         if old_repo!=repo || old_number!=number || old_head!=head || saved.reviewed_head!=head || !one_of(["Ready","Not ready"],saved.verdict) || old.id!=saved.reviewer_run || old.id<=author.id || old.live || old.stop || old.status!=DONE || old.role!="Reviewer" || child==saved.queued || !by.live || by.id<=old.id {return false}
+        if !read_sql(mut db,"SELECT 1 FROM runs WHERE live=1 AND publish=1 AND task IN (?,?) LIMIT 1",[num(saved.queued),num(saved.publication_review)])?.is_empty() {return false}
         if saved.publication_review>0 && saved.publication_review!=child && !read_sql(mut db,"SELECT 1 FROM runs WHERE task=? AND live=1 LIMIT 1",[num(saved.publication_review)])?.is_empty() {return false}
         let archive="retired-public-review:$owner:${saved.reviewer_run}"
-        let receipt=std.json.encode(saved)
         let kept=read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(archive)])?
-        if !kept.is_empty() && text_at(kept,0,0)!=receipt {return false}
-        set_option(mut db,archive,receipt)?
+        if !kept.is_empty() && text_at(kept,0,0)!=raw_saved {return false}
+        set_option(mut db,archive,raw_saved)?
         saved.reviewer_run=0
         saved.reviewed_head=""
         saved.verdict=""

@@ -426,10 +426,10 @@ test "cross-worker published author manual exact PR review links once and resolv
         assert (std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? AutoReviewOutcome {}).verdict=="Ready"
         // Simulate an older saved public primary without the newly durable
         // immutable pin/run. The old verdict is now held rather than trusted.
-        let legacy=done_link.clone()
-        legacy.public_pin=""
-        legacy.public_run=0
-        let legacy_json=std.json.encode(legacy)
+        // Deliberately use the historical JSON shape and noncanonical
+        // whitespace, with no newly introduced pin/run fields at all.
+        let legacy_json="{ \"run\":${done_link.run},\"rev\":${done_link.rev},\"head\":${std.json.encode(done_link.head)},\"reason\":${std.json.encode(done_link.reason)},\"queued\":${done_link.queued},\"reviewer_run\":${done_link.reviewer_run},\"reviewed_head\":${std.json.encode(done_link.reviewed_head)},\"verdict\":${std.json.encode(done_link.verdict)},\"author_digest\":${std.json.encode(done_link.author_digest)},\"required\":true,\"proof\":${std.json.encode(done_link.proof)},\"publication_review\":0 }"
+        assert !legacy_json.contains("public_pin") && !legacy_json.contains("public_run")
         set_option(mut db,"auto-review-outcome:$task",legacy_json)?
         let _=sync(mut db,mut s)?
         assert !finished(s.projects[0],0) && unmet(s.projects[0],spot(s.projects[0],dependent) ?? fail bsqlite.Error.Io)=="T-$task"
@@ -443,11 +443,26 @@ test "cross-worker published author manual exact PR review links once and resolv
         let fresh=s.projects[0].runs[last_work(s.projects[0],fresh_at) ?? fail bsqlite.Error.Io].clone()
         assert fresh.id>rv.id && fresh.live
         for bad in [ReviewLive {cross_repo:true,..live.clone()},ReviewLive {base:head.clone(),..live.clone()},ReviewLive {head_branch:"foreign",..live.clone()}] {assert !link_pinned_review_task(mut db,s,1,pin,fresh_id,bad)?}
+        // Neither an old primary publication nor a publication on the same
+        // fresh candidate may be stranded by superseding the legacy link.
+        let old_post=enqueue(mut db,review_id,Run {task:0,agent:"Codex",node:"Local",status:"",publish:true})?
+        assert old_post>0 && !link_pinned_review_task(mut db,s,1,pin,fresh_id,live)?
+        let _=sync(mut db,mut s)?
+        assert option_of(s,"auto-review-outcome:$task")==legacy_json && option_of(s,"retired-public-review:$task:${rv.id}").is_empty()
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=? WHERE id=?",[txt(DECLINED),num(old_post)])?
+        let fresh_post=enqueue(mut db,fresh_id,Run {task:0,agent:"Codex",node:"Local",status:"",publish:true})?
+        assert fresh_post>0
+        let prior_with_publication=legacy_json.replace("\"publication_review\":0","\"publication_review\":$fresh_id")
+        set_option(mut db,"auto-review-outcome:$task",prior_with_publication)?
+        assert !link_pinned_review_task(mut db,s,1,pin,fresh_id,live)?
+        let _=sync(mut db,mut s)?
+        assert option_of(s,"auto-review-outcome:$task")==prior_with_publication && option_of(s,"retired-public-review:$task:${rv.id}").is_empty()
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=? WHERE id=?",[txt(DECLINED),num(fresh_post)])?
         assert link_pinned_review_task(mut db,s,1,pin,fresh_id,live)?
         let _=sync(mut db,mut s)?
         let rebound=s.projects[0].tasks[0].review_link ?? fail bsqlite.Error.Io
         assert rebound.queued==fresh_id && rebound.public_pin==pin && rebound.public_run==fresh.id && rebound.reviewer_run==0 && rebound.verdict.is_empty() && rebound.reviewed_head.is_empty() && !finished(s.projects[0],0)
-        assert option_of(s,"retired-public-review:$task:${rv.id}")==legacy_json
+        assert option_of(s,"retired-public-review:$task:${rv.id}")==prior_with_publication
         // The old completion remains historical and cannot restore authority.
         record_task_verdict(mut db,rv,good,true)?
         let _=sync(mut db,mut s)?
@@ -457,7 +472,7 @@ test "cross-worker published author manual exact PR review links once and resolv
         let _=sync(mut db,mut s)?
         assert finished(s.projects[0],0) && unmet(s.projects[0],spot(s.projects[0],dependent) ?? fail bsqlite.Error.Io).is_empty()
         assert (s.projects[0].tasks[0].review_link ?? AutoReviewOutcome {}).reviewer_run==fresh.id
-        assert option_of(s,"retired-public-review:$task:${rv.id}")==legacy_json
+        assert option_of(s,"retired-public-review:$task:${rv.id}")==prior_with_publication
     }
 }
 
