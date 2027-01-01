@@ -473,7 +473,7 @@ test "mission preview reads real Git diffs, sequences dependencies and creates n
             std.sys.Fs.create_dir_mode(wrong,448u32)?
             // These are negative worker CLI probes, not owner gestures. Wait
             // for the real exit instead of assuming 200 ms was sufficient.
-            for board in [wrong,home] {
+            for board in [wrong.clone(),home.clone()] {
                 let cmd=std.sys.argv_command(["/usr/bin/env","-i","HOME=$board","THREADLANE_BLOOD_HOME=$board","PATH=/usr/bin:/bin",binary.clone(),"--mission-preview-job","${request.project}:${request.nonce}"])
                 std.sys.timeout(mut cmd,15000000000)
                 let refused=std.sys.run_bytes(cmd,4096)?
