@@ -87,6 +87,26 @@ requests for external actions stop with an explicit reason; a fresh stage
 or separately authorized ordinary task is required. No approval is granted
 by a stage receipt.
 
+**Local host-check groundwork (P1.2a, inert).** Typed profile and command
+result shapes distinguish actual observed executable exit, counts and test
+selection digest/platform from agent-reported text. Database claim/settle
+regressions cover cancellation, stale sources and duplicate attempts. Native
+fixtures exercise the fixed Blood 0.0.28 command output and restricted Mac
+sandbox using fresh fictional command trees. These are proof primitives and
+tests only: no owner capture feature, authenticated owner capability, runtime
+launcher, current-pass display or automatic advancement exists. A matching
+receipt shape is not proof of execution, owner approval or intended coverage.
+
+Before wiring capture, add an authenticated owner action/profile, constrained
+Git provenance and per-command materialization (no unsandboxed hooks, filters,
+fsmonitor, external config, symlink/hardlink aliases or generated/ignored
+inputs), executable/dependency identity, and revalidation of the exact current
+source. Prove bounded supervised lifecycle, cancellation, restart and safe
+recovery of an uncertain owned claim without blind PID kills or automatic
+retry. Time/output tests are not an adversarial CPU/disk quota. Until then,
+host validation remains manual, and the existing independent review and
+permission gates are unchanged.
+
 ### 2. Bounded automatic progression and repair
 
 - [ ] Add an explicit, owner-selected auto-advance mode to a workflow
