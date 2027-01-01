@@ -16,6 +16,7 @@ namespace threadlane
     claims:Vec<u64>=[]
     phase:str="active"
     @std.Json(omit_empty) train:Option<MissionTrain>=.None
+    @std.Json(omit_empty) job:Option<MissionJob>=.None
     @std.Json(omit_empty) touches:Vec<MissionTouch>=[]
     @std.Json(omit_empty) checkpoints:Vec<MissionCheckpoint>=[]
     @std.Json(omit_empty) corrections:Vec<MissionCorrection>=[]
@@ -234,6 +235,10 @@ fn mission_panel(s:State,p:Project,mut v:ui.View<Msg>) {
             if s.view.mission_details {
                 mission_detail(s,p,m,mut v)
                 if owner {
+                    if m.job is .Some(job) {
+                        let phase=if job.revision!=m.revision {"stale"} else if (job.status=="pending" || job.status=="running") && !mission_job_inflight(job,s.now.to_u64()) {"interrupted or stale"} else {job.status.clone()}
+                        para(mut v,"preview-job","Source preview · $phase. ${job.problem} No automatic replay.",meta(mut v))
+                    }
                     para(mut v,"preview-held","Integration preview and candidate execution are held pending a confined background worker.",meta(mut v))
                     mission_preview_panel(s,p,m,mut v)
                 }

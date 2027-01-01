@@ -1291,6 +1291,10 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             let away = far_of(state.home)
             // These native window actions deliberately never enter act(),
             // generic Option, a linked Wish or the phone action channel.
+            if msg is .MissionPreviewRun {
+                if away.is_none() {mission_preview_native(mut db,mut state) catch {e=>state.view.notice=bsqlite.error_text(e)}}
+                return
+            }
             if msg is .VerifyStage(id,stage,scope) {
                 if away.is_none() {verifier_preview_open(mut db,mut state,id,stage,scope,mut verifier_lookup,mut verifier_buf) catch {e=>state.view.notice=bsqlite.error_text(e)}}
                 return

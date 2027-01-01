@@ -1,0 +1,177 @@
+namespace threadlane
+
+// Initial background worker handles read-only previews only. Do not enable a
+// native launch control until the final strict reader and actual process entry
+// have been validated together. This is not a generic board action or scheduler.
+const MISSION_PREVIEW_ENABLED:bool=false
+const MISSION_JOB_START:u64=120
+const MISSION_JOB_LIFE:u64=2400
+const MISSION_JOB_RESULT_BYTES:u64=262144
+priv enum MissionJobOrigin {DesktopGesture,Linked,Phone,Agent,Generic,Unknown}
+
+@derive(std.Json) struct MissionJobPin {
+    task:u64
+    exact:MissionCheckpoint
+    ancestry:Vec<u64>
+    after:Vec<u64>
+    declared:Vec<str>
+}
+@derive(std.Json) struct MissionJob {
+    project:u64
+    revision:u64
+    nonce:str
+    repo:str
+    created:u64
+    expires:u64
+    status:str="pending"
+    claimed:u64=0
+    pins:Vec<MissionJobPin>
+    result:Option<MissionPreview>=.None
+    problem:str=""
+}
+struct MissionJobRequest {job:Option<MissionJob>=.None,problem:str=""}
+
+fn mission_job_inflight(job:MissionJob,now:u64)->bool {
+    if job.status!="pending" && job.status!="running" {return false}
+    if now<job.created {return true}
+    if job.status=="pending" {return now-job.created<MISSION_JOB_START && now<job.expires}
+    now<job.expires
+}
+priv fn mission_job_ids(input:str)->Option<Vec<u64>> {
+    if input.len()>300 {return .None}
+    let ids:Vec<u64>=[]
+    for raw in input.split(",") {
+        let word=raw.trim()
+        if !word.starts_with("T-") {return .None}
+        let id=std.json.decode<u64>(word[2..word.len()].clone()) ?? return .None
+        if id==0 || ids.contains(id) || ids.len()>=8 {return .None}
+        ids.push(id)
+    }
+    if ids.is_empty() {return .None}
+    .Some(ids)
+}
+priv fn mission_job_pins(mut db:bsqlite.Database,m:Mission,ids:Vec<u64>)->Option<Vec<MissionJobPin>> needs {std.sys.Fs} fails {bsqlite.Error} {
+    if ids.is_empty() || ids.len()>8 {return .None}
+    let row=read_sql(mut db,"SELECT directory,others FROM projects WHERE id=? AND gone=0",[num(m.project)])?
+    if row.len()!=1 || text_at(row,0,0).is_empty() || !(std.json.decode<Vec<str>>(text_at(row,0,1)) ?? return .None).is_empty() {return .None}
+    let pins:Vec<MissionJobPin>=[]
+    for task in ids {
+        if task==0 || pins.any(|p| p.task==task) || m.corrections.any(|c| c.task==task && c.status=="requested") {return .None}
+        let ancestry=mission_path_db(mut db,task)?
+        if !ancestry.valid || !mission_member(m,ancestry) {return .None}
+        let run=num_at(read_sql(mut db,"SELECT COALESCE(MAX(id),0) FROM runs WHERE task=? AND publish=0",[num(task)])?,0,0)
+        let exact=mission_exact_db(mut db,m.project,task,run)? ?? return .None
+        if exact.node!="Local" || !m.checkpoints.any(|c| mission_same(c,exact)) {return .None}
+        let deps=std.json.decode<Vec<u64>>(text_at(read_sql(mut db,"SELECT after FROM tasks WHERE id=? AND project=? AND gone=0",[num(task),num(m.project)])?,0,0)) ?? return .None
+        if !deps.all(|id| ids.contains(id)) {return .None}
+        let touches=m.touches.filter(|item| item.task==task)
+        if touches.len()!=1 || touches[0].paths.is_empty() {return .None}
+        pins.push(MissionJobPin {task,exact,ancestry:ancestry.ids.clone(),after:deps,declared:touches[0].paths.clone()})
+    }
+    .Some(pins)
+}
+priv fn mission_job_current(mut db:bsqlite.Database,m:Mission,j:MissionJob,now:u64)->bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    if m.project!=j.project || m.revision!=j.revision || (m.phase!="active" && m.phase!="paused") || now>=m.deadline || now<j.created || now<j.claimed || now>=j.expires || !workflow_digest_ok(j.nonce) || j.created>253402300799-MISSION_JOB_LIFE || j.expires!=j.created+MISSION_JOB_LIFE {return false}
+    if text_at(read_sql(mut db,"SELECT directory FROM projects WHERE id=? AND gone=0",[num(m.project)])?,0,0)!=j.repo {return false}
+    let ids:Vec<u64>=[]
+    for pin in j.pins {ids.push(pin.task)}
+    let pins=mission_job_pins(mut db,m,ids)? ?? return false
+    std.json.encode(pins)==std.json.encode(j.pins)
+}
+// Call only from the native desktop gesture seam (not act/Option/Wish).
+priv fn mission_job_prepare(mut db:bsqlite.Database,project:u64,revision:u64,input:str,nonce:str,now:u64,origin:MissionJobOrigin)->MissionJobRequest needs {std.sys.Fs} fails {bsqlite.Error} {
+    if !(origin is .DesktopGesture) || !workflow_digest_ok(nonce) || now==0 || now>253402300799-MISSION_JOB_LIFE {return MissionJobRequest {problem:"An exact native owner preview gesture is required."}}
+    let ids=mission_job_ids(input) ?? return MissionJobRequest {problem:"Select 1–8 distinct recorded task IDs."}
+    db.transaction_immediate {mut tx=>
+        let m=std.json.decode<Mission>(text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(mission_key(project))])?,0,0)) ?? return MissionJobRequest {problem:"Mission missing."}
+        if m.project!=project || m.revision!=revision || (m.phase!="active" && m.phase!="paused") || now>=m.deadline {return MissionJobRequest {problem:"Mission changed or ended."}}
+        if m.job is .Some(old) {
+            if old.nonce==nonce || mission_job_inflight(old,now) {return MissionJobRequest {problem:"A preview is already pending or running."}}
+        }
+        let pins=mission_job_pins(mut tx,m,ids)? ?? return MissionJobRequest {problem:"Select current Local checkpoints with declared paths and exact dependencies."}
+        let repo=text_at(read_sql(mut tx,"SELECT directory FROM projects WHERE id=? AND gone=0",[num(project)])?,0,0)
+        let job=MissionJob {project,revision,nonce:nonce.clone(),repo,created:now,expires:now+MISSION_JOB_LIFE,pins}
+        m.job=.Some(job.clone())
+        set_option(mut tx,mission_key(project),std.json.encode(m))?
+        MissionJobRequest {job:.Some(job)}
+    }?
+}
+priv fn mission_job_claim(mut db:bsqlite.Database,project:u64,nonce:str,now:u64)->Option<MissionJob> needs {std.sys.Fs} fails {bsqlite.Error} {
+    db.transaction_immediate {mut tx=>
+        let m=std.json.decode<Mission>(text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(mission_key(project))])?,0,0)) ?? return .None
+        let job=(m.job ?? return .None).clone()
+        if job.project!=project || job.nonce!=nonce || job.status!="pending" || job.claimed!=0 || job.result.is_some() {return .None}
+        if now<job.created || now-job.created>=MISSION_JOB_START || !mission_job_current(mut tx,m,job,now)? {
+            job.status="blocked";job.problem="Preview intent expired or its exact sources changed; request a new preview."
+            m.job=.Some(job)
+            set_option(mut tx,mission_key(project),std.json.encode(m))?
+            return .None
+        }
+        job.status="running";job.claimed=now
+        m.job=.Some(job.clone())
+        set_option(mut tx,mission_key(project),std.json.encode(m))?
+        .Some(job)
+    }?
+}
+priv fn mission_job_preview_matches(job:MissionJob,result:MissionPreview)->bool {
+    if std.json.encode(result).len()>MISSION_JOB_RESULT_BYTES || result.project!=job.project || result.revision!=job.revision || !result.problem.is_empty() || result.sources.len()!=job.pins.len() || result.sources.is_empty() || !valid_merge_oid(result.base) {return false}
+    for pin in job.pins {
+        let rows=result.sources.filter(|source| source.task==pin.task)
+        if rows.len()!=1 {return false}
+        let x=rows[0]
+        if !mission_same(x.exact,pin.exact) || x.ancestry!=pin.ancestry || x.after!=pin.after || x.declared!=pin.declared || x.exact.proof.base!=result.base || !valid_merge_oid(x.start) || x.changed.is_empty() || x.changed.len()>128 || !x.changed.all(|path| mission_path_ok(path) && x.declared.any(|prefix| mission_path_covers(prefix,path))) {return false}
+    }
+    true
+}
+priv fn mission_job_finish(mut db:bsqlite.Database,job:MissionJob,result:MissionPreview,now:u64)->bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    db.transaction_immediate {mut tx=>
+        let m=std.json.decode<Mission>(text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(mission_key(job.project))])?,0,0)) ?? return false
+        let saved=(m.job ?? return false).clone()
+        if job.status!="running" || std.json.encode(saved)!=std.json.encode(job) {return false}
+        if !mission_job_current(mut tx,m,job,now)? {
+            saved.status="blocked";saved.problem="Mission or exact sources changed while reading; no preview accepted."
+        } else if !mission_job_preview_matches(job,result) {
+            saved.status="blocked";saved.problem=if result.problem.is_empty() {"Exact preview result did not match its owner intent."} else {short_label(result.problem,1200)}
+        } else {
+            saved.status="complete";saved.result=.Some(result.clone())
+        }
+        m.job=.Some(saved)
+        set_option(mut tx,mission_key(job.project),std.json.encode(m))?
+        true
+    }?
+}
+// A one-shot, local-only background process. No candidate, model execution,
+// provider setup, check, remote transport or other authority is available here.
+fn mission_job_run(mut db:bsqlite.Database,home:str,project:u64,nonce:str)->bool needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc} fails {bsqlite.Error} {
+    if !host_git_canonical_dir(home) || !std.os.macos() {return false}
+    let job=mission_job_claim(mut db,project,nonce,unix_now().to_u64())? ?? return false
+    let names:Vec<str>=[]
+    for pin in job.pins {names.push("T-${pin.task}")}
+    let result=if !host_git_canonical_dir(job.repo) {MissionPreview {project,revision:job.revision,problem:"Canonical Local repository required."}} else {mission_preview(mut db,home,project,job.revision,std.text.join(names,",")) catch {e=>MissionPreview {project,revision:job.revision,problem:"Confined preview could not finish."}}}
+    mission_job_finish(mut db,job,result,unix_now().to_u64())?
+}
+fn mission_preview_worker(raw:str)->u8 needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.os.Libc} {
+    if !MISSION_PREVIEW_ENABLED || from_agent() || !std.os.macos() || raw.len()>100 {return 2u8}
+    let parts=raw.split(":")
+    if parts.len()!=2 || !workflow_digest_ok(parts[1]) {return 2u8}
+    let project=std.json.decode<u64>(parts[0]) ?? return 2u8
+    let home=base_dir()
+    if project==0 || !host_git_canonical_dir(home) || far_of(home).is_some() || !((std.sys.Fs.lstat("$home/threadlane.db") ?? return 2u8).kind is .File) {return 2u8}
+    let db=open_store(home) ?? return 2u8
+    defer bsqlite.Database.close(move db)
+    if mission_job_run(mut db,home,project,parts[1]) ?? false {0u8} else {2u8}
+}
+// Native-only gesture seam, outside act() and linked/phone routing. The
+// launch remains disabled until exact final reader/process validation.
+fn mission_preview_native(mut db:bsqlite.Database,mut s:State) needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Random} fails {bsqlite.Error} {
+    if !MISSION_PREVIEW_ENABLED {s.view.notice="Exact source preview is held pending final background reader validation.";return}
+    if !s.desktop || from_agent() || far_of(s.home).is_some() || linked(s).is_some() || s.project>=s.projects.len() || s.view.page!=.Tasks || s.task.is_some() {return}
+    let draft=s.view.mission_preview_draft ?? return
+    if draft.project!=s.projects[s.project].id || s.projects[s.project].gone_as!=0 {return}
+    let random=std.sys.Random.bytes(32) ?? {s.view.notice="Cannot allocate an exact preview.";return}
+    let nonce=std.enc.hex_str(random.view_of())
+    let request=mission_job_prepare(mut db,draft.project,draft.revision,draft.text,nonce,unix_now().to_u64(),.DesktopGesture)?
+    let job=request.job ?? {s.view.notice=request.problem.clone();return}
+    let _=load_options(mut db,mut s)?
+    s.view.notice=if own_process("--mission-preview-job","${job.project}:${job.nonce}") {"Reading exact sources in the background."} else {"Could not start the preview worker. The intent will not replay automatically."}
+}

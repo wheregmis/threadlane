@@ -25,7 +25,7 @@ namespace threadlane
     declared:Vec<str>=[]
     changed:Vec<str>=[]
 }
-struct MissionPreview {
+@derive(std.Json) struct MissionPreview {
     project:u64
     revision:u64
     base:str=""
@@ -259,7 +259,8 @@ fn mission_preview_panel(s:State,p:Project,m:Mission,mut v:ui.View<Msg>) {
             }
         }
     }
-    if s.mission_preview is .Some(preview) && preview.project==p.id {
+    let shown=if m.job is .Some(job) && job.status=="complete" && job.revision==m.revision {job.result.clone()} else {s.mission_preview.clone()}
+    if shown is .Some(preview) && preview.project==p.id {
         if preview.revision!=m.revision {para(mut v,"stale-preview","Mission changed. Reopen preview.",meta(mut v))}
         else if !preview.problem.is_empty() {para(mut v,"preview-problem",preview.problem,meta(mut v))}
         else {
@@ -288,7 +289,7 @@ test "mission preview reads real Git diffs, sequences dependencies and creates n
         let a=add_task(mut db,1,"First writer",TASK,[])?
         let b=add_task(mut db,1,"Second writer",TASK,[])?
         let draft=MissionDraft {project:1,goal:"Build two files",scope:"Repository",stop:"Owner review",links:"T-$a,T-$b"}
-        assert mission_create(mut db,draft,100)?.is_empty()
+        assert mission_create(mut db,draft,unix_now().to_u64())?.is_empty()
         assert mission_touch_save(mut db,1,1,a,"../escape",101)?.contains("literal")
         assert mission_touch_save(mut db,1,1,a,"src",101)?.is_empty()
         assert mission_touch_save(mut db,1,2,b,"src",102)?.is_empty()
@@ -328,6 +329,50 @@ test "mission preview reads real Git diffs, sequences dependencies and creates n
         let valid=mission_preview(mut db,home,1,revision,input)?
         assert valid.problem.is_empty() && valid.sources.len()==2 && valid.sources[0].task==a && valid.sources[1].task==b
         assert valid.sources[0].changed==["src/file-$a.txt"].to_vec()
+        // Actual strict preview service runs under the separately claimed
+        // durable request, not a fabricated precomputed result or task run.
+        let now=unix_now().to_u64()
+        let nonce=workflow_hash("preview request")
+        let denied:Vec<MissionJobOrigin>=[.Linked,.Phone,.Agent,.Generic,.Unknown]
+        for origin in denied {
+            assert mission_job_prepare(mut db,1,revision,input,nonce,now,origin)?.job.is_none()
+        }
+        assert mission_job_prepare(mut db,1,revision,input,nonce,now,.DesktopGesture)?.job.is_some()
+        assert mission_job_prepare(mut db,1,revision,input,workflow_hash("duplicate"),now,.DesktopGesture)?.job.is_none()
+        assert !mission_job_run(mut db,home,1,workflow_hash("forged nonce"))?
+        assert mission_job_run(mut db,home,1,nonce)?
+        assert !mission_job_run(mut db,home,1,nonce)?
+        let saved=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(1))])?,0,0)) ?? fail bsqlite.Error.Corrupt
+        let job=saved.job ?? fail bsqlite.Error.Corrupt
+        let result=job.result ?? fail bsqlite.Error.Corrupt
+        assert job.status=="complete" && std.json.encode(result)==std.json.encode(valid)
+        let stale_nonce=workflow_hash("stale source job")
+        assert mission_job_prepare(mut db,1,revision,input,stale_nonce,now,.DesktopGesture)?.job.is_some()
+        let claimed=mission_job_claim(mut db,1,stale_nonce,now)? ?? fail bsqlite.Error.Corrupt
+        assert mission_job_claim(mut db,1,stale_nonce,now)?.is_none()
+        // Worker crash/restart never reruns the claimed request, and a late
+        // completion cannot survive changed dependency/source identity.
+        let _=run_sql(mut db,"UPDATE tasks SET after=? WHERE id=?",[txt(std.json.encode([a].to_vec())),num(b)])?
+        assert mission_job_finish(mut db,claimed,valid,now)?
+        let stale=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(1))])?,0,0)) ?? fail bsqlite.Error.Corrupt
+        assert (stale.job ?? fail bsqlite.Error.Corrupt).status=="blocked" && (stale.job ?? fail bsqlite.Error.Corrupt).result.is_none()
+        let _=run_sql(mut db,"UPDATE tasks SET after='[]' WHERE id=?",[num(b)])?
+        let expired_nonce=workflow_hash("expired pending request")
+        assert mission_job_prepare(mut db,1,revision,input,expired_nonce,now,.DesktopGesture)?.job.is_some()
+        assert mission_job_claim(mut db,1,expired_nonce,now+MISSION_JOB_START)?.is_none()
+        assert mission_job_claim(mut db,1,expired_nonce,now)?.is_none()
+        let expired=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(1))])?,0,0)) ?? fail bsqlite.Error.Corrupt
+        assert (expired.job ?? fail bsqlite.Error.Corrupt).status=="blocked" && expired.train.is_none() && expired.revision==revision
+        let abandoned_nonce=workflow_hash("abandoned pending request")
+        let retry_nonce=workflow_hash("explicit new owner request")
+        assert mission_job_prepare(mut db,1,revision,input,abandoned_nonce,now,.DesktopGesture)?.job.is_some()
+        assert mission_job_prepare(mut db,1,revision,input,retry_nonce,now+MISSION_JOB_START,.DesktopGesture)?.job.is_some()
+        assert mission_job_claim(mut db,1,abandoned_nonce,now+MISSION_JOB_START)?.is_none()
+        let retried=mission_job_claim(mut db,1,retry_nonce,now+MISSION_JOB_START)? ?? fail bsqlite.Error.Corrupt
+        assert mission_job_claim(mut db,1,retry_nonce,now+MISSION_JOB_START)?.is_none()
+        assert mission_job_finish(mut db,retried,valid,now+MISSION_JOB_START)?
+
+
         let _=run_sql(mut db,"UPDATE tasks SET after=? WHERE id=?",[txt(std.json.encode([a].to_vec())),num(b)])?
         assert mission_preview(mut db,home,1,revision,input)?.problem.contains("exact head")
         // A replacement commit could make ambient Git lie about ancestry.

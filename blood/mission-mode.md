@@ -82,8 +82,7 @@ background process pattern. Persist a typed intent in the owner's board
 with exact mission revision, project, selected task/run/checkpoint IDs,
 operation (preview or candidate), and nonce; generic options, imports,
 restores, agent output and linked clients cannot create such an intent.
-Atomically claim that exact request once; a stale/restarted claim remains
-interrupted, never replayed. Re-read membership/source before operations
+The preview-only worker now stores this optional typed intent in the existing mission record, avoiding a new option prefix or scheduler. A separate native gesture seam and dedicated CLI worker are defined; both launch paths are held. Pending intents expire for claim after two minutes; the read-only running lifetime is bounded to 40 minutes, with no automatic replay. An explicit new owner preview may replace an expired pending/read-only request; the previous nonce cannot publish a result. The owner account and private board are trusted; the nonce binds a durable request, not a boundary against malicious same-UID processes. Atomically claim that exact request once; a stale/restarted claim remains interrupted, never replayed. Re-read membership/source before operations
 and store only the exact bounded result with the matching request/revision.
 The worker alone gets Libc and strict native source reads. UI tracks actual
 pending/complete/blocked/interrupted state asynchronously, not speculative
