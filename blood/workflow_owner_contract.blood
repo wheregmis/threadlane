@@ -122,7 +122,7 @@ priv fn owner_frame(mut db:bsqlite.Database,nonce:str,op:str) -> Option<Exchange
     let state=text_at(rows,0,2)
     if (op=="poll" && state!="claimed" && state!="cancel-requested") ||
        (op=="cancel" && state!="cancel-requested") ||
-       (op=="ack" && state!="refused" && state!="canceled") {return .None}
+       (op=="ack" && state!="refused" && state!="canceled" && state!="observed" && state!="stale-observation") {return .None}
     let request=std.json.decode<VerifyRequest>(text_at(rows,0,0)) ?? return .None
     let f=VerifyFrame {op:op.clone(),digest:text_at(rows,0,1),request:request.clone()}
     let q=Exchange {node:request.node.clone(),id:"$VERIFIER_ID$nonce",verifier:.Some(f)}

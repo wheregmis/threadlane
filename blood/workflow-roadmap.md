@@ -102,13 +102,20 @@ separate prerequisite. Cloud and legacy/mounted fallback remain unavailable.
 The held native fixtures use only a disposable station and synthetic owner
 gesture. They connect a confined Git reader and fresh exact snapshots to
 fixed Linux Blood 0.0.28 check/lint/native-test commands, not agent-supplied
-argv. The trusted station supervisor freezes exact source evidence before
+argv. The root selector admits a single package or a canonical workspace
+manifest; a literal member selector is distinct and never claims whole-workspace
+coverage. The trusted station supervisor freezes exact source evidence before
 and after; observed command status/counts/hashes are stored on the same
 attempt row, not as a workflow approval. Local command-parser/sandbox
 fixtures remain observations only. Native test code can potentially distort
 its own report/cache; even an observed exit zero is **not** attested command
 coverage, a passed check gate, review approval or automatic advancement.
-There is no owner-facing activation or production table migration here.
+An exact quiescent observed terminal can be acknowledged in the private
+fixture: a durable tombstone precedes removal of the known command snapshots;
+corrupt, unacknowledged or unknown journals block new station attempts. The
+held spool retains up to 128 attempt tombstones and refuses rather than reuses
+a spent nonce. There is no owner-facing activation or production table
+migration here.
 
 The practical initial trust model is a trusted Mac hub and explicitly
 enrolled Linux station with a trusted supervisory UID, protected provisioned

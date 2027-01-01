@@ -149,6 +149,23 @@ priv fn linux_verify_toolchain(toolchain:str) -> bool needs {std.sys.Process,std
     found.status==DONE && found.output.starts_with("$LINUX_VERIFY_BLOOD ")
 }
 
+// A fixed root selector means either a single package or a workspace. Do
+// not force a member-only run when the exact root is a workspace. Ambiguous
+// dual manifests and aliased/non-regular files fail closed.
+priv fn linux_verify_manifest_file(path:str) -> bool needs {std.sys.Fs} {
+    if (std.sys.Fs.resolve(path)??"")!=path {return false}
+    let meta=std.sys.Fs.lstat(path)??return false
+    meta.kind is .File && meta.nlink==1
+}
+
+priv fn linux_verify_manifest_ok(dir:str,package:str) -> bool needs {std.sys.Fs} {
+    let has_package=std.sys.Fs.exists("$dir/package.blood")??return false
+    let has_workspace=std.sys.Fs.exists("$dir/workspace.blood")??return false
+    if has_package==has_workspace {return false}
+    if has_package {return linux_verify_manifest_file("$dir/package.blood")}
+    package.is_empty() && linux_verify_manifest_file("$dir/workspace.blood")
+}
+
 /// Trusted caller only, with station-owned verified toolchain provisioning
 // (including its std store, system runtime and clang; the binary hash alone
 // cannot protect a concurrent same-UID host replacement), and a fresh exact
@@ -164,7 +181,7 @@ fn linux_host_verify(job:str,toolchain:str,package:str,token:str,kind:str,ms:u64
     let input="$job/input"
     if (std.sys.Fs.resolve(input)??"")!=input || toolchain.starts_with("$job/") || input.starts_with("$toolchain/") {return LinuxVerifyResult {problem:"Exact isolated input path mismatch.",..parked}}
     let dir=if package.is_empty() {input.clone()} else {"$input/$package"}
-    if (std.sys.Fs.resolve(dir)??"")!=dir || (std.sys.Fs.resolve("$dir/package.blood")??"")!="$dir/package.blood" {return LinuxVerifyResult {problem:"Exact input package path mismatch.",..parked}}
+    if (std.sys.Fs.resolve(dir)??"")!=dir || !linux_verify_manifest_ok(dir,package) {return LinuxVerifyResult {problem:"Exact input package path mismatch.",..parked}}
     let os=std.sys.argv_command(["/usr/bin/uname","-s","-m"])
     os.stdout=.Capture;os.stderr=.Capture
     os.env=.Some(["PATH=/usr/bin:/bin","LANG=C"])
