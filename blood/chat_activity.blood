@@ -1,0 +1,395 @@
+namespace threadlane
+
+// A presentation of the existing bounded live worker trail. No board,
+// worker, message, raw output, relay or history format changes. The worker
+// documents `› ` as its emitted step marker; completed replies and open
+// question/plan text are never interpreted as a trail. A legacy flat trail
+// cannot distinguish a literal marker at the start of an unfenced prose
+// line; every such line remains available verbatim, and the terminal answer
+// is never projected. A typed worker sidecar can remove that ambiguity later.
+struct ChatActivityPart { activity:bool=false, lines:Vec<str>=[] }
+const CHAT_STEP_MARK:str="› "
+
+priv fn chat_fence(line:str)->(u8,u64,bool) {
+    let at=0u64
+    while at<line.len() && line.byte(at)==32u8 {at+=1}
+    if at>3 || at>=line.len() {return (0u8,0,false)}
+    let mark=line.byte(at)
+    if mark!=96u8 && mark!=126u8 {return (0u8,0,false)}
+    let end=at
+    while end<line.len() && line.byte(end)==mark {end+=1}
+    if end-at<3 {return (0u8,0,false)}
+    (mark,end-at,line[end..line.len()].trim().is_empty())
+}
+
+// The old worker flattens the trail into lines. A marker alone is not
+// provenance: accept only a small allowlist of actual provider-tool shapes
+// and recognizable command syntax. Ambiguous lines stay visible as prose.
+priv fn chat_path_token(word:str)->bool {
+    if word.is_empty() || word=="." || word==".." {return false}
+    for c in word.chars() {if !(c>='a' && c<='z' || c>='A' && c<='Z' || c>='0' && c<='9' || c=='_' || c=='-' || c=='.' || c=='/') {return false}}
+    if word.contains("/") {return true}
+    if one_of(["README","Makefile","LICENSE"],word) {return true}
+    let at=word.find(".") ?? return false
+    at+1<word.len()
+}
+priv fn chat_flag(word:str)->bool {
+    if !word.starts_with("-") || word.len()<2 {return false}
+    for c in word.chars() {if !(c>='a' && c<='z' || c>='A' && c<='Z' || c>='0' && c<='9' || c=='_' || c=='-' || c=='.' || c=='/' || c=='=' || c==':') {return false}}
+    true
+}
+priv fn chat_quoted(word:str)->bool {
+    word.len()>2 && (word.starts_with("'") && word.ends_with("'") || word.starts_with("\"") && word.ends_with("\""))
+}
+priv fn chat_explicit_arg(word:str)->bool {
+    if chat_flag(word) || chat_path_token(word) || chat_quoted(word) || word=="HEAD" {return true}
+    if word.is_empty() {return false}
+    for c in word.chars() {if !(c>='0' && c<='9') {return false}}
+    true
+}
+priv fn chat_command_form(words:Vec<str>,at:u64)->bool {
+    if at>=words.len() {return false}
+    let raw=words[at]
+    let name=std.path.file_name(raw) ?? raw.clone()
+    if raw!=name && raw!="/bin/$name" && raw!="/usr/bin/$name" && raw!="/opt/homebrew/bin/$name" {return false}
+    let first=at+1
+    if name=="pwd" {return first==words.len()}
+    if name=="git" {
+        if first>=words.len() || !one_of(["status","diff","log","show","rev-parse","branch","ls-files","merge-base","for-each-ref"],words[first]) {return false}
+        for i in first+1..words.len() {if !chat_explicit_arg(words[i]) {return false}}
+        return true
+    }
+    if one_of(["cargo","npm","pnpm","bun","blood","make"],name) {
+        if first>=words.len() || !one_of(["test","check","build","lint","fmt","run"],words[first]) {return false}
+        let start=if words[first]=="run" && first+1<words.len() && one_of(["test","check","build","lint"],words[first+1]) {first+2} else {first+1}
+        for i in start..words.len() {if !chat_explicit_arg(words[i]) {return false}}
+        return true
+    }
+    if name=="ls" {for i in first..words.len() {if !chat_explicit_arg(words[i]) {return false}};return true}
+    if one_of(["cat","head","tail","wc","cd","python","python3"],name) {
+        let path=false
+        for i in first..words.len() {if !chat_explicit_arg(words[i]) {return false};if chat_path_token(words[i]) {path=true}}
+        return path
+    }
+    // A search command has an explicit target, not a free-form sentence.
+    if one_of(["rg","grep","find","sed"],name) {
+        let target=false
+        let pattern=false
+        for i in first..words.len() {
+            let word=words[i]
+            if chat_path_token(word) || chat_quoted(word) {target=true;continue}
+            if chat_explicit_arg(word) {continue}
+            if pattern || !chat_safe_word(word) {return false}
+            pattern=true
+        }
+        return target
+    }
+    false
+}
+priv fn chat_step_line(agent:str,line:str)->bool {
+    if !line.starts_with(CHAT_STEP_MARK) {return false}
+    let raw=line[CHAT_STEP_MARK.len()..line.len()].trim()
+    if raw.is_empty() || raw.ends_with("?") {return false}
+    let words=raw.split(" ").filter(|word| !word.is_empty())
+    if words.is_empty() {return false}
+    let name=words[0]
+    // Codex emits bare command_execution.command and Edit <path> from a
+    // file_change event. Other providers emit their exact tool name + target.
+    if agent=="Codex" {
+        if name=="Edit" {return words.len()==2 && chat_path_token(words[1])}
+        return chat_command_form(words,0)
+    }
+    let file=false
+    let shell=false
+    let pattern=false
+    let background=false
+    let web=false
+    if agent=="Claude" {
+        file=one_of(["Read","Edit","Write","MultiEdit"],name)
+        shell=name=="Bash"
+        pattern=one_of(["Glob","Grep"],name)
+        background=one_of(["Task","TaskOutput","TaskStop"],name)
+        web=one_of(["WebSearch","WebFetch"],name)
+    } else if agent=="OpenCode" {
+        file=one_of(["read","edit","write"],name)
+        shell=name=="bash"
+        pattern=one_of(["glob","grep"],name)
+        background=name=="task"
+        web=name=="webfetch"
+    } else if agent=="Antigravity" {
+        file=one_of(["read_file","view_file","replace_file_content","write_to_file","list_directory"],name)
+        shell=name=="run_command"
+        pattern=one_of(["grep_search","find_by_name"],name)
+    } else {return false}
+    if file {return words.len()==2 && chat_path_token(words[1])}
+    if shell {return chat_command_form(words,1)}
+    if pattern {return words.len()==2 && (chat_path_token(words[1]) || chat_quoted(words[1]) || words[1].contains("*"))}
+    // These tools often have no target in the legacy producer (task_id is
+    // not a target field). Do not collapse an arbitrary following sentence.
+    if background {return words.len()==1}
+    if web {return words.len()==2 && (words[1].starts_with("https://") || words[1].starts_with("http://") || chat_quoted(words[1]))}
+    false
+}
+fn chat_activity_parts(r:Run)->Vec<ChatActivityPart> {
+    if !r.live || r.publish || r.request==ASK_REQUEST || r.request==PLAN_REQUEST || (r.status!=RUNNING && r.status!=WAITING) || !r.output.contains(CHAT_STEP_MARK) {
+        return [ChatActivityPart {lines:[spoken(r)]}]
+    }
+    // Do not trim a live trail before marker classification. The original
+    // leading indentation can be literal code, and trailing blanks/lines
+    // belong to the exact recorded projection. Nonprojection and final
+    // rendering still use the existing spoken() behavior.
+    let text=r.output.clone()
+    let parts:Vec<ChatActivityPart>=[]
+    let fence=0u8
+    let fence_len=0u64
+    let steps=0u64
+    for line in text.split("\n") {
+        let (mark,count,closing)=chat_fence(line)
+        let step=fence==0u8 && mark==0u8 && chat_step_line(r.agent,line)
+        if step {steps+=1}
+        // The real worker trail is bounded. If a multiline message uses
+        // many literal markers, leave it intact rather than invent hundreds
+        // of activity controls.
+        if steps>TRAIL {return [ChatActivityPart {lines:[text.clone()]}]}
+        if mark!=0u8 {
+            if fence==0u8 {fence=mark;fence_len=count}
+            else if mark==fence && count>=fence_len && closing {fence=0u8;fence_len=0}
+        }
+        // Keep exact original lines, including whitespace and every marker.
+        // The only difference is which adjacent lines share a disclosure.
+        if !parts.is_empty() && parts[parts.len()-1].activity==step {parts[parts.len()-1].lines.push(line.clone())}
+        else {parts.push(ChatActivityPart {activity:step,lines:[line.clone()]})}
+    }
+    parts
+}
+
+priv fn chat_safe_word(word:str)->bool {
+    if word.is_empty() || word.len()>32 {return false}
+    for c in word.chars() {if !(c>='a' && c<='z' || c>='A' && c<='Z' || c>='0' && c<='9' || c=='_' || c=='-' || c=='.') {return false}}
+    true
+}
+priv fn chat_activity_target(words:Vec<str>)->str {
+    if words.len()<2 {return ""}
+    let target:Vec<str>=[]
+    for i in 1..words.len() {target.push(words[i].clone())}
+    let raw=std.text.join(target," ")
+    let file=std.path.file_name(raw) ?? raw.clone()
+    short_label(file,44)
+}
+// A neutral label for something reported by the worker. Never say it passed,
+// completed or is still executing: the old trail records invocation, not
+// independent completion state. The original recorded trail line remains in
+// the disclosure; the worker may have shortened the command or target.
+fn chat_activity_summary(agent:str,line:str)->str {
+    let raw=if line.starts_with(CHAT_STEP_MARK) {line[CHAT_STEP_MARK.len()..line.len()].trim()} else {line.trim()}
+    let words=raw.split(" ").filter(|word| !word.is_empty())
+    if words.is_empty() {return "Tool activity"}
+    let first=words[0].lower()
+    // Codex reports raw shell commands (except its explicit Edit marker).
+    // A raw command named `read` must not be called a file-read tool.
+    let label=if agent=="Codex" {if words[0]=="Edit" {"Edit files"} else {""}} else {match first {
+        "read" | "read_file" | "view_file" => "Read file"
+        "edit" | "edit_file" | "write" | "write_file" | "apply_patch" | "replace_file_content" => "Edit files"
+        "glob" | "list_directory" | "list_files" => "Find files"
+        "grep" | "grep_search" | "search" | "search_files" => "Search"
+        "websearch" | "web_search" | "webfetch" | "web_fetch" => "Web activity"
+        "task" | "spawn_agent" | "send_message" => "Agent activity"
+        "taskoutput" | "task_output" | "taskstop" | "task_stop" => "Background activity"
+        _ => ""
+    }}
+    if !label.is_empty() {
+        let target=if one_of(["Read file","Edit files","Find files"],label) {chat_activity_target(words)} else {""}
+        return if target.is_empty() {label} else {"$label · $target"}
+    }
+    let at=if agent!="Codex" && one_of(["bash","shell","exec_command","run_command","execute_command","terminal"],first) {1u64} else {0u64}
+    if at>=words.len() {return "Command"}
+    let raw_name=words[at]
+    let name=std.path.file_name(raw_name) ?? raw_name.clone()
+    if !chat_safe_word(name) {return "Command or tool"}
+    let second=if at+1<words.len() {words[at+1].clone()} else {""}
+    if one_of(["git","cargo","npm","pnpm","bun","blood","make"],name.lower()) && one_of(["status","diff","log","test","check","build","lint","fmt","run"],second) {return "Command · $name $second"}
+    "Command or tool · $name"
+}
+
+priv fn chat_activity_key(run:u64,index:u64,part:ChatActivityPart)->str {
+    // The first recorded action is stable while the live group grows. Include
+    // position to distinguish repeated identical groups; a trimmed-away group
+    // safely collapses instead of reusing another group's expansion state.
+    let first=part.lines.get(0) ?? ""
+    "$run:$index:${std.hash.wyhash(std.bytes.of_str(first).view_of(),0)}"
+}
+
+fn chat_activity_output(s:State,r:Run,mut v:ui.View<Msg>) {
+    let parts=chat_activity_parts(r)
+    if !parts.any(|part| part.activity) {prose(mut v,"output",spoken(r),text_room(mut v,CHAT_WIDE,0.0));return}
+    v.col("output",ui.Box {w:.Fill,gap:6.0}) {mut v=>
+        for i in 0..parts.len() {
+            let part=parts[i]
+            if !part.activity {
+                let text=std.text.join(part.lines,"\n")
+                if !text.trim().is_empty() {prose(mut v,"text$i",text,text_room(mut v,CHAT_WIDE,0.0))}
+                continue
+            }
+            let key=chat_activity_key(r.id,i,part)
+            let open=s.chat_activity_open==.Some(key.clone())
+            let count=part.lines.len()
+            let summary=chat_activity_summary(r.agent,part.lines[count-1])
+            let label=if count==1 {"1 recorded action"} else {"$count recorded actions"}
+            let action=if open {"Hide activity details"} else {"Show activity details"}
+            let style=ui.Style {bg:.Some(ui.Color.clear()),hover_bg:.Some(rgb(v,HOVER)),radius:6.0,pad:ui.Insets.xy(4.0,4.0)}
+            v.col("activity$i",ui.Box {w:.Fill,gap:3.0}) {mut v=>
+                press(mut v,"toggle","$action, $label, last: $summary",if open {ui.EXPANDED} else {0u8},ui.Box {w:.Fill,h:.Hug,align:.Center,gap:6.0},style,.ChatActivity(key.clone())) {mut v=>
+                    icon(mut v,"chevron",if open {"chevron.down"} else {"chevron.right"},12.0,MUTED)
+                    v.col("words",ui.Box {w:.Fill,gap:2.0}) {mut v=>
+                        para(mut v,"label","$label · Last: $summary",meta(mut v))
+                    }
+                    // A full-width disclosure with enough room for touch.
+                    if phone(mut v) {v.spacer("touch",.Fixed(1.0),.Fixed(36.0))}
+                }
+                if open {
+                    v.col("details",ui.Box {w:.Fill,gap:4.0}) {mut v=>
+                        para(mut v,"recorded","Recorded trail lines (the worker may shorten them).",meta(mut v))
+                        for n in 0..count {para(mut v,"action$n",part.lines[n],meta(mut v))}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn chat_busy_words(s:State,r:Run)->str {
+    if r.stop {return if r.waiting==STOP_UNCONFIRMED {STOP_UNCONFIRMED.clone()} else {"Stopping…"}}
+    if !r.waiting.is_empty() && r.waiting!=SOON {return worker_wait_words(s,r.waiting)}
+    if r.status==RUNNING {return "Working…"}
+    if r.status==NEXT {return "Waiting for the earlier reply"}
+    if r.status==QUEUED {return "Queued"}
+    if r.status==APPROVED || r.status.is_empty() {return "Waiting to start"}
+    r.status.clone()
+}
+
+// Synthetic live fixture, including fenced literal marker, old final prose,
+// genuine question/error markers and an exact round-trip of all trail lines.
+test "chat activity keeps chronological prose and exact disclosed worker lines" {
+    let text="I’m checking the report.\n› Read /work/report.md\n› Bash git status --short\nThe report is here.\n```text\n› Bash git status --short\n```\n› AskUserQuestion Which report?\n› error: cannot read a file\n› Could you approve this change?\n› This is an important failure\n› Read this important failure\n› Bash npm test failed\n› Bash npm test\nI’ll share what I find."
+    let r=Run {task:0,agent:"Claude",status:RUNNING,live:true,output:text.clone()}
+    let parts=chat_activity_parts(r)
+    assert parts.len()==5 && !parts[0].activity && parts[1].activity && !parts[2].activity && parts[3].activity && !parts[4].activity
+    assert parts[1].lines==["› Read /work/report.md","› Bash git status --short"].to_vec()
+    assert parts[2].lines.contains("› Bash git status --short") && parts[2].lines.contains("› AskUserQuestion Which report?") && parts[2].lines.contains("› error: cannot read a file")
+    assert parts[2].lines.contains("› Could you approve this change?") && parts[2].lines.contains("› This is an important failure") && parts[2].lines.contains("› Read this important failure") && parts[2].lines.contains("› Bash npm test failed")
+    let all:Vec<str>=[]
+    for p in parts {for line in p.lines {all.push(line.clone())}}
+    assert std.text.join(all,"\n")==text
+    assert chat_activity_summary("Claude","› Read /work/report.md")=="Read file · report.md"
+    assert chat_activity_summary("Codex","› git status --short")=="Command · git status"
+    assert chat_activity_summary("Claude","› Bash npm test")=="Command · npm test"
+    assert chat_activity_summary("Claude","› TaskOutput")=="Background activity"
+    assert chat_step_line("Claude","› TaskOutput")
+    assert !chat_step_line("Claude","› TaskOutput could not finish")
+    assert chat_step_line("Codex","› git status --short") && chat_step_line("Codex","› cat /work/report.md") && chat_step_line("Codex","› Edit src/report.rs")
+    assert !chat_step_line("Codex","› git status failed due to permission") && !chat_step_line("Codex","› Could you approve this change?") && !chat_step_line("Codex","› This is an important failure") && !chat_step_line("Codex","› Read this report")
+    assert chat_step_line("OpenCode","› read /work/report.md") && chat_step_line("Antigravity","› read_file /work/report.md") && !chat_step_line("Unknown","› Read /work/report.md")
+    r.live=false;r.status=DONE
+    assert chat_activity_parts(r).len()==1 && !chat_activity_parts(r)[0].activity && chat_activity_parts(r)[0].lines[0]==text
+    r.live=true;r.status=WAITING;r.request=ASK_REQUEST
+    assert chat_activity_parts(r).len()==1 && !chat_activity_parts(r)[0].activity
+    r.request="";r.output="Before\n~~~text\n› Bash ls\n› Read /literal.txt"
+    assert !chat_activity_parts(r).any(|p| p.activity)
+    r.output="Before\n  ````text\n```\n› Bash ls\n  ````\n› Bash ls"
+    let fenced=chat_activity_parts(r)
+    assert fenced.len()==2 && fenced[0].lines.contains("› Bash ls") && fenced[1].activity
+    r.output="› Bash ls\n".repeat(TRAIL+1)
+    assert chat_activity_parts(r).len()==1 && !chat_activity_parts(r)[0].activity
+    r.output="    › Bash git status --short  \n\n"
+    let indented=chat_activity_parts(r)
+    assert indented.len()==1 && !indented[0].activity && std.text.join(indented[0].lines,"\n")==r.output
+    r.output="    › Bash git status --short  \n› Bash ls\n  trailing prose  \n\n"
+    let raw=chat_activity_parts(r)
+    assert raw.len()==3 && !raw[0].activity && raw[0].lines[0]=="    › Bash git status --short  " && raw[1].activity && !raw[2].activity
+    let recorded:Vec<str>=[]
+    for part in raw {for line in part.lines {recorded.push(line.clone())}}
+    assert std.text.join(recorded,"\n")==r.output
+
+}
+
+test "chat working status never invents activity for a queued or stopped worker" {
+    let s=State {}
+    let r=Run {task:0,agent:"Claude",live:true,status:QUEUED}
+    assert chat_busy_words(s,r)=="Queued"
+    r.status=APPROVED;assert chat_busy_words(s,r)=="Waiting to start"
+    r.status=RUNNING;assert chat_busy_words(s,r)=="Working…"
+    r.status=WAITING;assert chat_busy_words(s,r)==WAITING
+    r.stop=true;assert chat_busy_words(s,r)=="Stopping…"
+    r.waiting=STOP_UNCONFIRMED.clone();assert chat_busy_words(s,r)==STOP_UNCONFIRMED
+}
+
+// Real chat rendering/gesture fixture, no user conversation or provider.
+// Run at both phone-width and desktop-width. Physical iPhone behavior is
+// not claimed by this headless/native fixture.
+test "Chat activity stays compact and expandable without hiding messages or decisions" {
+    for width in [390.0f32,1240.0] {
+        let live=Run {id:1,task:0,agent:"Claude",status:RUNNING,live:true,job:"/fixture/job",prompt:"Can you check the report?",output:"I am checking the report.\n› Read /fixture/report.md\n› Bash git status --short\nThe report is ready for review.",todo:[Todo {text:"Read the report",state:TODO_UNDERWAY}]}
+        let desktop=width>500.0
+        let s=State {desktop,space:MAIN,spaces:[Space {name:MAIN,host:if desktop {""} else {"your Mac"}}],projects:[Project {id:1,directory:"/fixture",tasks:[Task {id:1,kind:CHAT,text:"Chat"}],runs:[live]}],view:View {page:.Chat}}
+        if !desktop {assert linked(s).is_some()}
+        let h=Hand {s,high:1000.0}
+        let scene=ui.Scene.open<Msg>(4096,width,1000.0)
+        let sh=ui.Window.headless(.Dark)
+        let _=scene.step_with(h.s,mut sh,ui.OutlineText {},draw)
+        assert visible_copy(scene,"I am checking the report.",width,1000.0)
+        assert visible_copy(scene,"The report is ready for review.",width,1000.0)
+        let (ax,ay)=find_label(scene,"Show activity details, 2 recorded actions, last: Command · git status",1000.0) ?? {assert false;return}
+        assert ax>0.0 && ax<width && ay>0.0 && ay<1000.0
+        assert visible_copy(scene,"Working…",width,1000.0)
+        assert visible_copy(scene,"Read the report",width,1000.0)
+        assert !visible_copy(scene,"git status --short",width,1000.0)
+        assert find_label(scene,"Stop",1000.0).is_some()
+        let (x,y)=find_label(scene,"Show activity details",1000.0) ?? {assert false;return}
+        send(mut h,mut scene,.Down {x,y});send(mut h,mut scene,.Up {x,y})
+        assert h.sent.len()==1 && h.sent[0] is .ChatActivity(_)
+        assert !for_board(h.sent[0])
+        let cmds=ui.Cmds.new<Msg>()
+        on(mut h.s,h.sent[0].clone(),mut cmds)
+        h.sent=[]
+        scene.invalidate();let _=scene.step_with(h.s,mut sh,ui.OutlineText {},draw)
+        assert visible_copy(scene,"› Read /fixture/report.md",width,1000.0)
+        assert visible_copy(scene,"› Bash git status --short",width,1000.0)
+        assert visible_copy(scene,"The report is ready for review.",width,1000.0)
+        // A further observed step in the same group keeps the disclosure open
+        // while the conversation's explanatory prose remains in order.
+        h.s.projects[0].runs[0].output="I am checking the report.\n› Read /fixture/report.md\n› Bash git status --short\n› Bash npm test\nThe report is ready for review."
+        scene.invalidate();let _=scene.step_with(h.s,mut sh,ui.OutlineText {},draw)
+        assert visible_copy(scene,"› Bash npm test",width,1000.0)
+        assert visible_copy(scene,"The report is ready for review.",width,1000.0)
+        let (x,y)=find_label(scene,"Hide activity details",1000.0) ?? {assert false;return}
+        send(mut h,mut scene,.Down {x,y});send(mut h,mut scene,.Up {x,y})
+        assert h.sent.len()==1 && h.sent[0] is .ChatActivity(_)
+        on(mut h.s,h.sent[0].clone(),mut cmds)
+        h.sent=[]
+        scene.invalidate();let _=scene.step_with(h.s,mut sh,ui.OutlineText {},draw)
+        assert !visible_copy(scene,"git status --short",width,1000.0)
+        // A real open tool approval takes precedence over Working. Ordinary
+        // conversation and its disclosure remain present, but the decision is
+        // not collapsed into activity or disguised as progress.
+        h.s.projects[0].runs[0].status=WAITING
+        h.s.projects[0].runs[0].request="/tool"
+        h.s.projects[0].runs[0].question="Claude wants to run a command\nnpm test"
+        h.s.live=[Live {project:0,index:0,dir:"/fixture/job",request:"/tool",question:"Claude wants to run a command\nnpm test"}]
+        scene.invalidate();let _=scene.step_with(h.s,mut sh,ui.OutlineText {},draw)
+        assert find_label(scene,"Approve once",1000.0).is_some()
+        assert find_label(scene,"Decline",1000.0).is_some()
+        assert !visible_copy(scene,"Working…",width,1000.0)
+        assert visible_copy(scene,"The report is ready for review.",width,1000.0)
+        // Final/failed prose, even if it literally uses the old step marker,
+        // is never hidden or replaced with a made-up activity summary.
+        h.s.live=[]
+        h.s.projects[0].runs[0].live=false
+        h.s.projects[0].runs[0].status="Failed (exit 1)"
+        h.s.projects[0].runs[0].request=""
+        h.s.projects[0].runs[0].output="I could not complete the report.\n› this is a literal final answer."
+        scene.invalidate();let _=scene.step_with(h.s,mut sh,ui.OutlineText {},draw)
+        assert visible_copy(scene,"Failed (exit 1)",width,1000.0)
+        assert visible_copy(scene,"this is a literal final answer.",width,1000.0)
+        assert find_label(scene,"Show activity details",1000.0).is_none()
+    }
+}

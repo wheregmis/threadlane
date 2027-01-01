@@ -868,3 +868,27 @@ test "gallery renders README screenshots" {
         shot_as(workflow, dir, "readme-workflow", 1440.0, 900.0)
     }
 }
+
+// Fictional only: deliberately long names and prompts that cannot share a
+// single desktop-width decision row on a small iPhone.
+priv fn compact_inbox_sample()->State {
+    let first="Claude wants to run a command"
+    let next="Review the deployment migration and verify every database recovery checkpoint before applying changes"
+    let s=State {space:MAIN,spaces:[Space {name:MAIN,host:"your Mac"}],projects:[
+        Project {id:1,directory:"/fictional/shop",title:"International storefront and payment services",tasks:[Task {id:1,text:"Run checks"}],runs:[Run {id:11,rev:3,task:0,agent:"Claude",status:WAITING,live:true,request:"/ask-1",question:"$first\nnpm test"}]},
+        Project {id:2,directory:"/fictional/infra",title:"Production infrastructure and deployment automation",tasks:[Task {id:2,text:"Review migration"}],runs:[Run {id:22,rev:7,task:0,agent:"Codex",status:WAITING,live:true,request:"/ask-2",question:"$next\nInspect the exact migration evidence."}]}
+    ],live:[Live {project:0,index:0,dir:"",request:"/ask-1",question:"$first\nnpm test"},Live {project:1,index:0,dir:"",request:"/ask-2",question:"$next\nInspect the exact migration evidence."}]}
+    s.view.page=.Inbox
+    move s
+}
+
+test "gallery renders compact phone inbox with long decision context" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let dir=std.os.env("THREADLANE_GALLERY")??return
+        let s=compact_inbox_sample()
+        shot(mut s,dir,"inbox-phone-320",320.0,812.0)
+        shot(mut s,dir,"inbox-phone-390",390.0,844.0)
+        s.view.ask=ask_id(s,s.live[1])
+        shot(mut s,dir,"inbox-phone-open-long",320.0,812.0)
+    }
+}

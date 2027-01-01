@@ -1,0 +1,22 @@
+namespace threadlane
+
+// Identical test-only fixture for the held .29 baseline and the semantic
+// Chat projection. No live project, provider, user conversation or actual
+// command is involved. The gallery is a real native UI render.
+test "gallery renders fictional live Chat activity pair" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let dir=std.os.env("THREADLANE_GALLERY") ?? return
+        let p=Project {id:1,directory:"/fictional/report",title:"Report",tasks:[Task {id:1,kind:CHAT,text:"Report review"}],runs:[
+            Run {id:1,task:0,agent:"Claude",node:"Local",status:DONE,at:999800,prompt:"Can you review the report?",output:"Yes. I’ll check the report against its existing test fixture."},
+            Run {id:2,task:0,agent:"Claude",node:"Local",status:RUNNING,live:true,job:"fictional-job",since:999940,prompt:"Please include the final-attempt case.",output:"I found the report fixture.\\n› Read /fixture/report.md\\n› Bash git status --short\\n› TaskOutput\\nThe existing coverage stops at the second attempt. I’m checking the last case.\\n› Bash npm test".replace("\\n","\n"),todo:[Todo {text:"Read the report fixture",state:TODO_DONE},Todo {text:"Check the final-attempt case",state:TODO_UNDERWAY},Todo {text:"Summarize remaining coverage"}]}
+        ]}
+        let s=State {desktop:true,now:1000000,space:MAIN,spaces:[Space {name:MAIN}],projects:[p],view:View {page:.Chat},live:[Live {project:0,index:1,dir:"fictional-job"}]}
+        assert !unread(s.projects[0].runs[1])
+        shot(mut s,dir,"chat-activity-mac",1240.0,760.0)
+        let phone=s.clone()
+        phone.desktop=false
+        phone.spaces=[Space {name:MAIN,host:"your Mac"}]
+        assert linked(phone).is_some()
+        shot(mut phone,dir,"chat-activity-phone",390.0,844.0)
+    }
+}

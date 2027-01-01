@@ -242,6 +242,8 @@ fn automatic_worker(s: State, node: str) -> bool {
 /// Pick the machine for a queued run, or say what it waits for.
 fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let r = s.projects[i].runs[j]
+    let mission=mission_hold(s,s.projects[i],r,unix_now().to_u64())
+    if !mission.is_empty() {return Choice {reason:mission}}
     if r.prompt.starts_with(HANDOFF_SCOPE) {
         let p = s.projects[i]
         let home = home_of(s, p.id)
@@ -472,6 +474,8 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                     let current = State { options: s.options.clone() }
                     if load_options(mut tx, mut current)? || unix_now() >= pick.verified_until { return false }
                 }
+                let mission_now=unix_now().to_u64()
+                if !r.publish && !mission_claim(mut tx,p.id,p.tasks[r.task].id,r.id,mission_now,false)? {return false}
                 let original = p.runs[j]
                 if original.tries>0 {
                     if retry_wait_value(mut tx,original)?!=option_of(s,retry_wait_key(original.id)) {return false}
@@ -492,6 +496,10 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                     // The worker has no ticket yet. Withdraw only our own claim.
                     let _ = run_sql(mut tx,"UPDATE runs SET job='' WHERE id=? AND job=?",[num(r.id),txt(dir)])?
                     let _ = cancel_in_tx(mut tx,r.id)?
+                    return false
+                }
+                if won && !r.publish && !mission_claim(mut tx,p.id,p.tasks[r.task].id,r.id,mission_now)? {
+                    let _=run_sql(mut tx,"UPDATE runs SET job='',node=?,tree=?,waiting='Mission stopped or exhausted; refresh.' WHERE id=? AND job=?",[txt(original.node),txt(original.tree),num(r.id),txt(dir)])?
                     return false
                 }
                 if won && !binding.is_empty() && !r.tree.is_empty() { set_option(mut tx,key,binding)? }

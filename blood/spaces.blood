@@ -208,6 +208,7 @@ priv fn settle_import(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fail
         forget_imported_comments(mut tx,0,"","")?
         retire_restored_handoffs(mut tx)?
         retire_copied_review_corrections(mut tx)?
+        let _=tx.exec("DELETE FROM options WHERE name LIKE 'mission:%'")?
         let _=tx.exec("DELETE FROM options WHERE name LIKE 'auto-workflow:%'")?
     }?
     ""
@@ -433,6 +434,8 @@ test "spaces keep boards apart, and one can move to another computer" {
         let auto_key=workflow_auto_key(id)
         let auto_grant=std.json.encode(WorkflowAuto {workflow:id,project:1,definition:workflow_hash("fixture definition")})
         set_option(mut db,auto_key,auto_grant)?
+        let mission=std.json.encode(Mission {project:1,goal:"Copied",tasks:[id],limit:2,deadline:9000})
+        set_option(mut db,mission_key(1),mission)?
         let _ = db.exec("INSERT INTO findings(project,issue,source,binding,queued,child) VALUES(1,42,1,'pending receipt',0,0),(1,43,2,'queued receipt',7,8)")?
         // The folder leads to its space, and otherwise the last one shown counts.
         assert pick_space(root, "", "/code/web/src") == .Some("Work") && pick_space(root, "", "/code/website") == .Some(MAIN) && pick_space(root, "wORK", "/") == .Some("Work")
@@ -454,6 +457,7 @@ test "spaces keep boards apart, and one can move to another computer" {
         let outcome_key="auto-review-outcome:$id"
         let original_outcome=option_of(copied,outcome_key)
         for source in ["Linked client","Desktop"] {
+            act(mut copy,mut copied,.Option(mission_key(1),mission.clone()),source)?
             act(mut copy,mut copied,.Option(retired_key.clone(),""),source)?
             act(mut copy,mut copied,.Option(correction_key(run),"forged"),source)?
             act(mut copy,mut copied,.Option("review-correction-history:$id","forged"),source)?
@@ -478,6 +482,8 @@ test "spaces keep boards apart, and one can move to another computer" {
         assert !reviewed_enabled(mut copy,1)? && effective_merge_rule(stored_rules(mut copy)?,1)==APPROVED_QUEUE
         assert num_at(db.query("SELECT COUNT(*) FROM merge_evidence_policy")?,0,0)==1 && num_at(db.query("SELECT COUNT(*) FROM merge_local_evidence")?,0,0)==1 && num_at(db.query("SELECT COUNT(*) FROM merge_local_verdicts")?,0,0)==1
         assert copy.query("SELECT routine FROM routine_links")?.is_empty()
+        assert read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(mission_key(1))])?.is_empty()
+        assert text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(1))])?,0,0)==mission
         assert read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(auto_key)])?.is_empty()
         assert text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(auto_key)])?,0,0)==auto_grant
         assert text_at(copy.query("SELECT binding FROM retired_findings")?,0,0)=="pending receipt"
