@@ -22,6 +22,7 @@ PREFIXES = ("Threadlane", "Threadlane-Blood")
 LIMIT = 128 * 1024 * 1024
 RECEIPT = "local-mac-receipt.json"
 VERIFIED = "verified-local-release.json"
+RETRIEVED = "retrieved-owner-mac.json"
 BLOOD_SHA = "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"
 GATES = ["pkg-fetch", "build-stamp", "provision", "cache", "publish", "ios-scroll",
          "macos-identity", "installer-probe", "local-release-tests", "check", "lint", "native-test",
@@ -248,6 +249,65 @@ def stage(sha, version, owner_id, release_id, expected):
     return result
 
 
+def stage_inputs(args,version):
+    expected=dict(zip(names(version,"macos-arm64")+[RECEIPT],
+        [(numeric(args.mac_id),args.mac_sha),(numeric(args.blood_mac_id),args.blood_mac_sha),(numeric(args.receipt_id),args.receipt_sha)]))
+    require(len({item[0] for item in expected.values()})==3 and
+            all(valid_sha(item[1]) for item in expected.values()),"Invalid owner-supplied local asset ID or SHA-256")
+    return numeric(args.stage_id),expected
+
+
+def retrieval_evidence(sha,tree,version,repo_id,owner_id,release_id,expected,files):
+    return {"schema":1,"commit":sha,"tree":tree,"version":version,"repository":repo_id,"owner":owner_id,
+            "release":release_id,"draft":True,"prerelease":True,"tag":"local-mac-stage-"+sha,"author":owner_id,
+            "assets":{name:{"id":expected[name][0],"uploader":owner_id,"sha256":expected[name][1],"size":len(data)}
+                                              for name,data in files.items()}}
+
+
+def retrieve(args):
+    # GitHub requires Contents:write to read a draft. This isolated job only
+    # retrieves the exact three owner-authorized bytes; no archive or receipt
+    # parsing, no release mutations, no signing secrets.
+    sha,tree,version,_=source()
+    require(args.sha==sha,"Requested source differs")
+    repo_id,owner_id=workflow_context(sha)
+    release_id,expected=stage_inputs(args,version)
+    files=stage(sha,version,owner_id,release_id,expected)
+    require(api("git/ref/heads/main")["object"]["sha"]==sha,"Main advanced during draft retrieval")
+    out=Path(args.output)
+    out.mkdir(mode=0o700)
+    for name,data in files.items():
+        (out/name).write_bytes(data)
+    evidence=retrieval_evidence(sha,tree,version,repo_id,owner_id,release_id,expected,files)
+    raw=(json.dumps(evidence,sort_keys=True)+"\n").encode()
+    (out/RETRIEVED).write_bytes(raw)
+    return digest(raw)
+
+
+def load_retrieved(args,sha,tree,version,repo_id,owner_id):
+    # The verification job has read-only Contents/Actions permissions. Bind
+    # the exact same-run artifact to the retrieval job output and to every
+    # original owner input independently before parsing the package.
+    release_id,expected=stage_inputs(args,version)
+    directory=Path(args.stage_directory)
+    require(directory.is_dir() and not directory.is_symlink() and
+            {p.name for p in directory.iterdir()}==(set(expected)|{RETRIEVED}),"Unexpected retrieved package shape")
+    evidence=directory/RETRIEVED
+    require(evidence.is_file() and not evidence.is_symlink() and 0<evidence.stat().st_size<16384,"Invalid retrieval evidence file")
+    raw=evidence.read_bytes()
+    require(valid_sha(args.stage_evidence_sha) and digest(raw)==args.stage_evidence_sha,"Retrieval evidence hash differs")
+    files={}
+    for name,(_,sha256) in expected.items():
+        p=directory/name
+        require(p.is_file() and not p.is_symlink() and 0<p.stat().st_size<=LIMIT,"Invalid retrieved asset file")
+        data=p.read_bytes()
+        require(digest(data)==sha256,"Retrieved asset differs from explicit owner digest")
+        files[name]=data
+    require(json.loads(raw)==retrieval_evidence(sha,tree,version,repo_id,owner_id,release_id,expected,files),
+            "Retrieval evidence does not bind exact source, owner, draft and assets")
+    return files
+
+
 def verify_receipt(raw, sha, tree, version, relay, files):
     require(len(raw) < 16384, "Local receipt too large")
     receipt = json.loads(raw)
@@ -263,9 +323,7 @@ def assemble(args):
     require(args.sha == sha, "Requested source differs")
     repo_id, owner_id = workflow_context(sha)
     mac_names = names(version,"macos-arm64")
-    expected = dict(zip(mac_names+[RECEIPT], [(numeric(args.mac_id),args.mac_sha),(numeric(args.blood_mac_id),args.blood_mac_sha),(numeric(args.receipt_id),args.receipt_sha)]))
-    require(all(valid_sha(x[1]) for x in expected.values()),"Invalid owner-supplied local SHA-256")
-    mac = stage(sha,version,owner_id,numeric(args.stage_id),expected)
+    mac=load_retrieved(args,sha,tree,version,repo_id,owner_id)
     receipt = mac.pop(RECEIPT)
     verify_receipt(receipt,sha,tree,version,relay,mac)
     require(len({mac_archive(mac[name], prefix,sha,version) for prefix,name in zip(PREFIXES,mac_names)}) == 1, "Mac mirror binaries differ")
@@ -306,7 +364,11 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     sub=p.add_subparsers(dest="command",required=True)
     a=sub.add_parser("assemble")
-    for key in ("sha","linux-run-id","stage-id","mac-id","blood-mac-id","receipt-id","mac-sha","blood-mac-sha","receipt-sha","output"):
+    t=sub.add_parser("retrieve")
+    for command in (a,t):
+        for key in ("sha","stage-id","mac-id","blood-mac-id","receipt-id","mac-sha","blood-mac-sha","receipt-sha","output"):
+            command.add_argument("--"+key,required=True)
+    for key in ("linux-run-id","stage-directory","stage-evidence-sha"):
         a.add_argument("--"+key,required=True)
     r=sub.add_parser("recheck")
     r.add_argument("--directory",required=True)
@@ -314,6 +376,8 @@ def main():
     args=p.parse_args()
     if args.command=="assemble":
         print(assemble(args))
+    elif args.command=="retrieve":
+        print(retrieve(args))
     else:
         recheck(args.directory,args.expected)
 
