@@ -1482,7 +1482,7 @@ test "workflow YAML v2 card exposes export on its local board and hides it on li
 
 test "phone inbox keeps long request context and exact decision controls in bounds" {
     provide {ui.WindowHost} {
-        for (wide,high) in [(320.0,812.0),(390.0,844.0)] {
+        for (wide,high) in [(320.0f32,812.0f32),(390.0f32,844.0f32)] {
             let h=Hand {s:compact_inbox_sample(),high}
             let sh=ui.Window.open(wide,high,"Threadlane",.Dark,.Headless)
             defer sh.close()
@@ -1499,15 +1499,15 @@ test "phone inbox keeps long request context and exact decision controls in boun
             }
             let (x,y)=find_label(scene,"Approve once",high)??{assert false;(0.0,0.0)}
             send(mut h,mut scene,.Down {x,y});send(mut h,mut scene,.Up {x,y})
-            assert h.sent.len()==1 && h.sent[0] is .Answer(11,3,"/ask-1",true)
+            assert h.sent.len()==1 && std.json.encode(h.sent[0])==std.json.encode(Msg.Answer(11,3,"/ask-1",true))
             h.sent.clear()
             let (x,y)=find_label(scene,"Decline",high)??{assert false;(0.0,0.0)}
             send(mut h,mut scene,.Down {x,y});send(mut h,mut scene,.Up {x,y})
-            assert h.sent.len()==1 && h.sent[0] is .Answer(11,3,"/ask-1",false)
+            assert h.sent.len()==1 && std.json.encode(h.sent[0])==std.json.encode(Msg.Answer(11,3,"/ask-1",false))
             h.sent.clear()
             let (x,y)=find_label(scene,question,high)??{assert false;(0.0,0.0)}
             send(mut h,mut scene,.Down {x,y});send(mut h,mut scene,.Up {x,y})
-            assert h.sent.len()==1 && h.sent[0] is .AskOpen("22-r7")
+            assert h.sent.len()==1 && std.json.encode(h.sent[0])==std.json.encode(Msg.AskOpen("22-r7"))
         }
     }
 }
