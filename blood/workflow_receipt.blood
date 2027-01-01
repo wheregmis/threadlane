@@ -436,6 +436,23 @@ fn workflow_worker_finish(home:str,cwd:str,t:Ticket,start:str,proof:ReviewProof,
     .Some(WorkflowReceipt {input:input.clone(),start:start.clone(),head,proof:proof.clone()})
 }
 
+// Inline native fixtures compile in release packages too; keep their
+// shared private helper here, not in an excluded *_test.blood file.
+// Native fake-worker fixtures communicate through the actual request files.
+// Wait for that event (or a terminal result), not a predetermined delay before answering.
+priv fn fixture_wait_for_job_question(job:str,answer:str) -> str needs {std.sys.Fs,std.sys.Clock} {
+    let waiting=Live {project:0,index:0,dir:job.clone()}
+    let until=std.sys.Clock.now()+10000000000
+    loop {
+        pending(mut waiting)
+        if !waiting.request.is_empty() || (std.sys.Fs.exists("$job/result") ?? false) || std.sys.Clock.now()>=until {break}
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    if !waiting.request.is_empty() {assert save_projects("${waiting.request}/answer",answer)}
+    else {assert save_projects("$job/stop","")}
+    waiting.question
+}
+
 priv fn workflow_complete(text:str) -> str { "$text\n```task-outcome\n{\"outcome\":\"complete\",\"remaining\":[],\"checks\":[\"Local fixture checked\"]}\n```" }
 
 test "native workflow handoff proves unchanged verifier and rejects moved dirty or replaced source" {
