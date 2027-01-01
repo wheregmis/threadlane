@@ -39,7 +39,7 @@ fn review_of(p: Project, k: u64) -> Option<u64> {
     // a completed cross-worker verdict must be posted before repair news.
     if p.tasks[k].review_link is .Some(link) && link.run==p.runs[own].id && link.required && !link.author_digest.is_empty() && link.author_digest==review_author_digest(p.runs[own]) && spot(p,link.queued) is .Some(child) && review_pin(p.tasks[child].base).is_some() && last_work(p,child) is .Some(j) {
         let by=p.runs[j]
-        if by.delegated=="review" && by.role=="Reviewer" && by.role!=p.runs[own].role && by.id>p.runs[own].id && !by.stop {
+        if by.role=="Reviewer" && by.role!=p.runs[own].role && by.id>p.runs[own].id && !by.stop && exact_linked_reviewer(p,link,child,by) {
             if by.live || !task_review_delivery(p,k).1.is_empty() { return .Some(j) }
         }
         return .None
