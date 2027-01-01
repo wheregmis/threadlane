@@ -1566,7 +1566,8 @@ priv fn gh_env() -> Vec<str> needs { std.sys.Env } {
 // gh reserves exit 8 for pending checks. Exit 1 also covers request errors,
 // so require a failed bucket in gh's non-interactive tab-separated stdout.
 priv fn run_gh_action(cmd: std.sys.Command, checks: bool) -> Reply needs { std.sys.Process } {
-    let result = std.sys.run_bytes(cmd, CAPTURE) ?? return Reply { status: NO_START, output: NO_LAUNCH.clone() }
+    let result = try {std.sys.run_bytes(cmd,CAPTURE)?} catch {std.sys.IoError {kind,path:_}=>return launch_failure(kind)}
+    if result.spawn is .Some(error) {return launch_failure(error.kind)}
     let out = std.text.from_utf8_lossy(result.stdout.view_of()).trim()
     let err = std.text.from_utf8_lossy(result.stderr.view_of()).trim()
     if result.timed_out { return Reply { status: TIMED_OUT, output: TIMED_OUT.clone() } }

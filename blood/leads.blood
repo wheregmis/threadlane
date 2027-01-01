@@ -416,6 +416,7 @@ test "messages sent during an answer go in together after it, in the same sessio
         add_project(mut db, "/code")?
         assert save_member(mut db, [], Member { name: LEAD, agent: "Codex", mode: 3 })?.is_empty()
         let s = State { projects: [], home: "/board" }
+        set_option(mut db,"model:Codex","gpt-6")?
         let _ = sync(mut db, mut s)?
         open_chat(mut s)
         s.projects[0].draft = "Add export"
@@ -439,7 +440,7 @@ test "messages sent during an answer go in together after it, in the same sessio
         // It waits, also while the agent goes on by itself.
         assert !take_turns(mut db, s)?
         finish(mut db, s.projects[0].runs[0], Reply { status: DONE, output: "Reading", session: "s-1" })?
-        let more = enqueue(mut db, 1, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", session: "s-1", prompt: "Here it is", auto: true })?
+        let more = enqueue(mut db, 1, Run { task: 0, agent: "Codex", role: LEAD, model: "gpt-6", status: "", node: "Local", session: "s-1", prompt: "Here it is", auto: true })?
         let _ = sync(mut db, mut s)?
         assert more > 0 && !take_turns(mut db, s)?
         let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE' WHERE id = ?", [num(more)])?

@@ -853,8 +853,8 @@ test "a reusable worker can attach a project and pin a team member without re-en
         let _ = sync(mut db, mut resumed)?
         resumed.view.role = "Engineer"
         resumed.view.route_default = true
-        assert chat_machine(resumed) == "Local"
-        assert chat_placement(resumed).1 == "existing conversation"
+        assert chat_machine(resumed) == "OfficeLinux"
+        assert chat_placement(resumed).1 == "role assignment"
         assert route_for(resumed, 1, "Engineer") == "OfficeLinux"
         set_option(mut db, "machine-name:OfficeLinux", "Linux lab")?
         set_option(mut db, "machine:1", "OfficeLinux")?
@@ -864,7 +864,7 @@ test "a reusable worker can attach a project and pin a team member without re-en
         restarted.view.role = "Engineer"
         restarted.view.route_default = true
         assert role_home_of(restarted, 1, "Engineer").is_empty()
-        assert chat_machine(restarted) == "Local"
+        assert chat_machine(restarted) == "OfficeLinux"
         let _ = run_sql(mut db, "UPDATE tasks SET gone=? WHERE id=?", [num(ARCHIVED), num(prior)])?
         let _ = sync(mut db, mut restarted)?
         assert chat_placement(restarted).1 == "project default"
@@ -1509,5 +1509,26 @@ test "phone inbox keeps long request context and exact decision controls in boun
             send(mut h,mut scene,.Down {x,y});send(mut h,mut scene,.Up {x,y})
             assert h.sent.len()==1 && std.json.encode(h.sent[0])==std.json.encode(Msg.AskOpen("22-r7"))
         }
+    }
+}
+
+test "Chat has no New chat control on desktop while active history and drafts stay safe" {
+    provide { ui.WindowHost } {
+        let s = State { desktop: true, space: MAIN, spaces: [Space { name: MAIN }],
+            projects: [Project { id: 1, directory: "/code", draft: "Keep this draft",
+                tasks: [Task { id: 1, text: "Active chat", kind: CHAT }, Task { id: 2, text: "Old chat", kind: CHAT, gone: ARCHIVED }],
+                runs: [Run { id: 1, task: 0, agent: "Codex", role: LEAD, status: DONE, at: 10, prompt: "Visible question", output: "Visible answer" },
+                    Run { id: 2, task: 1, agent: "Codex", status: DONE, at: 9, prompt: "Archived question", output: "Archived answer" }] }],
+            team: [Member { name: LEAD, agent: "Codex" }], options: [Choose { name: "lead:1", value: LEAD }] }
+        on(mut s, .Go(.Chat), mut ui.Cmds.new<Msg>())
+        let sh = ui.Window.open(860.0, 580.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 860.0, 580.0)
+        let h = Hand { s, high: 580.0 }
+        look(h, mut scene, mut sh)
+        assert find_label(scene, "New chat", 580.0).is_none()
+        assert visible_copy(scene, "Visible question", 860.0, 580.0) && visible_copy(scene, "Visible answer", 860.0, 580.0)
+        assert !visible_copy(scene, "Archived question", 860.0, 580.0) && !visible_copy(scene, "Archived answer", 860.0, 580.0)
+        assert h.s.projects[0].draft == "Keep this draft"
     }
 }

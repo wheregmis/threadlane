@@ -381,8 +381,9 @@ fn enqueue(mut db: bsqlite.Database, task: u64, r: Run, turn: Turn = .Now, sourc
     // A person's or lead's new run starts a fresh continuation allowance.
     if source != "continue" { let _ = run_sql(mut db, "DELETE FROM options WHERE name = ?", [txt(continue_key(task))])? }
     // Display metadata only. A resolved chat default can have the same node as
-    // an explicit choice. A live job can retry without a session, so keep its source until it ends.
-    if !source.is_empty() && !r.node.is_empty() && r.session.is_empty() {
+    // an explicit choice. An explicit Chat machine choice survives session reuse;
+    // a live job can retry without a session, so keep its source until it ends.
+    if !source.is_empty() && !r.node.is_empty() && (r.session.is_empty() || source == "run choice") {
         let _ = db.exec("DELETE FROM options WHERE name GLOB 'placement:*' AND NOT EXISTS (SELECT 1 FROM runs WHERE id = CAST(substr(options.name, 11) AS INTEGER) AND live = 1)")?
         set_option(mut db, "placement:$id:${r.node}", source)?
     }
@@ -392,24 +393,48 @@ fn enqueue(mut db: bsqlite.Database, task: u64, r: Run, turn: Turn = .Now, sourc
 
 const LINED_UP: str = "Goes in after this answer."
 
-/// Keep a message in Chat until the answer that is being written is finished. More of them become one.
-fn line_up(mut db: bsqlite.Database, task: u64, r: Run, source: str = "") -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn chat_recipient_same(a: Run, b: Run) -> bool {
+    a.role.lower() == b.role.lower() && a.agent == b.agent && a.model == b.model && a.node == b.node
+}
+
+/// Keep a message in Chat until the answer that is being written is finished.
+/// Only messages with the same frozen recipient scope are grouped; otherwise
+/// the caller keeps the new draft or routes it separately.
+fn line_up_in_tx(mut db: bsqlite.Database, task: u64, r: Run, source: str = "") -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let next = r.clone()
     next.due = 0
     next.waiting = LINED_UP
-    db.transaction_immediate { mut tx =>
-        if read_sql(mut tx, "$OPEN_TASK_SQL AND t.id = ?", [num(task)])?.is_empty() { return false }
-        if enqueue(mut tx, task, next, .Next, source)? > 0 { return true }
-        let id = num_at(read_sql(mut tx, "SELECT id FROM runs WHERE task = ? AND live = 1 AND status = '$NEXT'", [num(task)])?, 0, 0)
-        if id == 0 { return false }
-        // Approved only if all of it is.
-        let _ = run_sql(mut tx, "UPDATE runs SET prompt = prompt || char(10, 10) || ?, model = ?, approved = MIN(approved, ?) WHERE id = ?", [txt(r.prompt), txt(r.model), num(if r.approved { 1 } else { 0 }), num(id)])?
-        store_pictures(mut tx, id, r.images)?
-        true
-    }?
+    if read_sql(mut db, "$OPEN_TASK_SQL AND t.id = ?", [num(task)])?.is_empty() { return false }
+    let existing = read_sql(mut db, "SELECT id, role, agent, model, node FROM runs WHERE task = ? AND live = 1 AND status = '$NEXT'", [num(task)])?
+    if !existing.is_empty() {
+        let id = num_at(existing, 0, 0)
+        let prior = Run { task: 0, agent: text_at(existing, 0, 2), model: text_at(existing, 0, 3), role: text_at(existing, 0, 1), node: text_at(existing, 0, 4), status: NEXT }
+        // Frozen recipient: never append across a changed role/provider/model/machine.
+        if !chat_recipient_same(prior, r) { return false }
+        let _ = run_sql(mut db, "UPDATE runs SET prompt = prompt || char(10, 10) || ?, approved = MIN(approved, ?) WHERE id = ?", [txt(r.prompt), num(if r.approved { 1 } else { 0 }), num(id)])?
+        store_pictures(mut db, id, r.images)?
+        return true
+    }
+    enqueue(mut db, task, next, .Next, source)? > 0
 }
 
-/// Let messages that were lined up go in, once nothing else happens in their conversation. They continue its session.
+priv fn line_up(mut db: bsqlite.Database, task: u64, r: Run, source: str = "") -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx => line_up_in_tx(mut tx, task, r, source)? }?
+}
+
+/// Under the dispatch write transaction, allow only one claimed project Chat
+/// turn. Older queued active tasks and any active decision have priority;
+/// already claimed jobs keep their supervision even if their task is archived.
+fn chat_claim_admission(mut db: bsqlite.Database, project: u64, task: u64, run: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows=read_sql(mut db,"SELECT chat FROM tasks WHERE id = ? AND project = ?",[num(task),num(project)])?
+    if rows.is_empty() {return false}
+    if num_at(rows,0,0)!=CHAT {return true}
+    // Use the trusted transaction's current rows, without a correlated
+    // subquery against an aliased outer row (not supported by bsqlite).
+    read_sql(mut db,"SELECT o.id FROM runs o JOIN tasks t ON t.id = o.task WHERE t.project = ? AND t.chat = $CHAT AND o.id <> ? AND o.live = 1 AND (o.job <> '' OR (t.gone = 0 AND o.status <> '$NEXT' AND (o.status <> '$QUEUED' OR o.id < ?))) LIMIT 1",[num(project),num(run),num(run)])?.is_empty()
+}
+
+/// Let messages that were lined up go in, once nothing else happens in their conversation.
 fn take_turns(mut db: bsqlite.Database, s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let any = false
     for job in s.live {
@@ -421,7 +446,13 @@ fn take_turns(mut db: bsqlite.Database, s: State) -> bool needs { std.sys.Fs } f
             continue
         }
         clear_wait(mut db, p.tasks[r.task].id)?
-        if run_sql(mut db, "UPDATE runs SET status = '$QUEUED', waiting = '', session = COALESCE((SELECT o.session FROM runs o WHERE o.task = runs.task AND o.id <> runs.id AND o.session <> '' AND o.publish = 0 ORDER BY o.id DESC LIMIT 1), '') WHERE id = ? AND live = 1 AND status = '$NEXT' AND EXISTS($OPEN_TASK_SQL AND t.id = runs.task) AND NOT EXISTS(SELECT 1 FROM runs o WHERE o.task = runs.task AND o.id <> runs.id AND o.live = 1)", [num(r.id)])? > 0 { any = true }
+        let kept = if p.tasks[r.task].kind == CHAT { chat_seat_for(s, p, r).session } else { "" }
+        let promoted = if p.tasks[r.task].kind == CHAT {
+            run_sql(mut db, "UPDATE runs SET status = '$QUEUED', waiting = '', session = ? WHERE id = ? AND live = 1 AND status = '$NEXT' AND EXISTS($OPEN_TASK_SQL AND t.id = runs.task) AND NOT EXISTS(SELECT 1 FROM runs o WHERE o.task = runs.task AND o.id <> runs.id AND o.live = 1) AND NOT EXISTS(SELECT 1 FROM runs o JOIN tasks t2 ON t2.id = o.task WHERE t2.project = ? AND t2.chat = $CHAT AND t2.gone = 0 AND o.id <> runs.id AND o.live = 1 AND o.status <> '$NEXT')", [txt(kept), num(r.id), num(p.id)])?
+        } else {
+            run_sql(mut db, "UPDATE runs SET status = '$QUEUED', waiting = '', session = COALESCE((SELECT o.session FROM runs o WHERE o.task = runs.task AND o.id <> runs.id AND o.session <> '' AND o.publish = 0 ORDER BY o.id DESC LIMIT 1), '') WHERE id = ? AND live = 1 AND status = '$NEXT' AND EXISTS($OPEN_TASK_SQL AND t.id = runs.task) AND NOT EXISTS(SELECT 1 FROM runs o WHERE o.task = runs.task AND o.id <> runs.id AND o.live = 1)", [num(r.id)])?
+        }
+        if promoted > 0 { any = true }
     }
     any
 }

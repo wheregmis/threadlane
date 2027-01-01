@@ -104,11 +104,15 @@ fn open_pull(s: State, p: Project, run: Run) -> bool {
     false
 }
 
-/// The last finished work on the branch of `url`, if it changed something since the last push. 0 while the task is in progress.
+/// The last finished work on an active task branch, if it changed something since the last push.
+/// 0 while the task is away or in progress. Restore re-derives this notice from retained history.
 // shortcut: a push from outside Threadlane, or a change taken back completely, is not noticed, and a task's pull requests
 // in several repositories count as one. Compare commits on the task's machine if that matters.
 priv fn unpushed(p: Project, task: u64, url: str) -> u64 {
     let k = spot(p, task) ?? return 0
+    // An archived task cannot publish or dismiss a derived notice. This is
+    // only presentation, not evidence that its latest commits were pushed.
+    if p.gone_as > 0 || away(p,k) > 0 { return 0 }
     let push: Option<u64> = .None
     for j in 0..p.runs.len() {
         let r = p.runs[j]
@@ -1430,6 +1434,85 @@ test "work that is not on GitHub yet waits for the person until it is pushed" {
             let _ = sync(mut db, mut s)?
             assert waiting(s) == 0
         }
+    }
+}
+
+priv fn archived_publication_fixture(board:State,url:str,archived:bool,latest:u64,published:u64) {
+    assert board.pulls.len()==1 && board.pulls[0].url==url && board.pulls[0].state=="OPEN"
+    assert board.pulls[0].behind==(if archived {0} else {latest})
+    assert waiting(board)==(if archived {1} else {2})
+    assert board.live.any(|job| owner_request(board,job))
+    assert board.projects[0].runs.any(|r| r.id==latest && r.changes=="unpublished")
+    assert board.projects[0].runs.any(|r| r.id==published && r.output==url)
+    // Both client renderers use the same derived rows; the CLI checks the
+    // same behind field. The real unrelated decision keeps Inbox open.
+    for width in [1240.0f32,390.0] {
+        let shown=board.clone()
+        shown.desktop=width>500.0
+        shown.space=MAIN
+        shown.spaces=[Space {name:MAIN,host:"Fixture Mac"}]
+        shown.view.page=.Inbox
+        let scene=ui.Scene.open<Msg>(4096,width,844.0)
+        let window=ui.Window.headless(.Dark)
+        let _=scene.step_with(shown,mut window,ui.OutlineText {},draw)
+        let row=ui.key("window").child("middle").child("project").child("requests").child("pull${board.pulls[0].task}-$url")
+        assert scene.rect_of(row.child("behind")).is_none()==archived
+        assert scene.control(row.child("push").child("open").child("action")).is_none()==archived
+    }
+}
+
+test "archived publication-only notice disappears and restores from retained work on desktop and linked phone" {
+    provide {std.sys.MemFs,std.sys.Clock.Test} {
+        for dir in ["/board","/mirror"] {std.sys.Fs.make_dir_all(dir)?}
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let mirror=open_store("/mirror")?
+        defer bsqlite.Database.close(move mirror)
+        add_project(mut db,"/code")?
+        let task=add_task(mut db,1,"Retain unpublished work",TASK,[])?
+        let other=add_task(mut db,1,"Unrelated decision",TASK,[])?
+        let url="https://github.com/acme/repo/pull/7"
+        let work=Run {task:0,agent:"Codex",status:"",node:"Local",tree:"T-1-copy",session:"author"}
+        let first=enqueue(mut db,task,work)?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,changes='before' WHERE id=?",[txt(DONE),num(first)])?
+        let published=enqueue(mut db,task,Run {publish:true,..work.clone()})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,output=? WHERE id=?",[txt(DONE),txt(url),num(published)])?
+        find_pulls(mut db)?
+        // The persisted PR row may lag GitHub's terminal metadata. Archive
+        // must not infer publication or mutate any cache/history to hide a card.
+        store_pull(mut db,Pull {task,url:url.clone(),state:"OPEN",words:"Draft"})?
+        std.sys.Fs.make_dir_all(cache_dir("/board"))?
+        assert save_projects(cache_path("/board","acme/repo"),std.json.encode(GithubCache {repo:"acme/repo",rows:[GithubPull {number:7,url:url.clone(),state:"MERGED",meta_at:unix_now()}]}))
+        let latest=enqueue(mut db,task,work)?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,changes='unpublished' WHERE id=?",[txt(DONE),num(latest)])?
+        let question=enqueue(mut db,other,Run {task:0,agent:"Codex",status:"",node:"Local"})?
+        let _=run_sql(mut db,"UPDATE runs SET job='/claim',status=?,request=?,question='Choose next step' WHERE id=?",[txt(WAITING),txt(ASK_REQUEST),num(question)])?
+        // Imported/legacy archived claimed work remains supervised. The fix
+        // must not filter its actual decision out merely for being archived.
+        let _=run_sql(mut db,"UPDATE tasks SET gone=? WHERE id=?",[num(ARCHIVED),num(other)])?
+        let s=State {projects:[],home:"/board"}
+        let linked=State {projects:[],home:"/mirror"}
+        let call=Call {}
+        let _=sync(mut db,mut s)?
+        for archived in [false,true,false] {
+            let k=spot(s.projects[0],task)??fail bsqlite.Error.Corrupt
+            assert put_away(mut db,s,0,k,if archived {ARCHIVED} else {0})?.is_empty()
+            let _=sync(mut db,mut s)?
+            take_part(mut mirror,"/mirror",mut call,news_for(mut db,"/board",call)?)?
+            let _=sync_copy(mut mirror,mut linked)?
+            archived_publication_fixture(s,url,archived,latest,published)
+            archived_publication_fixture(linked,url,archived,latest,published)
+            assert !text_at(read_sql(mut db,"SELECT seen FROM pulls WHERE task=? AND url=?",[num(task),txt(url)])?,0,0).contains(push_key(latest))
+        }
+        // Archiving a project also parks its publication nudge. Real stored
+        // news from a racing reading is not deleted by this derivation.
+        let _=run_sql(mut db,"UPDATE projects SET gone=? WHERE id=1",[num(ARCHIVED)])?
+        store_pull(mut db,Pull {task,url:url.clone(),state:"OPEN",news:[News {key:"review",text:"Actual requested change"}]})?
+        let _=sync(mut db,mut s)?
+        assert s.pulls[0].behind==0 && repairable(s.pulls[0]) && waiting(s)==2
+        let _=run_sql(mut db,"UPDATE projects SET gone=0 WHERE id=1",[])?
+        let _=sync(mut db,mut s)?
+        assert s.pulls[0].behind==latest && repairable(s.pulls[0])
     }
 }
 
