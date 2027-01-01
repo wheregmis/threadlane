@@ -389,6 +389,9 @@ test "spaces keep boards apart, and one can move to another computer" {
         let _ = db.exec("INSERT INTO rules(project,text) VALUES(1,'ordinary exported rule')")?
         let _ = run_sql(mut db,"INSERT INTO rules(project,text) VALUES(1,?)",[txt(imported_comment_key("acme/repo",Member {name:"Engineer"}))])?
         let _ = db.exec("INSERT INTO routine_links VALUES(1,'old binding')")?
+        let auto_key=workflow_auto_key(id)
+        let auto_grant=std.json.encode(WorkflowAuto {workflow:id,project:1,definition:workflow_hash("fixture definition")})
+        set_option(mut db,auto_key,auto_grant)?
         let _ = db.exec("INSERT INTO findings(project,issue,source,binding,queued,child) VALUES(1,42,1,'pending receipt',0,0),(1,43,2,'queued receipt',7,8)")?
         // The folder leads to its space, and otherwise the last one shown counts.
         assert pick_space(root, "", "/code/web/src") == .Some("Work") && pick_space(root, "", "/code/website") == .Some(MAIN) && pick_space(root, "wORK", "/") == .Some("Work")
@@ -405,6 +408,8 @@ test "spaces keep boards apart, and one can move to another computer" {
         assert !reviewed_enabled(mut copy,1)? && effective_merge_rule(stored_rules(mut copy)?,1)==APPROVED_QUEUE
         assert num_at(db.query("SELECT COUNT(*) FROM merge_evidence_policy")?,0,0)==1 && num_at(db.query("SELECT COUNT(*) FROM merge_local_evidence")?,0,0)==1 && num_at(db.query("SELECT COUNT(*) FROM merge_local_verdicts")?,0,0)==1
         assert copy.query("SELECT routine FROM routine_links")?.is_empty()
+        assert read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(auto_key)])?.is_empty()
+        assert text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(auto_key)])?,0,0)==auto_grant
         assert text_at(copy.query("SELECT binding FROM retired_findings")?,0,0)=="pending receipt"
         assert text_at(copy.query("SELECT binding FROM findings")?,0,0)=="queued receipt"
         assert text_at(copy.query("SELECT result FROM merge_history")?,0,0)=="recorded"

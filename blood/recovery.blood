@@ -374,6 +374,9 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
             set_option(mut db, key, "remote")?
         }
         set_option(mut db, "ceiling", "auto")?
+        let auto_key=workflow_auto_key(task)
+        let auto_grant=std.json.encode(WorkflowAuto {workflow:task,project:1,definition:workflow_hash("fixture definition")})
+        set_option(mut db,auto_key,auto_grant)?
         assert save_projects("$home/phone.json", "never copied")
         std.sys.Fs.make_dir_all("$home/account-pool")?
         assert save_projects("$home/account-pool/profiles.json", "never copied")
@@ -405,6 +408,8 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
         assert copy.query("SELECT node FROM machines")?.is_empty() && copy.query("SELECT value FROM options WHERE name = 'ssh-endpoint:remote'")?.is_empty()
         assert copy.query("SELECT nonce FROM workflow_owner_check_authorization")?.is_empty() && db.query("SELECT nonce FROM workflow_owner_check_authorization")?.len()==1
         assert copy.query("SELECT value FROM options WHERE name LIKE 'prefer:%'")?.is_empty()
+        assert read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(auto_key)])?.is_empty()
+        assert text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(auto_key)])?,0,0)==auto_grant
         assert copy.query("SELECT value FROM options WHERE name LIKE 'fallback:%' OR name LIKE 'codex-check:%' OR name LIKE 'reviewed-copy:%' OR name IN ('credit-review', 'credit-run')")?.is_empty()
         assert text_at(copy.query("SELECT value FROM options WHERE name = 'codex-credits'")?, 0, 0) == "remote"
         assert !(std.sys.Fs.exists("$recovered/phone.json") ?? true) && !(std.sys.Fs.exists("$recovered/account-pool") ?? true)
