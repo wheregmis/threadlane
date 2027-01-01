@@ -1,6 +1,6 @@
 #!/bin/sh
 # Explicit, local-only staging of a signed release. Never replaces an installation.
-# SIGN="Apple Development: ..." scripts/sign-local-macos-release.sh 0.2.7 /tmp/Threadlane-personal.app
+# SIGN="Apple Development: ..." scripts/sign-local-macos-release.sh 0.2.8 /tmp/Threadlane-personal.app
 set -eu
 fail() { echo "sign-local-macos-release: $*" >&2; exit 1; }
 [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || fail "requires an Apple silicon Mac"
