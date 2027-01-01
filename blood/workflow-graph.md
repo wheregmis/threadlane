@@ -47,8 +47,10 @@ repair loop, multi-writer integration, GitHub side effects, or cross-machine
 unpublished handoff is enabled by this version.
 
 Version 1 remains the ordered format. Its omitted graph fields preserve
-existing serialized definitions. Before deploying version 2, verify matching
-worker/hub protocol and exact marker compatibility; a worker that lacks the
+existing serialized definitions. FAR version 47 is required for a board containing version 2 graphs; older
+phones/desktops may still access linear-only boards, but cannot send graph
+draft wishes or receive a misleading linear view of a graph. Before deploying
+version 2, verify matching worker/hub protocol and exact marker compatibility; a worker that lacks the
 read-only field must not run a version 2 observer. YAML version 1 export
 cannot represent graph semantics and must refuse them rather than flatten the
 graph.

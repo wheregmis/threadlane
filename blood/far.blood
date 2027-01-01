@@ -23,7 +23,9 @@ const MIN_FAR_VERSION: u64 = 38
 // v44 adds the explicit independent Review news action.
 // v45 adds editable draft pull request wording messages.
 // v46 adds native-only verifier messages; old peers cannot render or invoke them.
-const FAR_VERSION: u64 = 46
+// v47 understands bounded workflow graphs; older peers can still use linear-only boards.
+const FAR_VERSION: u64 = 47
+const GRAPH_FAR_VERSION: u64 = 47
 
 fn compatible_far(v: u64) -> bool { v >= MIN_FAR_VERSION && v <= FAR_VERSION }
 fn compatible_schema(s: u64) -> bool { s >= 38 && s <= SCHEMA_VERSION }
@@ -256,12 +258,34 @@ fn own_space(name: str) -> bool needs { Setenv, std.sys.Fs, std.sys.Env, std.sys
     true
 }
 
+// Older phones/desktops would interpret a version 2 graph as an ordered
+// workflow. Refuse that board before sending it or applying a wish, while
+// preserving existing v1-only space compatibility. Malformed or future
+// workflow definitions also require a current peer rather than guesswork.
+priv fn far_graph_board(mut db:bsqlite.Database) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    let rows=read_sql(mut db,"SELECT value FROM options WHERE name LIKE 'workflow:%'",[])?
+    for i in 0..rows.len() {
+        let w=std.json.decode<WorkflowInstance>(text_at(rows,i,0)) ?? return true
+        if w.template.version!=1 {return true}
+    }
+    false
+}
+
+priv fn far_graph_wish(raw:str) -> bool {
+    if raw.is_empty() {return false}
+    let w=std.json.decode<Wish>(raw) ?? return false
+    if w.view.workflow_draft is .Some(d) && d.template.version!=1 {return true}
+    match w.msg {.WorkflowStep(action,_)=>one_of(["fanout","linear"],action), _=>false}
+}
+
 /// The answer to one call, or a code for far_trouble(). `last` is what the file with the machines holds.
 fn answer_call(mut db: bsqlite.Database, mut s: State, mut last: str, line: str) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let c = std.json.decode<Call>(line) ?? return (2u8, "")
     if !compatible_far(c.version) || !compatible_schema(c.schema) { return (8u8, "") }
+    if c.version<GRAPH_FAR_VERSION && (far_graph_wish(c.wish) || (far_graph_board(mut db)??return (7u8,""))) {return (8u8,"")}
     let done = if c.wish.is_empty() { "" } else { do_wish(mut db, mut s, c.wish) ?? return (7u8, "") }
     let _ = sync(mut db, mut s) ?? return (7u8, "")
+    if c.version<GRAPH_FAR_VERSION && (far_graph_board(mut db)??return (7u8,"")) {return (8u8,"")}
     update_machines(mut s)
     let both: Vec<Vec<str>> = [s.machines.clone(), s.updates.clone()]
     let machines = std.json.encode(both)
@@ -725,5 +749,36 @@ test "decision race on a linked board accepts one response after revision" {
         let rows = there.query("SELECT question, answer FROM decisions")?
         assert decisions(mut there, 1, task)?[0].provenance == "Linked client · This request only"
         assert rows.len() == 1 && text_at(rows, 0, 0) == "Start revised work?" && text_at(rows, 0, 1) == "allow"
+    }
+}
+
+
+test "FAR graph boards require current peers without dropping linear board compatibility" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("/there")?
+        let db=open_store("/there")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/repo")?
+        let host=State {projects:[],home:"/there"}
+        let last=""
+        assert FAR_VERSION==47 && compatible_far(46)
+        let old=Call {version:46}
+        assert answer_call(mut db,mut host,mut last,std.json.encode(old)).0==0u8
+        let t=WorkflowTemplate {version:2,name:"Graph fixture",reviewer:"Reviewer",stages:[
+            WorkflowStage {title:"Build",instruction:"Build",agent:"Codex"},
+            WorkflowStage {title:"Inspect A",instruction:"Inspect",agent:"Codex",after:[0],observe:.Some(true)},
+            WorkflowStage {title:"Inspect B",instruction:"Inspect",agent:"Codex",after:[0],observe:.Some(true)}
+        ]}
+        let draft=host.view.clone()
+        draft.workflow_draft=.Some(WorkflowDraft {project:1,template:t.clone(),goal:"Fixture"})
+        let wish=std.json.encode(Wish {msg:.WorkflowCreate,view:draft})
+        assert answer_call(mut db,mut host,mut last,std.json.encode(Call {version:46,wish})).0==8u8
+        assert !far_graph_board(mut db)?
+        let w=insert_workflow(mut db,1,t,"Fixture")?
+        assert far_graph_board(mut db)?
+        assert answer_call(mut db,mut host,mut last,std.json.encode(old)).0==8u8
+        assert answer_call(mut db,mut host,mut last,std.json.encode(Call {})).0==0u8
+        let _=sync(mut db,mut host)?
+        assert host.projects[0].runs.is_empty() && get_workflow(mut db,w.tasks[0])?.is_some()
     }
 }
