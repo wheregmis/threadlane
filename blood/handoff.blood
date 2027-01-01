@@ -352,6 +352,44 @@ priv fn policy_diff(saved: BindingPolicy, cur: BindingPolicy) -> str {
     ""
 }
 
+// Presentation only: a prior explicitly bound, unstarted workflow is a
+// reusable template, not pending executable tasks. Legacy semantic evidence
+// may be stale; that does not erase the saved binding intent or grant a launch.
+fn reusable_template_tasks(mut db:bsqlite.Database,s:State) -> Vec<u64> needs {std.sys.Fs} fails {bsqlite.Error} {
+    let hidden: Vec<u64> = []
+    if read_sql(mut db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='routine_links'",[])?.is_empty() {return move hidden}
+    let rows=read_sql(mut db,"SELECT routine,config FROM routine_links ORDER BY routine",[])?
+    for n in 0..rows.len() {
+        let id=num_at(rows,n,0)
+        let b=std.json.decode<LinkConfig>(text_at(rows,n,1)) ?? continue
+        if id==0 || b.routine!=id || b.project==0 || b.workflow==0 || !outside_repo(b.repo) || b.source.is_empty() || b.target.is_empty() {continue}
+        if b.evidence is .Some(e) && e.version!=LINK_EVIDENCE_VERSION {continue}
+        let r=find_routine(s,id) ?? continue
+        if r.project!=b.project || r.dream {continue}
+        for p in s.projects {
+            if p.id!=b.project || p.gone_as>0 {continue}
+            let source=spot(p,r.task) ?? continue
+            if p.tasks[source].kind!=GOAL || away(p,source)!=0 {continue}
+            let w=get_workflow(mut db,b.workflow)? ?? continue
+            if w.template.version!=1 || !workflow_matches(p,w) || w.tasks[0]!=b.workflow || w.review!=0 || workflow_started(p,w) {continue}
+            if w.goal.trim().is_empty() || w.template.name.trim().is_empty() || w.template.reviewer.trim().is_empty() || w.template.stages.any(|stage| stage.title.trim().is_empty() || stage.instruction.trim().is_empty() || stage.agent.trim().is_empty()) {continue}
+            let members=Set.new<u64>()
+            for task in w.tasks {let _=members.insert(task)}
+            if members.len()!=w.tasks.len() {continue}
+            // Do not hide an actual dependency blocker for another active task.
+            let dependent=false
+            for k in 0..p.tasks.len() {
+                let task=p.tasks[k]
+                if !members.contains(task.id) && away(p,k)==0 && task.after.any(|parent| members.contains(parent)) {dependent=true;break}
+            }
+            if dependent {continue}
+            for task in w.tasks {if !hidden.contains(task) {hidden.push(task)}}
+        }
+    }
+    hidden.sort()
+    move hidden
+}
+
 /// Why the approved binding no longer matches the current semantics, or empty
 /// when it is enabled. Disabled is separate: no workflow is bound.
 fn handoff_reason(mut db: bsqlite.Database,b: LinkConfig) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -936,6 +974,69 @@ fn intake_summary(mut db: bsqlite.Database,s: State,p: Project,target: u64) -> s
     }
     if lines.is_empty() { return "No routine connected · disabled · No intake attempts on an active link" }
     std.text.join(lines,"\n")
+}
+
+test "only an explicitly linked unused routine template is projected out of active task views" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        let db=open_store("/template-board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        add_project(mut db,"/other")?
+        fake_origin("/code","acme/repo")
+        let id=insert_routine(mut db,Routine {project:1,rule:"every 1h",agent:"Codex",node:"Local"},"Inventory",1)?
+        let w=insert_workflow(mut db,1,software_workflow(),"Reusable maintenance")?
+        let standalone=insert_workflow(mut db,1,software_workflow(),"Standalone")?
+        let copy=insert_workflow(mut db,1,w.template,"Fresh issue copy")?
+        let foreign=insert_workflow(mut db,2,software_workflow(),"Other project")?
+        let bind=Management {act:"routine-bind",id,revision:routine_revision(mut db,1,id)?,text:"${w.tasks[0]} ${workflow_revision(mut db,1,w.tasks[0])?}"}
+        assert save_link(mut db,1,bind,"acme/repo")?.starts_with("Enabled")
+        let s=State {projects:[],home:"/template-board"}
+        let _=sync(mut db,mut s)?
+        assert s.reusable_template_tasks==w.tasks
+        assert project_workflows(s,1).len()==3 && s.projects[0].runs.is_empty()
+        assert standalone.tasks.all(|task| !s.reusable_template_tasks.contains(task)) && copy.tasks.all(|task| !s.reusable_template_tasks.contains(task))
+        assert !s.reusable_template_tasks.contains(s.routines[0].task)
+        let valid=handoff_link(mut db,id)?
+        assert handoff_status(mut db,valid)?=="enabled"
+        // A durable legacy link still names a saved template, not an active
+        // run. It remains stale and never acquires execution authority.
+        let legacy=valid.clone()
+        legacy.evidence=.None
+        let _=run_sql(mut db,"UPDATE routine_links SET config=? WHERE routine=?",[txt(std.json.encode(legacy)),num(id)])?
+        let _=sync(mut db,mut s)?
+        assert s.reusable_template_tasks==w.tasks && handoff_status(mut db,handoff_link(mut db,id)?)?=="stale"
+        // Invalid or missing identity must stay visible.
+        let wrong=legacy.clone()
+        wrong.workflow=foreign.tasks[0]
+        for raw in ["{malformed",std.json.encode(wrong)] {
+            let _=run_sql(mut db,"UPDATE routine_links SET config=? WHERE routine=?",[txt(raw),num(id)])?
+            let _=sync(mut db,mut s)?
+            assert s.reusable_template_tasks.is_empty()
+        }
+        let _=run_sql(mut db,"UPDATE routine_links SET config=? WHERE routine=?",[txt(std.json.encode(legacy)),num(id)])?
+        let dependent=add_task(mut db,1,"Actually waiting",TASK,[w.tasks[0]])?
+        let _=sync(mut db,mut s)?
+        assert s.reusable_template_tasks.is_empty()
+        let _=run_sql(mut db,"UPDATE tasks SET gone=? WHERE id=?",[num(ARCHIVED),num(dependent)])?
+        let _=sync(mut db,mut s)?
+        assert s.reusable_template_tasks==w.tasks
+        let _=run_sql(mut db,"UPDATE tasks SET gone=? WHERE id=?",[num(ARCHIVED),num(w.tasks[1])])?
+        let _=sync(mut db,mut s)?
+        assert s.reusable_template_tasks.is_empty()
+        let _=run_sql(mut db,"UPDATE tasks SET gone=0 WHERE id=?",[num(w.tasks[1])])?
+        let _=sync(mut db,mut s)?
+        assert s.reusable_template_tasks==w.tasks
+        let _=save_link(mut db,1,Management {act:"routine-unbind",id})?
+        let _=sync(mut db,mut s)?
+        assert s.reusable_template_tasks.is_empty() && project_workflows(s,1).len()==3
+        let again=Management {act:"routine-bind",id,revision:routine_revision(mut db,1,id)?,text:"${w.tasks[0]} ${workflow_revision(mut db,1,w.tasks[0])?}"}
+        assert save_link(mut db,1,again,"acme/repo")?.starts_with("Enabled")
+        let _=sync(mut db,mut s)?
+        assert s.reusable_template_tasks==w.tasks
+        assert enqueue(mut db,w.tasks[0],Run {task:0,agent:"Codex",status:"",prompt:"Start once"})?>0
+        let _=sync(mut db,mut s)?
+        assert s.reusable_template_tasks.is_empty() && workflow_started(s.projects[0],w)
+    }
 }
 
 test "handoff review pins both revisions and requires explicit local confirmation" {

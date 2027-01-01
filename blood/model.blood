@@ -243,6 +243,8 @@ struct State {
     review_busy: bool = false
     review_history: Vec<str> = []
     intake: Vec<Choose> = []
+    // Derived from explicit durable bindings, for task presentation only.
+    reusable_template_tasks: Vec<u64> = []
     link_review: Option<LinkReview> = .None
     followups: Vec<Followup> = []
     sleep: SleepWatch = SleepWatch {}
