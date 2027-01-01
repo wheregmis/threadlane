@@ -372,6 +372,32 @@ test "inventory and label proposals preserve the structured report and approval 
     }
 }
 
+test "inventory action coverage includes reasoned label exceptions without queuing them" {
+    provide {std.sys.MemFs,std.sys.Process.Test,std.sys.Clock.Test,std.sys.Env.Test} {
+        let db=open_store("/mixed-labels")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let _=insert_routine(mut db,Routine {project:1,rule:"every 1h",agent:"Codex",node:"Local"},"Open issue inventory and propose labels",1)?
+        let s=State {projects:[],home:"/mixed-labels",reads:Reads {known:true}}
+        let _=sync(mut db,mut s)?
+        assert wake(mut db,s,s.routines[0],InventoryScan {pages:[[42u64,43].to_vec()],unlabelled:[42,43],complete:true})?
+        let _=sync(mut db,mut s)?
+        let r=s.projects[0].runs[0]
+        let all=LabelInventory {repo:"a/b",names:["bug"],issues:[LabelIssue {number:42,title:"Bug",labels:[]},LabelIssue {number:43,title:"Needs triage",labels:[]}]}
+        s.routines[0].github="$LABEL_HEADER${std.json.encode(all)}\nPR data"
+        let report=InventoryReport {items:[InventoryItem {issue:42,checked:"reproduced",labels:"pending"},InventoryItem {issue:43,checked:"needs investigation",labels:"pending"}],review:"CI checked",handoff:"owned"}
+        let input=LabelInput {labelProposals:[LabelProposal {number:42,labels:["bug"],reason:"repro"},LabelProposal {number:43,labels:[],reason:"needs triage"}]}
+        settle_lead(mut db,s,r,"/gone",Reply {status:DONE,output:"${std.json.encode(report)}\n```threadlane\n${std.json.encode(input)}\n```"})?
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].runs.len()==2
+        let job=s.projects[0].runs[1]
+        let deeds=deeds_of(job)
+        assert job.publish && !job.approved && deeds.len()==1 && deeds[0].number==42 && deeds[0].act=="label_unlabelled"
+        let record=inventory_record(s.projects[0].runs[0].output) ?? fail bsqlite.Error.Io
+        assert record.report.items[0].proposal==job.id && record.report.items[1].proposal==0
+    }
+}
+
 test "label proposals require a request about labels, not incidental issue planning" {
     assert !wants_labels("Label proposals are out of scope. Propose implementation tasks for issues labelled bug.")
     for goal in ["Propose issue labels", "Open issue inventory and propose labels", "Review all issues. Propose missing or incorrect labels through structured GitHub approval using existing labels.", "Prepare label proposals for open issues."] {

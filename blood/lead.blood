@@ -236,8 +236,31 @@ fn plan_rows(question: str) -> (Vec<Vec<str>>, Vec<str>) {
     (move steps, move rest)
 }
 
+// The inventory's trailing action envelope must be complete and unique.
+// Do not give the generic last-block parser arbitrary report/prose bytes.
+fn read_inventory_answer(text:str,team:Vec<Member>) -> Result<Answer,str> {
+    let whole=text.trim()
+    let open="```threadlane\n"
+    let separator="\n$open"
+    let prefix=""
+    let block=""
+    if whole.starts_with(open) {block=whole}
+    else {
+        let at=whole.find(separator) ?? return .Ok(Answer {message:whole,plan:Plan {}})
+        prefix=whole[0..at].trim();block=whole[at+1..whole.len()].clone()
+    }
+    let close="\n```"
+    if prefix.contains("```threadlane") || !block.ends_with(close) || block.len()<=open.len()+close.len() {return .Err("An inventory action requires one complete trailing threadlane block.")}
+    let inner=block[open.len()..block.len()-close.len()].trim()
+    if !inner.starts_with("{") || !inner.ends_with("}") || inner.contains("```threadlane") || inner.contains("\n```") {return .Err("An inventory action cannot contain another plan or trailing content.")}
+    let _=std.json.decode<Plan>(inner) ?? return .Err("The inventory action is not one complete JSON plan.")
+    let a=read_plan(block,team)
+    a.message=prefix
+    .Ok(move a)
+}
+
 priv fn interrupted_inventory(message: str, reason: str) -> str {
-    let report = std.json.decode<InventoryReport>(message.trim()) ?? InventoryReport {}
+    let report = inventory_report(message) ?? InventoryReport {}
     report.blocked = "$reason ${report.blocked}".trim()
     std.json.encode(report)
 }
@@ -245,13 +268,50 @@ priv fn interrupted_inventory(message: str, reason: str) -> str {
 /// Store a lead's answer. A plan keeps the run open until the person answers it.
 fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply, survey_program: str = "") needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let night = project_of(s,r.id) is .Some(index) && r.task < s.projects[index].tasks.len() && is_dream(s,s.projects[index].tasks[r.task].id)
+    let inventory=r.routine>0 && r.prompt.contains(INVENTORY_FORM)
     if !night && !r.stop && reply.status.starts_with("Failed") {
-        let a = read_plan(reply.output, s.team)
-        if a.problem.is_empty() && a.plan.owner && !a.plan.interactive && just_asks(a.plan) && hold(mut db, s, r, dir, reply, a, WAITING)? { return }
+        let a = if inventory {match read_inventory_answer(reply.output,s.team) {.Ok(ok)=>move ok,.Err(e)=>Answer {message:reply.output.clone(),plan:Plan {},problem:e}}} else {read_plan(reply.output, s.team)}
+        let attempted=inventory && (a.message.starts_with("{") || a.message.starts_with("```json") || a.message.contains("\n```json") || a.message.contains("\n{"))
+        if (!attempted || inventory_report(a.message).is_some()) && a.problem.is_empty() && a.plan.owner && !a.plan.interactive && just_asks(a.plan) && hold(mut db, s, r, dir, reply, a, WAITING)? { return }
     }
     if reply.status == DONE {
-        let a = read_plan(reply.output, s.team)
+        let a = if inventory {
+            match read_inventory_answer(reply.output,s.team) {
+                .Ok(ok)=>move ok,
+                .Err(e)=>{
+                    reply.output=interrupted_inventory("", "$e Invalid inventory report envelope; no actions were queued. ${reply.output}")
+                    settle(mut db,r,dir,reply)?
+                    return
+                }
+            }
+        } else {read_plan(reply.output,s.team)}
         if night { only_notes(mut a) }
+        let report_shape=true
+        if inventory {
+            // A valid, separately requested read can gather the missing facts;
+            // an explicit owner-only question keeps its existing consent path.
+            // Otherwise the report comes before any plan or publication.
+            let attempted=a.message.starts_with("{") || a.message.starts_with("```json") || a.message.contains("\n```json") || a.message.contains("\n{")
+            let plain=!attempted || inventory_report(a.message).is_some()
+            let gathering=plain && a.problem.is_empty() && reads_github(a.plan.github)
+            let owner=plain && a.problem.is_empty() && a.plan.owner && !a.plan.interactive && just_asks(a.plan)
+            if !gathering && !owner {
+                report_shape=inventory_action_shape(a.message)
+                let report=inventory_report(a.message)
+                if report is .Some(value) {
+                    a.message=std.json.encode(value)
+                    if a.problem.is_empty() {reply.output=a.message.clone()}
+                } else {
+                    // A formatting error is not evidence, a new owner's
+                    // decision, or authority to replay this provider launch.
+                    // Keep the actual output and the exact hub scan; the next
+                    // normal survey may retry. No actions from this turn land.
+                    reply.output=std.json.encode(InventoryReport {blocked:"Missing per-issue evidence. Invalid inventory report format; no actions were queued. ${reply.output}"})
+                    settle(mut db,r,dir,reply)?
+                    return
+                }
+            }
+        }
         if a.problem.is_empty() {
             let current = s.clone()
             if project_of(s,r.id) is .Some(index) {
@@ -332,6 +392,10 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
                 hand_over(mut db,current,r,dir,move reply,a)?
                 return
             }
+            // cover_labels validates every proposal/exception and consumes
+            // them when constructing the real bounded deeds. Keep the checked
+            // rows for report coverage only; never restore them for execution.
+            let labels=a.proposals.clone()
             if !just_asks(a.plan) { check_label_answer(current, r, mut a, mut reply) }
             if !a.problem.is_empty() {
                 a.message = if r.prompt.contains(INVENTORY_FORM) { interrupted_inventory(a.message,a.problem) } else { "Partial inventory. No changes applied. ${a.problem}" }
@@ -343,6 +407,14 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
                 return
             }
             if reply.status != DONE { settle(mut db, r, dir, reply)?; return }
+            if inventory && !just_asks(a.plan) && (std.json.encode(a.plan)!=std.json.encode(Plan {}) || !a.proposals.is_empty()) {
+                let problem=if !report_shape {"The inventory action needs the actual items, review and handoff fields."} else {inventory_action_problem(mut db,r,a,labels)?}
+                if !problem.is_empty() {
+                    reply.output=interrupted_inventory(a.message,"$problem No actions were queued.")
+                    settle(mut db,r,dir,reply)?
+                    return
+                }
+            }
         }
         if a.plan.interactive { a.problem = "Only delegated work on its own worktree can request an ordinary-approval handoff." }
         if !a.problem.is_empty() && send_back(mut db, s, r, reply, a)? { discard(dir); return }
