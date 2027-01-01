@@ -1031,7 +1031,9 @@ priv fn publication_remote_run(t: PublicationCandidateTools, repo: str, args: Ve
         "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/bin/false", "SSH_ASKPASS=/bin/false",
         "GIT_OPTIONAL_LOCKS=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1", "LC_ALL=C", "TZ=UTC"]
     if !x.ssh.is_empty() {
-        argv.push("GIT_SSH_COMMAND=${x.ssh.clone()}")
+        // GIT_SSH is a literal executable, not a shell command string. The
+        // simple variant prevents Git from probing an unconfigured helper.
+        argv.push("GIT_SSH=${x.ssh.clone()}")
         argv.push("GIT_SSH_VARIANT=simple")
     }
     for a in [x.git.clone(), "-C", repo.clone(), "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
@@ -1208,13 +1210,12 @@ fn publication_retire_copied_receipts(mut db: bsqlite.Database) needs { std.sys.
         let raw = text_at(rows, i, 1)
         let suffix = if name.starts_with(PUBLICATION_RESERVATION_PREFIX) { name[PUBLICATION_RESERVATION_PREFIX.len()..name.len()].clone() } else { workflow_hash(name) }
         let retired_name = "${PUBLICATION_RETIRED_PREFIX}${suffix}:${workflow_hash(raw)}"
-        let parsed: Option<PublicationPrepareReservation> = try { .Some(std.json.decode<PublicationPrepareReservation>(raw.clone())?) } catch { std.json.Bad { .. } => .None }
-        let retired = match parsed {
-            .Some(r) => std.json.encode(PublicationPrepareReservation { state: "retired", result: "Copied Space or restored board retirement; original Space, board and station identities are not inherited.", ..r })
-            .None => raw
-        }
-        let _ = run_sql(mut db, "INSERT OR IGNORE INTO options(name, value) VALUES(?, ?)", [txt(retired_name), txt(retired)])?
-        let _ = run_sql(mut db, "DELETE FROM options WHERE name = ?", [txt(name)])?
+        // The retired key is the retirement marker. Preserve the original
+        // bytes, including state/result and even unknown historical formats.
+        let _ = run_sql(mut db, "INSERT OR IGNORE INTO options(name, value) VALUES(?, ?)", [txt(retired_name.clone()), txt(raw.clone())])?
+        let recorded = read_sql(mut db,"SELECT value FROM options WHERE name = ?",[txt(retired_name)])?
+        if recorded.len()!=1 || text_at(recorded,0,0)!=raw {fail bsqlite.Error.Corrupt}
+        if run_sql(mut db, "DELETE FROM options WHERE name = ? AND value = ?", [txt(name),txt(raw)])?!=1 {fail bsqlite.Error.Corrupt}
     }
 }
 

@@ -34,7 +34,8 @@ priv fn publication_admission_fixture(mut db: bsqlite.Database, dir: str, now: u
     let empty = "$dir/empty"
     let remote = "$dir/origin.git"
     let board = "$dir/board"
-    let ssh = "$dir/ssh"
+    // A literal executable path containing a space must not be split by a shell.
+    let ssh = "$dir/ssh helper"
     for folder in [repo.clone(), home.clone(), empty.clone()] { std.sys.Fs.create_dir_mode(folder, 448u32)? }
     std.sys.Fs.create_dir_mode("$home/.threadlane-worktrees", 448u32)?
     assert git(repo, ["init", "--quiet", "-b", "main"]).status == DONE
@@ -521,9 +522,15 @@ test "publication candidate retirement preserves copied reservation history" {
         assert read_sql(mut copy, "SELECT value FROM options WHERE name = ?", [txt(active_key.clone())])?.is_empty()
         let retired_rows = read_sql(mut copy, "SELECT name, value FROM options WHERE name LIKE ?", [txt("${PUBLICATION_RETIRED_PREFIX}%")])?
         assert retired_rows.len() == 1
-        let retired = std.json.decode<PublicationPrepareReservation>(text_at(retired_rows, 0, 1)) ?? fail bsqlite.Error.Corrupt
-        assert retired.state == "retired" && retired.result.contains("Copied Space") && retired.request == reservation.request && retired.tree == reservation.tree
+        let retired_raw = text_at(retired_rows,0,1)
+        assert retired_raw==raw
+        let retired = std.json.decode<PublicationPrepareReservation>(retired_raw) ?? fail bsqlite.Error.Corrupt
+        assert retired.state == "clean" && retired.result == "original-history-result" && retired.request == reservation.request && retired.tree == reservation.tree
         assert retired.origin == reservation.origin && retired.space == reservation.space && retired.board == reservation.board && retired.decision == reservation.decision
+        publication_retire_copied_receipts(mut copy)?
+        let history = read_sql(mut copy,"SELECT value FROM options WHERE name LIKE ?",[txt("${PUBLICATION_RETIRED_PREFIX}%")])?
+        assert history.len()==1 && text_at(history,0,0)==raw
+        assert read_sql(mut copy,"SELECT value FROM options WHERE name = ?",[txt(active_key.clone())])?.is_empty()
         assert text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt(active_key)])?, 0, 0) == raw
     }
 }

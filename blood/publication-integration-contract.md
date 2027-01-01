@@ -131,8 +131,10 @@ publication, merge or onboarding caller. `PUBLICATION_CANDIDATE_ENABLED` stays
   stripped. It requires an owner-pinned `PublicationRemoteTransport`
   (pinned Git and optional pinned SSH with hashes) and runs it under a
   scrubbed `env -i` policy with hooks, fsmonitor, credential helper, signing
-  and protocol policy fixed. Ambient `GIT_SSH_COMMAND`, global config and the
-  generic `merge_git` transport are never used for remote publication
+  and protocol policy fixed. A pinned SSH executable is passed as literal
+  `GIT_SSH` with the simple variant, not a shell-interpreted command string.
+  Ambient `GIT_SSH_COMMAND`, `GIT_SSH`, global config and the generic
+  `merge_git` transport are never used for remote publication
   admission. When no installed pinned transport profile is present, live
   remote admission fails closed and is deferred.
 - Every task turn except the exact completed author run, including a live or
@@ -148,8 +150,10 @@ publication, merge or onboarding caller. `PUBLICATION_CANDIDATE_ENABLED` stays
   completed reservations and candidate directories are retained; replay of
   the same or another request for that tree is refused. Copied/imported or
   restored reservations are retired into protected
-  `publication-candidate-retired:` history keys rather than deleted, and the
-  original board/source history is left untouched. Results still mark the
+  `publication-candidate-retired:` history keys rather than deleted. The key
+  marks retirement; original raw request, state and result bytes are preserved
+  exactly, active replay keys removed, and the original board/source history
+  left untouched. Results still mark the
   candidate unverified, unreviewed, unadopted and without publication
   authority.
 - `blood/host-git-linux/candidate.c` keeps its source-only `--sandbox`
@@ -173,8 +177,10 @@ publication, merge or onboarding caller. `PUBLICATION_CANDIDATE_ENABLED` stays
   `candidate` profile field in the same exact-build private folder. The
   worker `VerifyProvision` schema accepts old profiles without the field;
   optional candidate validation is separate from normal reader verifier
-  provisioning and an absent, stale or invalid optional candidate profile
-  never disables normal verifier provisioning, checks or stations. Even an
+  provisioning. An absent candidate field, or a well-formed optional
+  candidate profile with stale or invalid identity, does not disable normal
+  reader verifier provisioning, checks or stations. Malformed profile JSON or
+  an invalid overall schema remains rejected. Even an
   opt-in candidate profile has no production invocation authority until the
   prerequisites above are implemented. No live worker, release, station
   profile or installed helper was changed or activated by this slice.
