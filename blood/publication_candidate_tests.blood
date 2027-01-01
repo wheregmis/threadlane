@@ -1,0 +1,324 @@
+namespace threadlane
+
+struct PublicationTestFixture {
+    repo: str
+    home: str
+    empty: str
+    tree: str
+    base: str
+    author: str
+    target: str
+    proof: ReviewProof
+}
+
+priv fn publication_test_fixture(dir: str, conflict: bool) -> PublicationTestFixture needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let repo = "$dir/repo"
+    let home = "$dir/home"
+    let empty = "$dir/empty"
+    std.sys.Fs.create_dir_mode(dir, 448u32)?
+    std.sys.Fs.create_dir_mode(repo, 448u32)?
+    std.sys.Fs.create_dir_mode(home, 448u32)?
+    std.sys.Fs.create_dir_mode(empty, 448u32)?
+    std.sys.Fs.create_dir_mode("$home/.threadlane-worktrees", 448u32)?
+    assert git(repo, ["init", "--quiet", "-b", "main"]).status == DONE
+    assert save_projects("$repo/shared.txt", "base\n")
+    assert save_projects("$repo/author.txt", "author base\n")
+    assert save_projects("$repo/target.txt", "target base\n")
+    assert git(repo, ["add", "."]).status == DONE
+    assert git(repo, ["commit", "-q", "-m", "Base"]).status == DONE
+    let base = git(repo, ["rev-parse", "HEAD"]).output
+    let tree = if conflict { "T-1-conflict" } else { "T-1-clean" }
+    let work = "$home/.threadlane-worktrees/$tree"
+    assert git(repo, ["worktree", "add", "--quiet", "-b", branch(tree), work.clone(), base.clone()]).status == DONE
+    for key in ["threadlane-owned", "threadlane-base", REVIEW_BASE] {
+        assert git(repo, ["config", "branch.${branch(tree)}.$key", base.clone()]).status == DONE
+    }
+    if conflict {
+        assert save_projects("$work/shared.txt", "author conflict\n")
+    } else {
+        assert save_projects("$work/author.txt", "author change\n")
+    }
+    assert git(work, ["add", "."]).status == DONE
+    assert git(work, ["commit", "-q", "-m", "Author change"]).status == DONE
+    let author = git(work, ["rev-parse", "HEAD"]).output
+    let proof = review_checkout_proof(home, repo, tree)
+    assert valid_review_proof(author, proof)
+    if conflict {
+        assert save_projects("$repo/shared.txt", "target conflict\n")
+    } else {
+        assert save_projects("$repo/target.txt", "target change\n")
+    }
+    assert git(repo, ["add", "."]).status == DONE
+    assert git(repo, ["commit", "-q", "-m", "Target change"]).status == DONE
+    let target = git(repo, ["rev-parse", "HEAD"]).output
+    PublicationTestFixture { repo, home, empty, tree, base, author, target, proof }
+}
+
+priv fn publication_test_request(f: PublicationTestFixture) -> PublicationCandidateRequest {
+    PublicationCandidateRequest { tree: f.tree.clone(), repo: f.repo.clone(), start: f.base.clone(), head: f.author.clone(), base: "main", target: f.target.clone(), proof: f.proof.clone() }
+}
+
+priv fn publication_test_fixture_tools() -> Option<(PublicationCandidateTools, str)> needs { std.sys.Fs, std.sys.Env } {
+    let tools_dir = std.os.env("THREADLANE_PUBLICATION_CANDIDATE_TEST_TOOLS") ?? return .None
+    let root = std.os.env("THREADLANE_PUBLICATION_CANDIDATE_TEST_ROOT") ?? return .None
+    if !root.starts_with("/home/") || !host_git_canonical_dir(root) { return .None }
+    .Some((publication_candidate_fixture_tools(tools_dir), root))
+}
+
+test "publication candidate prepares exact clean two-parent merge and never replays" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !std.os.linux() { return }
+        assert !PUBLICATION_CANDIDATE_ENABLED
+        let (tools, fixture_root) = publication_test_fixture_tools() ?? return
+        let f = publication_test_fixture("$fixture_root/clean", false)?
+        let req = publication_test_request(f)
+        let refs_before = git(f.repo, ["for-each-ref", "--format=%(refname):%(objectname)", "refs/heads"]).output
+        let main_before = git(f.repo, ["rev-parse", "main"]).output
+        let work_before = std.sys.Fs.read_text("${f.home}/.threadlane-worktrees/${f.tree}/author.txt")?
+        let result = publication_candidate_prepare(f.home, f.empty, req, tools)
+        assert result.status == "clean" && result.problem.is_empty()
+        assert publication_oid(result.head) && result.head != f.author && result.head != f.target
+        assert publication_oid(result.tree) && result.parents == [result.head.clone(), f.author.clone(), f.target.clone()].to_vec()
+        assert result.conflicts.is_empty()
+        assert result.directory == "${f.home}/${PUBLICATION_CANDIDATE_ROOT}/${f.tree}"
+        assert git(result.directory, ["rev-parse", "HEAD"]).output == result.head
+        assert git(result.directory, ["rev-list", "--parents", "-n", "1", "HEAD"]).output == "${result.head} ${f.author} ${f.target}"
+        assert git(result.directory, ["rev-parse", "HEAD^{tree}"]).output == result.tree
+        assert git(result.directory, ["merge-base", "--is-ancestor", f.author.clone(), "HEAD"]).status == DONE
+        assert git(result.directory, ["merge-base", "--is-ancestor", f.target.clone(), "HEAD"]).status == DONE
+        assert std.sys.Fs.read_text("${result.directory}/author.txt")? == "author change\n"
+        assert std.sys.Fs.read_text("${result.directory}/target.txt")? == "target change\n"
+        assert std.sys.Fs.read_text("${result.directory}/shared.txt")? == "base\n"
+        assert !(std.sys.Fs.exists("${result.directory}/.git/hooks") ?? true)
+        // The original branch, main ref, author checkout and published files are untouched.
+        assert git(f.repo, ["for-each-ref", "--format=%(refname):%(objectname)", "refs/heads"]).output == refs_before
+        assert git(f.repo, ["rev-parse", "main"]).output == main_before && main_before == f.target
+        assert git("${f.home}/.threadlane-worktrees/${f.tree}", ["rev-parse", "HEAD"]).output == f.author
+        assert std.sys.Fs.read_text("${f.home}/.threadlane-worktrees/${f.tree}/author.txt")? == work_before
+        // Durable receipt is explicitly unverified, unreviewed and not adopted/publication authority.
+        let root = "${f.home}/${PUBLICATION_CANDIDATE_ROOT}"
+        let receipt = publication_candidate_receipt(root, f.tree) ?? fail bsqlite.Error.Corrupt
+        assert receipt.status == "clean" && receipt.candidate_head == result.head && receipt.candidate_tree == result.tree
+        assert receipt.target == f.target && receipt.author_head == f.author && receipt.source_start == f.base
+        assert !receipt.verified && !receipt.reviewed && !receipt.adopted && !receipt.publication_authorized && !receipt.note.is_empty()
+        assert !receipt.candidate_identity.is_empty() && receipt.candidate_identity == host_git_file_id(result.directory, true)
+        assert !result.receipt_identity.is_empty() && result.receipt_identity == host_git_file_id(result.receipt, false)
+        let receipt_before = std.sys.Fs.read_text(result.receipt)?
+        assert !publication_candidate_write_receipt(root, receipt)
+        assert std.sys.Fs.read_text(result.receipt)? == receipt_before
+        assert !(std.sys.Fs.exists("$root/.receipt-tmp-${f.tree}.json") ?? true)
+        // No replay and no change to the retained candidate or original source.
+        let again = publication_candidate_prepare(f.home, f.empty, req, tools)
+        assert again.status == "refused" && again.problem.contains("retained")
+        assert git(result.directory, ["rev-parse", "HEAD"]).output == result.head
+        assert git(f.repo, ["for-each-ref", "--format=%(refname):%(objectname)", "refs/heads"]).output == refs_before
+    }
+}
+
+test "publication candidate retains exact conflict state with markers and MERGE_HEAD" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !std.os.linux() { return }
+        let (tools, fixture_root) = publication_test_fixture_tools() ?? return
+        let f = publication_test_fixture("$fixture_root/conflict", true)?
+        let req = publication_test_request(f)
+        let refs_before = git(f.repo, ["for-each-ref", "--format=%(refname):%(objectname)", "refs/heads"]).output
+        let result = publication_candidate_prepare(f.home, f.empty, req, tools)
+        assert result.status == "conflict" && result.problem.is_empty()
+        assert result.head == f.author && result.conflicts == ["shared.txt"].to_vec()
+        assert publication_oid(result.merge_tree) && result.tree.is_empty()
+        let candidate = result.directory
+        assert git(candidate, ["rev-parse", "HEAD"]).output == f.author
+        assert git(candidate, ["rev-parse", "MERGE_HEAD"]).output == f.target
+        assert git(candidate, ["ls-files", "-u"]).output.contains("shared.txt")
+        let shared = std.sys.Fs.read_text("$candidate/shared.txt")?
+        assert shared.contains("<<<<<<<") && shared.contains("author conflict") && shared.contains("=======") && shared.contains("target conflict") && shared.contains(">>>>>>>")
+        // Source branch, main, author files and target files remain untouched.
+        assert git(f.repo, ["for-each-ref", "--format=%(refname):%(objectname)", "refs/heads"]).output == refs_before
+        assert git(f.repo, ["rev-parse", "main"]).output == f.target
+        assert git("${f.home}/.threadlane-worktrees/${f.tree}", ["rev-parse", "HEAD"]).output == f.author
+        assert std.sys.Fs.read_text("${f.home}/.threadlane-worktrees/${f.tree}/shared.txt")? == "author conflict\n"
+        assert std.sys.Fs.read_text("${f.repo}/shared.txt")? == "target conflict\n"
+        let root = "${f.home}/${PUBLICATION_CANDIDATE_ROOT}"
+        let receipt = publication_candidate_receipt(root, f.tree) ?? fail bsqlite.Error.Corrupt
+        assert receipt.status == "conflict" && receipt.candidate_head == f.author && receipt.merge_tree == result.merge_tree
+        assert receipt.conflicts == ["shared.txt"].to_vec() && !receipt.reviewed && !receipt.adopted && !receipt.publication_authorized
+        assert !receipt.candidate_identity.is_empty() && receipt.candidate_identity == host_git_file_id(candidate, true)
+        assert !result.receipt_identity.is_empty() && result.receipt_identity == host_git_file_id(result.receipt, false)
+        // Retained conflict is never replayed or auto-resolved.
+        let again = publication_candidate_prepare(f.home, f.empty, req, tools)
+        assert again.status == "refused" && again.problem.contains("retained")
+        assert git(candidate, ["rev-parse", "HEAD"]).output == f.author
+        assert git(candidate, ["rev-parse", "MERGE_HEAD"]).output == f.target
+    }
+}
+
+test "publication candidate refuses stale dirty unowned locked symlink and missing target inputs" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !std.os.linux() { return }
+        let (tools, fixture_root) = publication_test_fixture_tools() ?? return
+        let f = publication_test_fixture("$fixture_root/negative", false)?
+        let root = "${f.home}/${PUBLICATION_CANDIDATE_ROOT}"
+        // Dirty author checkout with the exact requested head/proof is refused.
+        let dirty = "$root/${f.tree}"
+        assert save_projects("${f.home}/.threadlane-worktrees/${f.tree}/untracked.txt", "dirty\n")
+        let dirty_result = publication_candidate_prepare(f.home, f.empty, publication_test_request(f), tools)
+        assert dirty_result.status == "refused" && !(std.sys.Fs.exists(dirty) ?? false)
+        std.sys.Fs.remove("${f.home}/.threadlane-worktrees/${f.tree}/untracked.txt")?
+        // The shared task-tree lock refuses concurrent preparation without allocating a candidate.
+        let held = tree_guard(f.home, f.tree, 0) ?? fail bsqlite.Error.Corrupt
+        let busy = publication_candidate_prepare(f.home, f.empty, publication_test_request(f), tools)
+        held.release()
+        assert busy.status == "refused" && busy.problem.contains("busy") && !(std.sys.Fs.exists(dirty) ?? false)
+        // Missing exact target object is refused before allocation.
+        let missing_target = publication_candidate_prepare(f.home, f.empty, PublicationCandidateRequest { target: "c".repeat(40), ..publication_test_request(f).clone() }, tools)
+        assert missing_target.status == "refused" && missing_target.problem.contains("target") && !(std.sys.Fs.exists(dirty) ?? false)
+        // Unowned branch config or stale proof is refused before allocation.
+        assert git(f.repo, ["config", "--unset", "branch.${branch(f.tree)}.threadlane-owned"]).status == DONE
+        let unowned = publication_candidate_prepare(f.home, f.empty, publication_test_request(f), tools)
+        assert unowned.status == "refused" && !(std.sys.Fs.exists(dirty) ?? false)
+        assert git(f.repo, ["config", "branch.${branch(f.tree)}.threadlane-owned", f.base.clone()]).status == DONE
+        // External source helper/config is refused by the existing confined reader, never executed.
+        let marker = "$fixture_root/external-helper-ran"
+        let marker_script = "$fixture_root/external-helper.sh"
+        assert save_projects(marker_script, "#!/bin/sh\n/usr/bin/touch '$marker'\nexit 0\n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", marker_script.clone()])).status == DONE
+        assert git(f.repo, ["config", "core.fsmonitor", marker_script.clone()]).status == DONE
+        assert git(f.repo, ["config", "filter.evil.clean", marker_script.clone()]).status == DONE
+        assert save_projects("${f.repo}/.gitattributes", "*.txt filter=evil\n")
+        let external = publication_candidate_prepare(f.home, f.empty, publication_test_request(f), tools)
+        assert external.status == "refused" && !(std.sys.Fs.exists(marker) ?? true) && !(std.sys.Fs.exists(dirty) ?? false)
+        assert git(f.repo, ["config", "--unset", "core.fsmonitor"]).status == DONE
+        assert git(f.repo, ["config", "--unset", "filter.evil.clean"]).status == DONE
+        std.sys.Fs.remove("${f.repo}/.gitattributes")?
+        // A fork/different origin identity no longer matches the exact checkout proof.
+        assert git(f.repo, ["remote", "add", "origin", "https://github.com/example/fork.git"]).status == DONE
+        let forked = publication_candidate_prepare(f.home, f.empty, publication_test_request(f), tools)
+        assert forked.status == "refused" && !(std.sys.Fs.exists(dirty) ?? false)
+        assert git(f.repo, ["remote", "remove", "origin"]).status == DONE
+        // A symlinked source worktree file is refused without touching its target.
+        let work = "${f.home}/.threadlane-worktrees/${f.tree}/author.txt"
+        let original_author = std.sys.Fs.read_text(work)?
+        std.sys.Fs.remove(work)?
+        assert execute(std.sys.argv_command(["/bin/ln", "-s", "${f.repo}/author.txt", work.clone()])).status == DONE
+        let linked_source = publication_candidate_prepare(f.home, f.empty, publication_test_request(f), tools)
+        assert linked_source.status == "refused" && std.sys.Fs.read_text("${f.repo}/author.txt")? == "author base\n"
+        std.sys.Fs.remove(work)?
+        assert save_projects(work, original_author)
+        assert !(std.sys.Fs.exists(dirty) ?? false)
+        // A symlinked candidate root is refused and does not write outside.
+        let symlink_home = "$fixture_root/symlink-home"
+        std.sys.Fs.create_dir_mode(symlink_home, 448u32)?
+        let outside = "$fixture_root/outside"
+        std.sys.Fs.create_dir_mode(outside, 448u32)?
+        let link = "$symlink_home/${PUBLICATION_CANDIDATE_ROOT}"
+        assert execute(std.sys.argv_command(["/bin/ln", "-s", outside.clone(), link.clone()])).status == DONE
+        let symlinked = publication_candidate_prepare(symlink_home, f.empty, publication_test_request(f), tools)
+        assert symlinked.status == "refused" && !(std.sys.Fs.exists("$outside/${f.tree}") ?? true)
+    }
+}
+
+test "publication candidate atomically replaces conflict files without touching hardlink or symlink sentinels" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !std.os.linux() { return }
+        let (_, fixture_root) = publication_test_fixture_tools() ?? return
+        let dir = "$fixture_root/writer-race"
+        let candidate = "$dir/candidate"
+        let sentinel = "$dir/sentinel"
+        let replacement = "$dir/replacement"
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+        std.sys.Fs.create_dir_mode(candidate, 448u32)?
+        assert save_projects(sentinel, "sentinel\n")
+        assert save_projects(replacement, "sentinel\n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "600", sentinel.clone()])).status == DONE
+        let target = "$candidate/shared.txt"
+        // Pre-existing hardlink or symlink is refused by the writer precheck.
+        assert execute(std.sys.argv_command(["/bin/ln", sentinel.clone(), target.clone()])).status == DONE
+        assert !publication_write_conflict_file(candidate, "shared.txt", std.bytes.of_str("new bytes\n"), false)
+        assert std.sys.Fs.read_text(sentinel)? == "sentinel\n"
+        assert std.sys.Fs.read_text(target)? == "sentinel\n"
+        // Simulate target replacement after the precheck: atomic temp rename must not truncate the sentinel inode.
+        let dir_fd = std.os.DirFd.open_dir_nofollow(candidate) ?? fail bsqlite.Error.Corrupt
+        defer dir_fd.close_quiet()
+        assert publication_replace_conflict_file(dir_fd, "shared.txt", std.bytes.of_str("new bytes\n"), false)
+        assert std.sys.Fs.read_text(sentinel)? == "sentinel\n"
+        assert std.sys.Fs.read_text(target)? == "new bytes\n"
+        let target_meta = std.sys.Fs.lstat(target)?
+        assert target_meta.kind is .File && target_meta.nlink == 1
+        assert !(std.sys.Fs.exists("$candidate/.threadlane-write-shared.txt") ?? true)
+        // Symlink sentinel also remains untouched and is refused by the normal writer.
+        let link_candidate = "$dir/link-candidate"
+        let link_sentinel = "$dir/link-sentinel"
+        std.sys.Fs.create_dir_mode(link_candidate, 448u32)?
+        assert save_projects(link_sentinel, "link-sentinel\n")
+        let link_target = "$link_candidate/linked.txt"
+        assert execute(std.sys.argv_command(["/bin/ln", "-s", link_sentinel.clone(), link_target.clone()])).status == DONE
+        assert !publication_write_conflict_file(link_candidate, "linked.txt", std.bytes.of_str("new link bytes\n"), false)
+        assert std.sys.Fs.read_text(link_sentinel)? == "link-sentinel\n"
+        assert std.sys.Fs.read_text(link_target)? == "link-sentinel\n"
+    }
+}
+
+test "publication candidate rejects target-only unsupported symlink and gitlink manifests" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !std.os.linux() { return }
+        let (tools, fixture_root) = publication_test_fixture_tools() ?? return
+        let f = publication_test_fixture("$fixture_root/target-unsupported", false)?
+        let candidate = "${f.home}/${PUBLICATION_CANDIDATE_ROOT}/${f.tree}"
+        let root = "${f.home}/${PUBLICATION_CANDIDATE_ROOT}"
+        // Target-only symlink mode must be refused before candidate allocation.
+        assert execute(std.sys.argv_command(["/bin/ln", "-s", "shared.txt", "${f.repo}/bad-link"])).status == DONE
+        assert git(f.repo, ["add", "bad-link"]).status == DONE
+        assert git(f.repo, ["commit", "-q", "-m", "Unsupported target symlink"]).status == DONE
+        let symlink_target = git(f.repo, ["rev-parse", "HEAD"]).output
+        let symlink_req = PublicationCandidateRequest { target: symlink_target, ..publication_test_request(f).clone() }
+        let refused_link = publication_candidate_prepare(f.home, f.empty, symlink_req, tools)
+        assert refused_link.status == "refused" && refused_link.problem.contains("target")
+        assert !(std.sys.Fs.exists(candidate) ?? false) && !(std.sys.Fs.exists("$root/.receipt-${f.tree}.json") ?? false)
+        // Target-only gitlink mode must also be refused before allocation.
+        assert git(f.repo, ["rm", "-q", "bad-link"]).status == DONE
+        assert git(f.repo, ["update-index", "--add", "--cacheinfo", "160000,${f.base.clone()},submodule"]).status == DONE
+        assert git(f.repo, ["commit", "-q", "-m", "Unsupported target gitlink"]).status == DONE
+        let gitlink_target = git(f.repo, ["rev-parse", "HEAD"]).output
+        let gitlink_req = PublicationCandidateRequest { target: gitlink_target, ..publication_test_request(f).clone() }
+        let refused_linkage = publication_candidate_prepare(f.home, f.empty, gitlink_req, tools)
+        assert refused_linkage.status == "refused" && refused_linkage.problem.contains("target")
+        assert !(std.sys.Fs.exists(candidate) ?? false) && !(std.sys.Fs.exists("$root/.receipt-${f.tree}.json") ?? false)
+    }
+}
+
+test "publication candidate revalidates immutable helper and guard identities at operation barriers" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !std.os.linux() { return }
+        let (tools, fixture_root) = publication_test_fixture_tools() ?? return
+        let tools_dir = std.os.env("THREADLANE_PUBLICATION_CANDIDATE_TEST_TOOLS") ?? return
+        let bad_dir = "$fixture_root/tamper-tools"
+        std.sys.Fs.create_dir_mode(bad_dir, 448u32)?
+        for name in ["threadlane-git-launcher", "threadlane-candidate-launcher", "threadlane-guard.so"] {
+            let _ = std.sys.Fs.copy_file("$tools_dir/$name", "$bad_dir/$name")?
+            assert execute(std.sys.argv_command(["/bin/chmod", "700", "$bad_dir/$name"])).status == DONE
+        }
+        let tampered = publication_candidate_fixture_tools(bad_dir)
+        assert publication_candidate_tool_identity_problem(tampered).is_empty()
+        // Altering the guard must be caught by the identity barrier.
+        let guard_raw = std.sys.Fs.read_regular_bounded_nofollow("$bad_dir/threadlane-guard.so", 1048576)?
+        let guard_bytes = guard_raw.view_of().to_vec()
+        guard_bytes.push(0u8)
+        std.sys.Fs.write_atomic("$bad_dir/threadlane-guard.so", guard_bytes.view_of())?
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", "$bad_dir/threadlane-guard.so"])).status == DONE
+        let guard_problem = publication_candidate_tool_identity_problem(tampered)
+        assert guard_problem.contains("guard identity")
+        let f = publication_test_fixture("$fixture_root/tamper-source", false)?
+        let blocked = publication_git(f.repo, f.repo, f.repo, f.empty, tampered, "head", "")
+        assert blocked.code == -1 && blocked.problem.contains("guard identity")
+        // Restore guard bytes, then alter the separate candidate launcher.
+        assert execute(std.sys.argv_command(["/bin/cp", "$tools_dir/threadlane-guard.so", "$bad_dir/threadlane-guard.so"])).status == DONE
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", "$bad_dir/threadlane-guard.so"])).status == DONE
+        let launcher_raw = std.sys.Fs.read_regular_bounded_nofollow("$bad_dir/threadlane-candidate-launcher", 1048576)?
+        let launcher_bytes = launcher_raw.view_of().to_vec()
+        launcher_bytes.push(0u8)
+        std.sys.Fs.write_atomic("$bad_dir/threadlane-candidate-launcher", launcher_bytes.view_of())?
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", "$bad_dir/threadlane-candidate-launcher"])).status == DONE
+        assert publication_candidate_tool_identity_problem(tampered).contains("launcher identity")
+        let _ = tools
+    }
+}
