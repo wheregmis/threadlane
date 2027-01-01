@@ -481,6 +481,11 @@ test "legacy SSH reservations survive hub restart and synthetic local stop until
         assert !legacy_receipt_valid(dir,"office",std.json.encode(Reply {status:STOPPED,output:"tampered"}))
         hub_step(mut db,mut restart)?
         assert !restart.projects[0].runs[0].live && restart.projects[0].runs[0].status==STOPPED && taken(restart,"office","")==0
+        assert retry_review_needed(mut db,task)?
+        let next=Run {task:0,agent:"Codex",node:"office",status:"",prompt:"Explicit reviewed retry"}
+        assert enqueue(mut db,task,Run {auto:true,..next.clone()})?==0
+        assert enqueue(mut db,task,next,.Now,"lead assignment")?==0
+        assert enqueue(mut db,task,next,.Now,"run choice")?>0
     }
 }
 
@@ -538,5 +543,38 @@ test "legacy verified done remains review-only and cannot release dependent work
         assert !s.projects[0].runs[0].live && s.projects[0].runs[0].status=="Legacy result needs review" && s.projects[0].runs[0].changes=="Retained edits"
         assert !finished(s.projects[0],original) && unmet(s.projects[0],next)=="T-$task"
         assert legacy_receipt_valid(dir,"office",actual.result)
+        assert retry_review_needed(mut db,task)?
+        let again=Run {task:0,agent:"Codex",node:"office",status:"",prompt:"Explicit reviewed retry"}
+        assert enqueue(mut db,task,Run {auto:true,..again.clone()})?==0
+        assert enqueue(mut db,task,again,.Now,"lead assignment")?==0
+        assert change_board(mut db,s,0,again,Change {act:"run",task})?.contains("No automatic retry")
+        assert enqueue(mut db,task,again,.Now,"run choice")?>0
+    }
+}
+
+test "legacy reconciled chat does not automatically resume a prequeued next message" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,std.sys.Env.Test,std.sys.Process.Test} {
+        let dir="/links/office/.job-old-chat"
+        std.sys.Fs.make_dir_all(dir)?;std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _=run_sql(mut db,"INSERT INTO machines(node,pool) VALUES('office','')",[])?
+        add_project(mut db,"/code")?
+        let task=add_task(mut db,1,"Old chat",CHAT,[])?;
+        let run=Run {task:0,agent:"Codex",node:"office",status:"",prompt:"Go",session:"old-session"}
+        let id=enqueue(mut db,task,run)?
+        let _=run_sql(mut db,"UPDATE runs SET job=?,status='$APPROVED' WHERE id=?",[txt(dir),num(id)])?
+        let next=enqueue(mut db,task,Run {prompt:"Queued follow-up",..run.clone()},.Next,"chat")?
+        assert next>id
+        assert save_projects("$dir/ticket",std.json.encode(Ticket {node:"office",agent:CODEX,review:true,prompt:"Go",session:"old-session"}))
+        let q=request_for(dir,"office",".job-old-chat") ?? fail bsqlite.Error.Corrupt
+        let actual=Update {node:"office",id:q.id.clone(),legacy_digest:q.legacy_digest.clone(),legacy_state:"result",result:std.json.encode(Reply {status:STOPPED,output:"Original worker confirmed stop.",session:"old-session"})}
+        assert receive_legacy_update(dir,q,actual)
+        let s=State {projects:[],home:"/board",links:"/links"}
+        for _ in 0..3u64 {hub_step(mut db,mut s)?}
+        assert text_at(read_sql(mut db,"SELECT status FROM runs WHERE id=?",[num(next)])?,0,0)==NEXT
+        assert retry_review_needed(mut db,task)? && legacy_followup_held(mut db,task)?
+        assert enqueue(mut db,task,Run {auto:true,..run.clone()})?==0
+        assert enqueue(mut db,task,run,.Now,"run choice")?>0
     }
 }
