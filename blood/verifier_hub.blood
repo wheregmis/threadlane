@@ -275,7 +275,7 @@ fn verifier_hub_sync() -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.s
     defer lock.release()
     let db=open_store(home) ?? return 2u8
     defer bsqlite.Database.close(move db)
-    verifier_hub_sync_once(mut db,home) catch { e => std.sys.Stdio.eprintln("Verifier journal: ${bsqlite.error_text(e)}");return 2u8 }
+    verifier_hub_sync_once(mut db,home) catch { e => {std.sys.Stdio.eprintln("Verifier journal: ${bsqlite.error_text(e)}");return 2u8} }
     0u8
 }
 
