@@ -576,6 +576,19 @@ test "native workflow handoff proves unchanged verifier and rejects moved dirty 
         assert git(repo,["worktree","add",old_path,branch(t.tree)]).status==DONE
         assert clean_revision(home,repo,t.tree)==saved.head
         assert !workflow_source_matches(home,repo,t.tree,saved.start,saved.head,saved.proof)
+        // A pointer lifecycle change must invalidate evidence even if its
+        // device and inode stay identical (the CI failure reused inodes).
+        let pointer="${tree_path(home,t.tree)}/.git"
+        let recreated=review_checkout_proof(home,repo,t.tree)
+        let stat=std.sys.Fs.lstat(pointer)?
+        assert workflow_source_matches(home,repo,t.tree,saved.start,saved.head,recreated)
+        assert git(tree_path(home,t.tree),["status","--porcelain"]).status==DONE
+        assert std.json.encode(review_checkout_proof(home,repo,t.tree))==std.json.encode(recreated)
+        assert execute(std.sys.argv_command(["/usr/bin/touch","-t","200001010000.00",pointer.clone()])).status==DONE
+        let changed=std.sys.Fs.lstat(pointer)?
+        assert stat.dev==changed.dev && stat.inode==changed.inode
+        assert clean_revision(home,repo,t.tree)==saved.head
+        assert !workflow_source_matches(home,repo,t.tree,saved.start,saved.head,recreated)
     }
 }
 

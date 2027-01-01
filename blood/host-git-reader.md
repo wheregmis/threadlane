@@ -20,8 +20,15 @@ A false rejection is preferable to calling unsupported Git features safe.
 The raw commit, recursive tree and all blob object identities are checked
 from object bytes. Fresh materialization uses exclusive descriptor-relative
 writes in a private directory; it copies bytes only (no Git administration,
-object-store links or symlink recreation). The existing station-proof encoding
-is shared without changing its existing production behavior. The new reader
+object-store links or symlink recreation). Station-proof version 2 is shared
+by ordinary checkout and the confined reader. It binds the stable regular
+worktree `.git` pointer's nanosecond modification/change timestamps in addition
+to device and inode, so rapid recreation with reused inodes cannot stand in for
+old evidence. Missing timestamps are refused. Older inode-only proofs cannot
+be accepted as exact; inspect retained work and obtain fresh stage/review
+evidence instead. This is an observed filesystem identity, not an attestation
+against a compromised station or filesystems with coarse timestamp resolution.
+The reader
 checks branch ownership, exact baseline/start/head, ancestry, source identity
 and clean manifest before and after capture. Reciprocal absolute `.git` and
 registered admin pointers, common directory, regular single-link Git metadata
