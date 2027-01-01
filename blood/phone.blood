@@ -541,10 +541,10 @@ priv fn phone_usage_provider(p: UsageProvider, now: i64, mut v: ui.View<Msg>) {
     v.col("provider-${p.name}", ui.Box { gap: 2.0 }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
             v.text_box("name", p.name, .Fill, .Hug, face(mut v, 13.0, ui.FACE_SEMIBOLD, INK))
-            if p.credits_exhausted { overview_tag(mut v, "credits", "Credits exhausted", AMBER) }
+            if p.credits_exhausted { overview_tag(mut v, "credits", "Reported hold", AMBER) }
             if now > 0 && p.cooldown_until > now.to_u64() { overview_tag(mut v, "cooldown", "Cooldown", AMBER) }
         }
-        if p.credits_exhausted { para(mut v, "credit-note", "Workspace credits exhausted · recorded on this machine · scope shared or unknown", meta(mut v)) }
+        if p.credits_exhausted { para(mut v, "credit-note", "Reported here · workspace quota scope shared or unknown", meta(mut v)) }
         if now > 0 && p.cooldown_until > now.to_u64() {
             para(mut v, "cooldown-note", "Provider cooldown · ends in ${overview_span(p.cooldown_until.to_i64() - now)}", meta(mut v))
         }
@@ -597,14 +597,12 @@ priv fn phone_usage_machine(m: UsageMachine, index: u64, now: i64, mut v: ui.Vie
         para(mut v, "health", health, muted(mut v))
         let (fresh_words, fresh) = phone_machine_freshness(m, now)
         para(mut v, "fresh", fresh_words, face(mut v, 12.0, ui.FACE_REGULAR, if fresh { FAINT } else { AMBER }))
-        if m.connection == "offline" {
-            para(mut v, "slots", "Slots unavailable while offline · max ${m.configured} configured", meta(mut v))
-        } else {
-            para(mut v, "slots", "Slots: ${m.running} running · ${m.reserved} reserved · ${m.available} available", body(mut v))
-            let limit = "Limit ${m.effective} allowed now · max ${m.configured} configured${if m.waiting > 0 { " · ${m.waiting} waiting" } else { "" }}"
-            para(mut v, "limit", limit, meta(mut v))
-            if !m.capacity_fresh { para(mut v, "fallback", "Resource readings stale or unavailable; the slot limit is a fallback.", meta(mut v)) }
-        }
+        para(mut v,"slots","Slots: ${m.running} running · ${m.reserved} reserved",body(mut v))
+        let availability=if m.paused {"No new starts while paused"} else if m.connection!="online" || !fresh {"Availability unknown"} else if !m.lease_known {"${m.available} estimated available · other Spaces unknown"} else {"${m.available} estimated available"}
+        para(mut v,"available",availability,meta(mut v))
+        let limit=if m.paused || m.connection!="online" {"Max ${m.configured} configured"} else if !fresh {"Last/fallback limit ${m.effective} · max ${m.configured} configured"} else {"Limit ${m.effective} allowed now · max ${m.configured} configured"}
+        para(mut v,"limit","$limit${if m.waiting>0 {" · ${m.waiting} waiting"} else {""}}",meta(mut v))
+        if m.connection=="online" && !m.capacity_fresh {para(mut v,"fallback","Resource readings stale or unavailable; the slot limit is a fallback.",meta(mut v))}
         if m.providers_stale { para(mut v, "providers-stale", "Installed providers from the last advertised roster.", meta(mut v)) }
         if !m.providers_known {
             para(mut v, "providers", "Installed providers unavailable", meta(mut v))
@@ -631,13 +629,18 @@ priv fn phone_settings_page(s: State, mut v: ui.View<Msg>) {
         v.col("usage-overview", ui.Box { gap: 8.0 }) { mut v =>
             v.text("title", "Machines and usage", face(mut v, 14.0, ui.FACE_SEMIBOLD, INK))
             para(mut v, "about", "Read-only from your Mac. Unknown, stale and unsupported readings are labeled.", meta(mut v))
+            // The source node is not a quota scope; this is an actual board
+            // hold even if the reporter omitted Codex from its roster.
+            if s.usage_overview.credits_unknown_node {
+                para(mut v,"credits-unknown","Codex workspace credits exhausted · reported by an unknown or removed worker; no specific machine is marked exhausted.",face(mut v,12.0,ui.FACE_REGULAR,AMBER))
+                para(mut v,"credits-board","New Codex work is held across this board.",meta(mut v))
+            } else if s.usage_overview.credits_held || s.usage_overview.machines.any(|m| m.providers.any(|p| p.credits_exhausted)) {
+                para(mut v,"credits-board","Codex workspace credits exhausted · new Codex work is held across this board (shared or unknown scope).",face(mut v,12.0,ui.FACE_REGULAR,AMBER))
+            }
             if s.usage_overview.machines.is_empty() {
                 para(mut v, "empty", "Usage overview unavailable. Connect to your Mac, or update Threadlane there.", muted(mut v))
             } else {
                 if !trouble.is_empty() { para(mut v, "last-known", "Not connected to your Mac. Last overview received; freshness is shown below.", meta(mut v)) }
-                if s.usage_overview.credits_unknown_node {
-                    para(mut v, "credits-unknown", "Codex workspace credits exhausted · reported by an unknown or removed worker; no specific machine is marked exhausted.", face(mut v, 12.0, ui.FACE_REGULAR, AMBER))
-                }
                 for i in 0..s.usage_overview.machines.len() { phone_usage_machine(s.usage_overview.machines[i], i, s.now, mut v) }
                 para(mut v, "note", "Slot counts and health come from your Mac. Recorded tokens cover this Mac's runs and are not provider limits; cost estimates are API-equivalent, not billed.", meta(mut v))
             }
@@ -1012,10 +1015,10 @@ test "linked iPhone settings shows compact read-only machine and provider usage 
                 assert find_label(scene, "Disconnect", height).is_some()
                 for words in [
                     "Your Mac", "Connected", "Disconnect",
-                    "Machines and usage",
+                    "Machines and usage", "new Codex work is held across this board",
                     "This computer", "Online", "Resources available", "Updated 12s ago",
-                    "Slots: 2 running · 1 reserved · 1 available", "Limit 4 allowed now · max 4 configured",
-                    "Codex", "Credits exhausted", "Provider cooldown · ends in 30m",
+                    "Slots: 2 running · 1 reserved", "1 estimated available · other Spaces unknown", "Limit 4 allowed now · max 4 configured",
+                    "Codex", "Reported hold", "Provider cooldown · ends in 30m",
                     "Profile 1 · Observed 2m ago", "5 hours: 60% left · resets in 2h", "Week: limit reached · resets in 1d 3h",
                     "Recorded 1.2M tokens · est. $$0.40 · 14 runs",
                     "Claude", "Stale · seen 33m ago", "Week: 25% left · resets in 1h 23m", "Recorded usage unavailable",
@@ -1120,7 +1123,8 @@ test "linked iPhone settings labels stale machine status and fallback capacity h
                         configured: 1
                         capacity_fresh: false
                         providers_known: false
-                    }
+                    },
+                    UsageMachine {name:"Paused worker",transport:"SSH",connection:"online",health:"Resources available",paused:true,configured:3,effective:3,capacity_fresh:true,sampled:s.now-5,heartbeat:s.now-5,running:1,reserved:1,available:1,providers_known:false}
                 ]
             }
             let sh = ui.Window.open(width, height, "Threadlane", .Dark, .Headless)
@@ -1129,10 +1133,11 @@ test "linked iPhone settings labels stale machine status and fallback capacity h
             usage_phone_look(s, mut scene, mut sh)
             for words in [
                 "Stale", "Online", "Resource readings stale or unavailable", "Status stale · sample 2m ago",
-                "Slots: 1 running · 0 reserved · 1 available",
+                "Slots: 1 running · 0 reserved", "Availability unknown", "Last/fallback limit 1",
                 "Resource readings stale or unavailable; the slot limit is a fallback.",
                 "Claude", "Quota unavailable · no reading yet", "Recorded usage unavailable",
-                "Unknown", "Status unknown", "Installed providers unavailable"
+                "Unknown", "Status unknown", "Installed providers unavailable",
+                "Paused worker", "Slots: 1 running · 1 reserved", "No new starts while paused", "Max 3 configured"
             ] {
                 assert usage_phone_find(mut s, mut scene, mut sh, words, width, height)
             }
@@ -1166,7 +1171,24 @@ test "linked iPhone settings labels an unknown-worker Codex credit hold without 
             let scene = ui.Scene.open<Msg>(4096, width, height)
             usage_phone_look(s, mut scene, mut sh)
             assert usage_phone_find(mut s, mut scene, mut sh, "Codex workspace credits exhausted · reported by an unknown or removed worker; no specific machine is marked exhausted.", width, height)
-            assert !visible_copy(scene, "Credits exhausted", width, height)
+            assert !visible_copy(scene, "Reported hold", width, height)
+        }
+    }
+}
+
+
+test "linked iPhone shows the board Codex hold even without a reporter roster" {
+    for (width,height) in [(320.0f32,812.0f32),(390.0f32,844.0f32)] {
+        provide {ui.WindowHost} {
+            let s=usage_phone_state()
+            s.usage_overview=UsageOverview {credits_held:true,machines:[UsageMachine {name:"Office",transport:"SSH",connection:"offline",health:"Connection offline",configured:2,providers_known:false}]}
+            let sh=ui.Window.open(width,height,"Threadlane",.Dark,.Headless)
+            defer sh.close()
+            let scene=ui.Scene.open<Msg>(4096,width,height)
+            usage_phone_look(s,mut scene,mut sh)
+            assert usage_phone_find(mut s,mut scene,mut sh,"new Codex work is held across this board",width,height)
+            assert usage_phone_find(mut s,mut scene,mut sh,"Installed providers unavailable",width,height)
+            assert !visible_copy(scene,"Reported hold",width,height)
         }
     }
 }

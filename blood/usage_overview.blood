@@ -53,6 +53,9 @@ const USAGE_OVERVIEW_WINDOWS: u64 = 8
 @derive(std.Json) struct UsageOverview {
     version: u64 = USAGE_OVERVIEW_VERSION
     machines: Vec<UsageMachine> = []
+    // The recorder is not the scope: the scheduler holds new Codex work
+    // across this board even when the reporting worker's roster is absent.
+    @std.Json(omit_empty) credits_held: bool = false
     // A recorded Codex credit hold whose worker is unknown or no longer enrolled.
     credits_unknown_node: bool = false
 }
@@ -77,9 +80,10 @@ priv fn overview_roster(label: str) -> Option<Vec<str>> {
     if label.is_empty() || label == "Offline" || label.ends_with("…") || label.contains("...") { return .None }
     let out: Vec<str> = []
     for entry in label.split(", ") {
-        let name = entry.trim()
-        if name.is_empty() || !valid_label(name.replace(" ", "-")) { return .None }
-        if overview_is_agent(name) && !out.contains(name) { out.push(name.clone()) }
+        // Diagnostics and unsupported roster text are not an empty online
+        // roster. Accept exactly the advertised built-in names, no guessing.
+        if !overview_is_agent(entry) || out.contains(entry) { return .None }
+        out.push(entry.clone())
     }
     .Some(move out)
 }
@@ -92,9 +96,15 @@ priv fn overview_stale_roster(s: State, node: str) -> (bool, Vec<str>) needs { s
     if names.len() > 32 { return (false, []) }
     let out: Vec<str> = []
     for name in names {
-        if overview_is_agent(name) && !out.contains(name) { out.push(name.clone()) }
+        if !overview_is_agent(name) || out.contains(name) { return (false, []) }
+        out.push(name.clone())
     }
     (true, move out)
+}
+
+priv fn overview_unread_connection(label:str)->str {
+    if one_of(["Offline",trouble_words(2),trouble_words(3),trouble_words(127)],label) {return "offline"}
+    "unknown"
 }
 
 priv fn overview_stamp_seconds(path: str) -> i64 needs { std.sys.Fs } {
@@ -115,17 +125,15 @@ priv fn overview_quotas(limits: Limits, supported: bool) -> Vec<UsageQuotaGroup>
     let out: Vec<UsageQuotaGroup> = []
     if !supported { return move out }
     if !limits.profiles.is_empty() {
-        let n = 0u64
         for row in limits.profiles {
             if out.len() >= USAGE_OVERVIEW_QUOTAS { break }
-            n += 1
             let kept: Vec<Window> = []
             let w = 0u64
             for item in row.windows {
                 if w >= USAGE_OVERVIEW_WINDOWS { break }
-                if overview_window_ok(item) { kept.push(item.clone()); w += 1 }
+                if overview_window_ok(item) { w += 1; kept.push(overview_safe_window(item,w)) }
             }
-            if !kept.is_empty() && row.at > 0 { out.push(UsageQuotaGroup { title: "Profile $n", at: row.at, windows: kept }) }
+            if !kept.is_empty() && row.at > 0 { out.push(UsageQuotaGroup { title: "Profile ${out.len()+1}", at: row.at, windows: kept }) }
         }
         return move out
     }
@@ -134,16 +142,32 @@ priv fn overview_quotas(limits: Limits, supported: bool) -> Vec<UsageQuotaGroup>
         let w = 0u64
         for item in limits.windows {
             if w >= USAGE_OVERVIEW_WINDOWS { break }
-            if overview_window_ok(item) { kept.push(item.clone()); w += 1 }
+            if overview_window_ok(item) { w += 1; kept.push(overview_safe_window(item,w)) }
         }
         if !kept.is_empty() { out.push(UsageQuotaGroup { at: limits.at, windows: kept }) }
     }
     move out
 }
 
-priv fn overview_window_ok(w: Window) -> bool {
-    if !overview_text(w.name, 48) || w.percent > 100 { return false }
-    w.resets >= 0
+// Only a small, canonical vocabulary crosses the read-only link. A
+// worker-controlled label may contain account details or other private text.
+priv fn overview_window_name(name:str)->bool {
+    if name=="Week" || name=="5 hours" {return true}
+    let parts=name.split(" ")
+    if parts.len()!=2 {return false}
+    if parts[0]=="Window" {
+        let n=std.text.parse_u64(parts[1])??return false
+        return n>0 && n<=USAGE_OVERVIEW_WINDOWS && name=="Window $n"
+    }
+    let n=std.text.parse_u64(parts[0])??return false
+    if n==0 {return false}
+    if one_of(["hour","hours"],parts[1]) {return n<=744 && name=="$n ${if n==1 {"hour"} else {"hours"}}"}
+    if one_of(["day","days"],parts[1]) {return n<=366 && name=="$n ${if n==1 {"day"} else {"days"}}"}
+    false
+}
+priv fn overview_window_ok(w: Window) -> bool { w.percent<=100 && w.resets>=0 }
+priv fn overview_safe_window(w:Window,n:u64)->Window {
+    Window {name:if overview_window_name(w.name) {w.name.clone()} else {"Window $n"},percent:w.percent,resets:w.resets}
 }
 
 fn overview_cooldown(s: State, node: str, a: u64, now: i64) -> u64 {
@@ -199,14 +223,14 @@ fn build_usage_overview(s: State) -> UsageOverview needs { std.sys.Fs, std.sys.E
             if i < s.machines.len() {
                 match overview_roster(label) {
                     .Some(found) => { connection = "online"; providers_known = true; names = move found }
-                    .None => { connection = "offline" }
+                    .None => { connection = overview_unread_connection(label) }
                 }
             }
         } else if i < s.machines.len() {
             match overview_roster(label) {
                 .Some(found) => { connection = "online"; providers_known = true; names = move found }
                 .None => {
-                    connection = if label == "Checking…" || label.ends_with("…") || label.contains("...") { "unknown" } else { "offline" }
+                    connection = overview_unread_connection(label)
                     let (known, stale_names) = overview_stale_roster(s, node)
                     if known { providers_known = true; providers_stale = true; names = move stale_names }
                 }
@@ -266,7 +290,7 @@ fn build_usage_overview(s: State) -> UsageOverview needs { std.sys.Fs, std.sys.E
             providers
         })
     }
-    UsageOverview { version: USAGE_OVERVIEW_VERSION, machines, credits_unknown_node: credit_unknown }
+    UsageOverview { version: USAGE_OVERVIEW_VERSION, machines, credits_held:!credit_node.is_empty(), credits_unknown_node: credit_unknown }
 }
 
 /// Write the additive projection on the host. Unchanged bytes are not rewritten.
@@ -285,12 +309,17 @@ fn overview_text(text: str, limit: u64) -> bool {
 }
 
 priv fn overview_window_valid(w: Window) -> bool {
-    overview_text(w.name, 48) && w.percent <= 100 && w.resets >= 0
+    overview_window_name(w.name) && overview_window_ok(w)
 }
 
 priv fn overview_quota_valid(q: UsageQuotaGroup) -> bool {
     if q.at < 0 || q.windows.len() > USAGE_OVERVIEW_WINDOWS { return false }
-    if !q.title.is_empty() && !overview_text(q.title, 32) { return false }
+    if !q.title.is_empty() {
+        let parts=q.title.split(" ")
+        if parts.len()!=2 || parts[0]!="Profile" {return false}
+        let n=std.text.parse_u64(parts[1])??return false
+        if n==0 || n>USAGE_OVERVIEW_QUOTAS || q.title!="Profile $n" {return false}
+    }
     for w in q.windows { if !overview_window_valid(w) { return false } }
     true
 }
