@@ -1,0 +1,213 @@
+namespace threadlane
+
+// The two RPC protocols share framing but NOT completion. A caller must pass
+// an already constrained command with tools/profile/working directory fixed.
+// This transport never services extension/host-tool/URI requests.
+@derive(Copy) enum RpcProvider { Pi, Omp }
+@derive(std.Json) struct RpcRequest {
+    id: str
+    type: str
+    @std.Json(omit_empty) message: str = ""
+    @std.Json(omit_empty) sessionIds: Vec<str> = []
+}
+struct RpcTurn {
+    provider: RpcProvider
+    acknowledged: bool = false
+    started: bool = false
+    yielded: bool = false
+    settled: bool = false
+    failed: bool = false
+    assistant_ended: bool = false
+    assistant_failed: bool = false
+}
+fn rpc_step(mut t: RpcTurn,line:str) {
+    let bytes=std.bytes.of_str(line)
+    let row=std.json.Cursor.new(bytes.view_of())
+    let kind=value(row,"type")
+    if kind.is_empty() || kind=="extension_ui_request" || kind=="host_tool_request" || kind=="host_uri_request" {t.failed=true;return}
+    if kind=="response" && value(row,"id")=="turn" {
+        if value(row,"command")!="prompt" || !(row.bool_or("success",false) ?? false) {t.failed=true;return}
+        let data=row.field("data") ?? {t.failed=true;return}
+        if t.provider is .Pi {
+            if value(data,"disposition")!="started" {t.failed=true;return}
+        } else if !(data.bool_or("agentInvoked",true) ?? false) {t.failed=true;return}
+        t.acknowledged=true
+    }
+    if kind=="agent_start" {t.started=true;t.assistant_ended=false;t.assistant_failed=false}
+    if kind=="message_end" {
+        let message=row.field("message") ?? return
+        if value(message,"role")!="assistant" {return}
+        t.assistant_ended=true
+        t.assistant_failed=value(message,"stopReason")=="error" || value(message,"stopReason")=="aborted"
+        // Final text is collected with get_last_assistant_text, not from a
+        // speculative delta or low-level run completion.
+    }
+    if t.provider is .Pi {
+        if kind=="agent_settled" && t.started {
+            if row.bool_or("aborted",true) ?? true {t.failed=true;return}
+            t.settled=true
+        }
+    } else {
+        if kind=="prompt_result" && value(row,"id")=="turn" {
+            if !t.acknowledged || value(row,"status")!="completed" || !(row.bool_or("agentInvoked",false) ?? false) {t.failed=true;return}
+            t.yielded=true
+            t.settled=row.bool_or("sessionSettled",false) ?? false
+        }
+        if kind=="session_settled" && t.yielded {t.settled=true}
+    }
+}
+fn rpc_completed(t:RpcTurn)->bool {
+    !t.failed && !t.assistant_failed && t.assistant_ended && t.acknowledged && t.started && t.settled && (t.provider is .Pi || t.yielded)
+}
+fn rpc_identity(line:str,expected_session:str,expected_model:str,provider:RpcProvider)->str {
+    let raw=std.bytes.of_str(line)
+    let row=std.json.Cursor.new(raw.view_of())
+    if value(row,"id")!="state" || value(row,"type")!="response" || value(row,"command")!="get_state" || !(row.bool_or("success",false) ?? false) {return ""}
+    let data=row.field("data") ?? return ""
+    let model=data.field("model") ?? return ""
+    let id=value(data,"sessionId")
+    let actual="${value(model,"provider")}/${value(model,"id")}"
+    if id.is_empty() || id.starts_with("-") || (!expected_session.is_empty() && id!=expected_session) || actual!=expected_model || expected_model.is_empty() || actual.contains("unknown") {return ""}
+    if data.bool_or("isStreaming",true) ?? true {return ""}
+    if provider is .Omp && !(data.bool_or("isSettled",false) ?? false) {return ""}
+    id
+}
+fn rpc_write(mut child:std.sys.IoChild,request:RpcRequest)->bool needs {std.sys.Process} {
+    let raw=std.bytes.of_str("${std.json.encode(request)}\n")
+    child.write_all(raw.view_of()) ?? return false
+    true
+}
+// Single LF reader: retains incomplete bytes, never treats CR or EOF as an
+// alternate delimiter. Bounded read and output size; silence is not EOF.
+fn rpc_line(mut child:std.sys.IoChild,mut pending:std.bytes.Bytes,dir:str,until:u64)->str needs {std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    while std.sys.Clock.now()<until && !(std.sys.Fs.exists("$dir/stop") ?? false) {
+        let n=pending.len()
+        for i in 0..n {if pending.byte(i)==10 {
+            let line=std.bytes.to_str(pending.view_of()[0..i]) ?? return ""
+            pending.consume(i+1)
+            return line
+        }}
+        if n>1048576 {return ""}
+        if (child.read_stdout_within(mut pending,500000000) ?? 1)==0 {return ""}
+    }
+    ""
+}
+fn rpc_response(mut child:std.sys.IoChild,mut pending:std.bytes.Bytes,dir:str,until:u64,id:str)->str needs {std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    for _ in 0..10000u64 {
+        let line=rpc_line(mut child,mut pending,dir,until)
+        if line.is_empty() {return ""}
+        let raw=std.bytes.of_str(line)
+        let row=std.json.Cursor.new(raw.view_of())
+        let kind=value(row,"type")
+        if kind.is_empty() || kind=="extension_ui_request" || kind=="host_tool_request" || kind=="host_uri_request" {return ""}
+        if kind=="response" && value(row,"id")==id {return line}
+    }
+    ""
+}
+fn rpc_stats(line:str,session:str)->Option<Used> {
+    let row=std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    if value(row,"command")!="get_session_stats" || !(row.bool_or("success",false) ?? false) {return .None}
+    let data=row.field("data") ?? return .None
+    if value(data,"sessionId")!=session {return .None}
+    let t=data.field("tokens") ?? return .None
+    let input=t.u64_or("input",0) ?? return .None
+    let read=t.u64_or("cacheRead",0) ?? return .None
+    let write=t.u64_or("cacheWrite",0) ?? return .None
+    let output=t.u64_or("output",0) ?? return .None
+    if input>1000000000000 || read>1000000000000 || write>1000000000000 || output>1000000000000 {return .None}
+    .Some(Used {input:input+read+write,output,cached:read,cost:dollars(data.f64_or("cost",0.0) ?? 0.0)})
+}
+fn rpc_usage(before:Option<Used>,after:Option<Used>)->Used {
+    let a=before ?? return Used {}
+    let b=after ?? return Used {}
+    if a.input>b.input || a.output>b.output || a.cached>b.cached || a.cost>b.cost {return Used {}}
+    Used {input:b.input-a.input,output:b.output-a.output,cached:b.cached-a.cached,cost:b.cost-a.cost}
+}
+fn supervise_rpc(cmd:std.sys.Command,dir:str,provider:RpcProvider,prompt:str,session:str,model:str,limit:u64)->Reply needs {std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}) ?? return Reply {status:NO_START,output:NO_LAUNCH.clone()}
+    defer {let descendants=family(child.pid().to_u64());child.abort();for pid in move descendants {std.sys.Process.kill(pid,9) ?? {}}}
+    let pending=std.bytes.Bytes.new()
+    let until=std.sys.Clock.now()+limit
+    let state_until=std.sys.Clock.now()+20000000000
+    let fail=Reply {status:NO_START,output:"Provider RPC identity or capability could not be verified. No prompt was sent."}
+    if !rpc_write(mut child,RpcRequest {id:"state",type:"get_state"}) {return fail}
+    let identity=rpc_identity(rpc_response(mut child,mut pending,dir,state_until,"state"),session,model,provider)
+    if identity.is_empty() || prompt.trim().starts_with("/") {return fail}
+    if provider is .Omp {
+        if !rpc_write(mut child,RpcRequest {id:"lease",type:"get_session_lease",sessionIds:[identity.clone()]}) {return fail}
+        let raw=rpc_response(mut child,mut pending,dir,state_until,"lease")
+        let row=std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+        if value(row,"command")!="get_session_lease" || !(row.bool_or("success",false) ?? false) {return fail}
+        let data=row.field("data") ?? return fail
+        let held=std.json.decode<Vec<str>>(std.bytes.to_str((data.field("held") ?? return fail).raw() ?? return fail) ?? return fail) ?? return fail
+        let unknown=std.json.decode<Vec<str>>(std.bytes.to_str((data.field("unknown") ?? return fail).raw() ?? return fail) ?? return fail) ?? return fail
+        if held!=[identity.clone()] || !unknown.is_empty() {return fail}
+    }
+    // Snapshot cumulative stats on both sides of this turn, never charge the
+    // entire resumed conversation as a new run. Missing stats stay unknown.
+    if !rpc_write(mut child,RpcRequest {id:"before",type:"get_session_stats"}) {return fail}
+    let before=rpc_stats(rpc_response(mut child,mut pending,dir,state_until,"before"),identity)
+    if !rpc_write(mut child,RpcRequest {id:"turn",type:"prompt",message:prompt.clone()}) {return Reply {status:"RPC outcome unknown",output:"Prompt delivery was uncertain; do not retry automatically.",session:identity}}
+    let _=save_projects("$dir/progress",AGENT_BEGAN)
+    let turn=RpcTurn {provider}
+    for _ in 0..100000u64 {
+        let line=rpc_line(mut child,mut pending,dir,until)
+        if line.is_empty() {break}
+        rpc_step(mut turn,line)
+        if turn.failed || rpc_completed(turn) {break}
+    }
+    if !rpc_completed(turn) {
+        let stopped=std.sys.Fs.exists("$dir/stop") ?? false
+        let _=rpc_write(mut child,RpcRequest {id:"abort",type:"abort"})
+        return Reply {status:if stopped {STOPPED} else if std.sys.Clock.now()>=until {TIMED_OUT} else {"RPC outcome unknown"},output:"Provider did not prove successful settled completion. Review before retrying.",session:identity}
+    }
+    if !rpc_write(mut child,RpcRequest {id:"answer",type:"get_last_assistant_text"}) {return Reply {status:"RPC outcome unknown",output:"Settled answer could not be verified.",session:identity}}
+    let answer=std.bytes.of_str(rpc_response(mut child,mut pending,dir,until,"answer"))
+    let row=std.json.Cursor.new(answer.view_of())
+    let body=if value(row,"command")=="get_last_assistant_text" && (row.bool_or("success",false) ?? false) {value(row.field("data") ?? row,"text")} else {""}
+    if body.is_empty() {return Reply {status:"RPC outcome unknown",output:"Settled answer unavailable.",session:identity}}
+    let after:Option<Used>=if rpc_write(mut child,RpcRequest {id:"after",type:"get_session_stats"}) {
+        rpc_stats(rpc_response(mut child,mut pending,dir,until,"after"),identity)
+    } else {.None}
+    Reply {status:DONE,output:body,session:identity,used:rpc_usage(before,after)}
+}
+
+test "Pi RPC waits for agent settled and rejects callback requests" {
+    let t=RpcTurn {provider:.Pi}
+    rpc_step(mut t,"{\"id\":\"turn\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}")
+    rpc_step(mut t,"{\"type\":\"agent_start\"}")
+    rpc_step(mut t,"{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\"}}")
+    rpc_step(mut t,"{\"type\":\"agent_end\"}")
+    assert !rpc_completed(t)
+    rpc_step(mut t,"{\"type\":\"agent_settled\",\"aborted\":false}")
+    assert rpc_completed(t)
+    rpc_step(mut t,"{\"type\":\"host_tool_request\"}")
+    assert !rpc_completed(t)
+}
+test "OMP RPC waits for its own prompt result and background session settlement" {
+    let t=RpcTurn {provider:.Omp}
+    rpc_step(mut t,"{\"id\":\"turn\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true}")
+    rpc_step(mut t,"{\"type\":\"agent_start\"}")
+    rpc_step(mut t,"{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\"}}")
+    rpc_step(mut t,"{\"type\":\"session_settled\"}")
+    rpc_step(mut t,"{\"type\":\"prompt_result\",\"id\":\"other\",\"status\":\"completed\",\"agentInvoked\":true,\"sessionSettled\":true}")
+    assert !rpc_completed(t)
+    rpc_step(mut t,"{\"type\":\"prompt_result\",\"id\":\"turn\",\"status\":\"completed\",\"agentInvoked\":true,\"sessionSettled\":false}")
+    assert !rpc_completed(t)
+    rpc_step(mut t,"{\"type\":\"session_settled\"}")
+    assert rpc_completed(t)
+}
+test "RPC resume requires exact session and model before sending any prompt" {
+    let state="{\"id\":\"state\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"abcdef\",\"isStreaming\":false,\"isSettled\":true,\"model\":{\"provider\":\"openai\",\"id\":\"example\"}}}"
+    assert rpc_identity(state,"abcdef","openai/example",.Omp)=="abcdef"
+    assert rpc_identity(state,"abc","openai/example",.Omp).is_empty()
+    assert rpc_identity(state,"abcdef","anthropic/example",.Pi).is_empty()
+}
+
+test "RPC subprocess does not end at acceptance or agent yield" {
+    provide {std.sys.Host} {
+        let script="IFS= read -r state; printf '%s\\n' '{\"id\":\"state\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"abc\",\"isStreaming\":false,\"model\":{\"provider\":\"p\",\"id\":\"m\"}}}'; IFS= read -r before; printf '%s\\n' '{\"id\":\"before\",\"type\":\"response\",\"command\":\"get_session_stats\",\"success\":false}'; IFS= read -r prompt; printf '%s\\n' '{\"id\":\"turn\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}' '{\"type\":\"agent_start\"}' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\"}}' '{\"type\":\"agent_end\"}' '{\"type\":\"agent_settled\",\"aborted\":false}'; IFS= read -r answer; printf '%s\\n' '{\"id\":\"answer\",\"type\":\"response\",\"command\":\"get_last_assistant_text\",\"success\":true,\"data\":{\"text\":\"answer\"}}'; IFS= read -r after; printf '%s\\n' '{\"id\":\"after\",\"type\":\"response\",\"command\":\"get_session_stats\",\"success\":false}'; IFS= read -r stop"
+        let reply=supervise_rpc(std.sys.argv_command(["/bin/sh","-c",script]),"/nonexistent",.Pi,"Question","abc","p/m",5000000000)
+        assert reply.status==DONE && reply.output=="answer" && reply.session=="abc"
+    }
+}
