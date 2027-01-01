@@ -174,45 +174,43 @@ fn manual_draft(input: str, task: u64) -> Deed {
 /// `pressed` is false for the command, which an agent could run too, so only the project's rules decide there.
 fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let i = s.project
-    let p = s.projects[i].clone()
-    let text = p.draft.trim()
-    if text.is_empty() {
+    if s.projects[i].draft.trim().is_empty() {
         s.view.notice = "Enter a message."
         return
     }
+    // Another window may have just queued or created the project's persistent Chat.
+    let _ = sync(mut db, mut s)?
     if !pressed && !model_ready(mut s) { return }
+    let p = s.projects[i].clone()
+    let text = p.draft.trim()
+    let role = s.view.role.clone()
+    let agent = if !role.is_empty() && find_member(s.team, role) is .Some(m) { m.agent.clone() } else { AGENTS[s.view.agent].clone() }
+    let model = if pressed { talk_model(s) } else { picked(s) }
     let (machine, source) = chat_placement(s)
-    let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: if pressed { talk_model(s) } else { picked(s) }, status: QUEUED, node: machine, prompt: text.clone(), approved: if pressed { send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) } else { mode_for(s.team, p, s.view.role) > 0 } }
+    let run = Run { task: 0, agent: agent.clone(), role: role.clone(), model: model.clone(), status: QUEUED, node: machine.clone(), prompt: text.clone(), approved: if pressed { send_starts(s.team, p, role, agent) } else { mode_for(s.team, p, role) > 0 } }
     hold_back(mut run)
-    // Keep a conversation on the same project and machine, with the same member or CLI. `seat` decides which CLI a member has.
-    let known: Option<u64> = .None
+    let session = compatible_chat_session(s, p, role, agent, model, machine, 0)
+    if !session.is_empty() { run.session = session }
+    // One persistent conversation per project. Never start a second chat turn in parallel.
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.node != run.node || (r.role.is_empty() && r.agent != run.agent) || r.role != run.role || away(p, r.task) > 0 || p.tasks[r.task].kind != CHAT { continue }
-        // The answer itself decides, not what waits behind it.
-        if r.status == NEXT && p.runs.any(|x| x.task == r.task && x.live && x.id != r.id) { continue }
-        if r.live && !waits_only(r) {
-            if r.request == ASK_REQUEST {
-                s.view.notice = "Answer this decision through Inbox or threadlane reply T-${p.tasks[r.task].id} --decision ${decision_id(r)} TEXT."
-                return
-            }
-            if !r.request.is_empty() { s.view.notice = "Answer ${chosen(s)}'s question first."; return }
-            run.images = packed(s)
-            if !line_up(mut db, p.tasks[r.task].id, run, source)? {
-                s.view.notice = "This conversation is unavailable. Refresh before sending again."
-                return
-            }
-            s.view.notice = ""
-            s.projects[i].draft = ""
-            drop_pictures(mut s)
+        if !in_talk(p, r) || !r.live || waits_only(r) { continue }
+        if r.request == ASK_REQUEST {
+            s.view.notice = "Answer this decision through Inbox or threadlane reply T-${p.tasks[r.task].id} --decision ${decision_id(r)} TEXT."
             return
         }
-        if r.session.is_empty() { continue }
-        known = .Some(r.task)
-        run.session = r.session.clone()
-        break
+        if !r.request.is_empty() { s.view.notice = "Answer ${chosen(s)}'s question first."; return }
+        run.images = packed(s)
+        if !line_up(mut db, p.tasks[r.task].id, run, source)? {
+            s.view.notice = "This conversation is unavailable. Refresh before sending again."
+            return
+        }
+        s.view.notice = ""
+        s.projects[i].draft = ""
+        drop_pictures(mut s)
+        return
     }
-    let k = if known is .Some(old) { old } else {
+    let k = if chat_task(p) is .Some(old) { old } else {
         let _ = add_task(mut db, p.id, text, CHAT, [])?
         let _ = sync(mut db, mut s)?
         s.projects[i].tasks.len() - 1
@@ -1647,6 +1645,175 @@ test "the window queues work, keeps one chat session and orders tasks" {
     }
 }
 
+
+test "one persistent project chat rotates internal sessions safely across role provider machine failure and restart" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        add_project(mut db, "/api")?
+        assert save_member(mut db, [], Member { name: LEAD, agent: "Codex", model: "gpt-6", mode: 3 })?.is_empty()
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('Office-Linux', '')", [])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        s.view.page = .Chat
+        s.view.role = LEAD
+        s.view.agent = CODEX
+        s.projects[0].draft = "First question"
+        send_chat(mut db, mut s, true)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 1 && s.projects[0].runs.len() == 1
+        let first = s.projects[0].runs[0].clone()
+        assert first.task == 0 && first.role == LEAD && first.agent == "Codex" && first.model == "gpt-6" && first.node == "Local" && first.session.is_empty()
+        finish(mut db, first, Reply { status: DONE, output: "First answer.\nAuthorization: Bearer ghp_secret_value\nKeep this line.", session: "codex-session" })?
+        let _ = sync(mut db, mut s)?
+        s.projects[0].draft = "Second question"
+        send_chat(mut db, mut s, true)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 1 && s.projects[0].runs.len() == 2
+        let second = s.projects[0].runs[1].clone()
+        assert second.task == first.task && second.agent == "Codex" && second.model == "gpt-6" && second.node == "Local" && second.session == "codex-session"
+        finish(mut db, second, Reply { status: DONE, output: "Second answer.", session: "codex-session" })?
+        // The selected current role changes provider, model and machine.
+        assert save_member(mut db, [], Member { name: LEAD, agent: "OpenCode", model: "opencode-go/deepseek-v4.1-flash", mode: 3 })?.is_empty()
+        set_option(mut db, role_key(1, LEAD), "Office-Linux")?
+        let _ = sync(mut db, mut s)?
+        s.view.role = LEAD
+        s.projects[0].draft = "Third question"
+        send_chat(mut db, mut s, true)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 1 && s.projects[0].runs.len() == 3
+        let third = s.projects[0].runs[2].clone()
+        assert third.task == first.task && third.agent == "OpenCode" && third.model == "opencode-go/deepseek-v4.1-flash" && third.node == "Office-Linux" && third.session.is_empty()
+        assert s.projects[0].runs[0].node == "Local" && s.projects[0].runs[0].session == "codex-session"
+        let told = handover(s, s.projects[0], 2)
+        assert told.contains("First question") && told.contains("Second question") && told.contains("First answer.") && told.contains("Second answer.")
+        assert !told.contains("ghp_secret_value") && told.contains("[credential-like text omitted]") && told.contains("Keep this line.")
+        finish(mut db, third, Reply { status: DONE, output: "Third answer.", session: "go-session" })?
+        let _ = sync(mut db, mut s)?
+        s.projects[0].draft = "Fourth question"
+        send_chat(mut db, mut s, true)?
+        let _ = sync(mut db, mut s)?
+        let fourth = s.projects[0].runs[3].clone()
+        assert s.projects[0].tasks.len() == 1 && fourth.task == first.task && fourth.session == "go-session" && fourth.agent == "OpenCode" && fourth.node == "Office-Linux"
+        // A failed session is not resumed.
+        finish(mut db, fourth, Reply { status: "Failed (exit 1)", output: "Failed answer.", session: "go-session" })?
+        let _ = sync(mut db, mut s)?
+        s.projects[0].draft = "Fifth question"
+        send_chat(mut db, mut s, true)?
+        let _ = sync(mut db, mut s)?
+        let fifth = s.projects[0].runs[4].clone()
+        assert s.projects[0].tasks.len() == 1 && fifth.task == first.task && fifth.session.is_empty() && fifth.prompt == "Fifth question"
+        // While an answer is being written no parallel turn starts; the next message waits in the same conversation.
+        let _ = run_sql(mut db, "UPDATE runs SET status = '$RUNNING', job = '/j' WHERE id = ?", [num(fifth.id)])?
+        let _ = sync(mut db, mut s)?
+        s.projects[0].draft = "Sixth question"
+        send_chat(mut db, mut s, true)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 1 && s.projects[0].runs.len() == 6
+        assert s.projects[0].runs[5].status == NEXT && s.projects[0].runs[5].task == first.task && s.projects[0].runs[5].prompt == "Sixth question"
+        // Restart keeps the timeline, internal session and unsent draft.
+        let before_draft = draft_text(s.projects[0])
+        s.projects[0].draft = "Unsent after restart"
+        save_drafts(mut db, before_draft, s.projects[0])?
+        let restored = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut restored)?
+        assert restored.projects[0].tasks.len() == 1 && restored.projects[0].runs.len() == 6 && restored.projects[0].runs[4].session.is_empty() && restored.projects[0].draft == "Unsent after restart"
+        // Another project starts its own fresh project conversation, never project one's history or session.
+        restored.project = 1
+        restored.view.page = .Chat
+        restored.view.role = LEAD
+        restored.view.route_default = true
+        restored.projects[1].draft = "Ops secret question"
+        send_chat(mut db, mut restored, true)?
+        let _ = sync(mut db, mut restored)?
+        assert restored.projects[0].runs.len() == 6 && restored.projects[1].tasks.len() == 1 && restored.projects[1].runs.len() == 1
+        let ops = restored.projects[1].runs[0].clone()
+        assert ops.session.is_empty() && ops.prompt == "Ops secret question" && !handover(restored, restored.projects[1], 0).contains("First question")
+        let p1 = restored.projects[0].clone()
+        assert !chat_rows(p1).any(|j| p1.runs[j].prompt.contains("Ops secret"))
+    }
+}
+
+test "two windows cannot start duplicate parallel chat turns" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: LEAD, agent: "Codex", model: "gpt-6", mode: 3 })?.is_empty()
+        let a = State { projects: [], home: "/board" }
+        let b = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut a)?
+        let _ = sync(mut db, mut b)?
+        a.view.role = LEAD
+        b.view.role = LEAD
+        a.projects[0].draft = "Same question"
+        b.projects[0].draft = "Same question"
+        send_chat(mut db, mut a, true)?
+        send_chat(mut db, mut b, true)?
+        let _ = sync(mut db, mut a)?
+        let _ = sync(mut db, mut b)?
+        assert a.projects[0].tasks.len() == 1 && a.projects[0].runs.len() == 2
+        assert a.projects[0].runs[0].status == QUEUED && a.projects[0].runs[1].status == NEXT
+        assert a.projects[0].runs[0].task == a.projects[0].runs[1].task
+    }
+}
+
+test "archived and deleted chat histories stay hidden and are never reused" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        add_project(mut db, "/api")?
+        assert save_member(mut db, [], Member { name: LEAD, agent: "Codex", model: "gpt-6", mode: 3 })?.is_empty()
+        // An old archived conversation with a session and content stays archived.
+        let old = add_task(mut db, 1, "Hidden old chat", CHAT, [])?
+        let run = enqueue(mut db, old, Run { task: 0, agent: "Codex", role: LEAD, model: "gpt-6", node: "Local", session: "hidden-session", status: "", prompt: "Hidden secret question" })?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let j = run_in(s.projects[0], run) ?? fail bsqlite.Error.Io
+        finish(mut db, s.projects[0].runs[j], Reply { status: DONE, output: "Hidden secret answer", session: "hidden-session" })?
+        let _ = sync(mut db, mut s)?
+        assert put_away(mut db, s, 0, 0, ARCHIVED)?.is_empty()
+        let _ = sync(mut db, mut s)?
+        s.view.page = .Chat
+        s.view.role = LEAD
+        s.projects[0].draft = "New visible message"
+        send_chat(mut db, mut s, true)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 2 && away(s.projects[0], 0) == ARCHIVED
+        let fresh = s.projects[0].runs[1].clone()
+        assert fresh.task == 1 && fresh.session.is_empty() && s.projects[0].runs[0].session == "hidden-session"
+        assert chat_rows(s.projects[0]).len() == 1 && compatible_chat_session(s, s.projects[0], LEAD, "Codex", "gpt-6", "Local", 0).is_empty()
+        let told = handover(s, s.projects[0], 1)
+        assert !told.contains("Hidden secret") && !told.contains("hidden-session")
+        // A deleted conversation is kept deleted and never revived.
+        let gone = add_task(mut db, 2, "Deleted old chat", CHAT, [])?
+        let old_run = enqueue(mut db, gone, Run { task: 0, agent: "Codex", role: LEAD, model: "gpt-6", node: "Local", session: "deleted-session", status: "", prompt: "Deleted secret question" })?
+        let other = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut other)?
+        let oj = run_in(other.projects[1], old_run) ?? fail bsqlite.Error.Io
+        finish(mut db, other.projects[1].runs[oj], Reply { status: DONE, output: "Deleted secret answer", session: "deleted-session" })?
+        let _ = sync(mut db, mut other)?
+        assert put_away(mut db, other, 1, 0, ARCHIVED)?.is_empty()
+        let _ = sync(mut db, mut other)?
+        assert put_away(mut db, other, 1, 0, DELETED)?.is_empty()
+        let _ = sync(mut db, mut other)?
+        other.project = 1
+        other.view.page = .Chat
+        other.view.role = LEAD
+        other.projects[1].draft = "Fresh after delete"
+        send_chat(mut db, mut other, true)?
+        let _ = sync(mut db, mut other)?
+        assert other.projects[1].tasks.len() == 2 && away(other.projects[1], 0) == DELETED
+        let next = other.projects[1].runs[1].clone()
+        assert next.task == 1 && next.session.is_empty() && chat_rows(other.projects[1]).len() == 1
+        assert !handover(other, other.projects[1], 1).contains("Deleted secret")
+    }
+}
 
 // A pinned review runs only in an open project whose origin matches the PR.
 // Never route a notice to an unrelated project merely because its origin matches.

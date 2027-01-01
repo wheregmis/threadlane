@@ -40,10 +40,7 @@ another member or nobody under **Project settings → Project lead**, or with
 Everyone answers with the model and effort set in **Team**. Without a team, pick a CLI, which uses its default model. A message is not a task
 and stays off the board. When there is work to do, the agent proposes tasks. Once
 you approve them, they show up below its answer with their state, and open from there.
-Each agent keeps its own conversation per machine, and does not see what another one
-said. After 40 answers, or sooner when they are long, the agent goes on in a new session
-that gets the latest messages. The chat you see stays the same. When the conversation is idle,
-**New chat** in the message box archives it and starts a new one with the chosen agent.
+Each project keeps one persistent conversation. Its runtime session is internal: it continues while the selected role, provider, model and machine stay compatible; when they differ, the agent fails or is unavailable, or the conversation grows long, it starts a fresh internal session with the latest messages and project context. The timeline and the chat you see stay the same.
 The page follows new messages until you scroll up. Older local
 messages stay visible and are never sent automatically.
 You can send more while an answer is being written. Those messages wait, go in
@@ -1305,8 +1302,9 @@ machines detach HOST`); it leaves the machine and remote files intact, and refus
 In Machines, select the project and a worker, then pin all work for the project there or choose any eligible machine.
 In **Team → Edit → Machine** assign particular roles to workers for that project; `threadlane machines role MEMBER HOST`
 sets it, and `any` restores the project's default. A new task defaults to the role/project route; selecting a machine
-in its run options explicitly overrides it. New conversations use the route, existing sessions stay on their original
-worker. Cross-worker dependency worktrees must be merged first; automatic delegation retains its existing approval
+in its run options explicitly overrides it. A role pin or project default also applies to the next Chat message; when
+the selected role, provider, model or machine changes, its internal session starts fresh in the same conversation.
+Cross-worker dependency worktrees must be merged first; automatic delegation retains its existing approval
 gates and accepts an owned SSH worker pinned to the project or that role with the project mapped, while never
 overriding a different role pin. The visual workflow remains local-only.
 

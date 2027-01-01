@@ -381,8 +381,9 @@ fn enqueue(mut db: bsqlite.Database, task: u64, r: Run, turn: Turn = .Now, sourc
     // A person's or lead's new run starts a fresh continuation allowance.
     if source != "continue" { let _ = run_sql(mut db, "DELETE FROM options WHERE name = ?", [txt(continue_key(task))])? }
     // Display metadata only. A resolved chat default can have the same node as
-    // an explicit choice. A live job can retry without a session, so keep its source until it ends.
-    if !source.is_empty() && !r.node.is_empty() && r.session.is_empty() {
+    // an explicit choice. An explicit Chat machine choice survives session reuse;
+    // a live job can retry without a session, so keep its source until it ends.
+    if !source.is_empty() && !r.node.is_empty() && (r.session.is_empty() || source == "run choice") {
         let _ = db.exec("DELETE FROM options WHERE name GLOB 'placement:*' AND NOT EXISTS (SELECT 1 FROM runs WHERE id = CAST(substr(options.name, 11) AS INTEGER) AND live = 1)")?
         set_option(mut db, "placement:$id:${r.node}", source)?
     }
@@ -402,8 +403,9 @@ fn line_up(mut db: bsqlite.Database, task: u64, r: Run, source: str = "") -> boo
         if enqueue(mut tx, task, next, .Next, source)? > 0 { return true }
         let id = num_at(read_sql(mut tx, "SELECT id FROM runs WHERE task = ? AND live = 1 AND status = '$NEXT'", [num(task)])?, 0, 0)
         if id == 0 { return false }
-        // Approved only if all of it is.
-        let _ = run_sql(mut tx, "UPDATE runs SET prompt = prompt || char(10, 10) || ?, model = ?, approved = MIN(approved, ?) WHERE id = ?", [txt(r.prompt), txt(r.model), num(if r.approved { 1 } else { 0 }), num(id)])?
+        // Approved only if all of it is. The latest selected current role, agent,
+        // machine and compatible session replace the queued turn's old values.
+        let _ = run_sql(mut tx, "UPDATE runs SET prompt = prompt || char(10, 10) || ?, role = ?, agent = ?, node = ?, session = ?, model = ?, approved = MIN(approved, ?) WHERE id = ?", [txt(r.prompt), txt(r.role), txt(r.agent), txt(r.node), txt(r.session), txt(r.model), num(if r.approved { 1 } else { 0 }), num(id)])?
         store_pictures(mut tx, id, r.images)?
         true
     }?

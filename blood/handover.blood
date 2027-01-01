@@ -115,14 +115,32 @@ fn chat_stand_in(s: State, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.s
     if s.projects[i].tasks[r.task].kind == CHAT { other_seat(s, s.projects[i], r) } else { "" }
 }
 
+/// The current model a selected role or CLI would use. A member with no model
+/// follows the CLI's default option; the internal session stores the effective value.
+fn chat_role_model(s: State, role: str, agent: str) -> str {
+    if !role.is_empty() && find_member(s.team, role) is .Some(m) && !m.model.is_empty() { return m.model.clone() }
+    option_of(s, "model:$agent")
+}
+
+fn chat_model_matches(s: State, old_model: str, agent: str, model: str) -> bool {
+    if old_model == model { return true }
+    let usual = option_of(s, "model:$agent")
+    old_model.is_empty() && model == usual || model.is_empty() && old_model == usual
+}
+
 /// The places of a conversation's finished turns, in the order in which they were answered. A message that waited its
-/// turn is older than what the agent did before it, so the numbers of the runs do not tell.
+/// turn is older than what the agent did before it, so the numbers of the runs do not tell. Chat is one conversation
+/// across all active Chat tasks of the project; archived and hidden histories stay out.
 fn turns_of(p: Project, k: u64, but: u64) -> Vec<u64> {
+    let chat = k < p.tasks.len() && p.tasks[k].kind == CHAT
     let found: Vec<(u64, u64)> = []
     let last = 0u64
     for n in 0..p.runs.len() {
         let r = p.runs[n]
-        if r.task != k || r.id == but || r.live || r.publish || taken_back(r) { continue }
+        if r.id == but || r.live || r.publish || taken_back(r) { continue }
+        if chat {
+            if r.task >= p.tasks.len() || p.tasks[r.task].kind != CHAT || away(p, r.task) != 0 { continue }
+        } else if r.task != k { continue }
         // One that was stopped has no time of its own.
         if r.at > 0 { last = r.at }
         found.push((last, n))
@@ -135,14 +153,36 @@ fn turns_of(p: Project, k: u64, but: u64) -> Vec<u64> {
 
 /// Whether a session has gone on for so long that a new one does better.
 priv fn worn(p: Project, k: u64, session: str) -> bool {
+    let chat = k < p.tasks.len() && p.tasks[k].kind == CHAT
     let turns = 0u64
     let size = 0u64
-    for r in p.runs { if r.task == k && !r.live && r.session == session { turns += 1; size += r.prompt.len() + r.output.len() } }
+    for r in p.runs {
+        if r.live || r.publish || taken_back(r) || r.session != session { continue }
+        if chat {
+            if r.task >= p.tasks.len() || p.tasks[r.task].kind != CHAT || away(p, r.task) != 0 { continue }
+        } else if r.task != k { continue }
+        turns += 1
+        size += r.prompt.len() + r.output.len()
+    }
     turns >= SESSION_TURNS || size >= SESSION_TEXT
 }
 
+/// The latest visible Chat session that still matches the selected current
+/// role, provider, model and machine. A failed, moved or worn session starts fresh.
+fn compatible_chat_session(s: State, p: Project, role: str, agent: str, model: str, node: str, but: u64 = 0) -> str {
+    let .Some(k) = chat_task(p) else { return "" }
+    let all = turns_of(p, k, but)
+    if all.is_empty() { return "" }
+    let old = p.runs[all[all.len() - 1]]
+    if old.session.is_empty() || old.status != DONE || old.stop { return "" }
+    if old.role.lower() != role.lower() || old.agent != agent || old.node != node { return "" }
+    if !chat_model_matches(s, old.model, old.agent, model) { return "" }
+    if worn(p, old.task, old.session) { return "" }
+    old.session.clone()
+}
+
 /// Give a turn in Chat that is about to start its CLI and session. The member's own CLI has it, or the backup while that
-/// one has no quota. Only a turn with the same CLI as the last one can continue the session.
+/// one has no quota. Only a compatible current role, provider, model and machine can continue the session.
 fn seat(mut db: bsqlite.Database, s: State, i: u64, j: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let p = s.projects[i]
     let r = p.runs[j]
@@ -152,48 +192,58 @@ fn seat(mut db: bsqlite.Database, s: State, i: u64, j: u64) -> bool needs { std.
     if r.tries > 0 { return false } else {
         // What the agent asked to read, or has to correct, belongs to the session it is in.
         if r.due > unix_now().to_u64() || r.prompt.starts_with(READ_BACK) || r.prompt.starts_with(SENT_BACK) { return false }
-        // Resolve a usable existing session and its host before quota or backup checks.
-        let all = turns_of(p, r.task, r.id)
-        let prior_session = ""
-        let prior_agent = ""
-        let prior_node = ""
-        for n in 0..all.len() {
-            let old = p.runs[all[all.len() - 1 - n]]
-            if old.session.is_empty() { continue }
-            if !worn(p, r.task, old.session) {
-                prior_session = old.session.clone()
-                prior_agent = old.agent.clone()
-                prior_node = old.node.clone()
-            }
-            break
-        }
         let target_agent = if m is .Some(who) { who.agent.clone() } else { r.agent.clone() }
+        let target_model = if m is .Some(_) { chat_role_model(s, r.role, target_agent) } else { r.model.clone() }
+        let explicit = option_of(s, "placement:${r.id}:${r.node}") == "run choice"
+        let pin = role_home_of(s, p.id, r.role)
+        let home = home_of(s, p.id)
+        let prior_node = chat_prior_node(p, r.role, target_agent, r.id)
+        let target_node = if explicit && !r.node.is_empty() { r.node.clone() }
+            else if !pin.is_empty() || !home.is_empty() { placement_for(s, p.id, r.role, r.node) }
+            else if !prior_node.is_empty() { prior_node }
+            else { r.node.clone() }
         next.agent = target_agent.clone()
-        next.session = ""
-        if !prior_session.is_empty() && prior_agent == target_agent && (m is .Some(_) || prior_node == r.node) {
-            // A valid session continues on the host that owns it.
-            next.session = prior_session.clone()
-            next.node = prior_node.clone()
-        } else if m is .Some(who) {
-            // No usable session: place the new turn on the role's current final machine.
-            next.node = placement_for(s, p.id, who.name, r.node.clone())
-        }
+        next.model = target_model.clone()
+        next.node = target_node.clone()
+        next.session = compatible_chat_session(s, p, r.role, target_agent, target_model, target_node, r.id)
         // Quota and backup availability are checked on the final machine and model scope, not a stale host.
-        let check_model = if m is .Some(who) && who.agent == next.agent { who.model.clone() } else if next.agent == r.agent { r.model.clone() } else { "" }
-        if limited(s, next.agent, next.node, check_model) {
+        if limited(s, next.agent, next.node, next.model) {
             let other = other_seat(s, p, next)
-            if other.is_empty() { return false }
-            next.agent = move other
-            next.session = ""
-            if !prior_session.is_empty() && prior_agent == next.agent && prior_node == next.node { next.session = prior_session.clone() }
+            if !other.is_empty() {
+                next.agent = move other
+                next.model = if m is .Some(who) && who.agent == next.agent { who.model.clone() } else { chat_role_model(s, r.role, next.agent) }
+                next.session = compatible_chat_session(s, p, r.role, next.agent, next.model, next.node, r.id)
+            }
         }
     }
-    if next.agent != r.agent { next.model = if m is .Some(who) && who.agent == next.agent { who.model.clone() } else { "" } }
-    if next.agent == r.agent && next.session == r.session && next.node == r.node { return false }
+    if next.agent == r.agent && next.model == r.model && next.session == r.session && next.node == r.node { return false }
     // Antigravity has no mode that only reads, so it asks here.
     if next.agent != r.agent { next.approved = (r.approved || r.tries > 0) && next.agent != AGENTS[ANTIGRAVITY] }
-    run_sql(mut db, "UPDATE runs SET agent = ?, model = ?, node = ?, session = ?, approved = ?, due = 0, waiting = '' WHERE id = ? AND live = 1 AND job = '' AND stop = 0 AND agent=? AND node=? AND session=? AND tries=?",
-        [txt(next.agent), txt(next.model), txt(next.node), txt(next.session), num(if next.approved { 1 } else { 0 }), num(r.id),txt(r.agent),txt(r.node),txt(r.session),num(r.tries)])? == 1
+    run_sql(mut db, "UPDATE runs SET agent = ?, model = ?, node = ?, session = ?, approved = ?, due = 0, waiting = '' WHERE id = ? AND live = 1 AND job = '' AND stop = 0 AND agent=? AND model=? AND node=? AND session=? AND tries=?",
+        [txt(next.agent), txt(next.model), txt(next.node), txt(next.session), num(if next.approved { 1 } else { 0 }), num(r.id),txt(r.agent),txt(r.model),txt(r.node),txt(r.session),num(r.tries)])? == 1
+}
+
+priv fn chat_secret_line(line: str) -> bool {
+    let low = line.lower()
+    for bad in ["ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "glpat-", "sk-proj-", "sk-ant-", "sk-live-", "sk_live_", "rk_live_", "xoxb-", "akia", "aiza", "bearer ", "authorization:", "password=", "password:", "secret=", "secret:", "token=", "token:", "api_key", "apikey", "cookie:", "private key", "-----begin"] {
+        if low.contains(bad) { return true }
+    }
+    if low.contains("://") && low.contains("@") {
+        for token in low.split(" ") { if token.contains("://") && token.contains("@") { return true } }
+    }
+    false
+}
+
+priv fn chat_context_text(text: str, limit: u64) -> str {
+    let rows: Vec<str> = []
+    let size = 0u64
+    for line in std.text.lines(short_label(text, limit)) {
+        let row = if chat_secret_line(line) { "[credential-like text omitted]" } else { line.clone() }
+        if !rows.is_empty() && size + row.len() + 1 > limit { break }
+        size += row.len() + 1
+        rows.push(move row)
+    }
+    if rows.is_empty() { short_label(text, limit) } else { std.text.join(rows, "\n") }
 }
 
 /// What a new session is told of the conversation that it goes on with.
@@ -205,8 +255,8 @@ fn handover(s: State, p: Project, j: u64) -> str {
     let from = all.len()
     while from > 0 && rows.len() < HANDED_TURNS {
         let old = p.runs[all[from - 1]]
-        let said = if old.output.trim().is_empty() { "(No answer. ${old.status}.)" } else { short_label(old.output, 6000) }
-        let row = "### ${if old.auto { "Threadlane told you" } else { "The person wrote" }}\n${short_label(old.prompt, 3000)}\n### ${run_name(old)} answered\n${if guest_of(s, old.node) > 0 { GUEST_NOTE } else { "" }}$said"
+        let said = if old.output.trim().is_empty() { "(No answer. ${old.status}.)" } else { chat_context_text(old.output, 6000) }
+        let row = "### ${if old.auto { "Threadlane told you" } else { "The person wrote" }}\n${chat_context_text(old.prompt, 3000)}\n### ${run_name(old)} answered\n${if guest_of(s, old.node) > 0 { GUEST_NOTE } else { "" }}$said"
         if !rows.is_empty() && size + row.len() > HANDED_TEXT { break }
         size += row.len()
         rows.push(move row)
@@ -330,7 +380,7 @@ test "dogfood review new Lead provider uses current role machine not stale sessi
 }
 
 
-test "dogfood review same provider continuation preserves existing session host" {
+test "dogfood review same provider role machine moves stale Local session to current role machine" {
     provide { std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
         let db = open_store("/board")?
@@ -346,13 +396,15 @@ test "dogfood review same provider continuation preserves existing session host"
         let s = State {projects:[],home:"/board"}
         let _ = sync(mut db,mut s)?
         let j = run_in(s.projects[0],turn) ?? fail bsqlite.Error.Io
-        assert !seat(mut db,s,0,j)?
+        assert seat(mut db,s,0,j)?
         let _ = sync(mut db,mut s)?
-        assert s.projects[0].runs[j].session=="existing-session" && s.projects[0].runs[j].node=="Local"
+        assert s.projects[0].runs[j].session.is_empty() && s.projects[0].runs[j].node=="Office-Linux"
+        assert s.projects[0].runs[run_in(s.projects[0],old) ?? fail bsqlite.Error.Io].session=="existing-session" && s.projects[0].runs[run_in(s.projects[0],old) ?? fail bsqlite.Error.Io].node=="Local"
+        assert !seat(mut db,s,0,j)?
     }
 }
 
-test "existing chat session keeps its host after role machine changes" {
+test "existing chat session moves to current role machine with a fresh internal session" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
         let db = open_store("/board")?
@@ -371,7 +423,8 @@ test "existing chat session keeps its host after role machine changes" {
         let j = run_in(s.projects[0], turn) ?? fail bsqlite.Error.Io
         assert seat(mut db, s, 0, j)?
         let _ = sync(mut db, mut s)?
-        assert s.projects[0].runs[j].node == "Local" && s.projects[0].runs[j].session == "local-session"
+        assert s.projects[0].runs[j].node == "Office-Linux" && s.projects[0].runs[j].session.is_empty()
+        assert s.projects[0].runs[run_in(s.projects[0], old) ?? fail bsqlite.Error.Io].node == "Local" && s.projects[0].runs[run_in(s.projects[0], old) ?? fail bsqlite.Error.Io].session == "local-session"
         assert !seat(mut db, s, 0, j)?
     }
 }
@@ -419,10 +472,11 @@ test "no-session chat turn waits when backup is unavailable on final role machin
         let _ = sync(mut db, mut s)?
         s.links = "/board"
         let j = run_in(s.projects[0], turn) ?? fail bsqlite.Error.Io
-        assert !seat(mut db, s, 0, j)?
+        assert seat(mut db, s, 0, j)?
         let _ = sync(mut db, mut s)?
         let kept = s.projects[0].runs[j]
-        assert kept.agent == "OpenCode" && kept.node == "Local"
+        assert kept.agent == "OpenCode" && kept.node == "Office-Linux" && kept.session.is_empty()
+        assert !seat(mut db, s, 0, j)?
     }
 }
 

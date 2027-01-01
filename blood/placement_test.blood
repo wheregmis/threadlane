@@ -371,7 +371,7 @@ test "Team placement renders role pins and project defaults at both widths" {
             let seen: Vec<str> = []
             for n in nodes {
                 let label = std.bytes.to_str(bytes.view_of()[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()]) ?? ""
-                if label == expected || label == "Engineer · Pinned · Studio" || label.starts_with("Existing sessions stay") {
+                if label == expected || label == "Engineer · Pinned · Studio" || label.starts_with("A role pin or project default") {
                     assert n.w > 0.0 && n.w <= width && n.h > 0.0
                     seen.push(label)
                 }

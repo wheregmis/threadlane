@@ -234,7 +234,7 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
         para(mut v, "role-build", "A Team role pin limits placement even when another machine has Blood. For verification, check the compiler above and confirm the exact commit on the selected machine. Review can run without Blood.", meta(mut v))
         rule(mut v, "roles-line")
         v.text("roles", "Team placement · ${project_name(p)}", strong(mut v))
-        para(mut v, "placement-help", "Existing sessions stay on their original machine. New conversations use the updated placement unless you choose a machine.", meta(mut v))
+        para(mut v, "placement-help", "A role pin or project default applies to new tasks and the next Chat message. A changed role, provider, model or machine starts a fresh internal session in the same conversation.", meta(mut v))
         for m in s.team {
             let key = fallback_key(p.id, m.name)
             let primary = option_of(s, key)

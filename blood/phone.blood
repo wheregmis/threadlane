@@ -568,8 +568,9 @@ priv fn phone_chat_switch_state(light: bool) -> State {
         spaces: [Space { name: MAIN, host: THE_MAC }],
         projects: [
             Project { id: 1, directory: "/fictional/shop", title: "Shop", draft: "Unsent shop draft",
-                tasks: [Task { id: 10, text: "Shop chat", kind: CHAT }],
-                runs: [Run { id: 100, task: 0, agent: "Codex", role: "Architect", node: "Local", status: DONE, at: 10, prompt: "Shop question", output: "Shop reply" }] },
+                tasks: [Task { id: 10, text: "Shop chat", kind: CHAT }, Task { id: 11, text: "Old shop chat", kind: CHAT, gone: ARCHIVED }],
+                runs: [Run { id: 100, task: 0, agent: "Codex", role: "Architect", node: "Local", status: DONE, at: 10, prompt: "Shop question", output: "Shop reply" },
+                    Run { id: 101, task: 1, agent: "Codex", node: "Local", status: DONE, at: 9, prompt: "Archived question", output: "Archived reply" }] },
             Project { id: 2, directory: "/fictional/ops", title: "Ops", draft: "Unsent ops draft",
                 tasks: [Task { id: 20, text: "Ops chat", kind: CHAT }],
                 runs: [Run { id: 200, task: 0, agent: "Claude", role: "Reporter", node: "Local", status: DONE, at: 10, prompt: "Ops question", output: "Ops reply" }] },
@@ -651,6 +652,7 @@ test "linked phone Chat switches projects directly at 320 and 390 in dark and li
                 assert rect.w >= 44.0 && rect.h >= 44.0 && rect.x >= 0.0 && rect.y >= 0.0 && rect.x + rect.w <= width + 0.5 && rect.y + rect.h <= height + 0.5
                 assert phone_chat_label(scene, "Project, Shop") && phone_chat_copy(scene, "Shop question", width, height) && phone_chat_copy(scene, "Shop reply", width, height)
                 assert !phone_chat_copy(scene, "Ops question", width, height)
+                assert !phone_chat_copy(scene, "Archived question", width, height) && !phone_chat_label(scene, "New chat")
                 // Open in place, without leaving Chat for Home.
                 phone_chat_press(mut s, mut scene, switcher)
                 assert s.view.menu.kind == CHAT_PROJECT && s.view.page == .Chat && chosen(s) == "Architect"
