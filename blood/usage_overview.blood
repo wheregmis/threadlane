@@ -53,6 +53,8 @@ const USAGE_OVERVIEW_WINDOWS: u64 = 8
 @derive(std.Json) struct UsageOverview {
     version: u64 = USAGE_OVERVIEW_VERSION
     machines: Vec<UsageMachine> = []
+    // A recorded Codex credit hold whose worker is unknown or no longer enrolled.
+    credits_unknown_node: bool = false
 }
 
 @derive(Copy) priv struct OverviewUse { runs: u64 = 0, used: Used = Used {} }
@@ -172,6 +174,8 @@ priv fn overview_machine_name(raw: str) -> str {
 fn build_usage_overview(s: State) -> UsageOverview needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let now = unix_now()
     let limits = stored_limits(s.home, s.nodes)
+    let credit_node = option_of(s, "codex-credits")
+    let credit_unknown = !credit_node.is_empty() && (credit_node == "?" || !s.nodes.contains(credit_node))
     let totals = Map.new<str, OverviewUse>()
     for project in s.projects {
         for r in project.runs {
@@ -231,7 +235,7 @@ fn build_usage_overview(s: State) -> UsageOverview needs { std.sys.Fs, std.sys.E
                 quota_supported: supported
                 quotas
                 cooldown_until: overview_cooldown(s, node, a, now)
-                credits_exhausted: a == CODEX && option_of(s, "codex-credits") != ""
+                credits_exhausted: a == CODEX && credit_node == node
                 has_usage: use.runs > 0 && (use.used.input + use.used.output + use.used.cost > 0)
                 tokens: use.used.input + use.used.output
                 cost: use.used.cost
@@ -262,7 +266,7 @@ fn build_usage_overview(s: State) -> UsageOverview needs { std.sys.Fs, std.sys.E
             providers
         })
     }
-    UsageOverview { version: USAGE_OVERVIEW_VERSION, machines }
+    UsageOverview { version: USAGE_OVERVIEW_VERSION, machines, credits_unknown_node: credit_unknown }
 }
 
 /// Write the additive projection on the host. Unchanged bytes are not rewritten.

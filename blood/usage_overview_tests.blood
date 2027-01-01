@@ -88,6 +88,44 @@ test "host usage overview reuses capacity quota and recorded use without private
     }
 }
 
+test "codex credits exhaustion stays scoped to the recorded worker with unknown-node treatment" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Clock.sleep(std.time.seconds(100))
+        for dir in ["/board", "/links/office", "/links/desk"] { std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io }
+        std.sys.Env.Test.set("THREADLANE_BLOOD_HOME", "/board")
+        std.sys.Env.Test.set("THREADLANE_RELAY_HOME", "/isolated-missing")
+        let s = State {
+            home: "/board"
+            links: "/links"
+            nodes: ["Local", "office", "desk"]
+            ssh: ["office", "desk"]
+            machines: ["Codex", "Codex", "Codex"]
+            options: [Choose { name: "codex-credits", value: "office" }, Choose { name: "machine-name:office", value: "Office" }]
+        }
+        let office = build_usage_overview(s)
+        assert office.machines.len() == 3 && !office.credits_unknown_node
+        assert office.machines[0].providers.len() == 1 && !office.machines[0].providers[0].credits_exhausted
+        assert office.machines[1].providers.len() == 1 && office.machines[1].providers[0].credits_exhausted
+        assert office.machines[2].providers.len() == 1 && !office.machines[2].providers[0].credits_exhausted
+        // The same scoping works for Local, and the unaffected remote worker stays available.
+        s.options[0].value = "Local"
+        let local = build_usage_overview(s)
+        assert !local.credits_unknown_node && local.machines[0].providers[0].credits_exhausted
+        assert !local.machines[1].providers[0].credits_exhausted && !local.machines[2].providers[0].credits_exhausted
+        // Unknown or removed workers are not attributed to any current machine; they are explicit.
+        for holder in ["?", "removed-worker"] {
+            s.options[0].value = holder.clone()
+            let unknown = build_usage_overview(s)
+            assert unknown.credits_unknown_node
+            for m in unknown.machines { for p in m.providers { assert !p.credits_exhausted } }
+        }
+        s.options[0].value = ""
+        let none = build_usage_overview(s)
+        assert !none.credits_unknown_node
+        for m in none.machines { for p in m.providers { assert !p.credits_exhausted } }
+    }
+}
+
 test "stored usage overview validates wire data and keeps old or malformed input unavailable" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/phone") ?? fail bsqlite.Error.Io

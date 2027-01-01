@@ -530,7 +530,7 @@ priv fn phone_usage_provider(p: UsageProvider, now: i64, mut v: ui.View<Msg>) {
             if p.credits_exhausted { overview_tag(mut v, "credits", "Credits exhausted", AMBER) }
             if now > 0 && p.cooldown_until > now.to_u64() { overview_tag(mut v, "cooldown", "Cooldown", AMBER) }
         }
-        if p.credits_exhausted { para(mut v, "credit-note", "Workspace credits exhausted · scope shared or unknown", meta(mut v)) }
+        if p.credits_exhausted { para(mut v, "credit-note", "Workspace credits exhausted · recorded on this machine · scope shared or unknown", meta(mut v)) }
         if now > 0 && p.cooldown_until > now.to_u64() {
             para(mut v, "cooldown-note", "Provider cooldown · ends in ${overview_span(p.cooldown_until.to_i64() - now)}", meta(mut v))
         }
@@ -621,6 +621,9 @@ priv fn phone_settings_page(s: State, mut v: ui.View<Msg>) {
                 para(mut v, "empty", "Usage overview unavailable. Connect to your Mac, or update Threadlane there.", muted(mut v))
             } else {
                 if !trouble.is_empty() { para(mut v, "last-known", "Not connected to your Mac. Last overview received; freshness is shown below.", meta(mut v)) }
+                if s.usage_overview.credits_unknown_node {
+                    para(mut v, "credits-unknown", "Codex workspace credits exhausted · reported by an unknown or removed worker; no specific machine is marked exhausted.", face(mut v, 12.0, ui.FACE_REGULAR, AMBER))
+                }
                 for i in 0..s.usage_overview.machines.len() { phone_usage_machine(s.usage_overview.machines[i], i, s.now, mut v) }
                 para(mut v, "note", "Slot counts and health come from your Mac. Recorded tokens cover this Mac's runs and are not provider limits; cost estimates are API-equivalent, not billed.", meta(mut v))
             }
@@ -944,6 +947,37 @@ test "linked iPhone settings labels stale machine status and fallback capacity h
             ] {
                 assert usage_phone_find(mut s, mut scene, mut sh, words, width, height)
             }
+        }
+    }
+}
+
+test "linked iPhone settings labels an unknown-worker Codex credit hold without blaming a machine" {
+    for (width, height) in [(320.0f32, 812.0f32), (390.0f32, 844.0f32)] {
+        provide { ui.WindowHost } {
+            let s = usage_phone_state()
+            s.usage_overview = UsageOverview {
+                version: USAGE_OVERVIEW_VERSION
+                credits_unknown_node: true
+                machines: [UsageMachine {
+                    name: "Office"
+                    transport: "SSH"
+                    connection: "online"
+                    health: "Resources available"
+                    configured: 2
+                    effective: 2
+                    capacity_fresh: true
+                    sampled: s.now - 5
+                    available: 2
+                    providers_known: true
+                    providers: [UsageProvider { name: "Codex", quota_supported: true, credits_exhausted: false }]
+                }]
+            }
+            let sh = ui.Window.open(width, height, "Threadlane", .Dark, .Headless)
+            defer sh.close()
+            let scene = ui.Scene.open<Msg>(4096, width, height)
+            usage_phone_look(s, mut scene, mut sh)
+            assert usage_phone_find(mut s, mut scene, mut sh, "Codex workspace credits exhausted · reported by an unknown or removed worker; no specific machine is marked exhausted.", width, height)
+            assert !visible_copy(scene, "Credits exhausted", width, height)
         }
     }
 }
