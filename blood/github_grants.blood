@@ -126,22 +126,53 @@ fn receipt_effect_ok(mut db: bsqlite.Database, s: State, p: Project, r: Run, ind
     receipt_scope_allowed(mut db, s, p, r, repo, scope)?
 }
 
+fn receipt_batch_question(r:Run,question:str)->bool {
+    let first=question.split("\n").get(0)??""
+    first.starts_with("Do this on GitHub in ") && first.ends_with(" from ${r.node}?")
+}
+
+fn receipt_scope_words(r:Run,rc:GithubReceipt)->str { "${rc.repo} · ${std.text.join(rc.scopes, ", ")} · ${r.prompt}" }
+
+// Earlier versions already journaled the initial grant with this exact scope
+// and worker request. Bind that delivered, non-recheck decision to the same
+// live job and batch, not merely any allow on the run. The decision id gives
+// a durable prior-order proof even when both requests share a wall second.
+priv fn receipt_initial_delivered(mut db:bsqlite.Database,r:Run,rc:GithubReceipt,before:u64)->bool needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
+    if r.approved || r.job.is_empty() {return false}
+    let rows=read_sql(mut db,"SELECT id, request, question FROM decisions WHERE run=? AND answer='allow' AND delivered=1 AND auto=1 AND source=? AND scope=? AND at>0 AND at<=?",[num(r.id),txt(GRANT_SOURCE.clone()),txt(receipt_scope_words(r,rc)),num(unix_now().to_u64())])?
+    let matches=0u64
+    for i in 0..rows.len() {
+        let id=num_at(rows,i,0)
+        let path=text_at(rows,i,1)
+        let question=text_at(rows,i,2)
+        if (before==0 || id<before) && (std.path.parent(path)??"")==r.job && (std.path.file_name(path)??"").starts_with(".ask-") && receipt_batch_question(r,question) {matches+=1}
+    }
+    matches==1
+}
+
 /// A receipt run may only auto-answer the exact publish batch question or a
 /// per-effect hub recheck. Everything else stays a manual owner question.
-fn publish_question_allowed(mut db: bsqlite.Database, s: State, r: Run, question: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn publish_question_allowed(mut db: bsqlite.Database, s: State, r: Run, question: str, before:u64=0) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if !r.publish { return r.approved && r.delegated.is_empty() }
-    if read_only_github_request(r) { return true }
-    if !r.approved || !r.delegated.is_empty() || !r.live || r.stop { return false }
+    if !r.delegated.is_empty() || !r.live || r.stop { return false }
     let .Some(k) = project_of(s, r.id) else { return false }
     let p = s.projects[k]
-    if question.starts_with(RECHECK_PREFIX) {
+    if is_receipt_recheck(question) {
+        // approved is the one-shot batch launch bit. A remote effect uses
+        // its own exact receipt after that bit has been consumed; a manual
+        // launch or read-only request cannot substitute for the receipt.
+        if r.node == "Local" { return false }
         let .Some((index, digest, nonce)) = receipt_recheck_index(question) else { return false }
         let .Some(rc) = load_receipt(mut db, r.id)? else { return false }
-        if rc.digest != digest || rc.nonce != nonce { return false }
+        let .Some(bound) = bound_receipt(r) else { return false }
+        if rc.digest != digest || rc.nonce != nonce || std.json.encode(rc) != std.json.encode(bound) || question != receipt_recheck_question(index,rc) { return false }
+        if !receipt_initial_delivered(mut db,r,rc,before)? {return false}
         return receipt_effect_ok(mut db, s, p, r, index)?
     }
+    if !r.approved { return false }
+    if read_only_github_request(r) { return true }
     if reviewer_selected(s,p,r) { return false }
-    if !question.starts_with("Do this on GitHub in ") || !question.contains(" from ${r.node}?") { return false }
+    if !receipt_batch_question(r,question) { return false }
     let .Some(rc) = load_receipt(mut db, r.id)? else {
         // Legacy in-flight local grant: only the original three narrow scopes.
         if r.node != "Local" { return false }
@@ -221,6 +252,10 @@ fn receipt_local_ok(t: Ticket, q: Request, i: u64) -> bool needs { std.sys.Clock
     if scope == "ready" && !ticket_owns_branch(t, q.seen[i].branch) { return false }
     true
 }
+
+// Reserve the protocol marker even when malformed (e.g. missing index).
+// It is not a user-facing question and cannot use generic approval rules.
+fn is_receipt_recheck(question:str) -> bool { question.starts_with(RECHECK_PREFIX.trim()) }
 
 fn receipt_recheck_question(i: u64, rc: GithubReceipt) -> str { "${RECHECK_PREFIX}${i} ${rc.digest} ${rc.nonce}" }
 

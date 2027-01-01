@@ -1,6 +1,6 @@
 Package {
     name: "threadlane"
-    version: "0.2.9"
+    version: "0.3.1"
     entry: "threadlane.main"
     deps: [
         Dep { name: "threadlane_diff", source: .Path { path: "../pkg/diff" }, caps: [] }

@@ -856,7 +856,8 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
         v.row("source", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER)
             let quiet = muted(mut v)
-            v.text("words", if chat_reply { "Text reply to ${worker(run, s.options)} · Same permissions" } else if many == 0 { "${worker(run, s.options)} is waiting for you" } else { "${project_name(s.projects[i])} · ${called(s.projects[i], run.task)} · ${worker(run, s.options)}" }, quiet)
+            let source=if chat_reply { "Text reply to ${worker(run, s.options)} · Same permissions" } else if many == 0 { "${worker(run, s.options)} is waiting for you" } else { "${project_name(s.projects[i])} · ${called(s.projects[i], run.task)} · ${worker(run, s.options)}" }
+            if phone(mut v) {para(mut v,"words",source,quiet)} else {v.text("words",source,quiet)}
         }
         let plan = std.json.decode<Plan>(run.plan) ?? Plan {}
         let review = option_of(s,review_note_key(run))
@@ -892,7 +893,7 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
             let suggestion=format_suggestion(s,s.projects[i],run)
             if !suggestion.is_empty() { para(mut v,"saved-format",suggestion,meta(mut v)) }
             let (pick, why) = recommended(run)
-            v.col("choices", ui.Box { gap: 6.0 }) { mut v => for n in 0..offered.len() { answer_row(mut v, offered[n], if n < 9 && many > 0 { n + 1 } else { 0 }, n + 1 == pick, if n + 1 == pick { why.clone() } else { "" }, .Reply(run.id, run.rev, offered[n].clone())) } }
+            v.col("choices", ui.Box { gap: 6.0 }) { mut v => for n in 0..offered.len() { answer_row(mut v, offered[n], if n < 9 && many > 0 && !phone(mut v) { n + 1 } else { 0 }, n + 1 == pick, if n + 1 == pick { why.clone() } else { "" }, .Reply(run.id, run.rev, offered[n].clone())) } }
             if pick > 0 && !owner_asks(run) && !advisory(run.delegated) { para(mut v, "saved", "Another choice is saved in Notes, so later agents know.", meta(mut v)) }
             if many == 0 || recovery { return }
             if writing {
@@ -912,13 +913,26 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
             }
             return
         }
-        v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
-            if approval(s, job) is .Some(yes) { button(mut v, "Approve once", "checkmark", approval_label(steps.len(), cleared), .Primary, yes.clone()) }
-            button(mut v, "Decline", "", "Decline", .Secondary, .Answer(run.id, run.rev, job.request.clone(), false))
-            button(mut v, "why", "", if writing { "Cancel" } else { "Say why" }, .Quiet, .Why(name.clone()))
-            if !phone(mut v) { more_answers(s, job, mut v) }
+        if phone(mut v) {
+            // On a small phone the three desktop-width buttons compete for
+            // the same line. Keep the primary approval distinct and leave
+            // Decline and the explanation action equally reachable.
+            v.col("answer",ui.Box {w:.Fill,gap:8.0}) {mut v=>
+                if approval(s,job) is .Some(yes) {button_sized(mut v,"Approve once","checkmark",approval_label(steps.len(),cleared),.Primary,.Fill,yes.clone())}
+                v.row("alternatives",ui.Box {w:.Fill,gap:8.0}) {mut v=>
+                    button_sized(mut v,"Decline","","Decline",.Secondary,.Fill,.Answer(run.id,run.rev,job.request.clone(),false))
+                    button_sized(mut v,"why","",if writing {"Cancel"} else {"Say why"},.Quiet,.Fill,.Why(name.clone()))
+                }
+            }
+            v.row("more",ui.Box {gap:8.0}) {mut v=>more_answers(s,job,mut v)}
+        } else {
+            v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
+                if approval(s, job) is .Some(yes) { button(mut v, "Approve once", "checkmark", approval_label(steps.len(), cleared), .Primary, yes.clone()) }
+                button(mut v, "Decline", "", "Decline", .Secondary, .Answer(run.id, run.rev, job.request.clone(), false))
+                button(mut v, "why", "", if writing { "Cancel" } else { "Say why" }, .Quiet, .Why(name.clone()))
+                more_answers(s, job, mut v)
+            }
         }
-        if phone(mut v) { v.row("more", ui.Box { gap: 8.0 }) { mut v => more_answers(s, job, mut v) } }
         if writing {
             let box = framed(mut v, 8.0)
             v.row("reason", ui.Box { style: box, gap: 8.0, align: .Center }) { mut v =>
@@ -986,16 +1000,26 @@ priv fn hint(mut v: ui.View<Msg>, words: str) {
 priv fn ask_line(s: State, job: Live, mut v: ui.View<Msg>) {
     let p = s.projects[job.project]
     let run = p.runs[job.index]
-    let st = ui.Style { bg: .Some(rgb(v, CARD)), hover_bg: .Some(rgb(v, HOVER)), border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 10.0, pad: ui.Insets.xy(16.0, 0.0) }
+    let compact=phone(mut v)
+    let st = ui.Style { bg: .Some(rgb(v, CARD)), hover_bg: .Some(rgb(v, HOVER)), pressed_bg:.Some(rgb(v,HOVER)), border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 10.0, pad: ui.Insets.xy(16.0, if compact {12.0} else {0.0}) }
     let lines = std.text.lines(job.question)
     let title = if lines.is_empty() { "" } else { ask_title(lines[0]) }
-    press(mut v, "line${job.project}-${job.index}", title, 0u8, ui.Box { h: .Fixed(44.0), align: .Center, gap: 10.0 }, st, .AskOpen(ask_id(s, job))) { mut v =>
+    let location="${project_name(p)} · ${called(p,run.task)}"
+    press(mut v, "line${job.project}-${job.index}", if compact {"$title, $location"} else {title.clone()}, 0u8, ui.Box { h: if compact {.Hug} else {.Fixed(44.0)}, align: .Center, gap: 10.0 }, st, .AskOpen(ask_id(s, job))) { mut v =>
         icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER)
         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
         let quiet = meta(mut v)
-        v.text("title", short_label(title, 70), ink)
-        push(mut v)
-        v.text("where", "${project_name(p)} · ${called(p, run.task)}", quiet)
+        if compact {
+            v.col("words",ui.Box {w:.Fill,gap:4.0}) {mut v=>
+                para(mut v,"title",short_label(title,140),ink)
+                para(mut v,"where",location,quiet)
+            }
+            icon(mut v,"go","chevron.right",11.0,FAINT)
+        } else {
+            v.text("title",short_label(title,70),ink)
+            push(mut v)
+            v.text("where",location,quiet)
+        }
     }
 }
 

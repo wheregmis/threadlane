@@ -460,6 +460,9 @@ fn for_board(msg: Msg) -> bool {
     match msg {
         .WorkflowCreate | .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) => true
         .PrepareReviewedBatch | .ApproveReviewedBatch | .CancelReviewedBatch | .VerifyStage(_, _, _) | .VerifyConfirm(_) | .VerifyDismiss | .VerifyCancel(_) => false
+        .MissionTrainStart(_,_) | .MissionTouchOpen(_,_,_) | .MissionTouchText(_) | .MissionTouchSave | .MissionPreviewOpen(_,_) | .MissionPreviewText(_) | .MissionPreviewRun | .MissionPreviewDismiss => false
+        .MissionDetails | .MissionCorrectionOpen(_,_,_,_) | .MissionCorrectionText(_) | .MissionCorrectionDismiss | .MissionRecord(_,_,_,_,_,_) => false
+        .MissionDraftOpen(_) | .MissionField(_,_) | .MissionSave | .MissionChange(_,_,_) => false
         .WorkflowNew(_) | .WorkflowField(_, _, _) | .WorkflowStep(_, _) | .WorkflowCancel | .PrStatus(_) | .HomeNews(_) => false
         .SettingsTab(_, fresh) => fresh
         .Go(page) => page == .Machines || page == .Settings || page == .Usage || page == .Pulls || page == .Approvals || page == .History
@@ -479,7 +482,7 @@ fn for_board(msg: Msg) -> bool {
             | .NoteAll(_) | .NoteName(_) | .OpenNote(_) | .EditPage(_) | .WritePage | .DropDraft | .Menu(_, _) | .MenuText(_) | .MenuStep(_, _)
             | .MenuPick(_) | .MenuScroll(_) | .CustomizeRun | .MenuShut | .Link(_) | .Review(_, _) | .CloseReview | .Mark(_, _) | .Unmark | .Palette | .AskStep(_)
             | .AskOpen(_) | .Rewrite | .RewriteLine(_, _) | .Look(_) | .QuietText(_) | .SavedText(_) | .AskMerge(_, _) | .SaveQuiet | .Gather(_) | .MentionStep(_) | .MentionPick(_, _)
-            | .MentionShut | .FocusComposer(_) | .BaseText(_) | .Latest | .ReadBack | .More | .Copy(_) | .Phone(_) | .RelayText(_) | .RelayIn | .AddPhone | .RelayStop | .RemovePhone(_) => false
+            | .MentionShut | .FocusComposer(_) | .BaseText(_) | .Latest | .ReadBack | .More | .ChatActivity(_) | .Copy(_) | .Phone(_) | .RelayText(_) | .RelayIn | .AddPhone | .RelayStop | .RemovePhone(_) => false
     }
 }
 
