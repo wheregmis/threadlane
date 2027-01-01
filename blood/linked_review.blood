@@ -6,6 +6,62 @@ fn linked_pin(repo: str, pr: GithubPull) -> str {
     "pull/${pr.number}/${pr.headRefOid}/${pr.baseRefOid}/$repo"
 }
 
+// Attach an exact pinned review task to the unique current author checkpoint
+// whose required review it satisfies. Existing attempts and their history
+// stay; a live attempt is never replaced by another task.
+priv fn link_pinned_review_task(mut db: bsqlite.Database, project: u64, pin: str, child: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (repo,number,head,_) = review_pin(pin) ?? return false
+    let child_rows=read_sql(mut db,"SELECT id,base,gone FROM tasks WHERE id=? AND project=?",[num(child),num(project)])?
+    if child_rows.len()!=1 || num_at(child_rows,0,2)!=0 || text_at(child_rows,0,1)!=pin { return false }
+    let child_run=read_sql(mut db,"SELECT id,role,delegated FROM runs WHERE task=? AND publish=0 ORDER BY id DESC LIMIT 1",[num(child)])?
+    if child_run.is_empty() || text_at(child_run,0,1)!="Reviewer" { return false }
+    let child_delegated=text_at(child_run,0,2)
+    if !child_delegated.is_empty() && child_delegated!="review" { return false }
+    let url="https://github.com/$repo/pull/$number"
+    let rows=read_sql(mut db,"SELECT t.id,t.gone,o.value FROM tasks t JOIN options o ON o.name='auto-review-outcome:' || t.id WHERE t.project=? AND t.id<>?",[num(project),num(child)])?
+    let owner=0u64
+    let saved=AutoReviewOutcome {}
+    let matched=0u64
+    for i in 0..rows.len() {
+        if num_at(rows,i,1)!=0 { continue }
+        let task=num_at(rows,i,0)
+        let o=std.json.decode<AutoReviewOutcome>(text_at(rows,i,2)) ?? continue
+        if !o.required || o.head!=head || o.run==0 || o.author_digest.is_empty() { continue }
+        let latest=read_sql(mut db,"SELECT id FROM runs WHERE task=? AND publish=0 ORDER BY id DESC LIMIT 1",[num(task)])?
+        if latest.is_empty() || num_at(latest,0,0)!=o.run { continue }
+        if stored_review_author_digest(mut db,o.run)?!=o.author_digest { continue }
+        let owners=read_sql(mut db,"SELECT task FROM pulls WHERE url=? AND follow=0 AND task IN (SELECT id FROM tasks WHERE project=? AND gone=0)",[txt(url),num(project)])?
+        if !owners.is_empty() && (owners.len()!=1 || num_at(owners,0,0)!=task) { continue }
+        matched+=1
+        owner=task
+        saved=move o
+    }
+    if matched!=1 { return false }
+    let key="auto-review-outcome:$owner"
+    let others=read_sql(mut db,"SELECT name,value FROM options WHERE name LIKE 'auto-review-outcome:%'",[])?
+    for i in 0..others.len() {
+        if text_at(others,i,0)==key { continue }
+        let other=std.json.decode<AutoReviewOutcome>(text_at(others,i,1)) ?? continue
+        if other.queued==child || other.publication_review==child { return false }
+    }
+    let existing=if saved.reviewer_run==0 { saved.queued } else { saved.publication_review }
+    if existing!=0 && existing!=child {
+        let live=read_sql(mut db,"SELECT 1 FROM runs WHERE task=? AND live=1 LIMIT 1",[num(existing)])?
+        if !live.is_empty() { return false }
+    }
+    if saved.reviewer_run==0 {
+        if saved.queued==child { return true }
+        saved.queued=child
+        saved.reason="Queued an independent review of the exact published PR. Normal worker capacity limits apply."
+    } else {
+        if saved.head!=saved.reviewed_head || !one_of(["Ready","Not ready"],saved.verdict) { return false }
+        if saved.publication_review==child { return true }
+        saved.publication_review=child
+    }
+    set_option(mut db,key,std.json.encode(saved))?
+    true
+}
+
 priv fn previous_review(p: Project, repo: str, number: u64) -> str {
     let link = ""
     for r in p.runs {
@@ -42,7 +98,24 @@ fn reconcile_linked_review(mut db: bsqlite.Database, s: State, task: u64, repo: 
         !gh_fresh(pr,unix_now()) || !github_detail_fresh(pr) || !pr.ownership_hold.is_empty() { return }
     for p in s.projects {
         let k = spot(p,task) ?? continue
-        if p.tasks.any(|t| t.base == pin) || p.runs.any(|r| r.task == k && r.live) { return }
+        let existing_at_pin = p.tasks.any(|t| t.base == pin)
+        if existing_at_pin || p.runs.any(|r| r.task == k && r.live) {
+            // A pinned review started manually for the same exact published
+            // head still belongs to this author's required review. Link it
+            // instead of creating a duplicate or leaving the author blocked.
+            if existing_at_pin && !p.runs.any(|r| r.task == k && r.live) {
+                let author = review_owner(p,k,pr) ?? return
+                let outcome = std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? AutoReviewOutcome {}
+                if outcome.head != pr.headRefOid || outcome.run != author.id { return }
+                let candidates: Vec<u64> = []
+                for t in p.tasks { if t.base == pin && t.gone == 0 { candidates.push(t.id) } }
+                let child = if outcome.queued > 0 && candidates.contains(outcome.queued) { outcome.queued }
+                    else if outcome.publication_review > 0 && candidates.contains(outcome.publication_review) { outcome.publication_review }
+                    else if candidates.len() == 1 { candidates[0] } else { 0u64 }
+                if child > 0 { db.transaction_immediate { mut tx => let _=link_pinned_review_task(mut tx,p.id,pin,child)? }? }
+            }
+            return
+        }
         let author = review_owner(p,k,pr) ?? return
         let (actual,n) = github_url(pr.url) ?? return
         if actual != repo || n != pr.number { return }

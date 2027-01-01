@@ -14,18 +14,40 @@ fn stored_review_author_digest(mut db: bsqlite.Database, id: u64) -> str needs {
     review_author_digest(Run {id,task:0,agent:text_at(rows,0,0),role:text_at(rows,0,1),node:text_at(rows,0,2),tree:text_at(rows,0,3),session:text_at(rows,0,4),changes:text_at(rows,0,5),routine_result:text_at(rows,0,6),status:text_at(rows,0,7),live:num_at(rows,0,8)!=0,stop:num_at(rows,0,9)!=0})
 }
 
+// The linked reviewer is either a distinct delegated Reviewer or an exact
+// published-PR Reviewer task attached to this author attempt. Manual PR review
+// runs keep their read-only delegation marker empty; their exact pin/head and
+// link binding supply the same identity checks.
+priv fn exact_linked_reviewer(p: Project, link: AutoReviewOutcome, child: u64, by: Run) -> bool {
+    if child >= p.tasks.len() || p.tasks[child].id != link.queued || by.role != "Reviewer" { return false }
+    if by.delegated == "review" { return true }
+    if !by.delegated.is_empty() || !by.prompt.ends_with(VERDICT_FORM) { return false }
+    let (_,_,head,_) = review_pin(p.tasks[child].base) ?? return false
+    head == link.head
+}
+priv fn exact_public_reviewer(p: Project, link: AutoReviewOutcome, child: u64, by: Run) -> bool {
+    if child >= p.tasks.len() || by.role != "Reviewer" { return false }
+    if by.delegated == "review" { return true }
+    if !by.delegated.is_empty() || !by.prompt.ends_with(VERDICT_FORM) { return false }
+    let (_,_,head,_) = review_pin(p.tasks[child].base) ?? return false
+    let id=p.tasks[child].id
+    head == link.head && (id == link.queued || id == link.publication_review)
+}
+
 // Persist evidence in the same transaction as completion. A late reply cannot
 // overwrite the outcome of a newer submission or a different review task.
 fn record_task_verdict(mut db: bsqlite.Database, r: Run, reply: Reply, verified_pr: bool = false) needs { std.sys.Fs } fails { bsqlite.Error } {
     if r.stop || reply.status != DONE || !reply.changes.is_empty() { return }
-    let rows = read_sql(mut db,"SELECT t.id,t.project,t.base FROM tasks t JOIN runs r ON r.task=t.id WHERE r.id=? AND t.gone=0 AND r.delegated='review' AND r.role='Reviewer' AND r.agent=? AND r.node=? AND r.prompt=? AND r.status=? AND r.live=0 AND r.stop=0 AND r.id=(SELECT MAX(id) FROM runs WHERE task=t.id AND publish=0)",[num(r.id),txt(r.agent),txt(r.node),txt(r.prompt),txt(DONE)])?
+    let rows = read_sql(mut db,"SELECT t.id,t.project,t.base FROM tasks t JOIN runs r ON r.task=t.id WHERE r.id=? AND t.gone=0 AND r.role='Reviewer' AND r.agent=? AND r.node=? AND r.prompt=? AND r.status=? AND r.live=0 AND r.stop=0 AND r.id=(SELECT MAX(id) FROM runs WHERE task=t.id AND publish=0)",[num(r.id),txt(r.agent),txt(r.node),txt(r.prompt),txt(DONE)])?
     if rows.len()!=1 || r.role!="Reviewer" { return }
+    if !r.delegated.is_empty() && r.delegated!="review" { return }
     let child=num_at(rows,0,0)
     let pin=text_at(rows,0,2)
     if review_pin(pin) is .Some((_,_,head,_)) {
         if !verified_pr || head!=reply.revision || !r.prompt.ends_with(VERDICT_FORM) || review_result(reply.output).is_empty() { return }
+        if r.delegated.is_empty() { let _=link_pinned_review_task(mut db,num_at(rows,0,1),pin,child)? }
     } else if local_review_pin(pin) is .Some((head,_,_)) {
-        if head!=reply.revision || review_result(reply.output).is_empty() { return }
+        if r.delegated!="review" || head!=reply.revision || review_result(reply.output).is_empty() { return }
     } else { return }
     let owners=read_sql(mut db,"SELECT o.name,o.value,a.id,a.role,t.id FROM tasks t JOIN options o ON o.name='auto-review-outcome:' || t.id JOIN runs a ON a.task=t.id WHERE t.project=? AND t.gone=0 AND a.id=(SELECT MAX(id) FROM runs WHERE task=t.id AND publish=0)",[num(num_at(rows,0,1))])?
     let key=""
@@ -313,7 +335,7 @@ fn review_phase(p: Project, k: u64) -> str {
     let .Some(child) = spot(p,link.queued) else { return "In review · blocked" }
     let .Some(at) = last_work(p,child) else { return "In review · queued" }
     let by = p.runs[at]
-    if child == k || by.delegated != "review" || by.role != "Reviewer" || by.role == author.role { return "In review · blocked" }
+    if child == k || by.role != "Reviewer" || by.role == author.role || !exact_linked_reviewer(p,link,child,by) { return "In review · blocked" }
     if by.live {
         if !by.waiting.is_empty() { return "In review · waiting for worker" }
         if by.status == RUNNING { return "In review · running" }
@@ -344,7 +366,7 @@ fn task_review_delivery(p: Project,k: u64) -> (str,str) {
     if link.run!=author.id || link.author_digest!=review_author_digest(author) { return ("","") }
     let child=spot(p,link.queued) ?? return ("","")
     let by=p.runs[last_work(p,child) ?? return ("","")]
-    if by.id!=link.reviewer_run || by.status!=DONE || by.live || by.stop || by.role!="Reviewer" || by.delegated!="review" || !by.changes.is_empty() { return ("","") }
+    if by.id!=link.reviewer_run || by.status!=DONE || by.live || by.stop || !exact_linked_reviewer(p,link,child,by) || !by.changes.is_empty() { return ("","") }
     let verdict=if link.verdict=="Ready" { "Locally approved" } else if link.verdict=="Not ready" { "Local changes requested" } else { return ("","") }
     // Local approval is still the dependency evidence. A later independently
     // pinned PR child is a separate publication lifecycle at the same SHA.
@@ -353,7 +375,7 @@ fn task_review_delivery(p: Project,k: u64) -> (str,str) {
     let (_,_,public_head,_)=review_pin(pin) ?? return ("$verdict · not a GitHub review","")
     if public_head!=link.head { return ("$verdict · GitHub review head differs","") }
     let publisher=p.runs[last_work(p,public_child) ?? return ("$verdict · GitHub review unavailable","")]
-    if publisher.id<by.id || publisher.role!="Reviewer" || publisher.delegated!="review" || publisher.stop { return ("$verdict · GitHub review unavailable","") }
+    if publisher.id<by.id || !exact_public_reviewer(p,link,public_child,publisher) || publisher.stop { return ("$verdict · GitHub review unavailable","") }
     if publisher.live { return ("$verdict · GitHub review ${if !publisher.waiting.is_empty() { "waiting for worker" } else {publisher.status.lower()}}","") }
     let method=review_result(publisher.output)
     if publisher.status!=DONE || !publisher.changes.is_empty() || method.is_empty() { return ("$verdict · GitHub review not verified","") }

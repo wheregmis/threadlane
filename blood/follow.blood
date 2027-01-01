@@ -372,21 +372,24 @@ priv fn review(mut db: bsqlite.Database, mut s: State, i: u64, name: str, title:
                 let current = read_sql(mut tx,"SELECT 1 FROM runs r JOIN tasks t ON t.id=r.task WHERE r.id=? AND r.rev=? AND r.live=1 AND r.stop=0 AND r.request='$ASK_REQUEST' AND r.waiting=? AND t.project=? AND t.gone=0",[num(requester.id),num(requester.rev),txt(CHECK_FACT),num(s.projects[i].id)])?
                 if current.is_empty() { return 0 }
                 let done = read_sql(mut tx,"SELECT t.id FROM tasks t JOIN runs r ON r.task=t.id WHERE t.project=? AND t.base=? AND t.gone=0 AND r.role=? AND r.live=0 AND r.stop=0 AND r.status='$DONE' AND r.publish=0 ORDER BY r.id DESC LIMIT 1",[num(s.projects[i].id),txt(base),txt(name)])?
-                if !done.is_empty() { return num_at(done,0,0) }
+                if !done.is_empty() { let found=num_at(done,0,0); let _=link_pinned_review_task(mut tx,s.projects[i].id,base,found)?; return found }
             }
             if source.is_some() {
                 let done = completed_inbox_review(mut tx,s.projects[i].id,base,r)?
-                if done!=0 { s.view.notice="${REVIEW_REUSED}$done."; return done }
+                if done!=0 { let _=link_pinned_review_task(mut tx,s.projects[i].id,base,done)?; s.view.notice="${REVIEW_REUSED}$done."; return done }
             }
             let pending = read_sql(mut tx, "SELECT t.id,r.role,r.agent FROM tasks t JOIN runs r ON r.task=t.id WHERE t.project=? AND t.base=? AND t.gone=0 AND r.live=1 AND r.stop=0 ORDER BY r.id LIMIT 1", [num(s.projects[i].id), txt(base)])?
             if !pending.is_empty() {
                 if source.is_some() && (text_at(pending,0,1).lower()!=r.role.lower() || text_at(pending,0,2)!=r.agent) { s.view.notice="A review by another agent is pending. Finish or stop it before requesting the independent Reviewer."; return 0 }
-                s.view.notice = "A review of these exact commits is already pending."; return num_at(pending,0,0)
+                let found=num_at(pending,0,0)
+                let _=link_pinned_review_task(mut tx,s.projects[i].id,base,found)?
+                s.view.notice = "A review of these exact commits is already pending."; return found
             }
         }
         let id = add_task(mut tx, s.projects[i].id, title, TASK, after)?
         if !base.is_empty() { let _ = run_sql(mut tx, "UPDATE tasks SET base = ? WHERE id = ?", [txt(base), num(id)])? }
         if enqueue(mut tx,id,r)?==0 {let _=run_sql(mut tx,"DELETE FROM tasks WHERE id=?",[num(id)])?;s.view.notice="The exact work could not be queued. Refresh and request it again.";return 0}
+        if review_pin(base).is_some() { let _=link_pinned_review_task(mut tx,s.projects[i].id,base,id)? }
         id
     }?
 }

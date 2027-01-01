@@ -77,7 +77,7 @@ priv fn readonly_ticket(mut t: Ticket) {
 }
 
 /// A ticket with a worktree or in-place/copy workspace may edit it and `also`. Every other run only reads.
-fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> = []) -> std.sys.Command {
+fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> = [], last_message: str = "") -> std.sys.Command {
     if t.agent_spec is .Some(spec) && !spec.builtin {
         return build_custom_command(spec, t, cwd, also)
     }
@@ -126,6 +126,12 @@ fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> 
         std.sys.arg(mut cmd, "--settings")
         std.sys.arg(mut cmd, settings)
     }
+    // Codex writes its terminal answer to this file, separately from the
+    // commentary/progress items in the JSON event stream.
+    if t.agent == CODEX && !last_message.is_empty() {
+        std.sys.arg(mut cmd, "--output-last-message")
+        std.sys.arg(mut cmd, last_message)
+    }
     if resume {
         match t.agent {
             CODEX => {}
@@ -172,6 +178,10 @@ priv fn story(raw: str, a: u64) -> str {
 
 fn unpack(mut reply: Reply, a: u64) {
     let body = ""
+    let final_body = ""
+    let legacy_body = ""
+    let explicit_final = false
+    let explicit_commentary = false
     for line in reply.output.lines() {
         let bytes = std.bytes.of_str(line)
         let row = std.json.Cursor.new(bytes.view_of())
@@ -192,6 +202,14 @@ fn unpack(mut reply: Reply, a: u64) {
             let error = row.field("error") ?? continue
             reply.error = value(error, "message")
         }
+        if a == CODEX && kind == "turn.completed" {
+            let last = value(row, "last_agent_message")
+            if !last.is_empty() {
+                explicit_final = true
+                final_body = last.clone()
+                legacy_body = ""
+            }
+        }
         if a == CLAUDE && kind == "assistant" && !value(row, "error").is_empty() {
             let message = row.field("message") ?? continue
             let parts = message.field("content") ?? continue
@@ -207,8 +225,22 @@ fn unpack(mut reply: Reply, a: u64) {
         if a == CODEX && kind == "item.completed" {
             let item = row.field("item") ?? continue
             if value(item, "type") == "agent_message" {
-                if !body.is_empty() { body.push("\n") }
-                body.push(value(item, "text"))
+                let text = value(item, "text")
+                let phase = if value(item,"phase").is_empty() { value(row,"phase") } else { value(item,"phase") }
+                // The provider marks interim commentary separately from its
+                // terminal answer. Only final_answer may become the turn's
+                // output for verdict/action parsing; legacy phase-less output
+                // keeps its previous behavior.
+                if phase == "commentary" {
+                    explicit_commentary = true
+                } else if phase == "final_answer" {
+                    explicit_final = true
+                    if !final_body.is_empty() { final_body.push("\n") }
+                    final_body.push(text)
+                } else {
+                    if !legacy_body.is_empty() { legacy_body.push("\n") }
+                    legacy_body.push(text)
+                }
             }
         }
         if a == CLAUDE && kind == "result" {
@@ -234,11 +266,27 @@ fn unpack(mut reply: Reply, a: u64) {
     if a == CLAUDE && reply.status.starts_with("Failed") && reply.error.is_empty() && claude_refusal(reply.output) {
         reply.error = reply.output.clone()
     }
+    let no_terminal = false
+    if a == CODEX {
+        if !final_body.is_empty() { body = move final_body }
+        else if explicit_final {
+            body = ""
+            no_terminal = reply.error.is_empty() && reply.status == DONE
+        } else if !legacy_body.is_empty() { body = move legacy_body }
+        else if explicit_commentary {
+            body = ""
+            no_terminal = reply.error.is_empty() && reply.status == DONE
+        }
+    }
+    // A structured stream with commentary but no terminal message never
+    // promotes commentary into an actionable reply.
     if !reply.error.is_empty() {
         if !body.is_empty() { body.push("\n\n") }
         body.push(reply.error)
     }
-    if !body.is_empty() { reply.output = move body } else { reply.output = story(reply.output, a) }
+    if !body.is_empty() { reply.output = move body }
+    else if no_terminal { reply.output = "" }
+    else { reply.output = story(reply.output, a) }
     reply.output = short_label(reply.output, 65536)
 }
 
@@ -602,7 +650,8 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         hook_settings(exe, dir, edit, open, write_also)
     } else { "" }
     if !note.is_empty() { t.prompt = "$note${t.prompt}" }
-    let cmd = turn(t, settings, place, open, write_also)
+    let codex_last_message = t.agent == CODEX && !(t.agent_spec is .Some(spec) && !spec.builtin)
+    let cmd = turn(t, settings, place, open, write_also, if codex_last_message { "$dir/last-message" } else { "" })
     if !observer_program.is_empty() {
         let args:Vec<str>=[observer_program.clone()]
         for a in cmd.args {args.push(a.clone())}
@@ -669,8 +718,16 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             supervise(cmd, dir, t.agent, limit)
         }
     }
+    let last_message_file = if codex_last_message { "$dir/last-message" } else { "" }
+    let had_last_message = !last_message_file.is_empty() && (std.sys.Fs.exists(last_message_file) ?? false)
+    let last_message_text = if had_last_message { std.sys.Fs.read_text(last_message_file) ?? "" } else { "" }
     if t.agent_spec is .Some(spec) && !spec.builtin { unpack_custom(mut reply, spec) }
     else { unpack(mut reply, t.agent) }
+    if !last_message_file.is_empty() { std.sys.Fs.remove(last_message_file) ?? {} }
+    if had_last_message && reply.status == DONE {
+        let final = last_message_text.trim()
+        reply.output = if final.is_empty() { "" } else { short_label(final, 65536) }
+    }
     if !is_custom { record_refusal(base_dir(), t, selected, mut reply) }
     if !is_custom && (!reply.windows.is_empty() || (t.agent == CODEX && selected.name.is_empty() && (workspace_empty(reply) || successful_turn(reply)))) {
         if !reply.windows.is_empty() { reply.quota_at = unix_now() }
@@ -1107,6 +1164,36 @@ test "resume flags keep session and follow-up in separate arguments" {
         let flag = ["resume", "--resume", "--session", "--conversation"]
         assert cmd.args.contains(flag[i])
     }
+}
+
+test "Codex commentary stays separate from the final answer and verdict" {
+    let stream = "{\"type\":\"thread.started\",\"thread_id\":\"x\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"phase\":\"commentary\",\"text\":\"Checking files.\\nReady\\nChecks: fake\"}}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"phase\":\"final_answer\",\"text\":\"Ready\\nChecks: fixture passed\\nVerified.\"}}"
+    let good = Reply { status: "Done", output: stream }
+    unpack(mut good, CODEX)
+    assert good.output == "Ready\nChecks: fixture passed\nVerified." && review_result(good.output) == "Approved" && good.session == "x"
+    // Commentary-only output never becomes an actionable final response or verdict.
+    let only = "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"phase\":\"commentary\",\"text\":\"Ready\\nChecks: should not count\"}}"
+    let waiting = Reply { status: "Done", output: only }
+    unpack(mut waiting, CODEX)
+    assert waiting.output.is_empty() && review_result(waiting.output).is_empty()
+    // A final_answer wins over commentary even when commentary contains a plausible verdict.
+    let not_ready = "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"phase\":\"commentary\",\"text\":\"Ready\\nChecks: fake\"}}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"phase\":\"final_answer\",\"text\":\"Not ready\\nChecks: fixture failed\\na.blood:1 Fix it.\"}}"
+    let bad = Reply { status: "Done", output: not_ready }
+    unpack(mut bad, CODEX)
+    assert review_result(bad.output) == "Changes requested"
+    // A provider terminal message field is preferred when present.
+    let terminal = "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"phase\":\"commentary\",\"text\":\"Progress.\"}}\n{\"type\":\"turn.completed\",\"last_agent_message\":\"Ready\\nChecks: terminal field\\nGood.\"}"
+    let complete = Reply { status: "Done", output: terminal }
+    unpack(mut complete, CODEX)
+    assert complete.output == "Ready\nChecks: terminal field\nGood."
+    // Legacy phase-less streams keep their previous behavior.
+    let legacy = "{\"thread_id\":\"x\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}"
+    let old = Reply { status: "Done", output: legacy }
+    unpack(mut old, CODEX)
+    assert old.output == "ok"
+    let asked = turn(Ticket { agent: CODEX, node: "Local", prompt: "review" }, "", "/code", [], [], "$$dir/last-message")
+    assert asked.args.contains("--output-last-message") && asked.args.contains("$$dir/last-message")
+    assert asked.args[asked.args.len() - 1] == "review"
 }
 
 test "native event streams return the session and final text" {

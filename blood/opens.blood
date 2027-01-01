@@ -306,6 +306,7 @@ fn workspace_work(mut db: bsqlite.Database,mut s: State,project: u64,url: str,he
             s.view.notice="The exact work could not be queued. Refresh and request it again."
             return false
         }
+        if !fix { let _=link_pinned_review_task(mut tx,project,pin,task)? }
         true
     }?
     if added { navigate(mut s,.Tasks) }
