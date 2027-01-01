@@ -299,7 +299,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if t.node != node { return 2u8 }
     let configured_sandbox=t.sandbox.clone()
     let configured_access=t.access.clone()
-    let configured_mode=t.retry_mode.clone()
+    let configured_mode=t.retry_mode
     // Held until this process ends, so the hub can tell a slow agent from a dead worker.
     let lock = std.sys.Fs.try_lock_path("$dir/lock") ?? return 2u8
     let .Some(guard) = move lock else { return 2u8 }
