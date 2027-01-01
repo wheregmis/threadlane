@@ -659,7 +659,7 @@ test "gallery renders bounded parallel workflow editor and sibling graph" {
         open_workflow_editor(mut s,0)
         edit_workflow_field(mut s,"goal",0,"Add audit log export with parallel inspections.")
         edit_workflow_step(mut s,"fanout",0)
-        let draft=s.view.workflow_draft ?? fail bsqlite.Error.Corrupt
+        let draft=(s.view.workflow_draft ?? fail bsqlite.Error.Corrupt).clone()
         assert draft.template.version==2 && workflow_graph_problem(draft.template).is_empty()
         shot(mut s,dir,"workflow-graph-editor",1240.0,760.0)
         s.view.workflow_draft=.None

@@ -160,7 +160,7 @@ test "bounded DAG rejects cycles disconnected nodes writer joins and old version
     assert !workflow_graph_problem(bad).is_empty()
     assert !workflow_graph_problem(WorkflowTemplate {version:1,..t.clone()}).is_empty()
     assert !std.json.encode(software_workflow()).contains("\"observe\"") && !std.json.encode(software_workflow()).contains("\"after\"")
-    assert (try workflow_template_yaml(t)) is .Err(_)
+    assert workflow_template_yaml(t) is .Err(_)
 }
 
 test "graph concurrent leaf claims preserve successful sibling and refuse changed or stale evidence" {
