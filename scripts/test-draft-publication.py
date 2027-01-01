@@ -211,7 +211,13 @@ class Publication(unittest.TestCase):
                                ("threadlane task t-219", "Summary"), (TITLE, "  ")):
             with self.subTest(title=title):
                 result = self.attempt(title=title, summary=summary)
-                self.assertIn("descriptive title", result["output"])
+                if title is None:
+                    self.assertEqual(result["status"], "Publish failed")
+                    self.assertEqual(result["output"], "Supply a descriptive title and public summary before publishing a new draft.")
+                else:
+                    self.assertEqual(result["status"], "GitHub request failed")
+                    self.assertEqual(result["output"], "Provide a descriptive public draft title and summary, without private data. Nothing was done.")
+                self.assertEqual(self.question, "")
                 self.assertEqual(self.remote_ref(CHILD), "")
                 self.assertEqual(self.writes(), [])
 
