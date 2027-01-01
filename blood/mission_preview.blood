@@ -16,7 +16,7 @@ namespace threadlane
     revision:u64
     text:str=""
 }
-struct MissionCandidate {
+@derive(std.Json) struct MissionCandidate {
     task:u64
     exact:MissionCheckpoint
     start:str
@@ -119,6 +119,7 @@ fn mission_git_read(repo:str,kind:str,a:str="",b:str="")->Option<str> needs {std
         "owned"=>if valid_label(a) {["config","--local","--no-includes","--get","branch.${branch(a)}.threadlane-owned"]} else {[]}
         "baseline"=>if valid_label(a) {["config","--local","--no-includes","--get","branch.${branch(a)}.threadlane-base"]} else {[]}
         "branch-head"=>if valid_label(a) {["rev-parse","--verify","refs/heads/${branch(a)}"]} else {[]}
+        "sizes"=>if valid_merge_oid(a) {["ls-tree","--full-tree","-r","-l","-z",a.clone()]} else {[]}
         "head"=>["rev-parse","--verify","HEAD"]
         _=>[]
     }
@@ -266,6 +267,7 @@ fn mission_preview_panel(s:State,p:Project,m:Mission,mut v:ui.View<Msg>) {
             para(mut v,"preview-title","Read-only integration order · Base ${short_label(preview.base,12)}",strong(mut v))
             for r in preview.sources {para(mut v,"preview-task-${r.task}","T-${r.task} · ${short_label(r.exact.head,12)} · ${r.changed.len()} changed paths: ${short_label(std.text.join(r.changed,", "),300)}",meta(mut v))}
             para(mut v,"preview-note","No candidate, test run or merge was created. Revalidate every source before integration.",meta(mut v))
+            if m.phase=="active" && m.train.is_none() {button(mut v,"candidate","","Create isolated unverified candidate",.Secondary,.MissionTrainStart(m.project,m.revision))}
         }
     }
 }

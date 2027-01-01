@@ -1,0 +1,501 @@
+namespace threadlane
+
+// Candidate evidence is deliberately distinct from WorkflowReceipt. No
+// verifier or protected merge action consumes this type yet.
+@derive(std.Json) struct MissionCandidateReceipt {
+    project:u64
+    train:u64
+    base:str
+    head:str
+    tree:str
+    directory:str
+    sources_digest:str
+    verified:bool=false
+}
+@derive(std.Json) struct MissionTrainStep {
+    task:u64
+    run:u64
+    incoming:str
+    previous:str
+    result:str=""
+    status:str
+    conflicts:Vec<str>=[]
+    problem:str=""
+}
+@derive(std.Json) struct MissionTrain {
+    id:u64
+    project:u64
+    base:str
+    directory:str
+    sources:Vec<MissionCandidate>
+    status:str="preparing"
+    head:str=""
+    steps:Vec<MissionTrainStep>=[]
+    @std.Json(omit_empty) pending:Option<MissionTrainStep>=.None
+    problem:str=""
+    receipt:Option<MissionCandidateReceipt>=.None
+}
+const TRAIN_BYTES:u64=536870912
+const TRAIN_ENTRIES:u64=16384
+const TRAIN_FREE_KB:u64=2097152
+const TRAIN_BRANCH:str="threadlane-mission-candidate"
+const TRAIN_POLICY:str="(version 1)\n(deny default)\n(allow process-exec (literal \"/Applications/Xcode.app/Contents/Developer/usr/bin/git\"))\n(allow process-fork)\n(allow file-read-metadata)\n(allow sysctl-read)\n(allow file-read* (literal \"/\") (subpath \"/System/Library\") (subpath \"/usr/lib\") (subpath \"/Applications/Xcode.app/Contents/Developer\") (subpath \"/private/var/db/dyld\") (subpath (param \"SOURCE\")) (subpath (param \"CANDIDATE\")) (literal \"/dev/null\"))\n(allow file-write* (subpath (param \"CANDIDATE\")) (literal \"/dev/null\"))\n(deny network*)"
+struct TrainSize {bytes:u64=0,entries:u64=0}
+fn train_size(path:str,depth:u64,mut total:TrainSize)->bool needs {std.sys.Fs} {
+    if depth>32 || total.entries>=TRAIN_ENTRIES {return false}
+    let meta=std.sys.Fs.lstat(path) ?? return false
+    total.entries+=1
+    if meta.kind is .Dir {
+        if (std.sys.Fs.resolve(path) ?? "")!=path {return false}
+        for e in std.sys.Fs.list(path) ?? return false {if !train_size("$path/${e.name}",depth+1,mut total) {return false}}
+        return true
+    }
+    if !(meta.kind is .File) || meta.len>TRAIN_BYTES-total.bytes {return false}
+    total.bytes+=meta.len
+    true
+}
+fn train_tree_bytes(repo:str,head:str)->Option<u64> needs {std.sys.Fs,std.sys.Process} {
+    let raw=mission_git_read(repo,"sizes",head) ?? return .None
+    if raw.is_empty() {return .Some(0)}
+    if !raw.ends_with("\0") {return .None}
+    let bytes=0u64
+    let lines=raw.split("\0")
+    if lines.len()>TRAIN_ENTRIES {return .None}
+    for line in lines {
+        if line.is_empty() {continue}
+        let tab=line.find("\t") ?? return .None
+        let meta=line[0..tab].clone()
+        let path=line[tab+1..line.len()].clone()
+        let fields=meta.split(" ").filter(|x| !x.is_empty())
+        if fields.len()!=4 || (fields[0]!="100644" && fields[0]!="100755") || fields[1]!="blob" || !mission_path_ok(path) {return .None}
+        let n=std.json.decode<u64>(fields[3]) ?? return .None
+        if n>TRAIN_BYTES-bytes {return .None}
+        bytes+=n
+    }
+    .Some(bytes)
+}
+fn train_preflight(home:str,repo:str,preview:MissionPreview)->str needs {std.sys.Fs,std.sys.Process} {
+    if !std.os.macos() || (std.sys.Fs.resolve(HOST_GIT_EXE) ?? "")!=HOST_GIT_EXE {return "Confined candidate execution is unavailable on this host."}
+    if !host_git_canonical_dir(home) || !host_git_canonical_dir(repo) || !host_git_canonical_dir("$repo/.git") || (std.sys.Fs.exists("$repo/.git/objects/info/alternates") ?? true) {return "A canonical local repository without alternates is required."}
+    let size=TrainSize {}
+    if !train_size("$repo/.git",0,mut size) {return "Source repository exceeds the bounded candidate size or uses unsupported files."}
+    let expanded=train_tree_bytes(repo,preview.base) ?? return "Cannot estimate the exact base tree size."
+    for source in preview.sources {
+        let bytes=train_tree_bytes(repo,source.exact.head) ?? return "Cannot estimate an exact source tree size."
+        if bytes>TRAIN_BYTES-expanded {return "Expanded source trees exceed the candidate limit."}
+        expanded+=bytes
+    }
+    let estimated=size.bytes*2+expanded*2+67108864
+    if estimated>TRAIN_BYTES {return "Candidate estimate exceeds 512 MiB."}
+    if free_kb(home)<TRAIN_FREE_KB+estimated/1024 {return "Insufficient free disk space; 2 GiB must remain after the bounded estimate."}
+    ""
+}
+fn train_command(source:str,candidate:str,args:Vec<str>)->std.sys.Command {
+    let words:Vec<str>=["/usr/bin/env","-i","PATH=/usr/bin:/bin","HOME=/nonexistent","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null","GIT_NO_REPLACE_OBJECTS=1","GIT_NO_LAZY_FETCH=1","GIT_TERMINAL_PROMPT=0","/usr/bin/sandbox-exec","-D","SOURCE=$source","-D","CANDIDATE=$candidate","-p",TRAIN_POLICY]
+    for arg in args {words.push(arg.clone())}
+    let cmd=std.sys.argv_command(words)
+    cmd.stdout=.Capture
+    cmd.stderr=.Capture
+    std.sys.timeout(mut cmd,10000000000)
+    move cmd
+}
+// Closed fixed operation set. The caller cannot pass Git flags, commands
+// or arbitrary paths to execute. Candidate Git config is fresh, with no
+// source config, templates or global/system configuration.
+fn train_git(source:str,candidate:str,kind:str,oid:str="")->Reply needs {std.sys.Fs,std.sys.Process} {
+    if !std.os.macos() || !host_git_canonical_dir(source) || !host_git_canonical_dir(candidate) || source==candidate || source.starts_with("$candidate/") || candidate.starts_with("$source/") {return workspace_problem("Invalid isolated candidate directories.")}
+    let words:Vec<str>=[HOST_GIT_EXE,"-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-c","protocol.allow=never","-c","commit.gpgsign=false","-c","maintenance.auto=false","-c","gc.auto=0","-c","user.name=Threadlane","-c","user.email=threadlane@localhost"]
+    if kind=="init" {
+        if !(std.sys.Fs.list(candidate) ?? return workspace_problem("Cannot read candidate folder.")).is_empty() {return workspace_problem("Candidate folder is not empty. No initialization repeated.")}
+        words.push("-C");words.push(candidate.clone())
+        for arg in ["init","--quiet","--template=/nonexistent","--initial-branch=unborn"] {words.push(arg.clone())}
+    } else {
+        words.push("-C");words.push(candidate.clone())
+        let args:Vec<str>=match kind {
+            "verify"=> {
+                let args:Vec<str>=["fsck","--strict","--no-reflogs","--no-dangling"]
+                let ids=oid.split(",")
+                if ids.is_empty() || ids.len()>9 || !ids.all(|id| valid_merge_oid(id)) {[]} else {for id in ids {args.push(id.clone())};args}
+            }
+            "checkout"=>if valid_merge_oid(oid) {["checkout","-b",TRAIN_BRANCH.clone(),oid.clone()]} else {[]}
+            "merge"=>if valid_merge_oid(oid) {["merge","--no-ff","--no-edit","--no-verify",oid.clone()]} else {[]}
+            "head"=>["rev-parse","--verify","HEAD"]
+            "branch"=>["symbolic-ref","--quiet","HEAD"]
+            "tree"=>["rev-parse","--verify","HEAD^{tree}"]
+            "contains"=>if valid_merge_oid(oid) {["merge-base","--is-ancestor",oid.clone(),"HEAD"]} else {[]}
+            "conflicts"=>["diff","--no-ext-diff","--no-textconv","--name-only","--diff-filter=U","-z","--"]
+            _=>[]
+        }
+        if args.is_empty() {return workspace_problem("Unknown candidate Git operation.")}
+        for arg in args {words.push(arg.clone())}
+    }
+    let got=std.sys.run_bytes(train_command(source,candidate,words),65536) ?? return workspace_problem("Confined Git could not start.")
+    if got.timed_out || got.truncated {return workspace_problem("Confined Git timed out or exceeded output limit. Candidate retained.")}
+    let out=std.bytes.to_str(got.stdout.view_of()) ?? return workspace_problem("Invalid Git result.")
+    let err=std.bytes.to_str(got.stderr.view_of()) ?? return workspace_problem("Invalid Git diagnostic.")
+    if got.status is .Code {code:0} {return Reply {status:DONE,output:if kind=="conflicts" {out.clone()} else {out.trim()}}}
+    workspace_problem(short_label("$out\n$err",1200))
+}
+// Import only validated regular Git object files, with exclusive writes
+// into the freshly initialized candidate. No source refs/config/hooks are
+// copied, no transport or upload-pack is invoked, and source object metadata
+// must remain identical. Git then verifies hashes/connectivity in confinement.
+fn train_copy_object(from:str,to:str,mut total:TrainSize)->bool needs {std.sys.Fs} {
+    let stamp=host_git_stamp(from,false)
+    if stamp.is_empty() || total.entries>=TRAIN_ENTRIES || (std.sys.Fs.exists(to) ?? true) {return false}
+    let f=std.sys.Fs.open(from,.ReadNonBlockNoFollow) ?? return false
+    defer std.sys.Fs.close(move f) ?? {}
+    let before=std.sys.Fs.stat_fd(f) ?? return false
+    if !(before.kind is .File) || before.nlink!=1 || before.len>TRAIN_BYTES/2-total.bytes {return false}
+    let visible=std.sys.Fs.lstat(from) ?? return false
+    if visible!=before {return false}
+    let dst=std.sys.Fs.open(to,.CreateNew) ?? return false
+    defer std.sys.Fs.close(move dst) ?? {}
+    let at=0u64
+    while at<before.len {
+        let chunk=std.bytes.Bytes.new()
+        let limit=if before.len-at>1048576 {1048576} else {before.len-at}
+        let n=std.sys.Fs.read_at(f,at,limit,mut chunk) ?? return false
+        if n==0 || n>limit {return false}
+        let written=0u64
+        while written<n {
+            let k=std.sys.Fs.write_at(dst,at+written,chunk.view_of()[written..n]) ?? return false
+            if k==0 || k>n-written {return false}
+            written+=k
+        }
+        at+=n
+    }
+    if (std.sys.Fs.stat_fd(f) ?? return false)!=before || host_git_stamp(from,false)!=stamp || (std.sys.Fs.stat_fd(dst) ?? return false).len!=before.len {return false}
+    total.entries+=1
+    total.bytes+=before.len
+    true
+}
+fn train_import_objects(source:str,candidate:str)->bool needs {std.sys.Fs,std.sys.Clock} {
+    let reader=HostGitReader {root:source.clone(),common:"$source/.git",work:source.clone(),empty:candidate.clone()}
+    let budget=host_git_budget()
+    let before=host_git_storage_snapshot(reader,mut budget)
+    let src="$source/.git/objects"
+    let dst="$candidate/.git/objects"
+    if before.is_empty() || !host_git_canonical_dir(src) || !host_git_canonical_dir(dst) {return false}
+    let copied=TrainSize {}
+    for entry in std.sys.Fs.list(src) ?? return false {
+        let name=entry.name
+        if name=="info" {continue}
+        if name!="pack" && !host_git_hex(name,2) {return false}
+        let from="$src/$name"
+        let to="$dst/$name"
+        if !host_git_canonical_dir(from) {return false}
+        if name!="pack" {std.sys.Fs.create_dir(to) ?? return false}
+        if !host_git_canonical_dir(to) {return false}
+        let stamp=host_git_stamp(from,true)
+        for file in std.sys.Fs.list(from) ?? return false {
+            if !host_git_budget_open(mut budget,std.sys.Clock.now()) || !host_git_canonical_dir(from) || !host_git_canonical_dir(to) {return false}
+            let leaf=file.name
+            if name=="pack" {
+                if !host_git_pack_name(leaf) {return false}
+                // Derived indexes/config are not source authority. Git can
+                // resolve copied packs by their ordinary .pack/.idx pair.
+                if !leaf.ends_with(".pack") && !leaf.ends_with(".idx") {continue}
+            } else if !host_git_hex(leaf,38) {return false}
+            if !train_copy_object("$from/$leaf","$to/$leaf",mut copied) {return false}
+        }
+        if stamp.is_empty() || host_git_stamp(from,true)!=stamp {return false}
+    }
+    copied.entries>0 && host_git_storage_snapshot(reader,mut budget)==before
+}
+fn train_initialize(source:str,candidate:str,train:MissionTrain)->str needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let initial=train_git(source,candidate,"init")
+    if initial.status!=DONE {return "Confined initialization failed: ${initial.output}"}
+    if !train_import_objects(source,candidate) {return "Bounded object import refused changed or unsupported storage."}
+    let ids:Vec<str>=[train.base.clone()]
+    for r in train.sources {if !ids.contains(r.exact.head) {ids.push(r.exact.head.clone())}}
+    let checked=train_git(source,candidate,"verify",std.text.join(ids,","))
+    if checked.status!=DONE {return "Confined object hash/connectivity verification failed: ${checked.output}"}
+    if train_git(source,candidate,"checkout",train.base).status!=DONE || train_git(source,candidate,"head").output!=train.base || train_git(source,candidate,"branch").output!="refs/heads/$TRAIN_BRANCH" {return "Cannot establish the exact isolated candidate branch."}
+    ""
+}
+fn train_begin(mut db:bsqlite.Database,preview:MissionPreview,train:MissionTrain,now:u64)->bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    db.transaction_immediate {mut tx=>
+        let m=std.json.decode<Mission>(text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(mission_key(preview.project))])?,0,0)) ?? return false
+        if !preview.problem.is_empty() || preview.sources.is_empty() || m.revision!=preview.revision || m.phase!="active" || now>=m.deadline || m.train.is_some() || train.id!=preview.revision || train.project!=preview.project || train.base!=preview.base || std.json.encode(train.sources)!=std.json.encode(preview.sources) || train.status!="preparing" || !train.steps.is_empty() || train.pending.is_some() || train.receipt.is_some() {return false}
+        m.train=.Some(train.clone())
+        m.revision+=1
+        set_option(mut tx,mission_key(m.project),std.json.encode(m))?
+        true
+    }?
+}
+fn train_step_matches(step:MissionTrainStep,source:MissionCandidate,previous:str)->bool {
+    step.task==source.task && step.run==source.exact.run && step.incoming==source.exact.head && step.previous==previous
+}
+fn train_transition_ok(current:MissionTrain,next:MissionTrain)->bool {
+    if current.id!=next.id || current.project!=next.project || current.directory!=next.directory || current.base!=next.base || std.json.encode(current.sources)!=std.json.encode(next.sources) || current.steps.len()>next.steps.len() || next.steps.len()>current.steps.len()+1 {return false}
+    for i in 0..current.steps.len() {if std.json.encode(current.steps[i])!=std.json.encode(next.steps[i]) {return false}}
+    if current.status=="preparing" {return (next.status=="integrating" && next.head==current.base || next.status=="failed") && next.steps.is_empty() && next.pending.is_none() && next.receipt.is_none()}
+    if current.status!="integrating" {return false}
+    if next.status=="unverified" {
+        let receipt=next.receipt ?? return false
+        return current.pending.is_none() && next.pending.is_none() && next.steps.len()==current.sources.len() && next.steps.len()==current.steps.len() && receipt.project==current.project && receipt.train==current.id && receipt.base==current.base && receipt.head==current.head && next.head==current.head && receipt.directory==current.directory && valid_merge_oid(receipt.tree) && !receipt.verified && receipt.sources_digest==workflow_hash(std.json.encode(current.sources))
+    }
+    if next.receipt.is_some() {return false}
+    if next.status=="failed" && next.steps.len()==current.steps.len() {return next.head==current.head && std.json.encode(next.pending)==std.json.encode(current.pending)}
+    if current.steps.len()>=current.sources.len() {return false}
+    let expected=current.sources[current.steps.len()]
+    if current.pending.is_none() {
+        let p=next.pending ?? return false
+        return next.status=="integrating" && next.steps.len()==current.steps.len() && next.head==current.head && p.status=="attempting" && p.result.is_empty() && train_step_matches(p,expected,current.head)
+    }
+    let pending=current.pending ?? return false
+    if !train_step_matches(pending,expected,current.head) || next.pending.is_some() || next.steps.len()!=current.steps.len()+1 {return false}
+    let step=next.steps[next.steps.len()-1]
+    if !train_step_matches(step,expected,current.head) {return false}
+    if next.status=="integrating" {return (step.status=="merged" && step.result!=current.head || step.status=="already included" && step.result==current.head) && valid_merge_oid(step.result) && next.head==step.result}
+    (next.status=="conflict" || next.status=="failed") && step.status==next.status && step.result.is_empty() && next.head==current.head
+}
+// Immutable prefix CAS: only this owner-invoked train can append its next
+// step. A restart or second click never repeats a preparing/failed clone.
+fn train_set(mut db:bsqlite.Database,previous:MissionTrain,next:MissionTrain)->bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    db.transaction_immediate {mut tx=>
+        let m=std.json.decode<Mission>(text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(mission_key(previous.project))])?,0,0)) ?? return false
+        let current=m.train ?? return false
+        if std.json.encode(current)!=std.json.encode(previous) || !train_transition_ok(current,next) {return false}
+        let saved=next.clone()
+        if m.phase!="active" && (saved.status=="integrating" || saved.status=="unverified") {saved.status="stopped";saved.problem="Mission changed while integrating. Candidate retained.";saved.receipt=.None}
+        m.train=.Some(saved)
+        m.revision+=1
+        set_option(mut tx,mission_key(m.project),std.json.encode(m))?
+        m.phase=="active"
+    }?
+}
+fn train_fail(mut db:bsqlite.Database,current:MissionTrain,reason:str)->str needs {std.sys.Fs} fails {bsqlite.Error} {
+    let next=MissionTrain {status:"failed",problem:reason.clone(),..current.clone()}
+    let _=train_set(mut db,current,next)?
+    "$reason Any partial candidate is retained; no merge or verification claimed."
+}
+fn train_sources_current(mut db:bsqlite.Database,home:str,repo:str,train:MissionTrain)->bool needs {std.sys.Fs,std.sys.Process,std.sys.Clock} fails {bsqlite.Error} {
+    let m=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(train.project))])?,0,0)) ?? return false
+    let recorded=m.train ?? return false
+    if m.phase!="active" || unix_now().to_u64()>=m.deadline || std.json.encode(recorded)!=std.json.encode(train) {return false}
+    for source in train.sources {
+        let exact=mission_exact_db(mut db,train.project,source.task,source.exact.run)? ?? return false
+        let path=mission_path_db(mut db,source.task)?
+        let deps=std.json.decode<Vec<u64>>(text_at(read_sql(mut db,"SELECT after FROM tasks WHERE id=? AND project=? AND gone=0",[num(source.task),num(train.project)])?,0,0)) ?? return false
+        if !path.valid || !mission_member(m,path) || path.ids!=source.ancestry || deps!=source.after || !mission_same(exact,source.exact) || m.corrections.any(|c| c.task==source.task && c.status=="requested") || !m.touches.any(|item| item.task==source.task && item.paths==source.declared) || mission_source_live(mut db,home,repo,exact)?!=.Some(source.start.clone()) {return false}
+    }
+    true
+}
+fn train_merge_step(mut db:bsqlite.Database,repo:str,before:MissionTrain,source:MissionCandidate)->Option<MissionTrain> needs {std.sys.Fs,std.sys.Process} fails {bsqlite.Error} {
+    if before.status!="integrating" || before.pending.is_some() || before.steps.len()>=before.sources.len() || std.json.encode(source)!=std.json.encode(before.sources[before.steps.len()]) {return .None}
+    let directory=before.directory
+    if train_git(repo,directory,"head").output!=before.head || train_git(repo,directory,"branch").output!="refs/heads/$TRAIN_BRANCH" {let _=train_fail(mut db,before,"Candidate head changed.")?;return .None}
+    let step=MissionTrainStep {task:source.task,run:source.exact.run,incoming:source.exact.head.clone(),previous:before.head.clone(),status:"attempting"}
+    let current=MissionTrain {pending:.Some(step.clone()),..before.clone()}
+    if !train_set(mut db,before,current)? {return .None}
+    let merged=train_git(repo,directory,"merge",source.exact.head)
+    let after=train_git(repo,directory,"head").output
+    let next=MissionTrain {pending:.None,..current.clone()}
+    if merged.status!=DONE {
+        let conflicts=train_git(repo,directory,"conflicts")
+        if conflicts.status==DONE {
+            for path in conflicts.output.split("\0") {if mission_path_ok(path) && step.conflicts.len()<128 {step.conflicts.push(path.clone())}}
+        }
+        step.status=if step.conflicts.is_empty() {"failed"} else {"conflict"}
+        step.problem=merged.output.clone()
+        next.status=step.status.clone()
+        next.problem=step.problem.clone()
+        next.steps.push(step)
+        let _=train_set(mut db,current,next)?
+        return .None
+    }
+    if !valid_merge_oid(after) || train_git(repo,directory,"contains",source.exact.head).status!=DONE || train_git(repo,directory,"contains",current.head).status!=DONE || train_git(repo,directory,"branch").output!="refs/heads/$TRAIN_BRANCH" {let _=train_fail(mut db,current,"Cannot verify the candidate merge result.")?;return .None}
+    step.result=after.clone()
+    step.status=if after==current.head {"already included"} else {"merged"}
+    next.head=after
+    next.steps.push(step)
+    if !train_set(mut db,current,next)? {return .None}
+    .Some(next)
+}
+fn mission_train_launch(mut db:bsqlite.Database,home:str,shown:MissionPreview)->str needs {std.sys.Fs,std.sys.Process,std.sys.Clock} fails {bsqlite.Error} {
+    if !shown.problem.is_empty() || shown.sources.is_empty() {return "Prepare a valid read-only preview first."}
+    let ids:Vec<str>=[]
+    for r in shown.sources {ids.push("T-${r.task}")}
+    let preview=mission_preview(mut db,home,shown.project,shown.revision,std.text.join(ids,","))?
+    if !preview.problem.is_empty() || preview.base!=shown.base || std.json.encode(preview.sources)!=std.json.encode(shown.sources) {return "Preview changed; refresh it before creating a candidate."}
+    let repo=text_at(read_sql(mut db,"SELECT directory FROM projects WHERE id=? AND gone=0",[num(shown.project)])?,0,0)
+    let problem=train_preflight(home,repo,preview)
+    if !problem.is_empty() {return problem}
+    let parent="$home/.threadlane-mission-candidates"
+    std.sys.Fs.make_dir_all(parent) ?? return "Cannot create candidate directory."
+    if !host_git_canonical_dir(parent) || parent==repo || parent.starts_with("$repo/") || repo.starts_with("$parent/") {return "Candidate root is not isolated."}
+    let directory="$parent/${shown.project}-${shown.revision}"
+    if std.sys.Fs.exists(directory) ?? true {return "Candidate directory already exists; no clone repeated."}
+    let train=MissionTrain {id:shown.revision,project:shown.project,base:shown.base.clone(),directory:directory.clone(),sources:preview.sources.clone()}
+    if !train_begin(mut db,preview,train,unix_now().to_u64())? {return "Mission changed or already has a retained candidate."}
+    std.sys.Fs.make_dir_all(directory) ?? return train_fail(mut db,train,"Cannot create the isolated candidate folder.")?
+    if !host_git_canonical_dir(directory) || !train_sources_current(mut db,home,repo,train)? {return train_fail(mut db,train,"Source or candidate directory changed.")?}
+    if !train_preflight(home,repo,preview).is_empty() {return train_fail(mut db,train,"Source capacity changed before cloning.")?}
+    let initialized=train_initialize(repo,directory,train)
+    if !initialized.is_empty() {return train_fail(mut db,train,initialized)?}
+    let copied=TrainSize {}
+    if !train_size(directory,0,mut copied) || free_kb(home)<TRAIN_FREE_KB {return train_fail(mut db,train,"Candidate exceeds the bounded size or disk reserve.")?}
+    let current=MissionTrain {status:"integrating",head:train.base.clone(),..train.clone()}
+    if !train_set(mut db,train,current)? {return "Mission stopped; candidate retained."}
+    for source in current.sources.clone() {
+        let size=TrainSize {}
+        if !train_size(directory,0,mut size) || free_kb(home)<TRAIN_FREE_KB || !train_sources_current(mut db,home,repo,current)? || train_git(repo,directory,"head").output!=current.head || train_git(repo,directory,"branch").output!="refs/heads/$TRAIN_BRANCH" {return train_fail(mut db,current,"Source, capacity or candidate changed during integration.")?}
+        current=train_merge_step(mut db,repo,current,source)? ?? return "Candidate integration stopped; retained for inspection."
+
+    }
+    let tree=train_git(repo,directory,"tree").output
+    let final_size=TrainSize {}
+    if !train_size(directory,0,mut final_size) || free_kb(home)<TRAIN_FREE_KB || train_git(repo,directory,"head").output!=current.head || train_git(repo,directory,"branch").output!="refs/heads/$TRAIN_BRANCH" || !valid_merge_oid(tree) || !train_sources_current(mut db,home,repo,current)? {return train_fail(mut db,current,"Final source identity changed.")?}
+    let next=MissionTrain {status:"unverified",receipt:.Some(MissionCandidateReceipt {project:current.project,train:current.id,base:current.base.clone(),head:current.head.clone(),tree,directory:current.directory.clone(),sources_digest:workflow_hash(std.json.encode(current.sources))}),..current.clone()}
+    if !train_set(mut db,current,next)? {return "Mission stopped; candidate retained."}
+    "Isolated candidate created, unverified. No test, publication or protected merge was performed."
+}
+
+test "mission creates an isolated unverified candidate and never repeats a durable train" {
+    provide {std.sys.Host} {
+        if !std.os.macos() {return}
+        let tmp=std.test.TempDir.with_prefix("threadlane-mission-train-")?
+        defer tmp.close_quiet()
+        let home=std.sys.Fs.resolve(tmp.path()) ?? fail bsqlite.Error.Corrupt
+        let repo="$home/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        assert git(repo,["init","--quiet","-b","main"]).status==DONE
+        assert git(repo,["commit","--allow-empty","-m","Base"]).status==DONE
+        let db=open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,repo)?
+        let a=add_task(mut db,1,"First writer",TASK,[])?
+        let b=add_task(mut db,1,"Second writer",TASK,[])?
+        let now=unix_now().to_u64()
+        assert mission_create(mut db,MissionDraft {project:1,goal:"Two files",scope:"This repo",stop:"Owner review",links:"T-$a,T-$b"},now)?.is_empty()
+        assert mission_touch_save(mut db,1,1,a,"file-$a.txt",now)?.is_empty()
+        assert mission_touch_save(mut db,1,2,b,"file-$b.txt",now)?.is_empty()
+        let s=State {projects:[],home:home.clone()}
+        let revision=3u64
+        for task in [a,b] {
+            let tree="train-author-$task"
+            let made=prepare(home,repo,tree,[],"current","","","",true)
+            assert made.status==DONE
+            let proof=review_checkout_proof(home,repo,tree)
+            let run=enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"Local",tree})?
+            let path="file-$task.txt"
+            assert save_projects("${made.output}/$path","Writer $task")
+            assert git(made.output,["add",path.clone()]).status==DONE && git(made.output,["commit","-m","Writer result"]).status==DONE
+            let head=git(made.output,["rev-parse","HEAD"]).output
+            assert valid_review_proof(head,proof)
+            let _=sync(mut db,mut s)?
+            let k=spot(s.projects[0],task) ?? fail bsqlite.Error.Corrupt
+            let r=s.projects[0].runs[last_work(s.projects[0],k) ?? fail bsqlite.Error.Corrupt].clone()
+            finish(mut db,r,Reply {status:DONE,output:"Writer result",changes:path.clone(),revision:head.clone(),review_proof:proof.clone()})?
+            save_review_outcome(mut db,s.projects[0],r,head,"Author source",0,true,true,proof)?
+            assert mission_record(mut db,1,revision,task,run,"checkpoint","",now)?.is_empty()
+            revision+=1
+        }
+        let preview=mission_preview(mut db,home,1,revision,"T-$b,T-$a")?
+        assert preview.problem.is_empty()
+        let refs=git(repo,["for-each-ref","--format=%(refname):%(objectname)","refs/heads"]).output
+        let result=mission_train_launch(mut db,home,preview)?
+        let _=dbg(result.clone())
+        assert result.contains("unverified")
+        let _=sync(mut db,mut s)?
+        let m=mission_of(s,1) ?? fail bsqlite.Error.Corrupt
+        let train=m.train ?? fail bsqlite.Error.Corrupt
+        let receipt=train.receipt ?? fail bsqlite.Error.Corrupt
+        assert train.status=="unverified" && !receipt.verified && train.steps.len()==2
+        assert train.steps[0].task==a && train.steps[1].task==b
+        assert train.steps[0].previous==preview.base && train.steps[1].previous==train.steps[0].result
+        assert git(train.directory,["rev-parse","HEAD"]).output==receipt.head
+        assert git(train.directory,["remote"]).output.is_empty()
+        assert std.sys.Fs.read_text("${train.directory}/file-$a.txt")?=="Writer $a"
+        assert std.sys.Fs.read_text("${train.directory}/file-$b.txt")?=="Writer $b"
+        assert git(repo,["for-each-ref","--format=%(refname):%(objectname)","refs/heads"]).output==refs
+        assert !mission_train_launch(mut db,home,preview)?.contains("created")
+        let restart=State {projects:[],home:home.clone()}
+        let _=sync(mut db,mut restart)?
+        assert std.json.encode(mission_of(restart,1) ?? fail bsqlite.Error.Corrupt)==std.json.encode(m)
+        assert num_at(db.query("SELECT COUNT(*) FROM runs")?,0,0)==2
+        // Even the fixed Git executable cannot write the authored repository
+        // through the candidate sandbox, and arbitrary executables are denied.
+        let denied=execute(train_command(repo,train.directory,[HOST_GIT_EXE,"-C",repo.clone(),"config","core.missionMarker","forbidden"]))
+        assert denied.status!=DONE && git(repo,["config","--get","core.missionMarker"]).status!=DONE
+        let shell=execute(train_command(repo,train.directory,["/bin/sh","-c","touch '${train.directory}/bad-marker'"]))
+        assert shell.status!=DONE && !(std.sys.Fs.exists("${train.directory}/bad-marker") ?? true)
+    }
+}
+
+test "confined candidate merge conflict leaves immutable failed step and both source branches" {
+    provide {std.sys.Host} {
+        if !std.os.macos() {return}
+        let tmp=std.test.TempDir.with_prefix("threadlane-mission-conflict-")?
+        defer tmp.close_quiet()
+        let home=std.sys.Fs.resolve(tmp.path()) ?? fail bsqlite.Error.Corrupt
+        let repo="$home/repo"
+        let directory="$home/isolated"
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(directory)?
+        assert git(repo,["init","--quiet","-b","main"]).status==DONE
+        assert save_projects("$repo/shared.txt","base")
+        assert git(repo,["add","shared.txt"]).status==DONE && git(repo,["commit","-m","Base"]).status==DONE
+        let base=git(repo,["rev-parse","HEAD"]).output
+        let db=open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,repo)?
+        let a=add_task(mut db,1,"First writer",TASK,[])?
+        let b=add_task(mut db,1,"Second writer",TASK,[])?
+        let now=unix_now().to_u64()
+        assert mission_create(mut db,MissionDraft {project:1,goal:"Conflict fixture",scope:"This repo",stop:"Owner review",links:"T-$a,T-$b"},now)?.is_empty()
+        let s=State {projects:[],home:home.clone()}
+        let rows:Vec<MissionCandidate>=[]
+        for task in [a,b] {
+            let tree="conflict-author-$task"
+            let made=prepare(home,repo,tree,[],"current","","","",true)
+            assert made.status==DONE
+            let proof=review_checkout_proof(home,repo,tree)
+            let run=enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"Local",tree})?
+            assert save_projects("${made.output}/shared.txt","Writer $task")
+            assert git(made.output,["add","shared.txt"]).status==DONE && git(made.output,["commit","-m","Writer result"]).status==DONE
+            let head=git(made.output,["rev-parse","HEAD"]).output
+            let _=sync(mut db,mut s)?
+            let k=spot(s.projects[0],task) ?? fail bsqlite.Error.Corrupt
+            let r=s.projects[0].runs[last_work(s.projects[0],k) ?? fail bsqlite.Error.Corrupt].clone()
+            finish(mut db,r,Reply {status:DONE,output:"Writer result",changes:"shared.txt",revision:head.clone(),review_proof:proof.clone()})?
+            save_review_outcome(mut db,s.projects[0],r,head,"Author source",0,true,true,proof)?
+            let exact=mission_exact_db(mut db,1,task,run)? ?? fail bsqlite.Error.Corrupt
+            rows.push(MissionCandidate {task,exact,start:base.clone(),declared:["shared.txt"],changed:["shared.txt"]})
+        }
+        // Production preview blocks independent overlapping declarations.
+        // This fixture deliberately exercises the confined merge failure
+        // handler using actual conflicting Git heads, not a fake result.
+        let refs=git(repo,["for-each-ref","--format=%(refname):%(objectname)","refs/heads"]).output
+        let preview=MissionPreview {project:1,revision:1,base:base.clone(),sources:rows.clone()}
+        let preparing=MissionTrain {id:1,project:1,base:base.clone(),directory:directory.clone(),sources:rows.clone()}
+        assert train_begin(mut db,preview,preparing,now)?
+        // A restart while the durable intent is preparing cannot start again.
+        let pending_board=State {projects:[],home:home.clone()}
+        let _=sync(mut db,mut pending_board)?
+        let pending_mission=mission_of(pending_board,1) ?? fail bsqlite.Error.Corrupt
+        let pending_train=pending_mission.train ?? fail bsqlite.Error.Corrupt
+        assert pending_train.status=="preparing"
+        assert !train_begin(mut db,MissionPreview {revision:pending_mission.revision,..preview.clone()},preparing,now)?
+        assert (std.sys.Fs.list(directory) ?? []).is_empty()
+        let initialized=train_initialize(repo,directory,preparing)
+        let _=dbg(initialized.clone())
+        assert initialized.is_empty()
+        let current=MissionTrain {status:"integrating",head:base.clone(),..preparing.clone()}
+        assert train_set(mut db,preparing,current)?
+        let first=train_merge_step(mut db,repo,current,rows[0])? ?? fail bsqlite.Error.Corrupt
+        assert train_merge_step(mut db,repo,first,rows[1])?.is_none()
+        let restart=State {projects:[],home:home.clone()}
+        let _=sync(mut db,mut restart)?
+        let m=mission_of(restart,1) ?? fail bsqlite.Error.Corrupt
+        let failed=m.train ?? fail bsqlite.Error.Corrupt
+        assert failed.status=="conflict" && failed.receipt.is_none() && failed.steps.len()==2
+        assert failed.steps[1].conflicts==["shared.txt"].to_vec()
+        assert failed.steps[1].previous==failed.steps[0].result
+        assert std.sys.Fs.exists("$directory/.git/MERGE_HEAD")?
+        assert git(repo,["for-each-ref","--format=%(refname):%(objectname)","refs/heads"]).output==refs
+        assert !train_begin(mut db,MissionPreview {revision:m.revision,..preview.clone()},preparing,now)?
+    }
+}

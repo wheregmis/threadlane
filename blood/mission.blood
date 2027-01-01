@@ -15,6 +15,7 @@ namespace threadlane
     workflows:Vec<u64>=[]
     claims:Vec<u64>=[]
     phase:str="active"
+    @std.Json(omit_empty) train:Option<MissionTrain>=.None
     @std.Json(omit_empty) touches:Vec<MissionTouch>=[]
     @std.Json(omit_empty) checkpoints:Vec<MissionCheckpoint>=[]
     @std.Json(omit_empty) corrections:Vec<MissionCorrection>=[]
@@ -221,6 +222,15 @@ fn mission_panel(s:State,p:Project,mut v:ui.View<Msg>) {
             if s.now>=m.deadline.to_i64() {para(mut v,"expired","Launch deadline reached.",meta(mut v))}
             else if m.claims.len()>=m.limit {para(mut v,"exhausted","Distinct run limit reached.",meta(mut v))}
             para(mut v,"budget","${m.claims.len()}/${m.limit} distinct linked runs reserved · Deadline: ${m.deadline_label} · Existing approvals apply.",meta(mut v))
+            if m.train is .Some(train) {
+                para(mut v,"candidate-status","Candidate · ${train.status} · ${train.steps.len()}/${train.sources.len()} steps. Not verified.",meta(mut v))
+                if owner && s.view.mission_details {
+                    para(mut v,"candidate-folder",train.directory,meta(mut v))
+                    for step in train.steps {para(mut v,"candidate-step-${step.task}","T-${step.task} · ${step.status} · ${short_label(step.result,12)} ${std.text.join(step.conflicts,", ")}",meta(mut v))}
+                    if train.pending is .Some(step) {para(mut v,"candidate-pending","T-${step.task} attempt pending or interrupted; never replayed automatically.",meta(mut v))}
+                    if !train.problem.is_empty() {para(mut v,"candidate-error",train.problem,meta(mut v))}
+                }
+            }
             if s.view.mission_details {
                 mission_detail(s,p,m,mut v)
                 if owner {

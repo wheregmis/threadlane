@@ -266,6 +266,14 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
     tell_time(mut db)
     let i = s.project
     match msg {
+        .MissionTrainStart(project,revision) => {
+            if !s.desktop || from_agent() || source!="Desktop" || far_of(s.home).is_some() || linked(s).is_some() || i>=s.projects.len() || project!=s.projects[i].id {return}
+            let shown=s.mission_preview ?? return
+            if shown.project!=project || shown.revision!=revision {return}
+            s.view.notice=mission_train_launch(mut db,s.home,shown)?
+            let _=load_options(mut db,mut s)?
+            s.mission_preview=.None
+        }
         .MissionTouchSave => {
             if !s.desktop || from_agent() || source!="Desktop" || far_of(s.home).is_some() || linked(s).is_some() || i>=s.projects.len() {return}
             let d=s.view.mission_touch ?? return

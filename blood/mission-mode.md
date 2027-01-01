@@ -50,6 +50,32 @@ are refused. The preview has no candidate branch, no test or merge receipt,
 and no new approval. Revalidate source, path admission and existing owner
 authorization before any later integration.
 
+## Owner-invoked isolated candidate (local macOS only)
+
+A valid read-only preview offers a separate owner click to create one
+retained candidate. The hub records the train intent before initializing its
+unique repository outside the authored repository. Source storage, selected
+expanded trees and destination size are bounded (conservative 512 MiB total
+estimate and 2 GiB free disk reserve). A fresh candidate imports only ordinary
+Git objects through bounded exclusive writes, not refs, configuration,
+hooks or external transport. The fixed local Git process is confined to
+read-only source and writable isolated candidate paths, with network and
+other executables denied. Selected object hashes/connectivity are verified
+before creating the candidate-only branch. Each merge names an exact
+source commit and records its attempted previous head before invocation,
+then the actual new head or durable conflict/failure. Conflicts and partial
+candidate files are kept; the original branches are never reset, merged,
+deleted or pushed. Restart does not repeat a clone/init or pending action.
+The initial implementation intentionally refuses non-macOS or unsupported
+storage/profile, and retains at most one candidate per mission.
+
+A successful candidate has a distinct typed candidate-source receipt and
+is **unverified**. It is not a workflow receipt, a test execution result,
+a reviewer verdict or a protected merge authorization. Trusted checker
+support for this new source type remains a separate required slice. The
+local station is trusted; this does not claim a defense against a hostile
+local account concurrently replacing parent directories.
+
 ## Planned after foundation validation
 
 Inspired by the community OpenCode Mission Control plugin (not an official
@@ -70,7 +96,7 @@ OpenCode feature), deliver these as separate verifiable slices:
    paths. A declaration is a scheduling hint unless enforced and verified
    by the existing worker sandbox. Compare the actual changed tree against
    claimed scope; insist on approval for exceptions.
-4. Isolated integration train: owner explicitly chooses current exact
+4. Complete candidate verification train: owner explicitly chooses current exact
    receipts; deterministic dependency order and disposable candidate branch.
    Verify the candidate after each successful integration using existing
    trusted checks; stop on conflicts, stale commits or failed tests with
