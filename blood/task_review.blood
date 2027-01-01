@@ -517,6 +517,14 @@ test "local rejection atomically queues same author correction then a fresh inde
         let c=s.projects[0].runs[last_work(s.projects[0],0) ?? fail bsqlite.Error.Corrupt].clone()
         let receipt=local_correction(s,c) ?? fail bsqlite.Error.Corrupt
         assert c.agent=="Codex" && c.node=="Local" && c.session=="author-session" && c.tree=="T-1-author" && c.prompt.contains("untrusted evidence") && receipt.author==a && receipt.reviewer==review.id
+        assert local_correction_hold(s,s.projects[0],c,receipt).is_empty()
+        assert local_correction_hold(s,s.projects[0],Run {prompt:"Altered",..c.clone()},receipt).contains("identity changed")
+        let remote=State {nodes:["Local","office"],ssh:["office"],options:[Choose {name:"managed:office",value:"1"},Choose {name:"place:office:1",value:"source"},Choose {name:"machine:1",value:"office"}]}
+        let remote_project=Project {id:1,tasks:[Task {id:task}],mode:3}
+        let remote_receipt=ReviewCorrection {node:"office",..receipt.clone()}
+        assert correction_policy(remote,remote_project,0,remote_receipt).is_empty()
+        remote.options.push(Choose {name:"guest:office",value:"1"})
+        assert !correction_policy(remote,remote_project,0,remote_receipt).is_empty()
         assert unmet(s.projects[0],spot(s.projects[0],dependent) ?? fail bsqlite.Error.Corrupt)=="T-$task"
         let fresh="dddddddddddddddddddddddddddddddddddddddd"
         assert settle_review_correction(mut db,s,c,"/board/job-fixture",Reply {status:DONE,revision:fresh.clone(),review_proof:proof,changes:"Fixed",output:"Checks passed"})?
