@@ -1,11 +1,10 @@
 namespace threadlane
 
-// INERT integration. This is the sole synthetic hub attempt authority. The
-// table has no production migration and no runtime/UI/CLI/phone/agent caller.
-// DesktopGesture and Executor are fixture-only values, not authentication.
-// A future native opt-in must hold the approval preview server-side. A
-// dedicated host-key-pinned SSH adapter must prove actual enrolled supervisor
-// identity; generic relay's unauthorized response cannot prove quiescence.
+// The sole native hub attempt journal. Private DesktopGesture and Executor
+// values are not credentials: only the window-private native owner reducer
+// and the exact enrolled, host-key-pinned SSH adapter may call them. Linked,
+// phone and generic agent actions cannot allocate this authority. Generic
+// relay unauthorized responses do not establish worker quiescence.
 const OWNER_PREVIEW_TTL: u64 = 300
 const OWNER_CLAIM_TTL: u64 = 900
 const OWNER_CHECK_TABLE: str = "CREATE TABLE IF NOT EXISTS workflow_owner_check_authorization(

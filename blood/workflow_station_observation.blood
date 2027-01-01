@@ -799,6 +799,34 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
             let delayed=verifier_native_exchange(worker,home,q4) ?? fail bsqlite.Error.Corrupt
             assert delayed.state=="acknowledged" && verifier_path_missing("$job4/grant") && verifier_path_missing("$job4/claimed")
 
+            // Real owner journal marks an attempt before the station sees
+            // it. A reconnect after expiry still polls unknown; an exact
+            // cancellation seals the missing nonce without a grant or claim.
+            let n5=workflow_hash("private fixture expired absent nonce")
+            let past=unix_now().to_u64()-OWNER_PREVIEW_TTL-60
+            let preview5=owner_preview(a,n5,past,.DesktopGesture,a.owner_scope) ?? fail bsqlite.Error.Corrupt
+            assert owner_approve(mut db,preview5,n5,past,.DesktopGesture,a.owner_scope)?
+            assert owner_claim(mut db,a,n5,past,.Executor,a.owner_scope)?
+            let q5=owner_start(mut db,a,n5,past,.Executor,a.owner_scope)? ?? fail bsqlite.Error.Corrupt
+            let job5="$root/${q5.id}"
+            let poll5=owner_frame(mut db,n5,"poll")? ?? fail bsqlite.Error.Corrupt
+            let missing5=verifier_native_exchange(worker,home,poll5) ?? fail bsqlite.Error.Corrupt
+            assert missing5.state=="unknown" && missing5.terminal.is_none() && verifier_path_missing(job5)
+            owner_mark_remote(mut db,n5,"unknown",unix_now().to_u64())?
+            let blocked5=verifier_native_exchange(worker,home,q5) ?? fail bsqlite.Error.Corrupt
+            assert blocked5.state=="blocked" && verifier_path_missing(job5)
+            assert owner_revoke(mut db,a,n5,unix_now().to_u64(),.DesktopGesture)?
+            let cancel5=owner_frame(mut db,n5,"cancel")? ?? fail bsqlite.Error.Corrupt
+            let sealed5=verifier_native_exchange(worker,home,cancel5) ?? fail bsqlite.Error.Corrupt
+            assert sealed5.state=="canceled" && sealed5.terminal.is_some() && sealed5.observation.is_none()
+            assert verifier_path_missing("$job5/grant") && verifier_path_missing("$job5/claimed")
+            assert owner_record_terminal(mut db,a,n5,sealed5,unix_now().to_u64(),.Executor,a.owner_scope)?
+            let ack5=owner_frame(mut db,n5,"ack")? ?? fail bsqlite.Error.Corrupt
+            assert verifier_fixture_ack(worker,home,ack5,root) && verifier_station_slot(root)
+            assert verifier_fixture_owner_ack(mut db,a,n5,worker,home,ack5,root)?
+            let delayed5=verifier_native_exchange(worker,home,q5) ?? fail bsqlite.Error.Corrupt
+            assert delayed5.state=="acknowledged" && verifier_path_missing("$job5/grant") && verifier_path_missing("$job5/claimed")
+
             // The exact source was changed after the preview. The confined
             // reader refuses synchronously before any command snapshot exists;
             // restore only the fixture's original bytes, never restart it.

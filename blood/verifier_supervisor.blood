@@ -177,7 +177,9 @@ priv fn verifier_cancel_station(q:Exchange,root:str,p:VerifyProvision,home:str) 
         if std.json.encode(current)!=std.json.encode(p) {return verifier_dedicated_reply(q,"unknown")}
         if verifier_path_missing(job) {
             let now=unix_now()
-            if now<f.request.issued || now>=f.request.expires {return verifier_dedicated_reply(q,"unknown")}
+            // Expiry forbids execution, not exact reconciliation. An authenticated
+            // cancellation may seal a missing old nonce without launching it.
+            if now<f.request.issued {return verifier_dedicated_reply(q,"unknown")}
             if !verifier_station_slot(root) {return verifier_dedicated_reply(q,"busy")}
             std.sys.Fs.create_dir_mode(job,448u32) ?? return verifier_dedicated_reply(q,"unknown")
             if !verifier_sync_dir(root) {return verifier_dedicated_reply(q,"unknown")}
@@ -213,7 +215,7 @@ fn verifier_dedicated(q:Exchange,cfg:Station,p:VerifyProvision,home:str) -> Opti
     if f.op=="start" {return .Some(verifier_start_station(q,cfg,p,home))}
     if f.op=="cancel" {
         let now=unix_now()
-        if !verifier_station_dirs(home,now>=f.request.issued && now<f.request.expires) {return .Some(verifier_dedicated_reply(q,"unknown"))}
+        if !verifier_station_dirs(home,now>=f.request.issued) {return .Some(verifier_dedicated_reply(q,"unknown"))}
         return .Some(verifier_cancel_station(q,root,p,home))
     }
     if !verifier_station_dirs(home) {return .Some(verifier_dedicated_reply(q,"unknown"))}
