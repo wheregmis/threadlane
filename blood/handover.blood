@@ -213,6 +213,7 @@ fn seat(mut db: bsqlite.Database, s: State, i: u64, j: u64) -> bool needs { std.
         // What the agent asked to read, or has to correct, belongs to the session it is in.
         if r.due > unix_now().to_u64() || r.prompt.starts_with(READ_BACK) || r.prompt.starts_with(SENT_BACK) { return false }
         let target = chat_seat_for(s, p, r)
+        let primary_matches = target.agent == r.agent && target.model == r.model && target.node == r.node && !target.model.is_empty()
         next.agent = target.agent
         next.model = target.model
         next.node = target.node
@@ -226,8 +227,7 @@ fn seat(mut db: bsqlite.Database, s: State, i: u64, j: u64) -> bool needs { std.
                 next.session = compatible_chat_session(s, p, r.role, next.agent, next.model, next.node, r.id)
                 // Approval follows only an eligible configured backup of the
                 // unchanged, already accepted primary recipient.
-                accepted_backup = target.agent == r.agent && target.model == r.model && target.node == r.node &&
-                    !target.model.is_empty() && find_member(s.team,r.role) is .Some(m) && m.agent == r.agent && m.backup == next.agent &&
+                accepted_backup = primary_matches && find_member(s.team,r.role) is .Some(m) && m.agent == r.agent && m.backup == next.agent &&
                     send_starts(s.team,p,r.role,next.agent)
             }
         }

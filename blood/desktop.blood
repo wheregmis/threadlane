@@ -1886,6 +1886,24 @@ test "two separate database connections create one canonical project chat and li
     }
 }
 
+priv fn concurrent_chat_reader(home:str) -> bool needs {std.sys.Fs,std.sys.Clock} {
+    let second = open_store(home) ?? {assert false; return false}
+    defer bsqlite.Database.close(move second)
+    let b = State {projects:[],home:home.clone()}
+    let _ = sync(mut second,mut b) ?? {assert false; return false}
+    b.view.role=LEAD
+    b.projects[0].draft="From window B"
+    assert save_projects("$home/reader-ready", "")
+    let deadline=std.sys.Clock.now()+5000000000
+    while !(std.sys.Fs.exists("$home/writer-held") ?? false) && std.sys.Clock.now()<deadline {std.sys.Clock.sleep(std.time.millis(10))}
+    assert std.sys.Fs.exists("$home/writer-held") ?? false
+    assert save_projects("$home/reader-sending", "")
+    send_chat(mut second,mut b,true) ?? {assert false; return false}
+    assert save_projects("$home/reader-finished", "")
+    assert b.projects[0].draft.is_empty()
+    true
+}
+
 test "concurrent first chat send waits for another connection's uncommitted creation" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Process.Test, std.tasks.PoolTasks } {
         let temp = std.test.TempDir.new_in("/tmp", "threadlane-chat-race-") ?? fail bsqlite.Error.Io
@@ -1896,23 +1914,7 @@ test "concurrent first chat send waits for another connection's uncommitted crea
         add_project(mut first,"/code")?
         assert save_member(mut first, [], Member {name:LEAD,agent:"Codex",model:"gpt-6",mode:3})?.is_empty()
         scope {
-            let contender = fork {
-                let second = open_store(home) ?? {assert false; return false}
-                defer bsqlite.Database.close(move second)
-                let b = State {projects:[],home:home.clone()}
-                let _ = sync(mut second,mut b) ?? {assert false; return false}
-                b.view.role=LEAD
-                b.projects[0].draft="From window B"
-                assert save_projects("$home/reader-ready", "")
-                let deadline=std.sys.Clock.now()+5000000000
-                while !(std.sys.Fs.exists("$home/writer-held") ?? false) && std.sys.Clock.now()<deadline {std.sys.Clock.sleep(std.time.millis(10))}
-                assert std.sys.Fs.exists("$home/writer-held") ?? false
-                assert save_projects("$home/reader-sending", "")
-                send_chat(mut second,mut b,true) ?? {assert false; return false}
-                assert save_projects("$home/reader-finished", "")
-                assert b.projects[0].draft.is_empty()
-                true
-            }
+            let contender = fork {concurrent_chat_reader(home.clone())}
             let deadline=std.sys.Clock.now()+5000000000
             while !(std.sys.Fs.exists("$home/reader-ready") ?? false) && std.sys.Clock.now()<deadline {std.sys.Clock.sleep(std.time.millis(10))}
             assert std.sys.Fs.exists("$home/reader-ready") ?? false
