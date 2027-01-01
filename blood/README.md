@@ -114,7 +114,7 @@ at login, updates and all shortcuts.
 `scripts/bundle-blood.sh` builds `blood/Threadlane.app` for macOS 15 or later.
 `blood/install.sh` installs the latest release in `~/Applications` and links the
 terminal command as `threadlane` in `~/.local/bin`. The Rust app uses the same names, so
-the script stops and says what to remove if it finds that one. **Settings** in the app, or `threadlane update`, looks for a new
+the script stops and says what to remove if it identifies that one. If an existing command cannot be probed or identified, it stops, leaves it unchanged and says how to inspect it. **Settings** in the app, or `threadlane update`, looks for a new
 version and installs it. Both check the project's detached manifest signature
 and the archive checksum before installing. The standalone `install.sh`
 requires the `minisign` CLI (`brew install minisign` on macOS or install the

@@ -136,6 +136,7 @@ jobs:
       - name: Test macOS installer signature continuity
         if: runner.os == 'macOS'
         run: scripts/test-macos-update-identity.sh
+      - run: scripts/test-install-existing-cli.sh
       - run: blood check
       - run: blood lint
       - run: blood test

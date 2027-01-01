@@ -22,8 +22,39 @@ case "$(uname -s)-$(uname -m)" in
 esac
 
 rust() { die "the older Rust version of Threadlane is at $1. Quit it, run 'threadlane hub uninstall' if its hub starts at login, delete $1 and run this again. Your projects stay in ~/.config/threadlane, and 'threadlane import' brings them over"; }
-# This one answers with only a number.
-if [ -e "$bin/threadlane" ]; then case "$("$bin/threadlane" --version 2>/dev/null)" in [0-9]*) ;; *) rust "$bin/threadlane" ;; esac; fi
+numeric_version() {
+  case "$1" in ""|.*|*.|*..*|*[!0-9.]*) return 1 ;; esac
+  case "$1" in *.*.*.*) return 1 ;; esac
+  case "$1" in [0-9]*.[0-9]*.[0-9]*) return 0 ;; esac
+  return 1
+}
+legacy_rust_version() {
+  case "$1" in "threadlane 0.1."*) ;; *) return 1 ;; esac
+  patch=${1#"threadlane 0.1."}
+  case "$patch" in ""|*[!0-9]*|0?*) return 1 ;; esac
+  case "$patch" in [0-9]|[0-9][0-9]) ;; *) return 1 ;; esac
+  [ "$patch" -le 84 ]
+}
+# This one answers with only a number. Probe first, and only give migration
+# instructions for a successful, exact match to the old clap output family.
+existing="$bin/threadlane"
+if [ -L "$existing" ] && [ ! -e "$existing" ]; then
+  die "the existing $existing is a symbolic link that does not resolve; it was left unchanged and nothing was downloaded or installed. Inspect it with: ls -l $existing"
+fi
+if [ -e "$existing" ]; then
+  if out=$("$existing" --version); then status=0; else status=$?; fi
+  if [ "$status" -ne 0 ]; then
+    die "could not probe the existing $existing: --version failed with exit status $status; it was left unchanged and nothing was downloaded or installed. Inspect it with: ls -l $existing; $existing --version"
+  elif numeric_version "$out"; then
+    :
+  elif legacy_rust_version "$out"; then
+    rust "$existing"
+  elif [ -z "$out" ]; then
+    die "could not probe the existing $existing: --version succeeded but printed no version; it was left unchanged and nothing was downloaded or installed. Inspect it with: ls -l $existing; $existing --version"
+  else
+    die "could not identify the existing $existing: --version succeeded but printed an unrecognized version; it was left unchanged and nothing was downloaded or installed. Inspect it with: ls -l $existing; $existing --version"
+  fi
+fi
 if [ "$key" = macos_arm64 ]; then
   if [ "$(plutil -extract CFBundleIdentifier raw -o - "$apps/$name/Contents/Info.plist" 2>/dev/null)" = dev.threadlane.desktop ]; then rust "$apps/$name"; fi
   # The app moves to its new name, and what still runs from the old one would lose its program. Its hub is restarted below.
