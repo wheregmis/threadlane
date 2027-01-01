@@ -38,6 +38,27 @@ priv fn link_pinned_review_task(mut db: bsqlite.Database, s:State, project: u64,
         let other=std.json.decode<AutoReviewOutcome>(text_at(others,i,1)) ?? continue
         if other.queued==child || other.publication_review==child {return false}
     }
+    // A pre-binding public primary verdict is history, not a verified
+    // dependency gate. Only a fresh, currently owned independent review can
+    // replace that legacy primary. Keep the old run and full old receipt.
+    if saved.reviewer_run>0 && saved.public_pin.is_empty() && saved.public_run==0 && spot(p,saved.queued) is .Some(old_at) && review_pin(p.tasks[old_at].base) is .Some((old_repo,old_number,old_head,_)) {
+        let old=p.runs[last_work(p,old_at) ?? return false]
+        if old_repo!=repo || old_number!=number || old_head!=head || saved.reviewed_head!=head || !one_of(["Ready","Not ready"],saved.verdict) || old.id!=saved.reviewer_run || old.id<=author.id || old.live || old.stop || old.status!=DONE || old.role!="Reviewer" || child==saved.queued || !by.live || by.id<=old.id {return false}
+        if saved.publication_review>0 && saved.publication_review!=child && !read_sql(mut db,"SELECT 1 FROM runs WHERE task=? AND live=1 LIMIT 1",[num(saved.publication_review)])?.is_empty() {return false}
+        let archive="retired-public-review:$owner:${saved.reviewer_run}"
+        let receipt=std.json.encode(saved)
+        let kept=read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(archive)])?
+        if !kept.is_empty() && text_at(kept,0,0)!=receipt {return false}
+        set_option(mut db,archive,receipt)?
+        saved.reviewer_run=0
+        saved.reviewed_head=""
+        saved.verdict=""
+        saved.publication_review=0
+        saved.publication_pin=""
+        saved.publication_run=0
+        saved.queued=child
+        // The normal current-primary branch below binds the exact new pin/run.
+    }
     // Never rebind a settled review, or turn a prior exact pinned attempt
     // into a different base/run without starting a new review task.
     let existing=if saved.reviewer_run==0 {saved.queued} else {saved.publication_review}

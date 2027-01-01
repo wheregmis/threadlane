@@ -424,6 +424,40 @@ test "cross-worker published author manual exact PR review links once and resolv
         let wrong="cccccccccccccccccccccccccccccccccccccccc"
         assert !link_pinned_review_task(mut db,s,1,"pull/7/$wrong/$base/acme/repo",review_id,live)?
         assert (std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? AutoReviewOutcome {}).verdict=="Ready"
+        // Simulate an older saved public primary without the newly durable
+        // immutable pin/run. The old verdict is now held rather than trusted.
+        let legacy=done_link.clone()
+        legacy.public_pin=""
+        legacy.public_run=0
+        let legacy_json=std.json.encode(legacy)
+        set_option(mut db,"auto-review-outcome:$task",legacy_json)?
+        let _=sync(mut db,mut s)?
+        assert !finished(s.projects[0],0) && unmet(s.projects[0],spot(s.projects[0],dependent) ?? fail bsqlite.Error.Io)=="T-$task"
+        assert !link_pinned_review_task(mut db,s,1,pin,review_id,live)?
+        // A fresh exact review can replace the primary; it cannot be made
+        // from a completed old run or a forked/moved/foreign observation.
+        let fresh_id=review(mut db,mut s,0,"Reviewer","Review current owned PR again",Run {task:0,agent:"",status:"",prompt:"Review exact published PR."},pin,[])?
+        assert fresh_id>review_id
+        let _=sync(mut db,mut s)?
+        let fresh_at=spot(s.projects[0],fresh_id) ?? fail bsqlite.Error.Io
+        let fresh=s.projects[0].runs[last_work(s.projects[0],fresh_at) ?? fail bsqlite.Error.Io].clone()
+        assert fresh.id>rv.id && fresh.live
+        for bad in [ReviewLive {cross_repo:true,..live.clone()},ReviewLive {base:head.clone(),..live.clone()},ReviewLive {head_branch:"foreign",..live.clone()}] {assert !link_pinned_review_task(mut db,s,1,pin,fresh_id,bad)?}
+        assert link_pinned_review_task(mut db,s,1,pin,fresh_id,live)?
+        let _=sync(mut db,mut s)?
+        let rebound=s.projects[0].tasks[0].review_link ?? fail bsqlite.Error.Io
+        assert rebound.queued==fresh_id && rebound.public_pin==pin && rebound.public_run==fresh.id && rebound.reviewer_run==0 && rebound.verdict.is_empty() && rebound.reviewed_head.is_empty() && !finished(s.projects[0],0)
+        assert option_of(s,"retired-public-review:$task:${rv.id}")==legacy_json
+        // The old completion remains historical and cannot restore authority.
+        record_task_verdict(mut db,rv,good,true)?
+        let _=sync(mut db,mut s)?
+        assert !finished(s.projects[0],0)
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=? WHERE id=?",[txt(DONE),num(fresh.id)])?
+        record_task_verdict(mut db,fresh,good,true)?
+        let _=sync(mut db,mut s)?
+        assert finished(s.projects[0],0) && unmet(s.projects[0],spot(s.projects[0],dependent) ?? fail bsqlite.Error.Io).is_empty()
+        assert (s.projects[0].tasks[0].review_link ?? AutoReviewOutcome {}).reviewer_run==fresh.id
+        assert option_of(s,"retired-public-review:$task:${rv.id}")==legacy_json
     }
 }
 
