@@ -202,6 +202,11 @@ test "verifier protocol is disjoint and journal refusal never executes or replay
             let denied=worker_sync(g,cfg,root,["Codex"]) ?? fail bsqlite.Error.Io
             let ds=denied.verifier ?? fail bsqlite.Error.Io
             assert ds.state=="unauthorized" && verifier_update_shape(g,denied)
+            for version in [50u64,51] {
+                let stale=denied.clone()
+                stale.version=version
+                assert !verifier_update_shape(g,stale)
+            }
             assert !(std.sys.Fs.exists(at) ?? true)
         }
         let poll=f.clone()
