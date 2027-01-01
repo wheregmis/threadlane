@@ -113,7 +113,9 @@ fn conversation_node(p: Project, role: str, agent: str) -> str { chat_prior_node
 fn chat_prior_node(p: Project, role: str, agent: str, but: u64) -> str {
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.id == but || r.publish || !in_talk(p, r) { continue }
+        // Reseating an existing turn must never take the route of a later
+        // queued turn. A fresh composer (but == 0) still sees the latest.
+        if (but > 0 && r.id >= but) || r.publish || !in_talk(p, r) { continue }
         if !r.node.is_empty() && (!role.is_empty() || r.agent == agent) && r.role == role { return r.node.clone() }
     }
     ""

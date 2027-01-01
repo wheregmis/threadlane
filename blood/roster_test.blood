@@ -25,6 +25,7 @@ test "fresh and resumed leads are offered roles on another machine" {
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
         mixed_board(mut db)?
+        set_option(mut db,"model:Codex","gpt-6")?
         for kind in [CHAT, GOAL] {
             let id = add_task(mut db, 1, "Ask the team", kind, [])?
             let s = State { projects: [], home: "/board", links: "/board" }
@@ -35,7 +36,7 @@ test "fresh and resumed leads are offered roles on another machine" {
                 assert save_member(mut db, [], Member { name: "Reporter", agent: agent.clone(), mode: 1 })?.is_empty()
                 set_option(mut db, role_key(1, "Reporter"), node)?
                 let session = if resumed { "same-session" } else { "" }
-                let run = enqueue(mut db, id, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "worker-8", session: session.clone(), prompt: "Delegate" })?
+                let run = enqueue(mut db, id, Run { task: 0, agent: "Codex", role: LEAD, model: "gpt-6", status: "", node: "worker-8", session: session.clone(), prompt: "Delegate" })?
                 hub_step(mut db, mut s)?
                 let job = text_at(read_sql(mut db, "SELECT job FROM runs WHERE id = ?", [num(run)])?, 0, 0)
                 let ticket = read_ticket(job) ?? fail bsqlite.Error.Io
