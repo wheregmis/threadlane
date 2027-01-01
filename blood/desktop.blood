@@ -976,6 +976,19 @@ priv fn pick_export(name: str) -> str needs { std.sys.Process, std.sys.Stdio, ui
     paths[0].clone()
 }
 
+/// A person-selected workflow template file. No repository file starts work.
+priv fn pick_workflow_import() -> str needs { std.sys.Process, std.sys.Stdio, ui.desktop.Host } {
+    let picked=if std.os.macos() {ui.desktop.open_files(ui.desktop.OpenFileOptions {title:.Some("Import workflow template"),prompt:.Some("Import"),allowed_extensions:["yaml","yml","json"]}) ?? .None} else {linux_pick(["--title=Import workflow template","--file-filter=Workflow templates | *.yaml *.yml *.json"])}
+    let paths=picked ?? return ""
+    if paths.len()!=1 {""} else {paths[0].clone()}
+}
+
+priv fn pick_workflow_export() -> str needs { std.sys.Process, std.sys.Stdio, ui.desktop.Host } {
+    if std.os.macos() {return (ui.desktop.save_file(ui.desktop.SaveFileOptions {title:.Some("Export workflow YAML"),prompt:.Some("Export"),default_name:.Some("workflow.yaml")}) ?? .None) ?? ""}
+    let paths=linux_pick(["--save","--filename=workflow.yaml","--title=Export workflow YAML"]) ?? return ""
+    if paths.len()!=1 {""} else {paths[0].clone()}
+}
+
 /// Images for the next message, or none.
 priv fn pick_pictures() -> Vec<str> needs { std.sys.Process, std.sys.Stdio, ui.desktop.Host } {
     let picked = if std.os.macos() { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose images"), prompt: .Some("Attach"), allows_multiple: true, allowed_extensions: ["png", "jpg", "jpeg", "gif", "webp"] }) ?? .None } else { linux_pick(["--title=Choose an image"]) }
@@ -1250,6 +1263,17 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             }
             if msg is .Go(_) || msg is .Pick(_) || msg is .Space(_) || msg is .WorkflowNew(_) {verifier_preview_clear(mut state,mut verifier_lookup,mut verifier_buf)}
             if msg is .SyncModels && away is .Some(_) { state.sync_until[state.view.agent] = std.sys.Clock.now() + MODEL_WAIT }
+            if away.is_none() && msg is .WorkflowStep(action,id) && (action=="import-template" || action=="export-template") {
+                if state.view.page!=.Workflows || state.project>=state.projects.len() || linked(state).is_some() || state.projects[state.project].gone_as>0 {state.view.notice="Open an active local project first.";return}
+                if action=="import-template" {
+                    let file=pick_workflow_import()
+                    if !file.is_empty() {import_visual_workflow_path(mut state,file)}
+                } else {
+                    let file=pick_workflow_export()
+                    if !file.is_empty() {export_visual_workflow_path(mut state,id,file)}
+                }
+                return
+            }
             if away.is_none() && msg is .WorkflowStep(action,id) && (action.starts_with("review-link:") || action.starts_with("enable-link:") || action == "cancel-link") {
                 let repo = github_repo(state.projects[state.project].directory)
                 review_link_action(mut db,mut state,action,id,repo) catch { e => state.view.notice = bsqlite.error_text(e) }

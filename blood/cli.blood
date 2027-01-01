@@ -10,8 +10,9 @@ const HELP: str = "Threadlane
                                              Add a task for this folder
   threadlane goal TEXT AGENT [--on MACHINE]  Give a goal to a lead. Auto can start an eligible plan
   threadlane chat TEXT AGENT [--on MACHINE]  Talk to the lead about this folder. It can also change and start tasks
-  threadlane workflow template | preview TEMPLATE GOAL | create TEMPLATE GOAL
-                                             Reuse a staged workflow (TEMPLATE is software or a JSON file)
+  threadlane workflow template [json|yaml] | preview TEMPLATE GOAL | create TEMPLATE GOAL
+                                             Reuse a staged workflow (TEMPLATE is software, JSON or YAML)
+  threadlane workflow export W-1 [json|yaml]  Export the pinned template only
   threadlane workflow status | start | review W-1
                                              Inspect, start the next stage, or request the final review
   threadlane tasks [--all]                   List this folder's tasks, or also those in the archive
