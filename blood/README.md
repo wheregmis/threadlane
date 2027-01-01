@@ -144,7 +144,7 @@ Application identity, there are two explicit local options:
 - Build a reviewed release checkout with `SIGN="<your existing identity>" scripts/bundle-blood.sh`.
 - Stage an official release archive after verifying its detached manifest
   signature and checksum (requires `minisign` and Python 3):
-  `CURRENT=/Applications/Threadlane.app SIGN="<your existing identity>" scripts/sign-local-macos-release.sh 0.3.1 "$HOME/Threadlane-personal.app"`.
+  `CURRENT=/Applications/Threadlane.app SIGN="<your existing identity>" scripts/sign-local-macos-release.sh 0.3.2 "$HOME/Threadlane-personal.app"`.
 
 The second command signs only the verified staged archive using your existing
 keychain identity, signs the nested helper first, checks the result, and never
