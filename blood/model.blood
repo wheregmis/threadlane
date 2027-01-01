@@ -393,16 +393,35 @@ fn select_project(mut s: State, index: u64) {
     navigate(mut s, .Tasks)
 }
 
-/// The Chat of the open project, at its newest message.
-fn open_chat(mut s: State) {
+fn open_chat_keep(mut s: State, keep: bool) {
     let first = s.view.page != .Chat
-    // Someone who has started to write has chosen already.
-    let keep = !s.projects[s.project].draft.is_empty()
     if first { enter_chat(mut s, keep) }
     navigate(mut s, .Chat)
     show_latest(mut s)
     meet(mut s, keep)
     if first { s.view.greeted = chosen(s) }
+}
+
+/// The Chat of the open project, at its newest message.
+fn open_chat(mut s: State) {
+    // Someone who has started to write has chosen already.
+    let keep = !s.projects[s.project].draft.is_empty()
+    open_chat_keep(mut s, keep)
+}
+
+/// Turn directly to another eligible project's Chat from the phone header.
+/// Each project keeps its own draft and history; the previous project's
+/// transient chat identity never leaks into the target conversation.
+fn switch_chat_project(mut s: State, index: u64) {
+    if index >= s.projects.len() || s.projects[index].gone_as != 0 || s.projects[index].directory.is_empty() || index == s.project { return }
+    select_project(mut s, index)
+    s.view.talker = ""
+    s.view.doer = ""
+    s.view.doer_picks = []
+    s.view.greeted = ""
+    s.view.role = ""
+    s.view.agent = 0
+    open_chat_keep(mut s, false)
 }
 
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
@@ -672,6 +691,11 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             cmds.focus(chat_column().child("composer").child("chat-entry").child("text"))
         }
         .Pick(index) => {
+            // On a linked phone, Home uses the same safe project switch as the Chat header.
+            if index < s.projects.len() && index != s.project && !s.desktop && linked(s).is_some() && s.projects[index].gone_as == 0 && !s.projects[index].directory.is_empty() {
+                switch_chat_project(mut s, index)
+                return
+            }
             select_project(mut s, index)
             // An archived project takes no messages, so it opens on its tasks.
             if s.projects[index].gone_as == 0 { on(mut s, .Go(.Chat), mut cmds) }
