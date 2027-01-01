@@ -213,6 +213,10 @@ const GH_ALLOWED: [str; 6] = [
     "run list view rerun cancel delete"
     "workflow list view run enable disable"
 ]
+// Explicit compatible fields avoid old gh's implicit Projects (classic) query.
+const GH_PR_VIEW_FIELDS: str = "number,title,body,state,isDraft,headRefOid,baseRefName,comments,reviews,url"
+const GH_ISSUE_VIEW_FIELDS: str = "number,title,body,state,labels,comments,url"
+const GH_VIEW_GUIDANCE: str = "Use explicit portable GitHub CLI reads: gh pr view NUMBER --json $GH_PR_VIEW_FIELDS; gh issue view NUMBER --json $GH_ISSUE_VIEW_FIELDS; gh pr checks NUMBER for CI. Avoid --comments or default view output on older gh, and do not require closingIssuesReferences or stateReason: they may be unsupported. Missing, failed or truncated evidence is unknown, not empty or passed. If a decision depends on it, leave that item unresolved."
 const GH_ONLY: str = "It runs gh issue, pr, label, release, run and workflow commands, not gh api. Files are in the project's folder."
 // These read a file or the environment, open a browser or an editor, or name another repository.
 const GH_FLAGS: [str; 18] = ["--jq", "-q", "--", "--repo", "--hostname", "--web", "--editor", "--body-file", "--notes-file", "--template", "--field", "--checkout", "--recover", "-R", "-w", "-e", "-F", "-T"]
@@ -223,7 +227,7 @@ const DEED_FORM: str = "If the work needs a change on GitHub, do not make it you
 ```threadlane
 {\"github\":[{\"act\":\"comment\",\"number\":7,\"text\":\"Markdown\"}]}
 ```
-For a workflow job that ended before execution, read gh run view RUN --json attempt,headSha,jobs for the exact job databaseId, attempt and SHA, then use {\"act\":\"retry_job\",\"number\":123,\"at\":\"FULL_COMMIT_SHA\",\"args\":[\"JOB_ID\",\"RUN_ATTEMPT\"]} by itself. GitHub may also run downstream jobs, including publication; disclose that in your request. The other acts are {\"act\":\"issue\",\"title\":\"\",\"text\":\"\"}, {\"act\":\"label\",\"number\":7,\"labels\":[],\"remove\":[]}, {\"act\":\"ready\",\"number\":7}, {\"act\":\"merge\",\"number\":7,\"method\":\"squash\"}, {\"act\":\"close\",\"number\":7}, {\"act\":\"reopen\",\"number\":7}, {\"act\":\"edit\",\"number\":7,\"title\":\"\",\"text\":\"\",\"base\":\"\"} with only what changes, {\"act\":\"assign\",\"number\":7,\"people\":[],\"remove\":[]}, {\"act\":\"review\",\"number\":7,\"people\":[]}, {\"act\":\"resolve\",\"number\":7,\"comments\":[],\"text\":\"What you did\"} for review comments by number, {\"act\":\"tag\",\"tag\":\"v1.0\",\"at\":\"main\"} {\"act\":\"report\",\"to\":\"owner/name\",\"title\":\"\",\"text\":\"\"} for an issue in a repository that is not this project's, such as a dependency with a bug, written for people who know nothing of this project, and, for anything else, {\"act\":\"gh\",\"args\":[\"issue\",\"lock\",\"7\"]}. $GH_ONLY A block with only gh requests that read, such as [\"pr\",\"list\"], [\"pr\",\"checks\",\"7\"] or [\"issue\",\"view\",\"7\",\"--comments\"], is done at once and you can go on. Leave out --search, which asks the person first, and --jq, which is refused. You hear what happened at the start of your next message. Add \"resume\":true beside \"github\" only if you have more to do as soon as it is done. A block holds a question, tasks or GitHub requests, never two of them."
+For a workflow job that ended before execution, read gh run view RUN --json attempt,headSha,jobs for the exact job databaseId, attempt and SHA, then use {\"act\":\"retry_job\",\"number\":123,\"at\":\"FULL_COMMIT_SHA\",\"args\":[\"JOB_ID\",\"RUN_ATTEMPT\"]} by itself. GitHub may also run downstream jobs, including publication; disclose that in your request. The other acts are {\"act\":\"issue\",\"title\":\"\",\"text\":\"\"}, {\"act\":\"label\",\"number\":7,\"labels\":[],\"remove\":[]}, {\"act\":\"ready\",\"number\":7}, {\"act\":\"merge\",\"number\":7,\"method\":\"squash\"}, {\"act\":\"close\",\"number\":7}, {\"act\":\"reopen\",\"number\":7}, {\"act\":\"edit\",\"number\":7,\"title\":\"\",\"text\":\"\",\"base\":\"\"} with only what changes, {\"act\":\"assign\",\"number\":7,\"people\":[],\"remove\":[]}, {\"act\":\"review\",\"number\":7,\"people\":[]}, {\"act\":\"resolve\",\"number\":7,\"comments\":[],\"text\":\"What you did\"} for review comments by number, {\"act\":\"tag\",\"tag\":\"v1.0\",\"at\":\"main\"} {\"act\":\"report\",\"to\":\"owner/name\",\"title\":\"\",\"text\":\"\"} for an issue in a repository that is not this project's, such as a dependency with a bug, written for people who know nothing of this project, and, for anything else, {\"act\":\"gh\",\"args\":[\"issue\",\"lock\",\"7\"]}. $GH_ONLY A block with only gh requests that read, such as [\"pr\",\"list\"], [\"pr\",\"checks\",\"7\"] or [\"issue\",\"view\",\"7\",\"--json\",\"$GH_ISSUE_VIEW_FIELDS\"], is done at once and you can go on. Leave out --search, which asks the person first, and --jq, which is refused. You hear what happened at the start of your next message. Add \"resume\":true beside \"github\" only if you have more to do as soon as it is done. A block holds a question, tasks or GitHub requests, never two of them."
 const PULL_FORM: str = " Your changes are committed for you when you end your reply, so leave them uncommitted. To push your branch and open its draft pull request, or update the one it has, use {\"act\":\"pull_request\",\"title\":\"\",\"text\":\"\"}. Routine publication stops before asking if the branch conflicts with the base; repair it and request again. Only for an intentionally conflicting WIP draft, add \"wip\":true, which shows a separate explicit owner decision with the conflict paths. To choose a different published base for a new draft in this repository, include \"base\" and explain the change in the request. If the original draft cannot be fast-forwarded, only request a separate replacement by including \"replace\" with its PR number and explaining why it should stay open. To show an image such as a screenshot on a pull request, save it under $IMAGES_DIR/ in your folder, which is never committed, and use {\"act\":\"image\",\"number\":7,\"file\":\"$IMAGES_DIR/a.png\",\"text\":\"What it shows\"}. After a pull_request act in the same block, leave out the number to show it there."
 
 /// Why a request cannot be used, or empty. Workers check again, because a ticket is only a file.
@@ -1051,6 +1055,17 @@ fn gh_reason(output: str) -> str {
     "GitHub CLI failed without a diagnostic."
 }
 
+// Only add static recovery guidance to a known compatibility diagnostic.
+// Keep the original failure and exact deed; never run a substitute read here.
+priv fn gh_view_failure_hint(d:Deed,reason:str) -> str {
+    if d.act!="gh" || d.args.len()<2 || d.args[1]!="view" {return ""}
+    let lower=reason.lower()
+    let projects=lower.contains("projects") && lower.contains("classic") && lower.contains("deprecat")
+    let unsupported=lower.contains("unknown json field") || lower.contains("unknown field") || lower.contains("unsupported field")
+    let fields=if d.args[0]=="pr" && (projects || (unsupported && lower.contains("closingissuesreferences"))) {GH_PR_VIEW_FIELDS.clone()} else if d.args[0]=="issue" && (projects || (unsupported && lower.contains("statereason"))) {GH_ISSUE_VIEW_FIELDS.clone()} else {return ""}
+    "\nCompatible read: gh ${d.args[0]} view NUMBER --json $fields. Request it separately with the same number; omitted or failed evidence remains unknown."
+}
+
 priv fn has(row: std.json.Cursor, key: str) -> bool {
     let _ = row.field(key) ?? return false
     true
@@ -1500,7 +1515,7 @@ priv fn perform_with_gh(home: str, t: Ticket, q: Request, copies: Vec<Part>, pro
         if r.status != DONE {
             for url in opened_pulls(r.output) { rows.push("$PULL_LINE$url") }
             let reason = if d.act == "pull_request" { publish_problem(r.output) } else { gh_reason(r.output) }
-            rows.push("Failed: ${deed_words(d).lines()[0]}\n$reason")
+            rows.push("Failed: ${deed_words(d).lines()[0]}\n$reason${gh_view_failure_hint(d,reason)}")
             if independent { failed = true; continue }
             if i + 1 < t.deeds.len() { rows.push("The rest was not done:\n${deeds_text(t.deeds[i + 1..t.deeds.len()].to_vec())}") }
             return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n"), images_sent: images_sent.clone() }
@@ -2180,6 +2195,39 @@ test "PR checks keep independent GitHub reads and stop before writes" {
             calls = "$calls${std.text.join(first.args, " ")} --repo acme/repo\n"
         }
         assert (std.sys.Fs.read_text("$dir/calls") ?? "") == calls
+    }
+}
+
+test "portable inventory GitHub view guidance preserves real failed receipts and scope" {
+    let pr=Deed {act:"gh",args:["pr","view","7","--json",GH_PR_VIEW_FIELDS]}
+    let issue=Deed {act:"gh",args:["issue","view","8","--json",GH_ISSUE_VIEW_FIELDS]}
+    assert stays_here([pr.clone(),issue.clone()]) && deeds_problem([pr.clone(),issue.clone()]).is_empty()
+    assert !stays_here([Deed {act:"gh",args:["pr","view","7","--json",GH_PR_VIEW_FIELDS,"--repo","outside/repo"]}])
+    assert gh_view_failure_hint(pr,"access denied").is_empty()
+    assert gh_view_failure_hint(pr,"unknown flag: --bad").is_empty()
+    assert gh_view_failure_hint(Deed {act:"gh",args:["issue","close","8"]},"Unknown JSON field: stateReason").is_empty()
+    provide {std.sys.Host} {
+        let tmp=std.test.TempDir.with_prefix("threadlane-portable-gh-")?
+        defer tmp.close_quiet()
+        let dir=tmp.path().clone()
+        let fake="$dir/gh"
+        assert save_projects(fake,"#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$*\" >> calls\ncase \"$$1 $$2 $$3 $$4 $$5\" in\n'pr view 7 --comments --repo') echo 'GraphQL: Projects (classic) is being deprecated' >&2; exit 1;;\n'pr view 7 --json closingIssuesReferences') echo 'Unknown JSON field: closingIssuesReferences' >&2; exit 1;;\n'issue view 8 --json stateReason') echo 'Unknown JSON field: stateReason' >&2; exit 1;;\n'pr view 7 --json $GH_PR_VIEW_FIELDS') echo '{\"number\":7,\"state\":\"OPEN\"}';;\n'issue view 8 --json $GH_ISSUE_VIEW_FIELDS') echo '{\"number\":8,\"state\":\"OPEN\"}';;\n*) exit 99;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status==DONE
+        let target=Seen {dir:dir.clone(),repo:"acme/repo"}
+        let old=[Deed {act:"gh",args:["pr","view","7","--comments"]},Deed {act:"gh",args:["pr","view","7","--json","closingIssuesReferences"]},Deed {act:"gh",args:["issue","view","8","--json","stateReason"]}].to_vec()
+        let t=Ticket {node:"test",agent:0,prompt:"",deeds:old.clone()}
+        let q=Request {seen:[target.clone(),target.clone(),target.clone()]}
+        let failed=perform_with_gh(dir,t,q,[],fake)
+        assert failed.status==DEED_FAILED && failed.output.contains("Projects (classic) is being deprecated") && failed.output.contains("Unknown JSON field: closingIssuesReferences") && failed.output.contains("Unknown JSON field: stateReason")
+        assert failed.output.contains("gh pr view NUMBER --json $GH_PR_VIEW_FIELDS") && failed.output.contains("gh issue view NUMBER --json $GH_ISSUE_VIEW_FIELDS") && failed.output.contains("evidence remains unknown")
+        // The old reads remain failed and no substitute read ran implicitly.
+        let calls="pr view 7 --comments --repo acme/repo\npr view 7 --json closingIssuesReferences --repo acme/repo\nissue view 8 --json stateReason --repo acme/repo\n"
+        assert (std.sys.Fs.read_text("$dir/calls")??"")==calls
+        t.deeds=[pr.clone(),issue.clone()]
+        q.seen=[target.clone(),target.clone()]
+        let observed=perform_with_gh(dir,t,q,[],fake)
+        assert observed.status==DONE && observed.output.contains("{\"number\":7,\"state\":\"OPEN\"}") && observed.output.contains("{\"number\":8,\"state\":\"OPEN\"}")
+        assert (std.sys.Fs.read_text("$dir/calls")??"")=="${calls}pr view 7 --json $GH_PR_VIEW_FIELDS --repo acme/repo\nissue view 8 --json $GH_ISSUE_VIEW_FIELDS --repo acme/repo\n"
     }
 }
 

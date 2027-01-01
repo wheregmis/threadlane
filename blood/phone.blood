@@ -433,6 +433,20 @@ priv fn phone_header(s: State, mut v: ui.View<Msg>) {
     if board && s.view.page == .Tasks && s.task is .Some(_) { return }
     let p = s.projects[s.project]
     let name = if s.view.creating { "New task" } else { page_words(s.view.page).0 }
+    // Chat switches projects right here on the phone, without a trip through Home.
+    if board && s.view.page == .Chat && !s.desktop {
+        v.col("header", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.row("title", ui.Box { align: .Center, gap: 10.0, h: .Fixed(40.0) }) { mut v =>
+                v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("name", name, face(mut v, 24.0, ui.FACE_BOLD, INK))
+                    v.describe_heading()
+                }
+                if p.gone_as == 0 { button(mut v, "New task", "plus", "New task", .Accent, .NewTask) }
+            }
+            chat_project_menu(s, mut v)
+        }
+        return
+    }
     v.row("header", ui.Box { align: .Center, gap: 10.0, h: .Fixed(46.0) }) { mut v =>
         v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
             v.text("name", name, face(mut v, 24.0, ui.FACE_BOLD, INK))
@@ -683,6 +697,181 @@ test "a phone takes in the Mac's board, and a press is done there" {
         let _ = run_sql(mut p.db, "DROP TABLE machines", [])?
         let read = sync_copy(mut p.db, mut p.a.s) catch { e => { p.a.s.view.notice = bsqlite.error_text(e); true } }
         assert read && p.a.s.projects.len() == 1
+    }
+}
+
+priv fn phone_chat_switch_state(light: bool) -> State {
+    State {
+        now: 1000, light, space: MAIN,
+        spaces: [Space { name: MAIN, host: THE_MAC }],
+        projects: [
+            Project { id: 1, directory: "/fictional/shop", title: "Shop", draft: "Unsent shop draft",
+                tasks: [Task { id: 10, text: "Shop chat", kind: CHAT }],
+                runs: [Run { id: 100, task: 0, agent: "Codex", role: "Architect", node: "Local", status: DONE, at: 10, prompt: "Shop question", output: "Shop reply" }] },
+            Project { id: 2, directory: "/fictional/ops", title: "Ops", draft: "Unsent ops draft",
+                tasks: [Task { id: 20, text: "Ops chat", kind: CHAT }],
+                runs: [Run { id: 200, task: 0, agent: "Claude", role: "Reporter", node: "Local", status: DONE, at: 10, prompt: "Ops question", output: "Ops reply" }] },
+            Project { id: 3, directory: "/fictional/old", title: "Archived", gone_as: ARCHIVED },
+            Project { id: 4, directory: "", title: "No folder" },
+            Project { id: 5, directory: "/fictional/gone", title: "Deleted", gone_as: DELETED }
+        ],
+        team: [Member { name: "Architect", agent: "Codex", model: "gpt-6" }, Member { name: "Reporter", agent: "Claude", model: "opus" }],
+        options: [Choose { name: "lead:1", value: "Architect" }, Choose { name: "lead:2", value: "Reporter" }]
+    }
+}
+
+priv fn phone_chat_look(mut scene: ui.Scene<Msg>, s: State, mut sh: ui.Window) needs { ui.WindowHost } {
+    for _ in 0..4u64 { scene.invalidate(); let _ = scene.step_host_with(s, mut sh, draw) }
+}
+
+priv fn phone_chat_press(mut s: State, mut scene: ui.Scene<Msg>, id: ui.Id) {
+    let .Some(rect) = scene.rect_of(id) else { assert false; return }
+    let x = rect.x + rect.w / 2.0
+    let y = rect.y + rect.h / 2.0
+    for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] {
+        scene.input_with(mut s, ev, |a, mut v| draw(a, mut v), |mut a, move msg, move cmds| {
+            on(mut a, move msg, mut cmds)
+            move cmds
+        })
+    }
+}
+
+priv fn phone_chat_label(scene: ui.Scene<Msg>, words: str) -> bool {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let gone: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = scene.a11y.pack_full(mut nodes, mut gone, mut bytes)
+    for n in nodes {
+        let text = std.bytes.to_str(bytes.view_of()[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()]) ?? ""
+        if text == words || text.starts_with("$words,") { return true }
+    }
+    false
+}
+
+priv fn phone_chat_copy(scene: ui.Scene<Msg>, words: str, width: f32, height: f32) -> bool {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let gone: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = scene.a11y.pack_full(mut nodes, mut gone, mut bytes)
+    for n in nodes {
+        let text = std.bytes.to_str(bytes.view_of()[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()]) ?? ""
+        if !text.contains(words) { continue }
+        let x = n.x
+        let y = n.y
+        let up = n.parent
+        for _ in 0..nodes.len() {
+            let next = 0u64
+            for parent in nodes { if parent.id == up { x += parent.x; y += parent.y; next = parent.parent } }
+            if next == 0 { break }
+            up = next
+        }
+        if x >= 0.0 && y >= 0.0 && n.w > 0.0 && n.h > 0.0 && x + n.w <= width + 0.5 && y + n.h <= height + 0.5 { return true }
+    }
+    false
+}
+
+test "linked phone Chat switches projects directly at 320 and 390 in dark and light" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
+        for (width, height) in [(320.0f32, 812.0f32), (390.0, 844.0)] {
+            for light in [false, true] {
+                let s = phone_chat_switch_state(light)
+                open_chat(mut s)
+                assert s.view.page == .Chat && s.project == 0 && chosen(s) == "Architect"
+                let sh = ui.Window.open(width, height, "Threadlane", if light { .Light } else { .Dark }, .Headless)
+                defer sh.close()
+                let scene = ui.Scene.open<Msg>(4096, width, height)
+                let header = ui.key("window").child("middle").child("project").child("header")
+                let switcher = header.child("projects").child("open").child("action")
+                let rows = header.child("projects").child("list").child("find").child("rows")
+                phone_chat_look(mut scene, s, mut sh)
+                assert scene.control(switcher) is .Some(_)
+                let rect = scene.rect_of(switcher) ?? { assert false; ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+                assert rect.w >= 44.0 && rect.h >= 44.0 && rect.x >= 0.0 && rect.y >= 0.0 && rect.x + rect.w <= width + 0.5 && rect.y + rect.h <= height + 0.5
+                assert phone_chat_label(scene, "Project, Shop") && phone_chat_copy(scene, "Shop question", width, height) && phone_chat_copy(scene, "Shop reply", width, height)
+                assert !phone_chat_copy(scene, "Ops question", width, height)
+                // Open in place, without leaving Chat for Home.
+                phone_chat_press(mut s, mut scene, switcher)
+                assert s.view.menu.kind == CHAT_PROJECT && s.view.page == .Chat && chosen(s) == "Architect"
+                phone_chat_look(mut scene, s, mut sh)
+                assert offered(s) == ["1", "2"]
+                assert scene.control(rows.child("row0").child("action")) is .Some(_) && scene.control(rows.child("row1").child("action")) is .Some(_)
+                assert !phone_chat_label(scene, "Archived") && !phone_chat_label(scene, "No folder") && !phone_chat_label(scene, "Deleted")
+                let row = rows.child("row1").child("action")
+                let rr = scene.rect_of(row) ?? { assert false; ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+                assert rr.x >= 0.0 && rr.y >= 0.0 && rr.x + rr.w <= width + 0.5 && rr.y + rr.h <= height + 0.5
+                // Selecting Ops updates the conversation, its lead identity, composer and route while keeping both drafts.
+                phone_chat_press(mut s, mut scene, row)
+                phone_chat_look(mut scene, s, mut sh)
+                assert s.project == 1 && s.view.page == .Chat && s.view.menu.kind == 0 && chosen(s) == "Reporter"
+                assert s.projects[0].draft == "Unsent shop draft" && s.projects[1].draft == "Unsent ops draft"
+                assert phone_chat_copy(scene, "Ops question", width, height) && phone_chat_copy(scene, "Ops reply", width, height)
+                assert !phone_chat_copy(scene, "Shop question", width, height) && !phone_chat_copy(scene, "Shop reply", width, height)
+                assert phone_chat_label(scene, "Project, Ops") && phone_chat_copy(scene, "Message Reporter", width, height)
+                let wish = wish_of(s, .Submit)
+                assert wish.at.project == 2 && wish.draft == "Unsent ops draft" && wish.view.page == .Chat && wish.msg is .Submit
+                // Back on Shop, its own history and draft return with its own identity; Ops draft is untouched.
+                phone_chat_press(mut s, mut scene, switcher)
+                phone_chat_look(mut scene, s, mut sh)
+                phone_chat_press(mut s, mut scene, rows.child("row0").child("action"))
+                phone_chat_look(mut scene, s, mut sh)
+                assert s.project == 0 && chosen(s) == "Architect" && s.projects[0].draft == "Unsent shop draft" && s.projects[1].draft == "Unsent ops draft"
+                assert phone_chat_copy(scene, "Shop question", width, height) && !phone_chat_copy(scene, "Ops question", width, height)
+                assert phone_chat_label(scene, "Project, Shop") && phone_chat_copy(scene, "Message Architect", width, height)
+                let wish = wish_of(s, .Submit)
+                assert wish.at.project == 1 && wish.draft == "Unsent shop draft"
+            }
+        }
+    }
+}
+
+test "linked phone project switches persist each draft and route messages to the selected project" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Net.Live } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/fictional/shop")?
+        add_project(mut db, "/fictional/ops")?
+        let s = State { projects: [], home: "/board", space: MAIN, spaces: [Space { name: MAIN, host: THE_MAC }] }
+        let _ = sync(mut db, mut s)?
+        s.team = [Member { name: "Architect", agent: "Codex", model: "gpt-6" }, Member { name: "Reporter", agent: "Claude", model: "opus" }]
+        s.options = [Choose { name: "lead:1", value: "Architect" }, Choose { name: "lead:2", value: "Reporter" }]
+        assert s.projects.len() == 2 && s.projects[0].id == 1 && s.projects[1].id == 2
+        s.projects[0].draft = "Shop draft"
+        s.projects[1].draft = "Ops draft"
+        save_drafts(mut db, DraftText { id: 1, chat: "", task: "" }, s.projects[0])?
+        save_drafts(mut db, DraftText { id: 2, chat: "", task: "" }, s.projects[1])?
+        // As in phone_event: the press switches locally first, then the old project's draft is saved and the action drains locally.
+        let old = s.project
+        let before = draft_text(s.projects[old])
+        on(mut s, .Menu(CHAT_PROJECT, 0), mut ui.Cmds.new<Msg>())
+        on(mut s, .MenuPick("2"), mut ui.Cmds.new<Msg>())
+        save_drafts(mut db, before, s.projects[old])?
+        act(mut db, mut s, .MenuPick("2"))?
+        assert s.project == 1 && s.view.page == .Chat && chosen(s) == "Reporter"
+        assert text_at(db.query("SELECT draft FROM projects WHERE id = 1")?, 0, 0) == "Shop draft"
+        assert text_at(db.query("SELECT draft FROM projects WHERE id = 2")?, 0, 0) == "Ops draft"
+        // Typing in the selected project updates only that project's saved draft.
+        let old = s.project
+        let before = draft_text(s.projects[old])
+        on(mut s, .Edit("Changed ops draft"), mut ui.Cmds.new<Msg>())
+        save_drafts(mut db, before, s.projects[old])?
+        assert s.projects[0].draft == "Shop draft" && s.projects[1].draft == "Changed ops draft"
+        assert text_at(db.query("SELECT draft FROM projects WHERE id = 1")?, 0, 0) == "Shop draft"
+        assert text_at(db.query("SELECT draft FROM projects WHERE id = 2")?, 0, 0) == "Changed ops draft"
+        // Home selection uses the same safe switch and restores Shop's own identity and draft.
+        on(mut s, .Go(.Home), mut ui.Cmds.new<Msg>())
+        let old = s.project
+        let before = draft_text(s.projects[old])
+        on(mut s, .Pick(0), mut ui.Cmds.new<Msg>())
+        save_drafts(mut db, before, s.projects[old])?
+        assert s.project == 0 && s.view.page == .Chat && chosen(s) == "Architect"
+        assert s.projects[0].draft == "Shop draft" && s.projects[1].draft == "Changed ops draft"
+        on(mut s, .Pick(1), mut ui.Cmds.new<Msg>())
+        assert s.project == 1 && chosen(s) == "Reporter"
+        let wish = wish_of(s, .Submit)
+        assert wish.at.project == 2 && wish.draft == "Changed ops draft" && wish.view.page == .Chat
+        assert text_at(db.query("SELECT draft FROM projects WHERE id = 1")?, 0, 0) == "Shop draft"
+        assert text_at(db.query("SELECT draft FROM projects WHERE id = 2")?, 0, 0) == "Changed ops draft"
     }
 }
 
