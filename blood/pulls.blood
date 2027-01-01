@@ -738,6 +738,17 @@ test "a terminal owned PR moves the task display to Merged without releasing req
         assert state(p,k)=="In review · blocked" && !finished(p,k) && unmet(p,j)=="T-$task"
         let info=task_displays(p,unix_now(),s)[k]
         assert info.status=="Merged" && info.lane==3 && info.dependency.contains("stale or unverified") && info.dependency.contains("still wait for review")
+        // Actual native scene, not just a computed badge: the board and
+        // selected task both render the reconciled label and honest detail.
+        let shown=s.clone()
+        shown.desktop=true;shown.space=MAIN;shown.spaces=[Space {name:MAIN}];shown.view.page=.Tasks;shown.task=.None
+        let scene=ui.Scene.open<Msg>(4096,1600.0,1100.0)
+        let sh=ui.Window.headless(.Dark)
+        let _=scene.step_with(shown,mut sh,ui.OutlineText {},draw)
+        assert find_label(scene,"Merged",1100.0).is_some()
+        shown.task=.Some(k)
+        scene.invalidate();let _=scene.step_with(shown,mut sh,ui.OutlineText {},draw)
+        assert visible_copy(scene,"GitHub confirms the task-owned PR merged.",1600.0,1100.0)
         // An externally updated exact public head may have an old local
         // review link. This is terminal PR display only, not a new verdict.
         assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo,rows:[GithubPull {headRefOid:later.clone(),..pr.clone()}]}))
