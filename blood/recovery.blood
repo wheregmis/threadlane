@@ -245,6 +245,7 @@ priv fn pause_restored(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Er
     db.transaction_immediate { mut tx =>
         retire_copied_review_corrections(mut tx)?
         let _=tx.exec("DELETE FROM options WHERE name LIKE 'mission:%'")?
+        let _=tx.exec("DELETE FROM options WHERE name LIKE 'publication-candidate-%'")?
         // The source and verified snapshot are left untouched. Historical results and
         // decision rows stay, but a crashed/restored board never replays tickets.
         for sql in ["UPDATE projects SET paused = 1, mode = 0", "UPDATE routines SET paused = 1, now = 0",

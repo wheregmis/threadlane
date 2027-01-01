@@ -463,7 +463,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
         .Option(name, value) => {
             // Exact source/review evidence is reducer-owned, never a raw
             // preference. Even a linked owner Wish cannot rewrite it.
-            if ["mission:","review-correction-run:","review-correction-history:","review-correction-retired:","auto-review-outcome:","workflow-input:","workflow-receipt:","workflow-enrolled:"].to_vec().any(|prefix| name.starts_with(prefix)) {return}
+            if ["mission:","review-correction-run:","review-correction-history:","review-correction-retired:","auto-review-outcome:","workflow-input:","workflow-receipt:","workflow-enrolled:","publication-candidate-"].to_vec().any(|prefix| name.starts_with(prefix)) {return}
             if name.starts_with("auto-workflow:") {
                 if !s.desktop || from_agent() || source != "Desktop" || far_of(s.home).is_some() || (value!="off" && !value.starts_with("on:")) { return }
                 let id=std.json.decode<u64>(name[14..name.len()]) ?? return

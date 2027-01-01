@@ -13,16 +13,20 @@ trap 'rm -rf -- "$root"' EXIT HUP INT TERM
 chmod 700 "$root"
 mkdir -m 700 "$root/tools" "$root/repo" "$root/home" "$root/empty"
 cc -O2 -Wall -Wextra -Werror "$src/candidate.c" -o "$root/tools/threadlane-candidate-launcher"
+cc -O2 -Wall -Wextra -Werror "$src/launcher.c" -o "$root/tools/threadlane-git-launcher"
 cc -O2 -Wall -Wextra -Werror -shared -fPIC "$src/guard.c" -o "$root/tools/threadlane-guard.so"
-chmod 700 "$root/tools/threadlane-candidate-launcher" "$root/tools/threadlane-guard.so"
+chmod 700 "$root/tools/threadlane-candidate-launcher" "$root/tools/threadlane-git-launcher" "$root/tools/threadlane-guard.so"
 launcher="$root/tools/threadlane-candidate-launcher"
 guard="$root/tools/threadlane-guard.so"
 test "$("$launcher" --version)" = threadlane-publication-candidate-linux-v1
+test "$("$root/tools/threadlane-git-launcher" --version)" = threadlane-host-git-linux-v1
 repo="$root/repo"; home="$root/home"; empty="$root/empty"
 candroot="$home/.threadlane-publication-candidates"
 mkdir -m 700 "$candroot"
 cand="$candroot/T-1-candidate"
 mkdir -m 700 "$cand"
+cand_host="$candroot/T-2-host"
+mkdir -m 700 "$cand_host"
 env -i HOME="$root/home" PATH=/usr/bin /usr/bin/git -C "$repo" init -q -b main
 printf 'fixture bytes\n' > "$repo/a.txt"
 printf '# a synthetic repository tool must never run\n' > "$repo/.gitattributes"
@@ -108,4 +112,51 @@ guest_guard=$guard
 test "$(sha256sum "$repo/.git/config" | cut -d' ' -f1)" = "$config_before"
 test "$(sha256sum "$repo/a.txt" | cut -d' ' -f1)" = "$content_before"
 test ! -e "$root/private" || test "$(cat "$root/private")" = 'synthetic sentinel'
-printf 'PASS: fixed publication candidate launcher, exact mount identity, private config/guard handshake and operation allowlist\n'
+# Sealed host invocation: the executing launcher self-checks and opens the
+# exact guard/Git/loader/bwrap descriptors it passes to bubblewrap. The
+# descriptor identity, not a second path lookup, is what enters the sandbox.
+launcher_sha=$(sha256sum "$launcher" | cut -d' ' -f1)
+guard_sha=$(sha256sum "$guard" | cut -d' ' -f1)
+git_sha=$(sha256sum /usr/bin/git | cut -d' ' -f1)
+loader_sha=$(sha256sum /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 | cut -d' ' -f1)
+bwrap_sha=$(sha256sum /usr/bin/bwrap | cut -d' ' -f1)
+host_candidate() {
+    "$launcher" --sandbox "$launcher_sha" "$guard" "$guard_sha" "$git_sha" "$loader_sha" "$bwrap_sha" \
+        "$repo" "$cand_host" "$candroot" "$empty" "$1" "${2:-}"
+}
+host_candidate init '' >"$root/out" 2>"$root/err"
+test "$(cat "$root/err")" = threadlane-linux-git-guard-v1
+test -d "$cand_host/.git" && test ! -L "$cand_host/.git"
+test "$(stat -c '%a' "$cand_host/.git")" = 700
+test "$(host_candidate config '' 2>"$root/err")" != '' && test "$(cat "$root/err")" = threadlane-linux-git-guard-v1
+test "$(host_candidate branch '' 2>"$root/err")" = refs/heads/unborn
+test "$(cat "$root/err")" = threadlane-linux-git-guard-v1
+for kind in status merge fetch shell; do
+    if host_candidate "$kind" '' >/dev/null 2>&1; then exit 1; fi
+done
+if host_candidate 'head; /bin/sh' '' >/dev/null 2>&1; then exit 1; fi
+# Wrong self, guard, Git, loader, bwrap, operation or noncanonical guard pins
+# fail closed before any sandbox mount or source/candidate write.
+for bad in \
+    "not-a-hex-hash" \
+    "$root/tools/threadlane-guard.so"; do
+    if "$launcher" --sandbox "$bad" "$guard" "$guard_sha" "$git_sha" "$loader_sha" "$bwrap_sha" \
+        "$repo" "$cand_host" "$candroot" "$empty" head '' >/dev/null 2>&1; then exit 1; fi
+done
+if "$launcher" --sandbox "$launcher_sha" "$guard" "0000" "$git_sha" "$loader_sha" "$bwrap_sha" \
+    "$repo" "$cand_host" "$candroot" "$empty" head '' >/dev/null 2>&1; then exit 1; fi
+printf ' ' >> "$guard"
+if "$launcher" --sandbox "$launcher_sha" "$guard" "$guard_sha" "$git_sha" "$loader_sha" "$bwrap_sha" \
+    "$repo" "$cand_host" "$candroot" "$empty" head '' >/dev/null 2>&1; then exit 1; fi
+# Restore the guard from the trusted source build, not from the tampered path.
+cc -O2 -Wall -Wextra -Werror -shared -fPIC "$src/guard.c" -o "$guard"
+chmod 700 "$guard"
+test "$(sha256sum "$guard" | cut -d' ' -f1)" = "$guard_sha"
+ln -s "$guard" "$root/guard-link.so"
+if "$launcher" --sandbox "$launcher_sha" "$root/guard-link.so" "$guard_sha" "$git_sha" "$loader_sha" "$bwrap_sha" \
+    "$repo" "$cand_host" "$candroot" "$empty" head '' >/dev/null 2>&1; then exit 1; fi
+# The host helper never writes the source repository or an outer sentinel.
+test "$(sha256sum "$repo/.git/config" | cut -d' ' -f1)" = "$config_before"
+test "$(sha256sum "$repo/a.txt" | cut -d' ' -f1)" = "$content_before"
+test ! -e "$root/private" || test "$(cat "$root/private")" = 'synthetic sentinel'
+printf 'PASS: fixed publication candidate launcher, exact mount identity, private config/guard handshake, sealed descriptor invocation and operation allowlist\n'

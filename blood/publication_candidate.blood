@@ -15,6 +15,74 @@ const PUBLICATION_CANDIDATE_TIMEOUT: u64 = 10000000000
 const PUBLICATION_CANDIDATE_PATHS: u64 = 128
 const PUBLICATION_CANDIDATE_WORKTREE_FILES: u64 = 4096
 const PUBLICATION_CANDIDATE_WORKTREE_BYTES: u64 = 134217728
+const PUBLICATION_PREPARE_VERSION: str = "publication-candidate-prepare-v1"
+const PUBLICATION_PREPARE_DECISION: str = "publication-candidate-prepare"
+const PUBLICATION_PREPARE_SCOPE: str = "This publication candidate preparation only"
+const PUBLICATION_PREPARE_TTL: u64 = 900
+const PUBLICATION_RESERVATION_PREFIX: str = "publication-candidate-reservation:"
+
+@derive(Copy) priv enum PublicationPrepareOrigin { DesktopGesture, Linked, Phone, Agent, Generic, Unknown }
+
+@derive(std.Json) struct PublicationPrepareRequest {
+    version: str = PUBLICATION_PREPARE_VERSION
+    project: u64
+    task: u64
+    run: u64
+    actor: str
+    role: str = ""
+    model: str = ""
+    node: str
+    repo: str
+    origin: str
+    tree: str
+    start: str
+    head: str
+    base: str
+    target: str
+    proof: ReviewProof
+    owner_decision: u64 = 0
+}
+
+@derive(std.Json) struct PublicationPrepareBinding {
+    request_version: str = ""
+    request_identity: str = ""
+    owner_decision: u64 = 0
+    owner_scope: str = ""
+    project: u64 = 0
+    task: u64 = 0
+    run: u64 = 0
+    actor: str = ""
+    role: str = ""
+    model: str = ""
+    node: str = ""
+    origin: str = ""
+    helper_profile: str = ""
+}
+
+@derive(std.Json) struct PublicationPrepareReservation {
+    version: str = PUBLICATION_PREPARE_VERSION
+    request: str
+    project: u64
+    task: u64
+    run: u64
+    actor: str
+    role: str = ""
+    model: str = ""
+    node: str
+    repo: str
+    origin: str
+    tree: str
+    start: str
+    head: str
+    base: str
+    target: str
+    proof: ReviewProof
+    decision: u64
+    helper_profile: str
+    state: str = "reserved"
+    result: str = ""
+    at: u64 = 0
+}
 
 @derive(std.Json) struct PublicationCandidateTools {
     reader: HostGitLinuxTools
@@ -53,6 +121,19 @@ struct PublicationCandidateRequest {
     candidate_identity: str = ""
     proof_base: str = ""
     proof_identity: str = ""
+    request_version: str = ""
+    request_identity: str = ""
+    owner_decision: u64 = 0
+    owner_scope: str = ""
+    project: u64 = 0
+    task: u64 = 0
+    run: u64 = 0
+    actor: str = ""
+    role: str = ""
+    model: str = ""
+    node: str = ""
+    origin: str = ""
+    helper_profile: str = ""
     problem: str = ""
     verified: bool = false
     reviewed: bool = false
@@ -138,27 +219,24 @@ priv fn publication_candidate_reader(req: PublicationCandidateRequest, home: str
     HostGitReader { root: req.repo.clone(), common: "${req.repo}/.git", work: tree_path(home, req.tree), empty: empty.clone(), linux_tools: .Some(t.reader.clone()) }
 }
 
+priv fn publication_candidate_profile_digest(t: PublicationCandidateTools) -> str {
+    workflow_hash(std.json.encode(["publication-candidate-profile-v1", t.version.clone(), t.launcher_hash.clone(), t.reader.launcher_hash.clone(), t.reader.guard_hash.clone(), t.reader.git_hash.clone(), t.reader.loader_hash.clone(), t.reader.bwrap_hash.clone()].to_vec()))
+}
+
 priv fn publication_git(source: str, candidate: str, parent: str, empty: str, t: PublicationCandidateTools, kind: str, oid: str) -> PublicationGitOutput needs { std.sys.Fs, std.sys.Process } {
     let barrier = publication_candidate_tool_identity_problem(t)
     if !barrier.is_empty() { return PublicationGitOutput { problem: barrier } }
-    let argv: Vec<str> = ["/usr/bin/env", "-i", HOST_GIT_LINUX_BWRAP,
-        "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-net",
-        "--disable-userns", "--assert-userns-disabled", "--as-pid-1", "--new-session",
-        "--die-with-parent", "--cap-drop", "ALL", "--tmpfs", "/", "--dir", "/usr",
-        "--dir", "/usr/bin", "--dir", "/etc", "--ro-bind", "/usr/lib", "/usr/lib",
-        "--ro-bind", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib", "/lib",
-        "--symlink", "usr/lib64", "/lib64", "--ro-bind", HOST_GIT_LINUX_EXE,
-        HOST_GIT_LINUX_EXE, "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache",
-        "--dev", "/dev", "--remount-ro", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-        "--remount-ro", "/tmp", "--ro-bind", source.clone(), source.clone(), "--ro-bind", empty.clone(),
-        "/empty", "--ro-bind", parent.clone(), parent.clone(), "--bind", candidate.clone(), candidate.clone(),
-        "--ro-bind", t.launcher.clone(), "/threadlane-candidate-launcher",
-        "--ro-bind", t.reader.guard.clone(), "/threadlane-guard.so", "--remount-ro", "/",
-        "--clearenv", "--chdir", "/", "/threadlane-candidate-launcher", source.clone(),
-        candidate.clone(), kind.clone(), oid.clone()]
+    // The installed launcher performs the sealed invocation: it self-checks,
+    // opens and hashes the guard, Git, loader and bwrap, then passes those
+    // exact descriptors to bubblewrap. Nothing is rechecked by path at bind.
+    let argv: Vec<str> = [t.launcher.clone(), "--sandbox", t.launcher_hash.clone(),
+        t.reader.guard.clone(), t.reader.guard_hash.clone(), t.reader.git_hash.clone(),
+        t.reader.loader_hash.clone(), t.reader.bwrap_hash.clone(), source.clone(),
+        candidate.clone(), parent.clone(), empty.clone(), kind.clone(), oid.clone()]
     let cmd = std.sys.argv_command(argv)
     cmd.stdout = .Capture
     cmd.stderr = .Capture
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LANG=C"])
     std.sys.timeout(mut cmd, PUBLICATION_CANDIDATE_TIMEOUT)
     let got = std.sys.run_bytes(cmd, PUBLICATION_CANDIDATE_OUTPUT) ?? return PublicationGitOutput { problem: "Confined publication candidate Git could not finish." }
     if got.timed_out || got.truncated { return PublicationGitOutput { problem: "Confined publication candidate Git timed out or exceeded its output limit." } }
@@ -166,6 +244,8 @@ priv fn publication_git(source: str, candidate: str, parent: str, empty: str, t:
     if !stderr.starts_with(HOST_GIT_LINUX_MARKER) { return PublicationGitOutput { problem: "Publication candidate guard handshake is missing or invalid." } }
     let code = match got.status { .Code { code: n } => n.to_i64(), _ => -1i64 }
     if code < 0 { return PublicationGitOutput { problem: "Publication candidate Git did not exit normally." } }
+    let after = publication_candidate_tool_identity_problem(t)
+    if !after.is_empty() { return PublicationGitOutput { problem: after } }
     PublicationGitOutput { code, stdout: got.stdout.view_of().to_vec(), stderr: stderr[HOST_GIT_LINUX_MARKER.len()..stderr.len()].clone() }
 }
 
@@ -314,7 +394,18 @@ priv fn publication_candidate_receipt(root: str, tree: str) -> Option<Publicatio
     let receipt = std.json.decode<PublicationCandidateReceipt>(text) ?? return .None
     if std.json.encode(receipt) != text || receipt.tree != tree || receipt.directory != "$root/$tree" || receipt.candidate_identity.is_empty() ||
         host_git_file_id(receipt.directory, true) != receipt.candidate_identity ||
-        receipt.verified || receipt.reviewed || receipt.adopted || receipt.publication_authorized { return .None }
+        receipt.verified || receipt.reviewed || receipt.adopted || receipt.publication_authorized ||
+        !valid_review_proof(receipt.author_head, ReviewProof { base: receipt.proof_base.clone(), identity: receipt.proof_identity.clone() }) { return .None }
+    let bound = !receipt.request_version.is_empty()
+    if bound {
+        if receipt.request_version != PUBLICATION_PREPARE_VERSION || !workflow_digest_ok(receipt.request_identity) ||
+            receipt.owner_decision == 0 || receipt.owner_scope != PUBLICATION_PREPARE_SCOPE || receipt.project == 0 ||
+            receipt.task == 0 || receipt.run == 0 || receipt.actor.is_empty() || receipt.node.is_empty() ||
+            !outside_repo(github_id(receipt.origin)) || !workflow_digest_ok(receipt.helper_profile) { return .None }
+    } else if !receipt.request_identity.is_empty() || receipt.owner_decision != 0 || !receipt.owner_scope.is_empty() ||
+        receipt.project != 0 || receipt.task != 0 || receipt.run != 0 || !receipt.actor.is_empty() ||
+        !receipt.role.is_empty() || !receipt.model.is_empty() || !receipt.node.is_empty() ||
+        !receipt.origin.is_empty() || !receipt.helper_profile.is_empty() { return .None }
     .Some(receipt)
 }
 
@@ -555,6 +646,14 @@ priv fn publication_worktree_shape_ok(candidate: str) -> bool needs { std.sys.Fs
 // Editor mount, checkpoint, owner adoption and publication stay unconnected.
 priv fn publication_candidate_prepare(home: str, empty: str, req: PublicationCandidateRequest, t: PublicationCandidateTools) -> PublicationCandidateResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     if !std.os.linux() { return PublicationCandidateResult { status: "refused", problem: "Trusted publication candidate preparation is Linux-only." } }
+    if !valid_label(req.tree) { return PublicationCandidateResult { status: "refused", problem: "Invalid canonical publication candidate paths or request." } }
+    let .Some(held) = tree_guard(home, req.tree, 0) else { return PublicationCandidateResult { status: "refused", problem: "The task worktree is busy or its lock cannot be acquired." } }
+    defer held.release()
+    publication_candidate_prepare_locked(home, empty, req, t, PublicationPrepareBinding {})
+}
+
+priv fn publication_candidate_prepare_locked(home: str, empty: str, req: PublicationCandidateRequest, t: PublicationCandidateTools, binding: PublicationPrepareBinding) -> PublicationCandidateResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !std.os.linux() { return PublicationCandidateResult { status: "refused", problem: "Trusted publication candidate preparation is Linux-only." } }
     if !valid_label(req.tree) || !cleanup_tree(req.tree) || !valid_ref(req.base) || req.base == branch(req.tree) || !host_git_canonical_dir(home) || !host_git_canonical_dir(req.repo) || !host_git_canonical_dir(empty) || !host_git_canonical_dir("${req.repo}/.git") { return PublicationCandidateResult { status: "refused", problem: "Invalid canonical publication candidate paths or request." } }
     let empty_meta = std.sys.Fs.lstat(empty) ?? return PublicationCandidateResult { status: "refused", problem: "Publication candidate empty mount directory is unavailable." }
     let empty_entries = std.sys.Fs.list(empty) ?? return PublicationCandidateResult { status: "refused", problem: "Publication candidate empty mount directory cannot be read." }
@@ -570,8 +669,6 @@ priv fn publication_candidate_prepare(home: str, empty: str, req: PublicationCan
         planned_root == empty || planned_root.starts_with("$empty/") || empty.starts_with("$planned_root/") {
         return PublicationCandidateResult { status: "refused", problem: "Publication candidate root overlaps the source, worktree or empty mount." }
     }
-    let .Some(held) = tree_guard(home, req.tree, 0) else { return PublicationCandidateResult { status: "refused", problem: "The task worktree is busy or its lock cannot be acquired." } }
-    defer held.release()
     let root = publication_candidate_root(home) ?? return PublicationCandidateResult { status: "refused", problem: "Publication candidate root is unavailable or not private." }
     let directory = "$root/${req.tree}"
     let receipt_path = publication_candidate_receipt_path(root, req.tree)
@@ -583,7 +680,7 @@ priv fn publication_candidate_prepare(home: str, empty: str, req: PublicationCan
     if target_manifest.head != req.target || target_manifest.files.is_empty() { return PublicationCandidateResult { status: "refused", problem: "The exact target commit manifest is missing or invalid. No candidate was created." } }
     let .Some(dir) = publication_candidate_create(root, req.tree) else { return PublicationCandidateResult { status: "refused", problem: "Cannot exclusively allocate the private publication candidate directory." } }
     let candidate_identity = host_git_file_id(dir, true)
-    let receipt = PublicationCandidateReceipt { tree: req.tree.clone(), directory: dir.clone(), source_repo: req.repo.clone(), source_start: req.start.clone(), author_head: req.head.clone(), target: req.target.clone(), base: req.base.clone(), source_snapshot: before.source_snapshot.clone(), source_admin: before.admin.clone(), candidate_identity: candidate_identity.clone(), proof_base: req.proof.base.clone(), proof_identity: req.proof.identity.clone() }
+    let receipt = PublicationCandidateReceipt { tree: req.tree.clone(), directory: dir.clone(), source_repo: req.repo.clone(), source_start: req.start.clone(), author_head: req.head.clone(), target: req.target.clone(), base: req.base.clone(), source_snapshot: before.source_snapshot.clone(), source_admin: before.admin.clone(), candidate_identity: candidate_identity.clone(), proof_base: req.proof.base.clone(), proof_identity: req.proof.identity.clone(), request_version: binding.request_version.clone(), request_identity: binding.request_identity.clone(), owner_decision: binding.owner_decision, owner_scope: binding.owner_scope.clone(), project: binding.project, task: binding.task, run: binding.run, actor: binding.actor.clone(), role: binding.role.clone(), model: binding.model.clone(), node: binding.node.clone(), origin: binding.origin.clone(), helper_profile: binding.helper_profile.clone() }
     let init = publication_git(req.repo, dir, root, empty, t, "init", "")
     if !init.problem.is_empty() || init.code != 0 { return publication_candidate_finish(root, receipt, PublicationCandidateResult { status: "failed", directory: dir.clone(), problem: publication_git_failure("Candidate Git initialization", init) }) }
     let config = publication_git(req.repo, dir, root, empty, t, "config", "")
@@ -715,6 +812,224 @@ priv fn publication_candidate_prepare(home: str, empty: str, req: PublicationCan
     if !publication_source_current(home, req, empty, t, before) { return publication_candidate_finish(root, receipt, PublicationCandidateResult { status: "failed", directory: dir.clone(), problem: "Source identity changed before conflict candidate completion; candidate retained." }) }
     let out = PublicationCandidateResult { status: "conflict", directory: dir.clone(), head: req.head.clone(), tree: "", merge_tree: merge_tree.clone(), conflicts: conflicts.clone(), problem: "" }
     publication_candidate_finish(root, receipt, out)
+}
+
+priv fn publication_prepare_digest(req: PublicationPrepareRequest) -> str {
+    let fields: Vec<str> = [PUBLICATION_PREPARE_VERSION, "${req.project}", "${req.task}", "${req.run}",
+        req.actor.clone(), req.role.clone(), req.model.clone(), req.node.clone(), req.repo.clone(),
+        req.origin.clone(), req.tree.clone(), req.start.clone(), req.head.clone(), req.base.clone(),
+        req.target.clone(), req.proof.base.clone(), req.proof.identity.clone()]
+    workflow_hash(std.json.encode(fields))
+}
+
+priv fn publication_prepare_question(req: PublicationPrepareRequest) -> str {
+    let digest = publication_prepare_digest(req)
+    "Prepare an isolated, unverified publication candidate for T-${req.task} run ${req.run} (${req.actor}) at ${req.head} into ${req.base} at ${req.target}? No push, merge, adoption or publication is authorized.\nRequest $digest"
+}
+
+priv fn publication_prepare_request_shape(req: PublicationPrepareRequest) -> str needs { std.sys.Fs } {
+    if req.version != PUBLICATION_PREPARE_VERSION || req.project == 0 || req.task == 0 || req.run == 0 { return "Invalid publication prepare request version or task identity." }
+    if req.actor.is_empty() || req.actor.len() > 100 || req.actor.contains("\n") || req.actor.contains("\r") ||
+        req.role.len() > 100 || req.role.contains("\n") || req.role.contains("\r") ||
+        req.model.len() > 128 || req.model.contains("\n") || req.model.contains("\r") ||
+        req.node.is_empty() || req.node.len() > 128 || req.node.contains("\n") || req.node.contains("\r") { return "Invalid publication prepare actor, role, model or station identity." }
+    if !valid_label(req.tree) || !cleanup_tree(req.tree) || !host_git_canonical_dir(req.repo) { return "Invalid publication prepare task tree or repository path." }
+    if !publication_oid(req.start) || !publication_oid(req.head) || !publication_oid(req.target) || req.start == req.head || req.head == req.target || req.start == req.target || !valid_review_proof(req.head, req.proof) { return "Exact task start, author head, target and checkout proof are required." }
+    if !valid_ref(req.base) || req.base == branch(req.tree) || !outside_repo(github_id(req.origin)) || req.origin.len() > 512 || req.origin.contains("\n") || req.origin.contains("\r") { return "Exact target branch and repository origin are required." }
+    ""
+}
+
+priv fn publication_prepare_remote_origin(repo: str, expected: str) -> str needs { std.sys.Process } {
+    let read = merge_git(repo, ["remote", "get-url", "--all", "origin"], 5000000000)
+    let pushed = merge_git(repo, ["remote", "get-url", "--push", "--all", "origin"], 5000000000)
+    if read.status != DONE || pushed.status != DONE { return "Cannot verify the repository origin and push destination." }
+    let read_line = ""
+    let read_count = 0u64
+    for row in read.output.lines() { let line = row.trim(); if line.is_empty() { continue }; if read_count > 0 || line.contains(" ") { return "Ambiguous repository origin." }; read_line = line.clone(); read_count += 1 }
+    let push_line = ""
+    let push_count = 0u64
+    for row in pushed.output.lines() { let line = row.trim(); if line.is_empty() { continue }; if push_count > 0 || line.contains(" ") { return "Ambiguous or forked repository push destination." }; push_line = line.clone(); push_count += 1 }
+    if read_count != 1 || push_count != 1 || read_line != expected || push_line != expected || github_id(push_line).lower() != github_id(expected).lower() { return "Repository origin does not match the exact approved repository or its push target is a fork." }
+    ""
+}
+
+priv fn publication_prepare_live_base(repo: str, origin: str, base: str) -> str needs { std.sys.Process } {
+    let ref = "refs/heads/$base"
+    let got = merge_git(repo, ["-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.ssh.allow=always", "ls-remote", "--exit-code", "--refs", origin.clone(), ref.clone()], MERGE_FETCH_TIMEOUT)
+    if got.status != DONE { return "" }
+    let line = ""
+    let count = 0u64
+    for row in got.output.lines() { let row_trim = row.trim(); if row_trim.is_empty() { continue }; if count > 0 { return "" }; line = row_trim.clone(); count += 1 }
+    if count != 1 { return "" }
+    let fields = line.split("\t")
+    if fields.len() != 2 || fields[1] != ref || !hex_commit(fields[0]) { return "" }
+    fields[0].clone()
+}
+
+priv fn publication_prepare_fetch_target(repo: str, origin: str, base: str, target: str) -> str needs { std.sys.Process } {
+    let before = publication_prepare_live_base(repo, origin, base)
+    if before.is_empty() { return "Cannot freshly read the remote target branch." }
+    if before != target { return "The approved remote target moved or is stale; refresh the publication preflight and ask again." }
+    let fetched = merge_git(repo, ["-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.ssh.allow=always", "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=", origin.clone(), "refs/heads/$base"], MERGE_FETCH_TIMEOUT)
+    if fetched.status != DONE { return "Cannot freshly fetch the exact remote target." }
+    if !exact_commit(repo, target) { return "The freshly fetched remote target commit is missing." }
+    let after = publication_prepare_live_base(repo, origin, base)
+    if after != target { return "The remote target moved during admission; no candidate was reserved." }
+    ""
+}
+
+// All durable admission checks run before any network or filesystem
+// reservation. Callers invoke this both before fetching and again in the
+// reservation transaction.
+priv fn publication_prepare_db_problem(mut db: bsqlite.Database, req: PublicationPrepareRequest, now: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let prows = read_sql(mut db, "SELECT directory, others, gone, paused FROM projects WHERE id = ?", [num(req.project)])?
+    if prows.len() != 1 { return "The project for this publication request is missing." }
+    let others = std.json.decode<Vec<str>>(text_at(prows, 0, 1)) ?? return "The project linked-repository record is invalid."
+    if text_at(prows, 0, 0) != req.repo || !others.is_empty() || num_at(prows, 0, 2) != 0 || num_at(prows, 0, 3) != 0 { return "Publication candidates require one active, unlinked repository project." }
+    let trows = read_sql(mut db, "SELECT project, chat, gone, base FROM tasks WHERE id = ?", [num(req.task)])?
+    if trows.len() != 1 || num_at(trows, 0, 0) != req.project || num_at(trows, 0, 1) != TASK || num_at(trows, 0, 2) != 0 { return "The task for this publication request is missing, archived or not ordinary." }
+    let tbase = text_at(trows, 0, 3)
+    if !tbase.is_empty() && (!valid_ref(tbase) || tbase.starts_with("pull/")) { return "Review, pull-request or special task bases are not owner-managed ordinary work." }
+    let wrows = read_sql(mut db, "SELECT value FROM options WHERE name LIKE 'workflow:%'", [])?
+    for i in 0..wrows.len() {
+        let w = std.json.decode<WorkflowInstance>(text_at(wrows, i, 0)) ?? continue
+        if w.project == req.project && w.tasks.contains(req.task) { return "Workflow stage tasks require their own exact receipt path; this is not an ordinary task." }
+    }
+    if !read_sql(mut db, "SELECT 1 FROM options WHERE name IN (?, ?)", [txt(workflow_input_key(req.run)), txt(workflow_receipt_key(req.run))])?.is_empty() { return "Workflow-bound runs are not owner-managed ordinary source." }
+    let rrows = read_sql(mut db, "SELECT task, agent, role, model, node, tree, publish, status, live, stop, auto, routine, delegated, changes FROM runs WHERE id = ?", [num(req.run)])?
+    if rrows.len() != 1 { return "The exact author run for this publication request is missing." }
+    let latest = num_at(read_sql(mut db, "SELECT COALESCE(MAX(id), 0) FROM runs WHERE task = ? AND publish = 0", [num(req.task)])?, 0, 0)
+    if latest != req.run || num_at(rrows, 0, 0) != req.task || text_at(rrows, 0, 1) != req.actor || text_at(rrows, 0, 2) != req.role || text_at(rrows, 0, 3) != req.model || text_at(rrows, 0, 4) != req.node || text_at(rrows, 0, 5) != req.tree { return "The run, actor, role, model, station or tree no longer matches the exact author source." }
+    if num_at(rrows, 0, 6) != 0 || text_at(rrows, 0, 7) != DONE || num_at(rrows, 0, 8) != 0 || num_at(rrows, 0, 9) != 0 || num_at(rrows, 0, 10) != 0 || num_at(rrows, 0, 11) != 0 || !text_at(rrows, 0, 12).is_empty() || text_at(rrows, 0, 13).trim().is_empty() { return "Only a completed, owner-started, non-routine, non-delegated author run with changes can prepare a candidate." }
+    let orows = read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("auto-review-outcome:${req.task}")])?
+    if orows.len() != 1 { return "The exact author source outcome is missing." }
+    let link = std.json.decode<AutoReviewOutcome>(text_at(orows, 0, 0)) ?? return "The exact author source outcome is unreadable."
+    let digest = stored_review_author_digest(mut db, req.run)?
+    if link.run != req.run || link.head != req.head || !valid_review_proof(link.head, link.proof) || link.proof.base != req.proof.base || link.proof.identity != req.proof.identity || link.author_digest.is_empty() || link.author_digest != digest { return "The exact author head, checkout proof or latest outcome changed." }
+    let drows = read_sql(mut db, "SELECT run, request, question, answer, auto, delivered, at, scope, source FROM decisions WHERE id = ?", [num(req.owner_decision)])?
+    if drows.len() != 1 || num_at(drows, 0, 0) != req.run || text_at(drows, 0, 1) != PUBLICATION_PREPARE_DECISION || text_at(drows, 0, 2) != publication_prepare_question(req) || text_at(drows, 0, 3) != "allow" || num_at(drows, 0, 4) != 0 || num_at(drows, 0, 5) != 1 || text_at(drows, 0, 7) != PUBLICATION_PREPARE_SCOPE { return "An exact explicit owner approval for this prepare request is required." }
+    let source = text_at(drows, 0, 8)
+    if source.is_empty() || source.lower().starts_with("automatic") || source == PERMISSION_SOURCE { return "Automatic, reviewer or unattributed answers are not owner authority." }
+    let at = num_at(drows, 0, 6)
+    if at == 0 || at > 253402300799 || now < at || now - at > PUBLICATION_PREPARE_TTL { return "The owner prepare approval is expired or stale." }
+    let latestd = read_sql(mut db, "SELECT id, answer FROM decisions WHERE run = ? AND request = ? ORDER BY id DESC LIMIT 1", [num(req.run), txt(PUBLICATION_PREPARE_DECISION)])?
+    if latestd.len() != 1 || num_at(latestd, 0, 0) != req.owner_decision || text_at(latestd, 0, 1) != "allow" { return "The owner prepare approval was revoked or superseded." }
+    ""
+}
+
+priv fn publication_prepare_state_problem(mut db: bsqlite.Database, board_home: str, req: PublicationPrepareRequest) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let fresh = State { home: board_home.clone(), projects: [] }
+    let _ = sync(mut db, mut fresh, true)?
+    let .Some((pi, ki)) = task_spot(fresh, req.task) else { return "The task is missing from the current board." }
+    let p = fresh.projects[pi]
+    let t = p.tasks[ki]
+    if p.id != req.project || p.directory != req.repo || !p.others.is_empty() || p.gone_as != 0 || p.paused || t.kind != TASK || t.gone != 0 || away(p, ki) != 0 { return "The project or task changed, paused, archived or became non-ordinary." }
+    let .Some(ri) = run_in(p, req.run) else { return "The exact author run is missing from the current board." }
+    let r = p.runs[ri]
+    if r.task != ki || r.live || r.stop || r.publish || r.status != DONE || r.agent != req.actor || r.role != req.role || r.model != req.model || r.node != req.node || r.tree != req.tree { return "The exact run, actor, role, model, station or tree changed." }
+    if guest_of(fresh, req.node) != 0 || is_paused(fresh, req.node) { return "The original station is paused or is a guest." }
+    if !switched_off(p, r.agent, r.role).is_empty() { return "The actor or role is switched off in this project." }
+    let pin = home_of(fresh, p.id)
+    if !pin.is_empty() && pin != req.node { return "The project moved to a different station." }
+    if !r.role.is_empty() {
+        let rpin = role_home_of(fresh, p.id, r.role)
+        if !rpin.is_empty() && rpin != req.node { return "The actor role moved to a different station." }
+        let .Some(m) = find_member(fresh.team, r.role) else { return "The actor role no longer exists." }
+        if m.agent != r.agent { return "The actor role changed provider." }
+    }
+    ""
+}
+
+priv fn publication_prepare_binding(req: PublicationPrepareRequest, t: PublicationCandidateTools) -> PublicationPrepareBinding {
+    PublicationPrepareBinding { request_version: PUBLICATION_PREPARE_VERSION, request_identity: publication_prepare_digest(req), owner_decision: req.owner_decision, owner_scope: PUBLICATION_PREPARE_SCOPE, project: req.project, task: req.task, run: req.run, actor: req.actor.clone(), role: req.role.clone(), model: req.model.clone(), node: req.node.clone(), origin: req.origin.clone(), helper_profile: publication_candidate_profile_digest(t) }
+}
+
+priv fn publication_prepare_reservation(req: PublicationPrepareRequest, binding: PublicationPrepareBinding, now: u64) -> PublicationPrepareReservation {
+    PublicationPrepareReservation { request: binding.request_identity.clone(), project: req.project, task: req.task, run: req.run, actor: req.actor.clone(), role: req.role.clone(), model: req.model.clone(), node: req.node.clone(), repo: req.repo.clone(), origin: req.origin.clone(), tree: req.tree.clone(), start: req.start.clone(), head: req.head.clone(), base: req.base.clone(), target: req.target.clone(), proof: req.proof.clone(), decision: req.owner_decision, helper_profile: binding.helper_profile.clone(), at: now }
+}
+
+priv fn publication_prepare_reservation_finish(mut db: bsqlite.Database, key: str, before: PublicationPrepareReservation, state: str, result: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let next = PublicationPrepareReservation { state: state.clone(), result: result.clone(), ..before.clone() }
+    let _ = run_sql(mut db, "UPDATE options SET value = ? WHERE name = ? AND value = ?", [txt(std.json.encode(next)), txt(key), txt(std.json.encode(before))])?
+}
+
+// Source-only owner-managed admission. A future native owner gesture may call
+// this private entry only after its own desktop/agent boundary. It binds an
+// active exact author task/run/actor, a direct owner decision with current
+// scope, the exact repository/owned branch/start/head/proof and a freshly
+// fetched/verified remote target, then transactionally reserves the task tree
+// before rechecking and preparing the isolated candidate.
+priv fn publication_candidate_admit(mut db: bsqlite.Database, board_home: str, home: str, empty: str, req: PublicationPrepareRequest, t: PublicationCandidateTools, now: u64, origin: PublicationPrepareOrigin) -> PublicationCandidateResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { bsqlite.Error } {
+    if !(origin is .DesktopGesture) { return PublicationCandidateResult { status: "refused", problem: "An exact native owner prepare gesture is required." } }
+    let shape = publication_prepare_request_shape(req)
+    if !shape.is_empty() { return PublicationCandidateResult { status: "refused", problem: shape } }
+    if !host_git_canonical_dir(home) || !host_git_canonical_dir(board_home) { return PublicationCandidateResult { status: "refused", problem: "Canonical station and board paths are required." } }
+    let candidate_req = PublicationCandidateRequest { tree: req.tree.clone(), repo: req.repo.clone(), start: req.start.clone(), head: req.head.clone(), base: req.base.clone(), target: req.target.clone(), proof: req.proof.clone() }
+    let reader = publication_candidate_reader(candidate_req, home, empty, t)
+    let tool_problem = publication_candidate_tools_problem(reader, t)
+    if !tool_problem.is_empty() { return PublicationCandidateResult { status: "refused", problem: tool_problem } }
+    if !host_git_canonical_dir(empty) { return PublicationCandidateResult { status: "refused", problem: "Publication candidate empty mount directory is unavailable." } }
+    let empty_meta = std.sys.Fs.lstat(empty) ?? return PublicationCandidateResult { status: "refused", problem: "Publication candidate empty mount directory is unavailable." }
+    let empty_entries = std.sys.Fs.list(empty) ?? return PublicationCandidateResult { status: "refused", problem: "Publication candidate empty mount directory cannot be read." }
+    if (empty_meta.mode & 0o077u16) != 0 || !empty_entries.is_empty() { return PublicationCandidateResult { status: "refused", problem: "Publication candidate empty mount directory is not isolated." } }
+    let planned_root = "$home/$PUBLICATION_CANDIDATE_ROOT"
+    let work = tree_path(home, req.tree)
+    if planned_root == req.repo || planned_root.starts_with("${req.repo}/") || req.repo.starts_with("$planned_root/") ||
+        planned_root == work || planned_root.starts_with("$work/") || work.starts_with("$planned_root/") ||
+        planned_root == empty || planned_root.starts_with("$empty/") || empty.starts_with("$planned_root/") {
+        return PublicationCandidateResult { status: "refused", problem: "Publication candidate root overlaps the source, worktree or empty mount." }
+    }
+    let .Some(held) = tree_guard(home, req.tree, 0) else { return PublicationCandidateResult { status: "refused", problem: "The task worktree is busy or its lock cannot be acquired." } }
+    defer held.release()
+    let receipt_path = publication_candidate_receipt_path(planned_root, req.tree)
+    if !publication_path_missing("$planned_root/${req.tree}") || !publication_path_missing(receipt_path) { return PublicationCandidateResult { status: "refused", problem: "A publication candidate or receipt already exists for this task and is retained; no replay." } }
+    let db_problem = publication_prepare_db_problem(mut db, req, now)?
+    if !db_problem.is_empty() { return PublicationCandidateResult { status: "refused", problem: db_problem } }
+    let state_problem = db.transaction_immediate { mut tx => publication_prepare_state_problem(mut tx, board_home, req)? }?
+    if !state_problem.is_empty() { return PublicationCandidateResult { status: "refused", problem: state_problem } }
+    let origin_problem = publication_prepare_remote_origin(req.repo, req.origin)
+    if !origin_problem.is_empty() { return PublicationCandidateResult { status: "refused", problem: origin_problem } }
+    let before = host_git_station_capture(home, req.repo, req.tree, req.start, req.head, req.proof, empty, mut host_git_budget(), .Some(t.reader.clone())) ?? return PublicationCandidateResult { status: "refused", problem: "Task branch/head/base, current clean checkout or exact proof changed. No candidate was created." }
+    if before.admin.is_empty() || before.source_snapshot.is_empty() { return PublicationCandidateResult { status: "refused", problem: "Cannot bind exact source repository and worktree identity." } }
+    let fetch_problem = publication_prepare_fetch_target(req.repo, req.origin, req.base, req.target)
+    if !fetch_problem.is_empty() { return PublicationCandidateResult { status: "refused", problem: fetch_problem } }
+    let after_fetch = host_git_station_capture(home, req.repo, req.tree, req.start, req.head, req.proof, empty, mut host_git_budget(), .Some(t.reader.clone())) ?? return PublicationCandidateResult { status: "refused", problem: "Task branch, worktree or proof changed during remote target fetch. No candidate was reserved." }
+    if after_fetch.admin != before.admin || after_fetch.tree != before.tree || after_fetch.head != req.head || after_fetch.source_snapshot.is_empty() { return PublicationCandidateResult { status: "refused", problem: "Source identity changed during remote target fetch. No candidate was reserved." } }
+    let main_reader = HostGitReader { work: req.repo.clone(), ..reader.clone() }
+    let target_manifest = host_git_tree(main_reader, mut host_git_budget(), req.target) ?? return PublicationCandidateResult { status: "refused", problem: "Exact target commit tree contains unsupported paths or modes, or exceeds bounded manifest limits. No candidate was created." }
+    if target_manifest.head != req.target || target_manifest.files.is_empty() { return PublicationCandidateResult { status: "refused", problem: "The exact target commit manifest is missing or invalid. No candidate was created." } }
+    let binding = publication_prepare_binding(req, t)
+    let reservation = publication_prepare_reservation(req, binding, now)
+    let reservation_key = "${PUBLICATION_RESERVATION_PREFIX}${req.tree}"
+    let reserved = db.transaction_immediate { mut tx =>
+        let p = publication_prepare_db_problem(mut tx, req, now)?; if !p.is_empty() { return p }
+        let s = publication_prepare_state_problem(mut tx, board_home, req)?; if !s.is_empty() { return s }
+        if !publication_path_missing("$planned_root/${req.tree}") || !publication_path_missing(receipt_path) { return "A publication candidate or receipt appeared before reservation." }
+        if !read_sql(mut tx, "SELECT value FROM options WHERE name = ?", [txt(reservation_key.clone())])?.is_empty() { return "A publication candidate reservation or receipt already exists for this task; no replay." }
+        let _ = run_sql(mut tx, "INSERT INTO options(name, value) VALUES(?, ?)", [txt(reservation_key.clone()), txt(std.json.encode(reservation))])?
+        ""
+    }?
+    if !reserved.is_empty() { return PublicationCandidateResult { status: "refused", problem: reserved } }
+    let recheck = db.transaction_immediate { mut tx =>
+        let p = publication_prepare_db_problem(mut tx, req, now)?; if !p.is_empty() { return p }
+        let s = publication_prepare_state_problem(mut tx, board_home, req)?; if !s.is_empty() { return s }
+        let rows = read_sql(mut tx, "SELECT value FROM options WHERE name = ?", [txt(reservation_key.clone())])?
+        if rows.len() != 1 || text_at(rows, 0, 0) != std.json.encode(reservation) { return "Publication candidate reservation changed before preparation." }
+        ""
+    }?
+    let source_again = host_git_station_capture(home, req.repo, req.tree, req.start, req.head, req.proof, empty, mut host_git_budget(), .Some(t.reader.clone()))
+    let live_again = publication_prepare_live_base(req.repo, req.origin, req.base)
+    let before_prepare = if !recheck.is_empty() { recheck.clone() }
+        else if source_again is .None { "Source branch, worktree or exact proof changed before preparation." }
+        else { let now_source = source_again ?? return PublicationCandidateResult { status: "refused", problem: "Source identity changed before preparation." }; if now_source.admin != after_fetch.admin || now_source.source_snapshot != after_fetch.source_snapshot || now_source.tree != after_fetch.tree || now_source.head != req.head { "Source identity changed before preparation." } else if live_again != req.target { "The remote target moved before preparation." } else { "" } }
+    if !before_prepare.is_empty() {
+        publication_prepare_reservation_finish(mut db, reservation_key, reservation, "refused", short_label(before_prepare, 500))?
+        return PublicationCandidateResult { status: "refused", problem: before_prepare }
+    }
+    let result = publication_candidate_prepare_locked(home, empty, candidate_req, t, binding)
+    let recorded = if !result.receipt_identity.is_empty() { result.receipt_identity.clone() } else { short_label(result.problem, 500) }
+    publication_prepare_reservation_finish(mut db, reservation_key, reservation, result.status, recorded)?
+    result
 }
 
 // Fixture-only entry point. Production code cannot call this through an

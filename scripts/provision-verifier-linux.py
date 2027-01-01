@@ -109,10 +109,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix=".build-", dir=reader_root) as temp:
         dest = Path(temp)
         reader = SOURCE / "blood" / "host-git-linux"
-        names = ["threadlane-git-launcher", "threadlane-guard.so"]
+        names = ["threadlane-git-launcher", "threadlane-guard.so", "threadlane-candidate-launcher"]
         for name, flags, source in [
             (names[0], [], "launcher.c"),
             (names[1], ["-shared", "-fPIC"], "guard.c"),
+            (names[2], [], "candidate.c"),
         ]:
             run("/usr/bin/cc", "-O2", "-Wall", "-Wextra", "-Werror", *flags,
                 str(reader / source), "-o", str(dest / name))
@@ -142,6 +143,20 @@ def main():
         },
         "toolchain": str(toolchain), "provision": args.toolchain_archive_sha256,
         "clang_hash": digest(clang),
+        "candidate": {
+            "reader": {
+                "version": READER, "launcher": str(folder / "threadlane-git-launcher"),
+                "guard": str(folder / "threadlane-guard.so"),
+                "launcher_hash": digest(folder / "threadlane-git-launcher"),
+                "guard_hash": digest(folder / "threadlane-guard.so"),
+                "git_hash": digest(Path("/usr/bin/git")),
+                "loader_hash": digest(Path("/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2")),
+                "bwrap_hash": digest(Path("/usr/bin/bwrap")),
+            },
+            "version": "threadlane-publication-candidate-linux-v1",
+            "launcher": str(folder / "threadlane-candidate-launcher"),
+            "launcher_hash": digest(folder / "threadlane-candidate-launcher"),
+        },
     }
     # The native worker validates all profile identities and holds the exact
     # same supervisor/terminal lock and replay rules as start/cancel.

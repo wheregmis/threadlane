@@ -210,6 +210,7 @@ priv fn settle_import(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fail
         retire_copied_review_corrections(mut tx)?
         let _=tx.exec("DELETE FROM options WHERE name LIKE 'mission:%'")?
         let _=tx.exec("DELETE FROM options WHERE name LIKE 'auto-workflow:%'")?
+        let _=tx.exec("DELETE FROM options WHERE name LIKE 'publication-candidate-%'")?
     }?
     ""
 }
