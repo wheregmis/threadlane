@@ -219,6 +219,10 @@ test "same station review materializes only the exact immutable clean author com
         let ticket=Ticket {agent:0,node:"Local",tree:"T-2-review",base:pin.clone(),bases:[source.clone()],delegated:"review",review:true,prompt:"Review"}
         assert !valid_ref(pin) && local_review_pin(pin) is .Some((h,src,pf)) && h==head && src==source && pf.base==proof.base && pf.identity==proof.identity // previous decoder rejected non-ref colon pins
         assert decode_ticket(std.json.encode(ticket)).is_some() && worker_workspace(ticket,detect_vcs(repo)) is .Worktree
+        let correction=Ticket {agent:0,node:"Local",tree:source.clone(),base:"$REPAIR_BASE$pin",session:"original-author",existing:true,review:true,prompt:"Correction"}
+        assert decode_ticket(std.json.encode(correction)).is_some() && repair_checkout(home,repo,correction)
+        assert decode_ticket(std.json.encode(Ticket {tree:"Wrong",..correction.clone()})).is_none()
+        assert decode_ticket(std.json.encode(Ticket {session:"",..correction.clone()})).is_none()
         assert decode_ticket(std.json.encode(Ticket {bases:["wrong"],..ticket.clone()})).is_none()
         assert decode_ticket(std.json.encode(Ticket {delegated:"work",..ticket.clone()})).is_none()
         assert decode_ticket(std.json.encode(Ticket {base:"$LOCAL_REVIEW$baseline:${proof.base}:../bad:${proof.identity}",..ticket.clone()})).is_none()
@@ -241,12 +245,15 @@ test "same station review materializes only the exact immutable clean author com
         assert git(other,["config","branch.${branch(source)}.$REVIEW_BASE",baseline.clone()]).status==DONE
         assert clean_revision(other_home,other,source)==head && !local_source_matches(other_home,other,source,head,proof)
         assert worker_checkout(other_home,other,ticket,prefix).status!=DONE
+        assert !repair_checkout(other_home,other,correction)
         assert save_projects("${author.output}/untracked.txt","dirty")
         assert worker_checkout(home,repo,ticket,prefix).status!=DONE
+        assert !repair_checkout(home,repo,correction)
         std.sys.Fs.remove("${author.output}/untracked.txt")?
         assert worker_checkout(home,repo,ticket,prefix).status==DONE
         assert git(author.output,["commit","--allow-empty","-m","Moved"]).status==DONE
         assert worker_checkout(home,repo,ticket,prefix).status!=DONE
+        assert !repair_checkout(home,repo,correction)
         assert clean_revision(home,repo,ticket.tree)==head // no mutable substitution
     }
 }
