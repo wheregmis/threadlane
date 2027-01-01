@@ -750,7 +750,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             supervise(cmd, dir, t.agent, limit)
         }
     }
-    let terminal=if codex_last_message {codex_terminal_file(receipt_folder,receipt_identity)} else {.None}
+    let terminal:Option<str>=if codex_last_message {codex_terminal_file(receipt_folder,receipt_identity)} else {.None}
     if t.agent_spec is .Some(spec) && !spec.builtin { unpack_custom(mut reply, spec) }
     else { unpack(mut reply,t.agent,t.delegated=="review" || review_pin(t.base).is_some() || local_review_pin(t.base).is_some(),terminal) }
     if !is_custom { record_refusal(base_dir(), t, selected, mut reply) }
