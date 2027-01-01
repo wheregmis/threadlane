@@ -20,7 +20,8 @@ const OWNER_CHECK_TABLE: str = "CREATE TABLE workflow_owner_check_authorization(
  claimed_at INTEGER NOT NULL DEFAULT 0,
  deadline INTEGER NOT NULL DEFAULT 0,
  attempted_at INTEGER NOT NULL DEFAULT 0,
- terminal_at INTEGER NOT NULL DEFAULT 0
+ terminal_at INTEGER NOT NULL DEFAULT 0,
+ observation TEXT NOT NULL DEFAULT ''
 )"
 
 @derive(std.Json) priv struct OwnerCheckPreview {
@@ -53,7 +54,7 @@ priv fn owner_verify_request(p:HostCheckProfile,nonce:str,issued:u64,expires:u64
     VerifyRequest {nonce:nonce.clone(),node:r.input.node.clone(),place:r.input.place.clone(),repo:p.repo.clone(),
         project:r.input.project,workflow:r.input.workflow,stage:r.input.stage,task:r.input.task,run:r.input.run,
         definition:r.input.definition.clone(),receipt:workflow_hash(std.json.encode(r)),identity:r.proof.identity.clone(),
-        base:r.proof.base.clone(),head:r.head.clone(),tree:p.tree_oid.clone(),build:p.build.clone(),
+        source_start:r.start.clone(),source_checkout:r.input.tree.clone(),source_snapshot:p.source_snapshot.clone(),admin:p.admin.clone(),reader_profile:p.reader_profile.clone(),toolchain_profile:p.toolchain_hash.clone(),clang_hash:p.clang_hash.clone(),package_scope:p.package_scope.clone(),base:r.proof.base.clone(),head:r.head.clone(),tree:p.tree_oid.clone(),build:p.build.clone(),
         profile:workflow_hash(std.json.encode(p)),recipe:p.version.clone(),issued:issued.to_i64(),expires:expires.to_i64(),
         seconds:OWNER_CLAIM_TTL,output_bytes:LINUX_VERIFY_CAPTURE}
 }
@@ -146,6 +147,26 @@ priv fn owner_settle_refusal(mut db:bsqlite.Database,p:HostCheckProfile,nonce:st
     }?
 }
 
+// Only the held private actual runner fixture may call this reducer with
+// its quiescent, exact station observation. A shape-valid JSON report alone
+// is not authority. In particular this never writes a workflow receipt,
+// review, approval, task outcome, passed gate or automatic transition.
+priv fn owner_record_observation(mut db:bsqlite.Database,p:HostCheckProfile,nonce:str,o:VerifyObservation,now:u64,origin:CheckOrigin,boundary:str) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    if !owner_context(p,origin,boundary,true) || !workflow_digest_ok(nonce) || now==0 {return false}
+    db.transaction_immediate {mut tx =>
+        let rows=read_sql(mut tx,"SELECT state,request,digest,attempted_at,deadline FROM workflow_owner_check_authorization WHERE nonce=? AND profile=? AND attempted_at>0 AND state IN('claimed','cancel-requested') AND observation=''",[txt(nonce),txt(std.json.encode(p))])?
+        if rows.len()!=1 || now<num_at(rows,0,3) {return false}
+        let request=std.json.decode<VerifyRequest>(text_at(rows,0,1)) ?? return false
+        let f=VerifyFrame {op:"poll",digest:text_at(rows,0,2),request:request.clone()}
+        let q=Exchange {node:request.node.clone(),id:"$VERIFIER_ID$nonce",verifier:.Some(f.clone())}
+        if !valid_exchange(q,q.node) || !verifier_observation_shape(o,f) {return false}
+        let state=text_at(rows,0,0)
+        let current=host_check_db_current(mut tx,p)?
+        let terminal=if state=="cancel-requested" {"canceled"} else if !current || now>=num_at(rows,0,4) {"stale-observation"} else {"observed"}
+        run_sql(mut tx,"UPDATE workflow_owner_check_authorization SET state=?,terminal_at=?,observation=? WHERE nonce=? AND profile=? AND digest=? AND state=? AND observation=''",[txt(terminal),num(now),txt(std.json.encode(o)),txt(nonce),txt(std.json.encode(p)),txt(f.digest),txt(state)])?==1
+    }?
+}
+
 priv fn owner_state(mut db:bsqlite.Database,nonce:str) -> str needs {std.sys.Fs} fails {bsqlite.Error} {
     text_at(read_sql(mut db,"SELECT state FROM workflow_owner_check_authorization WHERE nonce=?",[txt(nonce)])?,0,0)
 }
@@ -174,7 +195,7 @@ priv fn owner_fixture_profile(mut db:bsqlite.Database,project:u64,dir:str) -> Ho
     let r=p.runs[0]
     finish(mut db,r,Reply {status:DONE,output:"Fixture\n```task-outcome\n{\"outcome\":\"complete\",\"remaining\":[],\"checks\":[\"fixture\"]}\n```",workflow_receipt:.Some(receipt)})?
     let (source,exact_dir)=host_check_source(mut db,w.tasks[0],0)? ?? fail bsqlite.Error.Corrupt
-    HostCheckProfile {version:HOST_CHECK_VERSION,generation:1,owner_scope:workflow_hash("synthetic trusted adapter"),source,directory:exact_dir,repo:"acme/repo-$project",tree_oid:sha.clone(),build:sha,endpoint_hash:workflow_hash("office.local"),blood_hash:LINUX_VERIFY_BLOOD,clang_hash:workflow_hash("fixture-clang"),toolchain_hash:workflow_hash("fixture-toolchain")}
+    HostCheckProfile {version:HOST_CHECK_VERSION,generation:1,owner_scope:workflow_hash("synthetic trusted adapter"),source,directory:exact_dir,repo:"acme/repo-$project",tree_oid:sha.clone(),source_snapshot:workflow_hash("fixture source"),admin:workflow_hash("fixture admin"),reader_profile:workflow_hash("fixture reader"),package_scope:"root",build:sha,endpoint_hash:workflow_hash("office.local"),blood_hash:LINUX_VERIFY_BLOOD,clang_hash:workflow_hash("fixture-clang"),toolchain_hash:workflow_hash("fixture-toolchain")}
 }
 
 test "one inert owner attempt carries an immutable request through refusal reconnect and cancellation" {

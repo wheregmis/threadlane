@@ -87,25 +87,41 @@ requests for external actions stop with an explicit reason; a fresh stage
 or separately authorized ordinary task is required. No approval is granted
 by a stage receipt.
 
-**Local host-check groundwork (P1.2a, inert).** Typed profile and command
-result shapes distinguish actual observed executable exit, counts and test
-selection digest/platform from agent-reported text. Database claim/settle
-regressions cover cancellation, stale sources and duplicate attempts. Native
-fixtures exercise the fixed Blood 0.0.28 command output and restricted Mac
-sandbox using fresh fictional command trees. These are proof primitives and
-tests only: no owner capture feature, authenticated owner capability, runtime
-launcher, current-pass display or automatic advancement exists. A matching
-receipt shape is not proof of execution, owner approval or intended coverage.
+**Host-check groundwork (P1.2, held/private).** One typed synthetic
+owner attempt binds the exact current workflow receipt, source checkout and
+station mapping, commit/tree, source/admin snapshot, fixed Linux tool and
+reader profile, expiry and budget. A board-wide exclusive claim allocates
+one nonce; the first start is durably marked before send, and a reconnect
+polls the same request. A lost/unknown reply or timeout cannot clear its
+slot or allocate a new attempt. Cancellation before send releases safely;
+after send it must be reconciled against verified whole-job quiescence.
+Generic relay v51 denies verifier frames statelessly before any journal
+write; a dedicated authenticated, host-key-pinned enrolled SSH route is a
+separate prerequisite. Cloud and legacy/mounted fallback remain unavailable.
 
-Before wiring capture, add an authenticated owner action/profile, constrained
-Git provenance and per-command materialization (no unsandboxed hooks, filters,
-fsmonitor, external config, symlink/hardlink aliases or generated/ignored
-inputs), executable/dependency identity, and revalidation of the exact current
-source. Prove bounded supervised lifecycle, cancellation, restart and safe
-recovery of an uncertain owned claim without blind PID kills or automatic
-retry. Time/output tests are not an adversarial CPU/disk quota. Until then,
-host validation remains manual, and the existing independent review and
-permission gates are unchanged.
+The held native fixtures use only a disposable station and synthetic owner
+gesture. They connect a confined Git reader and fresh exact snapshots to
+fixed Linux Blood 0.0.28 check/lint/native-test commands, not agent-supplied
+argv. The trusted station supervisor freezes exact source evidence before
+and after; observed command status/counts/hashes are stored on the same
+attempt row, not as a workflow approval. Local command-parser/sandbox
+fixtures remain observations only. Native test code can potentially distort
+its own report/cache; even an observed exit zero is **not** attested command
+coverage, a passed check gate, review approval or automatic advancement.
+There is no owner-facing activation or production table migration here.
+
+The practical initial trust model is a trusted Mac hub and explicitly
+enrolled Linux station with a trusted supervisory UID, protected provisioned
+native reader/compiler profile and isolated job processes. It is not a
+defense against a malicious unconfined process sharing that UID. Before any
+runtime activation, establish a real native owner opt-in and authenticated
+SSH ingress, actual supervisor admission/interlock, bounded durable claim
+and tombstone retention, cancellation/timeout/whole-job quiescence and
+recovery across restart. No blind process kills or automatic replay after
+lost evidence. Per-process/time/output limits are not adversarial aggregate
+CPU/disk quotas. Preserve existing independent review and scoped action
+permissions; any automatic transition needs separately authenticated
+complete check and review evidence.
 
 ### 2. Bounded automatic progression and repair
 

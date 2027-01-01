@@ -17,6 +17,10 @@ const HOST_CHECK_BYTES: u64 = 1048576
     directory: str = ""
     repo: str = ""
     tree_oid: str = ""
+    source_snapshot: str = ""
+    admin: str = ""
+    reader_profile: str = ""
+    package_scope: str = ""
     build: str = ""
     endpoint_hash: str = ""
     blood_hash: str = ""
@@ -43,7 +47,7 @@ const HOST_CHECK_BYTES: u64 = 1048576
 }
 
 fn host_check_profile_ok(p:HostCheckProfile) -> bool {
-    p.version==HOST_CHECK_VERSION && p.generation>0 && workflow_digest_ok(p.owner_scope) && ssh_label(p.source.input.node) && workflow_receipt_shape(p.source) && workflow_digest_ok(p.source.digest) && p.directory.starts_with("/") && outside_repo(p.repo) && valid_merge_oid(p.tree_oid) && valid_merge_oid(p.build) && workflow_digest_ok(p.endpoint_hash) && p.blood_hash==LINUX_VERIFY_BLOOD && workflow_digest_ok(p.clang_hash) && workflow_digest_ok(p.toolchain_hash)
+    p.version==HOST_CHECK_VERSION && p.generation>0 && workflow_digest_ok(p.owner_scope) && ssh_label(p.source.input.node) && workflow_receipt_shape(p.source) && workflow_digest_ok(p.source.digest) && p.directory.starts_with("/") && outside_repo(p.repo) && valid_merge_oid(p.tree_oid) && workflow_digest_ok(p.source_snapshot) && workflow_digest_ok(p.admin) && workflow_digest_ok(p.reader_profile) && (p.package_scope=="root" || p.package_scope=="blood") && valid_merge_oid(p.build) && workflow_digest_ok(p.endpoint_hash) && p.blood_hash==LINUX_VERIFY_BLOOD && workflow_digest_ok(p.clang_hash) && workflow_digest_ok(p.toolchain_hash)
 }
 
 // Read the compiler's own machine-readable output; missing fields, empty

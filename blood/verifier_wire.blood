@@ -33,6 +33,14 @@ const VERIFIER_ID: str = ".verify-"
     definition: str
     receipt: str
     identity: str
+    source_start: str
+    source_checkout: str
+    source_snapshot: str
+    admin: str
+    reader_profile: str
+    toolchain_profile: str
+    clang_hash: str
+    package_scope: str
     base: str
     head: str
     tree: str
@@ -68,7 +76,7 @@ fn verifier_request_shape(r: VerifyRequest) -> bool {
     workflow_digest_ok(r.nonce) && ssh_label(r.node) && valid_label(r.place) &&
     outside_repo(r.repo) && r.project>0 && r.workflow>0 && r.stage<WORKFLOW_STAGES &&
     r.task>0 && r.run>0 && workflow_digest_ok(r.definition) && workflow_digest_ok(r.receipt) &&
-    workflow_digest_ok(r.identity) && valid_merge_oid(r.base) && valid_merge_oid(r.head) &&
+    workflow_digest_ok(r.identity) && valid_merge_oid(r.source_start) && valid_label(r.source_checkout) && workflow_digest_ok(r.source_snapshot) && workflow_digest_ok(r.admin) && workflow_digest_ok(r.reader_profile) && workflow_digest_ok(r.toolchain_profile) && workflow_digest_ok(r.clang_hash) && (r.package_scope=="root" || r.package_scope=="blood") && valid_merge_oid(r.base) && valid_merge_oid(r.head) &&
     valid_merge_oid(r.tree) && valid_merge_oid(r.build) && workflow_digest_ok(r.profile) &&
     r.recipe==VERIFIER_RECIPE && r.issued>0 && r.expires>r.issued &&
     r.expires<=253402300799 && r.expires-r.issued<=300 &&
@@ -151,7 +159,7 @@ priv fn fixture_sync(q:Exchange, f:VerifyFrame, cfg:Station, root:str, now:i64, 
 priv fn verify_fixture() -> Exchange {
     let h = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let c = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    let r=VerifyRequest {nonce:h.clone(),node:"office",place:"proj",repo:"acme/repo",project:1,workflow:2,stage:0,task:2,run:3,definition:h.clone(),receipt:h.clone(),identity:h.clone(),base:c.clone(),head:c.clone(),tree:c.clone(),build:c.clone(),profile:h.clone(),recipe:VERIFIER_RECIPE,issued:10,expires:310,seconds:90,output_bytes:1024}
+    let r=VerifyRequest {nonce:h.clone(),node:"office",place:"proj",repo:"acme/repo",project:1,workflow:2,stage:0,task:2,run:3,definition:h.clone(),receipt:h.clone(),identity:h.clone(),source_start:c.clone(),source_checkout:"fixture",source_snapshot:h.clone(),admin:h.clone(),reader_profile:h.clone(),toolchain_profile:h.clone(),clang_hash:h.clone(),package_scope:"root",base:c.clone(),head:c.clone(),tree:c.clone(),build:c.clone(),profile:h.clone(),recipe:VERIFIER_RECIPE,issued:10,expires:310,seconds:90,output_bytes:1024}
     Exchange {node:r.node.clone(),id:"$VERIFIER_ID${r.nonce}",verifier:.Some(VerifyFrame {op:"start",digest:workflow_hash(std.json.encode(r)),request:r})}
 }
 
