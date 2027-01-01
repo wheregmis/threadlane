@@ -1605,12 +1605,15 @@ test "hub claim serializes preexisting queued Chat tasks across workers" {
         let two=enqueue(mut db,b,Run {task:0,agent:"Codex",model:"gpt-6",node:"office",status:QUEUED,prompt:"Second",approved:true})?
         set_option(mut db,"placement:$one:mac","run choice")?
         set_option(mut db,"placement:$two:office","run choice")?
+        assert chat_claim_admission(mut db,1,a,one)?
+        assert !chat_claim_admission(mut db,1,b,two)?
         let s=State {projects:[],home:"/board"}
         hub_step(mut db,mut s)?
         let i=run_in(s.projects[0],one) ?? fail bsqlite.Error.Io
         let j=run_in(s.projects[0],two) ?? fail bsqlite.Error.Io
         let first=s.projects[0].runs[i].clone()
         assert first.node=="mac"
+        assert first.waiting==""
         assert !first.job.is_empty() && read_ticket(first.job).is_some()
         assert s.projects[0].runs[j].node=="office"
         assert s.projects[0].runs[j].job.is_empty()
