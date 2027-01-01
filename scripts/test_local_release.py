@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import stat
 import struct
 import tarfile
@@ -105,6 +106,14 @@ class Release(unittest.TestCase):
         for m in [patch.dict(os.environ,self.env,clear=True),patch.object(V,"source",return_value=(SHA,TREE,VERSION,RELAY)),
                   patch.object(V,"api",side_effect=self.api),patch.object(V,"pages",side_effect=self.pages),patch.object(V,"download",side_effect=self.download)]:
             m.start();self.addCleanup(m.stop)
+        self.stage_dir=Path(self.tmp.name,"staged")
+        self.refresh_stage()
+
+    def refresh_stage(self):
+        if self.stage_dir.exists():shutil.rmtree(self.stage_dir)
+        retrieve=argparse.Namespace(**vars(self.args));retrieve.output=str(self.stage_dir)
+        self.args.stage_evidence_sha=V.retrieve(retrieve)
+        self.args.stage_directory=str(self.stage_dir)
 
     def api(self,path):
         return {"":{"id":REPO_ID,"full_name":V.REPO,"owner":OWNER},"git/ref/heads/main":{"object":{"sha":self.main_sha}},
@@ -120,17 +129,24 @@ class Release(unittest.TestCase):
         V.require(len(data)==size and V.digest(data)==sha,"Downloaded bytes mismatch")
         return data
 
-    def refuses(self,change,undo):
+    def refuses(self,change,undo,retrieve=False):
         change()
         try:
             with self.assertRaises((ValueError,KeyError,zipfile.BadZipFile,tarfile.TarError)):
-                V.assemble(self.args)
+                if retrieve:
+                    args=argparse.Namespace(**vars(self.args));args.output=str(Path(self.tmp.name,"refused"))
+                    V.retrieve(args)
+                else:
+                    V.assemble(self.args)
             self.assertFalse(self.output.exists())
+            self.assertFalse(Path(self.tmp.name,"refused").exists())
         finally:
             undo()
 
     def test_entrypoint_and_signer_recheck(self):
-        evidence=V.assemble(self.args)
+        # Read-only verification cannot call the draft API after retrieval.
+        with patch.object(V,"stage",side_effect=AssertionError("Read-only verifier attempted draft GET")):
+            evidence=V.assemble(self.args)
         self.assertEqual(len(list(self.output.iterdir())),7)
         V.recheck(self.output,evidence)
         self.assertEqual(len(list(self.output.iterdir())),6)
@@ -144,19 +160,22 @@ class Release(unittest.TestCase):
                           ("GITHUB_REF","refs/heads/feature"),("GITHUB_WORKFLOW_REF","wrong"),("GITHUB_SHA","c"*40)]:
             with self.subTest(key=key),patch.dict(os.environ,{key:value}):
                 with self.assertRaises(ValueError):V.assemble(self.args)
+                args=argparse.Namespace(**vars(self.args));args.output=str(Path(self.tmp.name,"refused"))
+                with self.assertRaises(ValueError):V.retrieve(args)
                 self.assertFalse(self.output.exists())
+                self.assertFalse(Path(self.tmp.name,"refused").exists())
 
     def test_stage_owner_ids_and_digest(self):
         for key,value in [("draft",False),("prerelease",False),("target_commitish","c"*40),
                           ("tag_name","v0.3.2"),("author",{"id":1,"login":"other"})]:
             before=self.stage[key]
-            self.refuses(lambda:self.stage.__setitem__(key,value),lambda:self.stage.__setitem__(key,before))
+            self.refuses(lambda:self.stage.__setitem__(key,value),lambda:self.stage.__setitem__(key,before),retrieve=True)
         a=self.stage_assets[0]
         for key,value in [("id",333),("uploader",{"id":1,"login":"other"}),("digest","sha256:"+"c"*64),("state","new")]:
             before=a[key]
-            self.refuses(lambda:a.__setitem__(key,value),lambda:a.__setitem__(key,before))
+            self.refuses(lambda:a.__setitem__(key,value),lambda:a.__setitem__(key,before),retrieve=True)
         key="releases/assets/100";before=self.downloads[key]
-        self.refuses(lambda:self.downloads.__setitem__(key,b"attacker"),lambda:self.downloads.__setitem__(key,before))
+        self.refuses(lambda:self.downloads.__setitem__(key,b"attacker"),lambda:self.downloads.__setitem__(key,before),retrieve=True)
 
     def test_linux_run_and_job_provenance(self):
         for key,value in [("head_sha","c"*40),("run_attempt",2),("conclusion","failure"),
@@ -199,6 +218,7 @@ class Release(unittest.TestCase):
             a=self.stage_assets[i];a["digest"]="sha256:"+V.digest(data);a["size"]=len(data)
             self.downloads["releases/assets/"+str(a["id"])]=data
             setattr(self.args,key,V.digest(data))
+        self.refresh_stage()
         with self.assertRaisesRegex(ValueError,"Mac mirror"):
             V.assemble(self.args)
         self.assertFalse(self.output.exists())
@@ -241,6 +261,7 @@ class Release(unittest.TestCase):
             a=self.stage_assets[i];a["digest"]="sha256:"+V.digest(data);a["size"]=len(data)
             self.downloads["releases/assets/"+str(a["id"])]=data
             setattr(self.args,key,V.digest(data))
+        self.refresh_stage()
         with self.assertRaisesRegex(ValueError,"Mac mirror"):
             V.assemble(self.args)
         self.assertFalse(self.output.exists())
@@ -253,6 +274,35 @@ class Release(unittest.TestCase):
         self.downloads["actions/artifacts/"+str(a["id"])+"/zip"]=raw
         with self.assertRaisesRegex(ValueError,"Linux mirror"):
             V.assemble(self.args)
+        self.assertFalse(self.output.exists())
+
+    def test_retrieval_transport_owner_hash_and_evidence_bind(self):
+        p=self.stage_dir/next(iter(self.mac))
+        old=p.read_bytes()
+        self.refuses(lambda:p.write_bytes(b"changed"),lambda:p.write_bytes(old))
+        evidence=self.stage_dir/V.RETRIEVED
+        raw=evidence.read_bytes()
+        self.refuses(lambda:evidence.write_bytes(b"changed"),lambda:evidence.write_bytes(raw))
+        fake=json.loads(raw);fake["author"]=1
+        fake_raw=json.dumps(fake).encode()
+        old_sha=self.args.stage_evidence_sha
+        self.refuses(lambda:(evidence.write_bytes(fake_raw),setattr(self.args,"stage_evidence_sha",V.digest(fake_raw))),
+                     lambda:(evidence.write_bytes(raw),setattr(self.args,"stage_evidence_sha",old_sha)))
+        self.refuses(lambda:setattr(self.args,"mac_id","999"),lambda:setattr(self.args,"mac_id",str(self.stage_assets[0]["id"])))
+        self.refuses(lambda:setattr(self.args,"mac_sha","c"*64),lambda:setattr(self.args,"mac_sha",self.stage_assets[0]["digest"][7:]))
+        extra=self.stage_dir/"extra"
+        self.refuses(lambda:extra.write_bytes(b"unexpected"),lambda:extra.unlink())
+
+    def test_retrieval_is_bytes_only_before_read_only_verification(self):
+        # A malformed but owner-digest-bound receipt is transported as bytes;
+        # only the read-only verifier parses and refuses it.
+        raw=b"not json"
+        asset=self.stage_assets[2];asset["digest"]="sha256:"+V.digest(raw);asset["size"]=len(raw)
+        self.downloads["releases/assets/"+str(asset["id"])]=raw
+        self.args.receipt_sha=V.digest(raw)
+        self.refresh_stage()
+        self.assertEqual((self.stage_dir/V.RECEIPT).read_bytes(),raw)
+        with self.assertRaises(ValueError):V.assemble(self.args)
         self.assertFalse(self.output.exists())
 
     def test_verified_bytes_and_receipt_cannot_change(self):

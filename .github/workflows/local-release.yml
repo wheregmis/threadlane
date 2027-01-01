@@ -54,8 +54,52 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  retrieve:
+    name: Retrieve exact owner draft (no signing secrets)
+    if: github.repository == 'wheregmis/threadlane' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == '1' && inputs.sha == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # GitHub denies draft release GET to Contents:read. The fixed retrieval
+    # command performs GETs only, with no release signing secrets or archive
+    # parsing. Read-only verification is a separate job.
+    permissions:
+      contents: write
+    outputs:
+      evidence_sha: ${{ steps.retrieve.outputs.evidence_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Retrieve exact owner-authorized draft bytes
+        id: retrieve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.sha }}
+          STAGE: ${{ inputs.stage_id }}
+          MAC: ${{ inputs.mac_id }}
+          BLOOD_MAC: ${{ inputs.blood_mac_id }}
+          RECEIPT: ${{ inputs.receipt_id }}
+          MAC_SHA: ${{ inputs.mac_sha }}
+          BLOOD_MAC_SHA: ${{ inputs.blood_mac_sha }}
+          RECEIPT_SHA: ${{ inputs.receipt_sha }}
+        run: |
+          set -eu
+          evidence=$(python3 -B scripts/local-release-verify.py retrieve \
+            --sha "$SOURCE_SHA" --stage-id "$STAGE" \
+            --mac-id "$MAC" --blood-mac-id "$BLOOD_MAC" --receipt-id "$RECEIPT" \
+            --mac-sha "$MAC_SHA" --blood-mac-sha "$BLOOD_MAC_SHA" --receipt-sha "$RECEIPT_SHA" \
+            --output staged)
+          echo "evidence_sha=$evidence" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: retrieved-owner-mac
+          path: staged
+          if-no-files-found: error
+          retention-days: 1
+
   verify:
     name: Verify owner local Mac and official Linux package evidence
+    needs: retrieve
     if: github.repository == 'wheregmis/threadlane' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == '1' && inputs.sha == github.sha
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -65,12 +109,17 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: retrieved-owner-mac
+          path: staged
       - name: Verify exact authenticated artifacts without executing them
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ inputs.sha }}
           LINUX_RUN: ${{ inputs.linux_run_id }}
+          STAGE_EVIDENCE_SHA: ${{ needs.retrieve.outputs.evidence_sha }}
           STAGE: ${{ inputs.stage_id }}
           MAC: ${{ inputs.mac_id }}
           BLOOD_MAC: ${{ inputs.blood_mac_id }}
@@ -85,6 +134,7 @@ jobs:
             --sha "$SOURCE_SHA" --linux-run-id "$LINUX_RUN" --stage-id "$STAGE" \
             --mac-id "$MAC" --blood-mac-id "$BLOOD_MAC" --receipt-id "$RECEIPT" \
             --mac-sha "$MAC_SHA" --blood-mac-sha "$BLOOD_MAC_SHA" --receipt-sha "$RECEIPT_SHA" \
+            --stage-directory staged --stage-evidence-sha "$STAGE_EVIDENCE_SHA" \
             --output package)
           echo "verified_sha=$verified" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7.0.2
