@@ -61,8 +61,11 @@ priv fn add_command(mut db: bsqlite.Database, mut s: State, verb: str, move args
     let after = if verb == "add" { flag(mut args, "--after") } else { "" }
     let model = if verb == "goal" { flag(mut args, "--model") } else { "" }
     if !valid_model(model) { return problem("$model is not a model name.") }
-    let base = if verb == "add" { flag(mut args, "--base") } else { "" }
-    if !base.is_empty() && !valid_ref(base) { return problem("$base is not a branch name.") }
+    // Absence inherits the project; explicit latest overrides it. Ref existence
+    // is checked on the chosen worker, not necessarily this local checkout.
+    let base_flags = if verb == "add" { args.filter(|a| a == "--base").len() } else { 0 }
+    let base = if verb == "add" { flag(mut args, "--base").trim() } else { "" }
+    if base_flags > 1 || (base_flags == 1 && !valid_task_base(base)) { return problem("Choose one --base: latest, current, a branch, tag or commit.") }
     let n = args.len()
     let usage = usage_of(verb)
     if n != (if verb == "goal" { 3 } else { 2 }) || args[1].trim().is_empty() || args[1].starts_with("--") { return problem(usage) }
@@ -80,8 +83,7 @@ priv fn add_command(mut db: bsqlite.Database, mut s: State, verb: str, move args
         if at.project != i { return problem("$name belongs to another folder.") }
         ids.push(s.projects[i].tasks[at.task].id)
     }
-    let id = add_task(mut db, s.projects[i].id, args[1].trim(), if verb == "goal" { GOAL } else { TASK }, ids)?
-    if !base.is_empty() { let _ = run_sql(mut db, "UPDATE tasks SET base = ? WHERE id = ?", [txt(base), num(id)])? }
+    let id = add_task(mut db, s.projects[i].id, args[1].trim(), if verb == "goal" { GOAL } else { TASK }, ids, 0, base)?
     say("T-$id")
     if verb == "add" { return 0u8 }
     let _ = sync(mut db, mut s)?

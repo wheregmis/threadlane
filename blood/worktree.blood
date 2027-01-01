@@ -116,6 +116,8 @@ priv fn usual_start(cwd: str, bases: Vec<str>, from: str) -> BaseStart needs { s
 /// Local-only, unpushed, divergent and offline fallbacks keep the local branch and
 /// say so in the preparation note. Tags and commits fall through unchanged.
 priv fn named_start(cwd: str, base: str) -> BaseStart needs { std.sys.Process } {
+    // A fully qualified ref is exact, not a plain branch to guess on origin.
+    if base.starts_with("refs/") { return BaseStart { start: base.clone() } }
     let local = git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/$base^{commit}"])
     let has_local = local.status == DONE && workspace_sha(local.output)
     let remote_name = "origin/$base"
@@ -806,6 +808,73 @@ test "a task starts from the newest main branch, and what it takes in later is n
         // Work on the local main branch that is not pushed yet is not left behind.
         assert git(repo, ["commit", "--quiet", "--allow-empty", "-m", "local"]).status == DONE
         assert git(prepare(home, repo, "c", [], "").output, ["rev-parse", "HEAD"]).output == git(repo, ["rev-parse", "HEAD"]).output
+    }
+}
+
+test "CLI add latest overrides the folder base and prepares the actual latest default" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-cli-base-")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let far = "$home/far"
+        let repo = "$home/repo"
+        let board = "$home/board"
+        std.sys.Fs.make_dir_all(far)?
+        std.sys.Fs.make_dir_all(board)?
+        assert git(far, ["init", "--quiet", "--initial-branch=main"]).status == DONE
+        assert git(far, ["commit", "--quiet", "--allow-empty", "-m", "start"]).status == DONE
+        assert git(far, ["branch", "latest"]).status == DONE
+        assert git(far, ["branch", "develop"]).status == DONE
+        assert git(far, ["clone", "--quiet", far.clone(), repo.clone()]).status == DONE
+        let old = git(repo, ["rev-parse", "HEAD"]).output
+        assert git(repo, ["checkout", "--quiet", "-b", "latest", "origin/latest"]).status == DONE
+        far_moves(repo, "local-latest")
+        let literal = git(repo, ["rev-parse", "HEAD"]).output
+        assert git(repo, ["checkout", "--quiet", "main"]).status == DONE
+        assert git(far, ["checkout", "--quiet", "develop"]).status == DONE
+        far_moves(far, "develop-new")
+        let develop = git(far, ["rev-parse", "HEAD"]).output
+        assert git(far, ["checkout", "--quiet", "main"]).status == DONE
+        far_moves(far, "main-new")
+        let main = git(far, ["rev-parse", "HEAD"]).output
+        assert old != main && old != literal && main != develop
+        let db = open_store(board)?
+        defer bsqlite.Database.close(move db)
+        let s = State { home: board.clone() }
+        add_project(mut db, repo)?
+        let _ = sync(mut db, mut s)?
+        assert obey(mut db, mut s, ["base", "origin/develop"], repo)? == 0
+        let _ = sync(mut db, mut s)?
+        assert obey(mut db, mut s, ["add", "inherits folder"], repo)? == 0
+        for (title, base) in [("default override", "latest"), ("current", "current"), ("local latest ref", "refs/heads/latest"), ("remote latest ref", "origin/latest"), ("named branch", "develop"), ("exact commit", old.clone())] {
+            assert obey(mut db, mut s, ["add", title.clone(), "--base", base.clone()], repo)? == 0
+        }
+        let _ = sync(mut db, mut s)?
+        let p = s.projects[0].clone()
+        assert p.base == "origin/develop" && p.tasks.len() == 7
+        assert p.tasks[0].base.is_empty() && p.tasks[1].base == "latest"
+        let expected = [("origin/develop", develop.clone()), ("", main.clone()), ("current", old.clone()), ("refs/heads/latest", literal.clone()), ("origin/latest", old.clone()), ("develop", develop.clone()), (old.clone(), old.clone())]
+        for k in 0..expected.len() {
+            let (base, sha) = expected[k].clone()
+            assert base_of(p, k) == base
+            // This is the same effective base the hub uses to construct a ticket.
+            let made = prepare(home, repo, "cli-$k", [], base_of(p, k))
+            assert made.status == DONE && git(made.output, ["rev-parse", "HEAD"]).output == sha
+        }
+        // Invalid flag input must never create a task that can later be queued.
+        for args in [["add", "bad", "--base"].to_vec(), ["add", "bad", "--base", ""].to_vec(), ["add", "bad", "--base", "--other"].to_vec(), ["add", "bad", "--base", "refs/heads/"].to_vec(), ["add", "bad", "--base", "foo//bar"].to_vec(), ["add", "bad", "--base", "foo.lock"].to_vec(), ["add", "bad", "--base", "current", "--base", "latest"].to_vec()] {
+            assert obey(mut db, mut s, args, repo)? != 0
+        }
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 7
+        assert obey(mut db, mut s, ["base", "latest"], repo)? == 0
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].base.is_empty() && base_of(s.projects[0], 0).is_empty() && base_of(s.projects[0], 1).is_empty()
+        assert obey(mut db, mut s, ["add", "usual default"], repo)? == 0
+        let _ = sync(mut db, mut s)?
+        let made = prepare(home, repo, "cli-default", [], base_of(s.projects[0], 7))
+        assert made.status == DONE && git(made.output, ["rev-parse", "HEAD"]).output == main
+        assert git(repo, ["rev-parse", "HEAD"]).output == old
     }
 }
 

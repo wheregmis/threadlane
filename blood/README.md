@@ -1009,7 +1009,10 @@ newest main branch on `origin`, whatever the checkout has at that moment. If the
 main branch and has commits that are not pushed, or there is no `origin`, it starts at the checkout's current
 commit. Uncommitted changes are never included. To start somewhere else, set **Tasks start from** under
 the new task on the **Tasks** tab, or run `threadlane base develop`, `threadlane base current` for the checkout's
-commit, or `threadlane base latest` for the usual start. Later runs and resumed sessions of the task reuse it. When the run
+commit, or `threadlane base latest` for the usual start. A single task can override the folder's choice with
+`threadlane add "Task" --base latest`, `--base current`, or `--base develop` (a branch, tag or commit).
+Use `--base refs/heads/latest` for a local branch literally named `latest`, or `--base origin/latest`
+for that branch on origin. Omitting `--base` inherits the folder's choice. Later runs and resumed sessions of the task reuse it. When the run
 ends, the worker commits what is left and the task shows the diff. If an agent takes in a newer main branch,
 the diff still has only the task's own changes.
 
