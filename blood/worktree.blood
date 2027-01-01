@@ -840,7 +840,7 @@ test "CLI add latest overrides the folder base and prepares the actual latest de
         assert old != main && old != literal && main != develop
         let db = open_store(board)?
         defer bsqlite.Database.close(move db)
-        let s = State { home: board.clone() }
+        let s = State { home: board.clone(), projects: [] }
         add_project(mut db, repo)?
         let _ = sync(mut db, mut s)?
         assert obey(mut db, mut s, ["base", "origin/develop"], repo)? == 0
@@ -863,7 +863,7 @@ test "CLI add latest overrides the folder base and prepares the actual latest de
         }
         // Invalid flag input must never create a task that can later be queued.
         for args in [["add", "bad", "--base"].to_vec(), ["add", "bad", "--base", ""].to_vec(), ["add", "bad", "--base", "--other"].to_vec(), ["add", "bad", "--base", "refs/heads/"].to_vec(), ["add", "bad", "--base", "foo//bar"].to_vec(), ["add", "bad", "--base", "foo.lock"].to_vec(), ["add", "bad", "--base", "current", "--base", "latest"].to_vec()] {
-            assert obey(mut db, mut s, args, repo)? != 0
+            assert obey(mut db, mut s, args.clone(), repo)? != 0
         }
         let _ = sync(mut db, mut s)?
         assert s.projects[0].tasks.len() == 7
