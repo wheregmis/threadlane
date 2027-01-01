@@ -777,7 +777,22 @@ test "FAR graph boards require current peers without dropping linear board compa
         let w=insert_workflow(mut db,1,t,"Fixture")?
         assert far_graph_board(mut db)?
         assert answer_call(mut db,mut host,mut last,std.json.encode(old)).0==8u8
-        assert answer_call(mut db,mut host,mut last,std.json.encode(Call {})).0==0u8
+        let c=Call {}
+        let (code,raw)=answer_call(mut db,mut host,mut last,std.json.encode(c))
+        assert code==0u8
+        let part=std.json.decode<Parcel>(raw)?
+        assert part.version==47 && part.schema==SCHEMA_VERSION && !part.more
+        std.sys.Fs.make_dir_all("/here")?
+        let here=open_store("/here")?
+        defer bsqlite.Database.close(move here)
+        let caller=c.clone()
+        take_part(mut here,"/here",mut caller,part)?
+        let client=State {projects:[],home:"/here"}
+        let _=sync(mut here,mut client)?
+        let shown=project_workflows(client,1)
+        assert shown.len()==1 && shown[0].template.version==2 && shown[0].template.stages[1].after==[0] && shown[0].template.stages[2].after==[0]
+        assert shown[0].template.stages[1].observe==.Some(true) && shown[0].template.stages[2].observe==.Some(true)
+        assert client.projects[0].tasks[1].after==[w.tasks[0]] && client.projects[0].tasks[2].after==[w.tasks[0]]
         let _=sync(mut db,mut host)?
         assert host.projects[0].runs.is_empty() && get_workflow(mut db,w.tasks[0])?.is_some()
     }
