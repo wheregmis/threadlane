@@ -1980,9 +1980,15 @@ Nothing moves those credentials to the Mac.
    or local receipt, never writes release state, and has no signing secrets.
    It hands only the three owner-digest-bound files and exact
    draft/author/uploader/asset evidence to the separate read-only verification
-   job via an immutable, short-lived same-run artifact. The verifier rechecks
-   the evidence hash, source, IDs and every explicit owner digest before
-   parsing. No signing key is available to either job. Missing data, stale
+   job via an immutable, short-lived same-run Actions artifact. This
+   repository is public: signed-in repository readers may download both the
+   `retrieved-owner-mac` and `verified-local-release` artifacts before
+   publication (one-day retention). They contain only the intended public
+   binary candidates and bounded evidence, not signing keys, credentials or
+   private paths. They are not signed stable releases. The draft itself stays
+   unpublished and restricted. The verifier rechecks the evidence hash,
+   source, IDs and every explicit owner digest before parsing. No signing key
+   is available to either job. Missing data, stale
    main or any discrepancy refuses; never make the draft public or change
    repository-wide permissions to make verification pass.
 
@@ -1997,7 +2003,7 @@ Nothing moves those credentials to the Mac.
 The draft is retained for inspection; delete it manually only after the stable
 release and Blood mirror are verified. A failed verification or publishing run
 does not authorize changing source tags, bypassing tests, moving signing keys,
-or replacing existing releases. The private staging transport and owner-local
+or replacing existing releases. The restricted staging draft, temporary Actions artifacts and owner-local
 receipt establish provenance and exact bytes, not independent security
 attestation of the owner's Mac. This workflow has no install or device-update
 side effects.
