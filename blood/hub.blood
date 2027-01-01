@@ -114,6 +114,7 @@ const TIMED_OUT: str = "Timed out"
     @std.Json(omit_empty) images_sent: Vec<ImageReceipt> = []
     @std.Json(omit_empty) attribution: Option<AgentAttribution> = .None
     review_proof: ReviewProof = ReviewProof {}
+    @std.Json(omit_empty) retry_source: Option<RetrySource> = .None
     @std.Json(omit_empty) workflow_receipt: Option<WorkflowReceipt> = .None
 }
 
@@ -202,7 +203,7 @@ fn unmet(p: Project, k: u64) -> str {
     if k < p.tasks.len() {
         for id in p.tasks[k].after {
             let .Some(other) = spot(p, id) else { continue }
-            if !finished(p, other) && !review_dependency(p, k, other) { names.push("T-$id") }
+            if !finished(p, other) && !review_dependency(p, k, other) && !(p.tasks[k].graph_ready_parent==.Some(id) && p.tasks[k].workflow_stage==.Some(true)) { names.push("T-$id") }
         }
     }
     std.text.join(names, ", ")
@@ -253,7 +254,7 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
     if s.projects[i].paused { return Choice { reason: "This project is paused" } }
     let off = switched_off(s.projects[i], r.agent, r.role)
     if !off.is_empty() && !r.publish { return Choice { reason: "$off is switched off in this project" } }
-    if r.due > unix_now().to_u64() { return Choice { reason: r.waiting.clone() } }
+    if r.due > unix_now().to_u64() { return Choice { reason: if r.waiting.is_empty() { "Waiting until the scheduled eligibility time." } else { r.waiting.clone() } } }
     if !r.publish && s.projects[i].tasks[r.task].kind != CHAT {
         let names = unmet(s.projects[i], r.task)
         if !names.is_empty() { return Choice { reason: "Waits for $names" } }
@@ -262,6 +263,8 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
     if agent >= AGENTS.len() { return Choice { reason: "Unknown agent ${r.agent}" } }
     if !r.publish && find_member(s.team, r.role) is .Some(m) && m.most > 0 && taken(s, "", r.role) >= m.most { return Choice { reason: "${m.name} already has ${m.most} run${if m.most == 1 { "" } else { "s" }}" } }
     let p = s.projects[i]
+    let retry_problem=retry_hold(s,p,r)
+    if !retry_problem.is_empty() {return Choice {reason:retry_problem}}
     if local_correction(s,r) is .Some(c) {let hold=local_correction_hold(s,p,r,c);if !hold.is_empty() {return Choice {reason:hold}}} else if r.prompt.starts_with(LOCAL_CORRECTION_PREFIX) {return Choice {reason:"Local correction receipt is missing. No agent started."}}
     if r.delegated=="review" && review_pin(p.tasks[r.task].base).is_none() {
         let (head,tree,proof)=local_review_pin(p.tasks[r.task].base) ?? return Choice {reason:"Review has no immutable author commit. Publish or refresh the exact work first."}
@@ -470,9 +473,17 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                     if load_options(mut tx, mut current)? || unix_now() >= pick.verified_until { return false }
                 }
                 let original = p.runs[j]
+                if original.tries>0 {
+                    if retry_wait_value(mut tx,original)?!=option_of(s,retry_wait_key(original.id)) {return false}
+                    let current=State {home:s.home.clone(),links:s.links.clone(),projects:[]}
+                    let _=sync(mut tx,mut current,true)?
+                    let pi=project_of(current,original.id) ?? return false
+                    let ri=run_in(current.projects[pi],original.id) ?? return false
+                    if !retry_hold(current,current.projects[pi],current.projects[pi].runs[ri]).is_empty() {return false}
+                }
                 let recovery = recovery_until(s, p, original) > 0
-                let won = run_sql(mut tx, "UPDATE runs SET node = ?, tree = ?, job = ?, waiting = ? WHERE id = ? AND live = 1 AND stop = 0 AND job = '' AND status = '$QUEUED' AND EXISTS($OPEN_TASK_SQL AND t.id = runs.task) AND node = ? AND agent = ? AND role = ? AND tree = ? AND session = ? AND (? = 1 OR publish = 1 OR agent <> 'Codex' OR NOT EXISTS (SELECT 1 FROM options WHERE name = 'codex-credits'))",
-                    [txt(r.node), txt(r.tree), txt(dir), txt(if pick.verified_until > 0 { pick.detail.clone() } else { "" }), num(r.id), txt(original.node), txt(original.agent), txt(original.role), txt(original.tree), txt(original.session), num(if recovery { 1 } else { 0 })])? == 1
+                let won = run_sql(mut tx, "UPDATE runs SET node = ?, tree = ?, job = ?, waiting = ? WHERE id = ? AND live = 1 AND stop = 0 AND job = '' AND status = '$QUEUED' AND rev = ? AND due <= ? AND due = ? AND tries = ? AND model = ? AND EXISTS($OPEN_TASK_SQL AND t.id = runs.task) AND node = ? AND agent = ? AND role = ? AND tree = ? AND session = ? AND (? = 1 OR publish = 1 OR agent <> 'Codex' OR NOT EXISTS (SELECT 1 FROM options WHERE name = 'codex-credits'))",
+                    [txt(r.node), txt(r.tree), txt(dir), txt(if pick.verified_until > 0 { pick.detail.clone() } else { "" }), num(r.id), num(original.rev), num(unix_now().to_u64()), num(original.due), num(original.tries), txt(original.model), txt(original.node), txt(original.agent), txt(original.role), txt(original.tree), txt(original.session), num(if recovery { 1 } else { 0 })])? == 1
                 if won && flow_input is .Some(input) && !bind_workflow_input(mut tx,input)? {
                     let _=run_sql(mut tx,"UPDATE runs SET job='',node=?,tree=?,waiting='Exact workflow source changed; refresh the workflow before starting.' WHERE id=? AND job=?",[txt(original.node),txt(original.tree),num(r.id),txt(dir)])?
                     return false
@@ -602,7 +613,8 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             if flow_input.is_some() {
                 prompt.push("\nExact workflow stage: return terminal work and verification evidence only. Do not propose GitHub, management, schedule, or other actions in a threadlane block. If such action is needed, report the blocker for a separate ordinary task.")
             }
-            let ticket = Ticket { grant_run: if r.node == "Local" && grant_receipt is .None && !bound_repo(r).is_empty() { r.id } else { 0 }, github_receipt: grant_receipt, access: access_rules(s, agent_index(r.agent)), review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: task_subject(r.tree), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), verified_until: pick.verified_until, revision: pick.revision.clone(), existing: !pick.revision.is_empty() || (!r.publish && (r.prompt.starts_with(HANDOFF_SCOPE) || (r.delegated=="work" && delegated_continue_marker(r.prompt,r.tree)))), publish: r.publish, github_login: planned_publisher(r), deeds: deeds_of(r), base: if flow_input is .Some(input) {workflow_marker(input)} else {base_of(p, r.task)}, workflow_input:flow_input.clone(), titles: title_prefixes(s, p.id), also, mapped:mapped.rows.clone(), model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf, owner_at: if born > 0 { born.to_u64() } else { 0 }, sandbox: sandbox_for(s, p.id, !r.delegated.is_empty()), agent_id: spec_id, agent_spec: resolved_spec, workspace_mode: workspace_mode_of(s, p.id) }
+            let retry_base=retry_marker(s,r)
+            let ticket = Ticket { grant_run: if r.node == "Local" && grant_receipt is .None && !bound_repo(r).is_empty() { r.id } else { 0 }, github_receipt: grant_receipt, access: access_rules(s, agent_index(r.agent)), review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: task_subject(r.tree), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), verified_until: pick.verified_until, revision: pick.revision.clone(), existing: !retry_base.is_empty() || !pick.revision.is_empty() || (!r.publish && (r.prompt.starts_with(HANDOFF_SCOPE) || (r.delegated=="work" && delegated_continue_marker(r.prompt,r.tree)))), publish: r.publish, github_login: planned_publisher(r), deeds: deeds_of(r), base: if flow_input is .Some(input) {workflow_marker(input)} else if !retry_base.is_empty() {retry_base.clone()} else {base_of(p, r.task)}, workflow_input:flow_input.clone(), retry_mode:.Some(retry_mode_for(s,p,r)), titles: title_prefixes(s, p.id), also, mapped:mapped.rows.clone(), model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf, owner_at: if born > 0 { born.to_u64() } else { 0 }, sandbox: sandbox_for(s, p.id, !r.delegated.is_empty()), agent_id: spec_id, agent_spec: resolved_spec, workspace_mode: if retry_base.is_empty() {workspace_mode_of(s,p.id)} else {"worktree"} }
             let drafts = if wants_draft(r) { prior_drafts(p.runs, r) } else { [] }
             // Same-checkout linked publications retain the per-repository publisher.
             if (ticket.also.is_empty() && ticket.mapped.is_empty()) || drafts.any(|x| x.node != r.node || x.tree != r.tree) || ticket.deeds.any(|d| d.replace > 0) {
@@ -648,7 +660,7 @@ fn lead_failure(reply: Reply) -> str {
         if reply.wait > 0 { return "temporary service error" }
         return "unknown"
     }
-    for kind in [CLAUDE_REFUSED, NO_START, TIMED_OUT, "Worker failed", "Worker stopped", "Disconnected", "Session changed", "Too much output", "Plan unreadable", ACCOUNT_BLOCKED, "Account binding failed", DEED_FAILED] {
+    for kind in [RETRY_HELD, CLAUDE_REFUSED, NO_START, TIMED_OUT, "Worker failed", "Worker stopped", "Disconnected", "Session changed", "Too much output", "Plan unreadable", ACCOUNT_BLOCKED, "Account binding failed", DEED_FAILED] {
         if reply.status == kind { return kind.clone() }
     }
     ""
@@ -661,7 +673,7 @@ fn finish(mut db: bsqlite.Database, r: Run, incoming: Reply, pending_action: boo
     let (kind, quiet, output) = if r.publish && r.routine > 0 { ("intermediate", true, reply.output.clone()) } else { classify_routine(mut db, r, reply)? }
     let finished = run_sql(mut db, "UPDATE runs SET waiting = '', failure = ?, status = ?, output = ?, session = ?, changes = ?, routine_result = ?, routine_quiet = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
         [txt(lead_failure(reply)), txt(reply.status), txt(output), txt(session), txt(reply.changes), txt(kind), num(if quiet { 1 } else { 0 }), num(r.id)])?
-    if finished==1 {save_workflow_receipt(mut db,r,reply)?}
+    if finished==1 {save_workflow_receipt(mut db,r,reply)?;set_option(mut db,retry_wait_key(r.id),"")?}
     if finished==1 && !r.publish && reply.status==DONE && reply.attribution is .Some(stamp) {
         // Keep exact-run execution evidence for later owner-mediated publication.
         let author=stamped_author(r,.Some(stamp.clone()))
@@ -778,15 +790,20 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
             return
         }
         if !note_limit_current(mut db, r, reply, dir)? { return }
-        if reply.status == ACCOUNT_WAIT && reply.limit && r.tries >= LIMIT_TRIES {
-            reply.status = ACCOUNT_BLOCKED
-            reply.output = "The account retry limit was reached; review and resume explicitly.\n${reply.output}"
-            reply.wait = 0
-            reply.limit = false
-        }
         // A confirmed placement is single-use, including on a usage limit.
         let confirmed = read_ticket(dir) is .Some(ticket) && ticket.verified_until > 0
         if !confirmed && (r.delegated.is_empty() || reply.status == ACCOUNT_WAIT) && postpone(mut db, s, r, dir, reply)? { return }
+        if !confirmed && !r.stop && !r.publish && reply.wait>0 {
+            reply.output.push("\n\nAutomatic retry withheld: no verified original account and clean exact session checkout, or no retry budget remains. Review retained work and prior actions before resuming explicitly.")
+            reply.wait=0
+            reply.limit=false
+            reply.status=RETRY_HELD.clone()
+            // A result that cannot safely resume is terminal evidence, never
+            // a new provider plan or automatically generated Lead action.
+            if settle_review_correction(mut db,s,r,dir,reply)? {return}
+            settle(mut db,r,dir,reply)?
+            return
+        }
         if confirmed && reply.status != DONE {
             reply.wait = 0
             reply.limit = false
@@ -810,11 +827,12 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         return
     }
     if r.stop {
-        let since = stamp("$dir/stop")
-        if since == 0 { let _ = save_projects("$dir/stop", "") }
-        // A machine that is away cannot confirm. Give it half a minute.
-        else if r.node != "Local" && std.sys.Clock.wall().ns - since > 30000000000 && !offers(s, r.node, agent_index(r.agent)) {
-            settle(mut db, r, dir, Reply { status: STOPPED, output: "${r.node} did not answer, so the agent may still be running there.\n\n${r.output}" })?
+        if !(std.sys.Fs.exists("$dir/stop") ?? true) { let _ = save_projects("$dir/stop", "") }
+        // An offline worker cannot acknowledge the stop. Keep its exact claim
+        // and stop marker, so reconnect can deliver the stop and receive the
+        // result. Silence is not a cancelled execution or a free reservation.
+        if r.node != "Local" && !offers(s, r.node, agent_index(r.agent)) {
+            if r.waiting!=STOP_UNCONFIRMED {let _=run_sql(mut db,"UPDATE runs SET waiting=? WHERE id=? AND live=1 AND stop=1 AND job=? AND tries=?",[txt(STOP_UNCONFIRMED.clone()),num(r.id),txt(dir),num(r.tries)])?}
             return
         }
     }
@@ -874,7 +892,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     }
     let status = if !job.request.is_empty() { WAITING } else { run_phase(r, dir) }
     let reported = if status == APPROVED && r.node == "Local" && !r.stop { std.sys.Fs.read_text("$dir/holding") ?? "" } else { "" }
-    let why = if status == APPROVED && !r.stop { if reported.is_empty() { start_wait(mut db, s, r)? } else { reported } } else { "" }
+    let why = if status==WAITING && parked_launch(r,job,dir) {PARKED_LAUNCH.clone()} else if status == APPROVED && !r.stop { if reported.is_empty() { start_wait(mut db, s, r)? } else { reported } } else { "" }
     if why != r.waiting { let _ = run_sql(mut db, "UPDATE runs SET waiting = ? WHERE id = ? AND live = 1 AND job = ? AND stop = 0 AND request = ? AND question = ?", [txt(why), num(r.id), txt(dir), txt(r.request), txt(r.question)])? }
     if status == r.status && job.request == r.request && job.question == r.question { return }
     let _ = run_sql(mut db, "UPDATE runs SET status = ?, request = ?, question = ? WHERE id = ? AND live = 1 AND stop = 0 AND job = ? AND request = ? AND question = ?",
@@ -912,6 +930,28 @@ fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock
                 let allowed=format_launch_allowed(mut tx,r,question)?
                 let answer=if allowed { "allow" } else { "deny\nReport format continuation authority changed before launch. Review manually." }
                 if !save_projects("$path/answer",answer) { return }
+                let _=run_sql(mut tx,"UPDATE decisions SET delivered=1,answer=? WHERE id=?",[txt(answer),num(id)])?
+            }?
+            continue
+        }
+        let run_id=num_at(rows,i,3)
+        if project_of(s,run_id) is .Some(pi) && run_in(s.projects[pi],run_id) is .Some(ri) && retry_launch_question(s.projects[pi].runs[ri],text_at(rows,i,4)) {
+            db.transaction_immediate {mut tx =>
+                let id=num_at(rows,i,0)
+                if read_sql(mut tx,"SELECT 1 FROM decisions WHERE id=? AND delivered=0",[num(id)])?.is_empty() {return}
+                let current=State {home:s.home.clone(),links:s.links.clone(),projects:[]}
+                let _=sync(mut tx,mut current,true)?
+                let pi=project_of(current,run_id) ?? return
+                let ri=run_in(current.projects[pi],run_id) ?? return
+                let run=current.projects[pi].runs[ri]
+                let question=text_at(rows,i,4)
+                let recorded=std.sys.Fs.read_text("$path/answer") ?? ""
+                if valid_answer(recorded) {let _=run_sql(mut tx,"UPDATE decisions SET delivered=1,answer=? WHERE id=?",[txt(recorded),num(id)])?;return}
+                if !run.live || run.stop || !run.request.is_empty() || !retry_launch_question(run,question) || !path.starts_with("${run.job}/.ask-") || !(std.sys.Fs.exists(path) ?? false) || (std.sys.Fs.read_text("$path/question") ?? "")!=question {let _=run_sql(mut tx,"UPDATE decisions SET delivered=2 WHERE id=?",[num(id)])?;return}
+                let answer=text_at(rows,i,2)
+                let p=current.projects[pi]
+                if answer=="allow" && (!retry_hold(current,p,run).is_empty() || p.gone_as>0 || p.paused || away(p,run.task)>0 || !switched_off(p,run.agent,run.role).is_empty() || !run.delegated.is_empty() && !can_delegate(current,p,run) || option_of(current,"codex-credits")!="" && run.agent=="Codex") {answer="deny\nRetry approval mode or tool scope changed. Review the original task."}
+                if !save_projects("$path/answer",answer) {return}
                 let _=run_sql(mut tx,"UPDATE decisions SET delivered=1,answer=? WHERE id=?",[txt(answer),num(id)])?
             }?
             continue
@@ -981,6 +1021,7 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
         let r = s.projects[job.project].runs[job.index]
         // A run with a plan has done its work and waits for an answer.
         if dormant(s.projects[job.project], r) || s.projects[job.project].tasks[r.task].kind == RECOVERY_TASK || r.status == NEXT || !r.job.is_empty() || (!r.plan.is_empty() && !r.publish && !holds_until(r)) { continue }
+        if waits_for_time(r,unix_now().to_u64()) {continue}
         if seat(mut db, s, job.project, job.index)? { let _ = sync(mut db, mut s)? }
         dispatch(mut db, s, job.project, job.index)?
         let _ = sync(mut db, mut s)?
@@ -1276,10 +1317,11 @@ test "two watchers claim one retry result and a stale replay cannot overwrite it
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
         add_project(mut db, "/code")?
+        set_mode(mut db,1,0)?
         let task = add_task(mut db, 1, "Retry race", TASK, [])?
-        let id = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", status: "", node: "Local", prompt: "x", tree: "*" })?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Claude", model:"opus", status: "", node: "Local", prompt: "x", tree: "T-1-quota" })?
         let _ = run_sql(mut db, "UPDATE runs SET job = ?, status = ? WHERE id = ?", [txt(dir), txt(RUNNING), num(id)])?
-        let limited = Reply { status: "Failed (exit 1)", output: "Free usage limit reached", session: "race-s", limit: true, wait: 600, used: Used { input: 30, output: 3 } }
+        let limited = Reply { status: "Failed (exit 1)", output: "Free usage limit reached", session: "race-s", limit: true, wait: 600, retry_source: .Some(RetrySource {head:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",proof:ReviewProof {base:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",identity:"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},account:42,scope:retry_scope("Claude","opus","Local","race-s"),effective:"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}), used: Used { input: 30, output: 3 } }
         assert save_projects("$dir/result", std.json.encode(limited))
         let s = State { projects: [], home: "/board" }
         let _ = sync(mut db, mut s)?

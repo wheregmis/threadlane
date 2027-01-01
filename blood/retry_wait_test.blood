@@ -1,0 +1,443 @@
+namespace threadlane
+
+test "typed wait ignores stale and duplicate external events and wakes exactly once" {
+    provide {std.sys.MemFs,std.sys.Clock.Test} {
+        std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let task=add_task(mut db,1,"Wait",CHAT,[])?
+        let now=unix_now().to_u64()
+        let plan=std.json.encode(Plan {until:"checks 7",text:"Inspect result"})
+        let id=enqueue(mut db,task,Run {task:0,agent:"Claude",node:"Local",status:"",auto:true,approved:true,prompt:"Inspect result",session:"s-1",due:now+100,plan:plan.clone()})?
+        let _=run_sql(mut db,"UPDATE runs SET plan=? WHERE id=?",[txt(plan),num(id)])?
+        let s=State {projects:[],home:"/board"}
+        let _=sync(mut db,mut s)?
+        let stale=s.projects[0].runs[0].clone()
+        assert run_wait(stale,now) is .External && taken(s,"Local","")==0
+        let _=run_sql(mut db,"UPDATE runs SET prompt='Replacement' WHERE id=?",[num(id)])?
+        assert !settle_until_observation(mut db,s.home,stale,"#7 passed","",now)?
+        let _=run_sql(mut db,"UPDATE runs SET prompt='Inspect result' WHERE id=?",[num(id)])?
+        // Even changing away and back invalidates an older observation.
+        assert !settle_until_observation(mut db,s.home,stale,"#7 passed","",now)?
+        let _=sync(mut db,mut s)?
+        let fresh=s.projects[0].runs[0].clone()
+        assert settle_until_observation(mut db,s.home,fresh,"The checks ended: 1 failed.","",now)?
+        assert !settle_until_observation(mut db,s.home,fresh,"#7 passed","",now)?
+        assert std.sys.Fs.exists("/board/decision-ready") ?? false
+        let _=sync(mut db,mut s)?
+        let w=s.projects[0].runs[0]
+        assert w.live && w.job.is_empty() && w.plan.is_empty() && w.due==now && w.prompt=="The checks ended: 1 failed.\n\nInspect result" && w.session=="s-1" && run_wait(w,now) is .Ready
+    }
+}
+
+test "typed wait future due with empty UI words cannot dispatch from a stale scheduler snapshot" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,std.sys.Process.Test,std.sys.Env.Test} {
+        std.sys.Fs.make_dir_all("/board")?;std.sys.Fs.make_dir_all("/pool")?
+        assert save_projects(stamp_path("/pool","mac"),std.json.encode(["Claude"].to_vec()))
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _=run_sql(mut db,"INSERT INTO machines(node,pool) VALUES('mac','/pool')",[])?
+        add_project(mut db,"/code")?
+        let task=add_task(mut db,1,"Future",TASK,[])?
+        let id=enqueue(mut db,task,Run {task:0,agent:"Claude",node:"mac",status:"",prompt:"Go",tree:"*",approved:true})?
+        let s=State {projects:[],home:"/board"}
+        let _=sync(mut db,mut s)?
+        let stale=s.clone()
+        assert choose(stale,0,0).node=="mac"
+        let now=unix_now().to_u64()
+        let later=now+600
+        let _=run_sql(mut db,"UPDATE runs SET due=?,waiting='' WHERE id=?",[num(later),num(id)])?
+        // Previous cached snapshot would otherwise choose a worker immediately.
+        dispatch(mut db,stale,0,0)?
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].runs[0].due==later && s.projects[0].runs[0].job.is_empty()
+        assert run_wait(s.projects[0].runs[0],now) is .Timer && !choose(s,0,0).reason.is_empty()
+        hub_step(mut db,mut s)?
+        assert s.projects[0].runs[0].job.is_empty() && taken(s,"mac","")==0
+    }
+}
+
+test "typed wait only proven launch consent releases physical ticket reservation" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,std.sys.Process.Test,std.sys.Env.Test} {
+        let dir="/board/jobs/.job-parked"
+        std.sys.Fs.make_dir_all(dir)?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        set_mode(mut db,1,0)?
+        let task=add_task(mut db,1,"Launch",TASK,[])?
+        let id=enqueue(mut db,task,Run {task:0,agent:"Claude",role:"Builder",node:"Local",tree:"T-1-parked",status:"",prompt:"Do work"})?
+        let _=run_sql(mut db,"UPDATE runs SET job=? WHERE id=?",[txt(dir),num(id)])?
+        assert claim(dir)
+        assert save_projects("$dir/ticket",std.json.encode(Ticket {node:"Local",agent:CLAUDE,tree:"T-1-parked",prompt:"Do work",review:true}))
+        std.sys.Fs.make_dir_all("$dir/.ask-1")?
+        assert save_projects("$dir/.ask-1/question","Start Claude on Local in a worktree of /code?\nDo work")
+        let s=State {projects:[],home:"/board"}
+        hub_step(mut db,mut s)?
+        let parked=s.projects[0].runs[0]
+        assert parked.status==WAITING && parked.waiting==PARKED_LAUNCH && run_wait(parked,0) is .LaunchConsent && taken(s,"Local","")==0 && taken(s,"","Builder")==1
+        // A restart uses the same durable state, not a new launch.
+        let next=State {projects:[],home:"/board"}
+        hub_step(mut db,mut next)?
+        assert taken(next,"Local","")==0 && next.projects[0].runs[0].job==dir
+        // Once execution evidence exists, even identical question wording cannot free a reservation.
+        assert save_projects("$dir/progress",AGENT_BEGAN)
+        hub_step(mut db,mut next)?
+        assert next.projects[0].runs[0].status==WAITING && taken(next,"Local","")==1 && next.projects[0].runs[0].waiting.is_empty()
+    }
+}
+
+test "typed wait exact Git retry marker reuses only original clean checkout and native session" {
+    provide {std.sys.Host} {
+        let tmp=std.test.TempDir.with_prefix("threadlane-exact-retry-")?
+        defer tmp.close_quiet()
+        let home=tmp.path().clone()
+        let repo="$home/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        assert git(repo,["init","--quiet","-b","main"]).status==DONE
+        assert git(repo,["commit","--allow-empty","-m","Base"]).status==DONE
+        let tree="T-1-retry"
+        let made=prepare(home,repo,tree,[],"current")
+        assert made.status==DONE
+        let scope=retry_scope("Codex","gpt-6","Local","native-s")
+        let src=RetrySource {head:clean_revision(home,repo,tree),proof:review_checkout_proof(home,repo,tree),account:42,scope,effective:"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+        assert retry_source_matches(home,repo,tree,src)
+        // No-change checkpoints still support the same exact session; they
+        // are never promoted to workflow success or an independent review.
+        assert src.proof.base==src.head
+        let base=retry_source_marker(tree,src)
+        let t=Ticket {node:"Local",agent:CODEX,model:"gpt-6",session:"native-s",tree:tree.clone(),base:base.clone(),review:true,existing:true,workspace_mode:"worktree",retry_mode:.Some(0),prompt:"Continue"}
+        assert !valid_ref(base) && review_pin(base).is_none() && local_review_pin(base).is_none() && decode_ticket(std.json.encode(t)).is_some()
+        assert decode_ticket(std.json.encode(Ticket {session:"other",..t.clone()})).is_none() && decode_ticket(std.json.encode(Ticket {model:"other",..t.clone()})).is_none() && decode_ticket(std.json.encode(Ticket {node:"other",..t.clone()})).is_none() && decode_ticket(std.json.encode(Ticket {existing:false,..t.clone()})).is_none()
+        let prefix=Reply {status:DONE,output:""}
+        assert worker_checkout(home,repo,t,prefix).output==made.output
+        let replacement="$home/replacement"
+        let other="$home/other-station"
+        std.sys.Fs.make_dir_all("$other/.threadlane-worktrees")?
+        assert git(home,["clone","--quiet",repo.clone(),replacement.clone()]).status==DONE
+        assert git(replacement,["remote","remove","origin"]).status==DONE
+        assert git(replacement,["worktree","add","-b",branch(tree),tree_path(other,tree),src.head.clone()]).status==DONE
+        assert git(replacement,["config","branch.${branch(tree)}.$REVIEW_BASE",src.proof.base.clone()]).status==DONE
+        assert clean_revision(other,replacement,tree)==src.head && worker_checkout(other,replacement,t,prefix).status!=DONE
+        assert decode_ticket(std.json.encode(Ticket {sandbox:SandboxPolicy {mode:.Off},..t.clone()})).is_none()
+        assert save_projects("${made.output}/untracked","dirty")
+        assert worker_checkout(home,repo,t,prefix).status!=DONE
+        std.sys.Fs.remove("${made.output}/untracked")?
+        assert git(made.output,["commit","--allow-empty","-m","Moved"]).status==DONE
+        assert worker_checkout(home,repo,t,prefix).status!=DONE
+        assert git(repo,["worktree","remove",made.output.clone()]).status==DONE
+        assert worker_checkout(home,repo,t,prefix).status!=DONE && !(std.sys.Fs.exists(made.output) ?? true)
+    }
+}
+
+
+test "typed wait unknown started retry never hands off and automatic task replay remains held" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,std.sys.Process.Test,std.sys.Env.Test} {
+        let dir="/board/jobs/.job-no-proof"
+        std.sys.Fs.make_dir_all(dir)?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let task=add_task(mut db,1,"Unknown OpenCode effects",TASK,[])?
+        let run=Run {task:0,agent:"OpenCode",model:"opencode-go/deepseek-v4.1-flash",node:"Local",status:"",prompt:"Go",tree:"T-1-opencode"}
+        let id=enqueue(mut db,task,run)?
+        let _=run_sql(mut db,"UPDATE runs SET job=?,status='$RUNNING' WHERE id=?",[txt(dir),num(id)])?
+        assert save_projects("$dir/result",std.json.encode(Reply {status:"Failed (exit 1)",output:"Quota exhausted",session:"native",wait:60,limit:true}))
+        let s=State {projects:[],home:"/board"}
+        let _=sync(mut db,mut s)?
+        watch(mut db,s,s.projects[0].runs[0],false)?
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].runs[0].status==RETRY_HELD && !s.projects[0].runs[0].live && s.projects[0].runs[0].session=="native" && s.projects[0].runs[0].output.contains("no verified original account")
+        assert retry_review_needed(mut db,task)?
+        assert enqueue(mut db,task,Run {auto:true,..run.clone()})?==0
+        assert enqueue(mut db,task,run,.Now,"lead assignment")?==0
+        assert change_board(mut db,s,0,run,Change {act:"run",task})?.contains("No automatic retry")
+        assert enqueue(mut db,task,run,.Now,"run choice")?>0
+    }
+}
+
+
+test "typed wait actual worker captures native account proof and refuses changed login before provider" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Setenv} {
+        let tmp=std.test.TempDir.with_prefix("threadlane-retry-worker-")?
+        defer tmp.close_quiet()
+        let home=std.sys.Fs.resolve(tmp.path())?
+        let repo="$home/repo"
+        let auth="$home/auth"
+        let board="$home/board"
+        std.sys.Fs.make_dir_all(repo)?;std.sys.Fs.make_dir_all(auth)?;std.sys.Fs.make_dir_all(board)?
+        assert git(repo,["init","--quiet","-b","main"]).status==DONE
+        assert git(repo,["config","user.name","Fixture"]).status==DONE && git(repo,["config","user.email","fixture@example.invalid"]).status==DONE
+        assert git(repo,["commit","--allow-empty","-m","Base"]).status==DONE
+        let oldpath=std.os.env("PATH") ?? ""
+        let oldhome=std.os.env("HOME") ?? ""
+        let oldboard=std.os.env("THREADLANE_BLOOD_HOME") ?? ""
+        let oldspaces=std.os.env("THREADLANE_SPACES") ?? ""
+        let oldrelay=std.os.env("THREADLANE_RELAY_HOME") ?? ""
+        let oldauth=std.os.env("CODEX_HOME") ?? ""
+        defer set_env("PATH",oldpath)
+        defer set_env("HOME",oldhome)
+        defer set_env("THREADLANE_BLOOD_HOME",oldboard)
+        defer set_env("THREADLANE_SPACES",oldspaces)
+        defer set_env("THREADLANE_RELAY_HOME",oldrelay)
+        defer set_env("CODEX_HOME",oldauth)
+        set_env("PATH","$home:/usr/bin:/bin")
+        set_env("HOME",home)
+        set_env("THREADLANE_BLOOD_HOME",board)
+        set_env("THREADLANE_SPACES",board)
+        set_env("THREADLANE_RELAY_HOME",home)
+        set_env("CODEX_HOME",auth)
+        // Normal station-owned memory notes add an internal allow_read path.
+        // The configured hub scope must remain unchanged; the effective
+        // station digest separately binds the extra permission.
+        let notes=project_memory(repo)
+        std.sys.Fs.make_dir_all(notes)?
+        assert save_projects("$notes/readme.txt","Fixture notes")
+        let identity="{\"auth_mode\":\"chatgpt\",\"tokens\":{\"account_id\":\"fixture-workspace\",\"login_owner_id\":\"fixture-owner\"}}"
+        assert save_projects("$auth/auth.json",identity)
+        assert init_accounts(board)
+        let other_identity=identity.replace("fixture-owner","different-owner")
+        for (raw,alias) in [(identity.clone(),42u64),(other_identity.clone(),43u64)] {
+            let digest=account_id(CODEX,"",raw)
+            assert !digest.is_empty() && alias_record("${account_root(board)}/quota-${identity_hash(auth)}-${identity_hash(digest)}.json",alias)==alias
+        }
+        let failed="{\"type\":\"thread.started\",\"thread_id\":\"native-fixture\"}\n{\"type\":\"turn.failed\",\"error\":{\"message\":\"API Error: 529 Overloaded\"}}"
+        let complete="{\"type\":\"thread.started\",\"thread_id\":\"native-fixture\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Resumed fixture.\"}}"
+        assert save_projects("$home/codex","#!/bin/sh\nset -eu\nif test \"$$1\" = login; then echo 'Logged in using ChatGPT'; exit 0; fi\ncase \" $$* \" in *'gpt-6'*) ;; *) exit 98;; esac\nif test \"$$2\" = resume; then\n  case \" $$* \" in *'native-fixture'*) ;; *) exit 99;; esac\n  echo resume >> '$home/attempts'\n  cat <<'FIXTURE'\n$complete\nFIXTURE\n  exit 0\nfi\necho original >> '$home/attempts'\ncat <<'FIXTURE'\n$failed\nFIXTURE\nexit 1\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700","$home/codex"])).status==DONE
+        // No real account, credentials, board, relay or provider is contacted.
+        let t=Ticket {node:"Local",agent:CODEX,model:"gpt-6",tree:"T-1-native-retry",base:"current",workspace_mode:"worktree",review:true,retry_mode:.Some(0),prompt:"Fixture",budget_off:true,owner_at:unix_now().to_u64()}
+        let first="$home/.job-first"
+        std.sys.Fs.make_dir_all(first)?
+        assert save_projects("$first/ticket",std.json.encode(t))
+        scope {
+            let answer=fork {fixture_wait_for_job_question(first,"allow")}
+            let code=work(first,"Local",repo)
+            let question=std.tasks.Task.join_ok(move answer)
+            assert code==0 && question.starts_with("Start Codex")
+        }
+        let reply=std.json.decode<Reply>(std.sys.Fs.read_text("$first/result")?) ?? fail bsqlite.Error.Corrupt
+        let src=reply.retry_source ?? fail bsqlite.Error.Corrupt
+        assert reply.status.starts_with("Failed") && reply.session=="native-fixture" && reply.wait==30 && src.account==42 && src.scope==retry_scope("Codex","gpt-6","Local","native-fixture") && retry_source_matches(home,repo,t.tree,src)
+        let retry=Ticket {base:retry_source_marker(t.tree,src),session:"native-fixture",existing:true,..t.clone()}
+        assert save_projects("$auth/auth.json",other_identity)
+        let wrong="$home/.job-wrong-login"
+        std.sys.Fs.make_dir_all(wrong)?
+        assert save_projects("$wrong/ticket",std.json.encode(retry))
+        scope {
+            let answer=fork {fixture_wait_for_job_question(wrong,"allow")}
+            let code=work(wrong,"Local",repo)
+            let _=std.tasks.Task.join_ok(move answer)
+            assert code==0
+        }
+        let refused=std.json.decode<Reply>(std.sys.Fs.read_text("$wrong/result")?) ?? fail bsqlite.Error.Corrupt
+        assert refused.status!=DONE && refused.output.contains("Original retry account") && std.sys.Fs.read_text("$home/attempts")?=="original\n"
+        assert save_projects("$auth/auth.json",identity)
+        std.sys.Fs.rename(notes,"$notes.saved")?
+        let stale_guard="$home/.job-stale-guard"
+        std.sys.Fs.make_dir_all(stale_guard)?
+        assert save_projects("$stale_guard/ticket",std.json.encode(retry))
+        scope {
+            let answer=fork {fixture_wait_for_job_question(stale_guard,"allow")}
+            let code=work(stale_guard,"Local",repo)
+            let _=std.tasks.Task.join_ok(move answer)
+            assert code==0
+        }
+        let denied=std.json.decode<Reply>(std.sys.Fs.read_text("$stale_guard/result")?) ?? fail bsqlite.Error.Corrupt
+        assert denied.status!=DONE && denied.output.contains("effective permissions") && std.sys.Fs.read_text("$home/attempts")?=="original\n"
+        std.sys.Fs.rename("$notes.saved",notes)?
+        let good="$home/.job-retry"
+        std.sys.Fs.make_dir_all(good)?
+        assert save_projects("$good/ticket",std.json.encode(retry))
+        scope {
+            let answer=fork {fixture_wait_for_job_question(good,"allow")}
+            let code=work(good,"Local",repo)
+            let _=std.tasks.Task.join_ok(move answer)
+            assert code==0
+        }
+        let resumed=std.json.decode<Reply>(std.sys.Fs.read_text("$good/result")?) ?? fail bsqlite.Error.Corrupt
+        assert resumed.status==DONE && resumed.session=="native-fixture" && std.sys.Fs.read_text("$home/attempts")?=="original\nresume\n"
+    }
+}
+
+
+test "typed wait prelaunch retry receipt binds exact role prompt plan and bounded count" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,std.sys.Env.Test} {
+        let dir="/board/jobs/.job-preflight"
+        std.sys.Fs.make_dir_all(dir)?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let task=add_task(mut db,1,"Preflight",TASK,[])?
+        let id=enqueue(mut db,task,Run {task:0,agent:"Claude",model:"opus",role:"Builder",node:"Local",tree:"T-1-preflight",status:"",prompt:"Original instruction",auto:true})?
+        let _=run_sql(mut db,"UPDATE runs SET job=? WHERE id=?",[txt(dir),num(id)])?
+        let s=State {projects:[],home:"/board"}
+        let _=sync(mut db,mut s)?
+        let original=s.projects[0].runs[0].clone()
+        let preflight=Reply {status:ACCOUNT_WAIT,output:"No account launched",wait:1}
+        assert !postpone(mut db,s,original,dir,preflight)?
+        assert save_projects("$dir/ticket",std.json.encode(Ticket {node:"Local",agent:CLAUDE,model:"opus",tree:original.tree.clone(),review:true,prompt:"Original instruction",retry_mode:.Some(retry_mode_for(s,s.projects[0],original))}))
+        set_option(mut db,"judge-launch:$id","separate-format-receipt")?
+        assert !postpone(mut db,s,original,dir,preflight)?
+        set_option(mut db,"judge-launch:$id","")?
+        assert postpone(mut db,s,original,dir,preflight)?
+        assert postpone(mut db,s,original,dir,preflight)?
+        let _=sync(mut db,mut s)?
+        let r=s.projects[0].runs[0].clone()
+        let held=std.json.decode<RetryWait>(option_of(s,retry_wait_key(id))) ?? fail bsqlite.Error.Corrupt
+        assert r.live && held.source.is_none() && r.tries==1 && r.due>=unix_now().to_u64()+30 && run_wait(r,unix_now().to_u64()) is .Retry && retry_matches(r,held)
+        assert !retry_matches(Run {role:"Other",..r.clone()},held) && !retry_matches(Run {prompt:"Changed",..r.clone()},held) && !retry_matches(Run {plan:"Changed",..r.clone()},held)
+        assert !postpone(mut db,s,Run {tries:LIMIT_TRIES,..r.clone()},dir,preflight)?
+        assert cancel(mut db,id)? && retry_wait_value(mut db,r)?.is_empty()
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].runs[0].status==CANCELLED && !finished(s.projects[0],0)
+    }
+}
+
+test "typed wait cancelling external plan or superseding it never marks its task completed" {
+    provide {std.sys.MemFs,std.sys.Clock.Test} {
+        std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let p=std.json.encode(Plan {until:"checks 7",text:"Inspect"})
+        for i in 0..3u64 {
+            let task=add_task(mut db,1,"Wait $i",TASK,[])?
+            let id=enqueue(mut db,task,Run {task:0,agent:"Claude",node:"Local",status:"",prompt:"Go",auto:true,due:unix_now().to_u64()+100})?
+            if i<2 {let _=run_sql(mut db,"UPDATE runs SET plan=? WHERE id=?",[txt(p),num(id)])?}
+            if i==1 {clear_wait(mut db,task)?} else {assert cancel(mut db,id)?}
+        }
+        let s=State {projects:[],home:"/board"}
+        let _=sync(mut db,mut s)?
+        assert !finished(s.projects[0],0) && !finished(s.projects[0],1) && finished(s.projects[0],2)
+        assert s.projects[0].runs[0].status==CANCELLED && s.projects[0].runs[1].status==CANCELLED && s.projects[0].runs[2].status==DONE
+    }
+}
+
+test "typed wait offline stop preserves ticket and reservation through restart until real result" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,std.sys.Process.Test,std.sys.Env.Test} {
+        let dir="/pool/.job-offline"
+        std.sys.Fs.make_dir_all(dir)?;std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _=run_sql(mut db,"INSERT INTO machines(node,pool) VALUES('mac','/pool')",[])?
+        add_project(mut db,"/code")?
+        let task=add_task(mut db,1,"Stop remote",TASK,[])?
+        let id=enqueue(mut db,task,Run {task:0,agent:"Claude",node:"mac",status:"",prompt:"Go",tree:"T-1-remote"})?
+        let _=run_sql(mut db,"UPDATE runs SET job=?,status='$RUNNING' WHERE id=?",[txt(dir),num(id)])?
+        assert save_projects("$dir/ticket",std.json.encode(Ticket {node:"mac",agent:CLAUDE,tree:"T-1-remote",prompt:"Go"})) && claim(dir) && save_projects("$dir/progress",AGENT_BEGAN)
+        assert stop_run(mut db,id)?
+        std.sys.Clock.sleep(std.time.seconds(1))
+        let s=State {projects:[],home:"/board"}
+        hub_step(mut db,mut s)?
+        assert std.sys.Fs.exists("$dir/stop") ?? false
+        std.sys.Clock.sleep(std.time.seconds(31))
+        hub_step(mut db,mut s)?
+        assert s.projects[0].runs[0].live && s.projects[0].runs[0].waiting==STOP_UNCONFIRMED && s.projects[0].runs[0].job==dir && taken(s,"mac","")==1
+        let restart=State {projects:[],home:"/board"}
+        hub_step(mut db,mut restart)?
+        assert restart.projects[0].runs[0].waiting==STOP_UNCONFIRMED && (std.sys.Fs.exists("$dir/stop") ?? false)
+        assert std.sys.Fs.exists("$dir/ticket") ?? false
+        // Reconnect alone still is not a terminal observation.
+        assert save_projects(stamp_path("/pool","mac"),std.json.encode(["Claude"].to_vec()))
+        hub_step(mut db,mut restart)?
+        assert restart.projects[0].runs[0].live && taken(restart,"mac","")==1
+        assert save_projects("$dir/result",std.json.encode(Reply {status:STOPPED,output:"Actual worker ended"}))
+        hub_step(mut db,mut restart)?
+        assert !restart.projects[0].runs[0].live && restart.projects[0].runs[0].status==STOPPED && restart.projects[0].runs[0].job.is_empty() && taken(restart,"mac","")==0
+    }
+}
+
+
+test "typed wait older relay cannot create or launch an unclaimed ticket but can stop an existing one" {
+    provide {std.sys.MemFs,std.sys.Process.Test,std.sys.Clock.Test} {
+        std.sys.Fs.make_dir_all("/spool")?
+        let station=Station {node:"office",workspace:""}
+        let ticket=std.json.encode(Ticket {node:"office",agent:CLAUDE,review:true,prompt:"No launch",retry_mode:.Some(0)})
+        let q=Exchange {version:RELAY_VERSION-1,node:"office",id:".job-old",ticket:ticket.clone()}
+        assert worker_sync(q,station,"/spool",["Claude"]).is_none() && !(std.sys.Fs.exists("/spool/.job-old") ?? true)
+        let dir="/spool/.job-old"
+        std.sys.Fs.make_dir_all(dir)?
+        assert save_projects("$dir/ticket",ticket)
+        assert worker_sync(Exchange {ticket:"",..q.clone()},station,"/spool",["Claude"]).is_none() && !(std.sys.Fs.exists("$dir/claimed") ?? true)
+        let stopped=worker_sync(Exchange {ticket:"",stop:true,..q.clone()},station,"/spool",["Claude"]) ?? fail bsqlite.Error.Corrupt
+        assert stopped.result.contains(STOPPED) && !(std.sys.Fs.exists("$dir/claimed") ?? true)
+    }
+}
+
+test "typed wait stronger permission before delivery cannot reuse preflight launch approval" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,std.sys.Env.Test,std.sys.Process.Test} {
+        let dir="/board/jobs/.job-preflight-policy"
+        std.sys.Fs.make_dir_all(dir)?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        set_mode(mut db,1,3)?
+        let task=add_task(mut db,1,"Prepared account wait",TASK,[])?
+        let id=enqueue(mut db,task,Run {task:0,agent:"Claude",model:"opus",node:"Local",tree:"T-1-preflight-policy",status:"",prompt:"Go"})?
+        let _=run_sql(mut db,"UPDATE runs SET job=? WHERE id=?",[txt(dir),num(id)])?
+        let s=State {projects:[],home:"/board"}
+        let _=sync(mut db,mut s)?
+        let before=s.projects[0].runs[0]
+        assert retry_mode_for(s,s.projects[0],before)==3
+        let t=Ticket {node:"Local",agent:CLAUDE,model:"opus",tree:before.tree.clone(),review:true,prompt:"Go",retry_mode:.Some(3)}
+        assert save_projects("$dir/ticket",std.json.encode(t))
+        assert postpone(mut db,s,before,dir,Reply {status:ACCOUNT_WAIT,output:"No agent launched",wait:60})?
+        let _=sync(mut db,mut s)?
+        let retry=s.projects[0].runs[0]
+        assert retry_hold(s,s.projects[0],retry).is_empty()
+        std.sys.Fs.make_dir_all("$dir/.ask-1")?
+        assert save_projects("$dir/ticket",std.json.encode(t))
+        let question="Start ${agent_words(retry.agent,retry.model)} on Local in a worktree of /code?"
+        assert save_projects("$dir/.ask-1/question",question)
+        let _=run_sql(mut db,"UPDATE runs SET job=?,status='$APPROVED',approved=0 WHERE id=?",[txt(dir),num(id)])?
+        let _=run_sql(mut db,"INSERT INTO decisions(run,request,question,answer,at,auto,source,scope) VALUES(?,?,?,'allow',?,1,'Automatic · retry','This launch only')",[num(id),txt("$dir/.ask-1"),txt(question),num(unix_now().to_u64())])?
+        set_mode(mut db,1,0)?
+        let _=sync(mut db,mut s)?
+        assert retry_hold(s,s.projects[0],s.projects[0].runs[0]).contains("approval mode")
+        deliver(mut db,s)?
+        let answer=std.sys.Fs.read_text("$dir/.ask-1/answer")?
+        assert answer.starts_with("deny\n") && text_at(read_sql(mut db,"SELECT answer FROM decisions WHERE run=? AND delivered=1",[num(id)])?,0,0)==answer
+    }
+}
+
+
+test "typed wait resumed preflight requires an earlier exact started-source receipt" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,std.sys.Env.Test} {
+        let dir="/board/jobs/.job-native-old"
+        std.sys.Fs.make_dir_all(dir)?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        set_mode(mut db,1,0)?
+        let task=add_task(mut db,1,"Resume",TASK,[])?
+        let id=enqueue(mut db,task,Run {task:0,agent:"Claude",model:"opus",node:"Local",tree:"T-1-native-old",session:"older-session",status:"",prompt:"Go"})?
+        let _=run_sql(mut db,"UPDATE runs SET job=? WHERE id=?",[txt(dir),num(id)])?
+        let s=State {projects:[],home:"/board"}
+        let _=sync(mut db,mut s)?
+        let before=s.projects[0].runs[0]
+        let ticket=Ticket {node:"Local",agent:CLAUDE,model:"opus",session:"older-session",tree:before.tree.clone(),prompt:"Go",review:true,retry_mode:.Some(0),workspace_mode:"worktree"}
+        assert save_projects("$dir/ticket",std.json.encode(ticket))
+        let preflight=Reply {status:ACCOUNT_WAIT,output:"No launch",wait:60}
+        assert !postpone(mut db,s,before,dir,preflight)?
+        let proof=RetrySource {head:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",proof:ReviewProof {base:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",identity:"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},account:42,scope:retry_scope("Claude","opus","Local","older-session"),effective:"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+        let started=Reply {status:"Failed (exit 1)",output:"Exact started session",session:"older-session",limit:true,wait:60,retry_source:.Some(proof.clone())}
+        set_option(mut db,"judge-launch:$id","separate-format-receipt")?
+        assert !postpone(mut db,s,before,dir,started)?
+        set_option(mut db,"judge-launch:$id","")?
+        assert postpone(mut db,s,before,dir,started)?
+        let _=sync(mut db,mut s)?
+        let held=s.projects[0].runs[0]
+        let next="/board/jobs/.job-native-pinned"
+        std.sys.Fs.make_dir_all(next)?
+        assert save_projects("$next/ticket",std.json.encode(Ticket {base:retry_marker(s,held),existing:true,..ticket.clone()}))
+        let _=run_sql(mut db,"UPDATE runs SET job=? WHERE id=?",[txt(next),num(id)])?
+        let _=sync(mut db,mut s)?
+        assert postpone(mut db,s,s.projects[0].runs[0],next,preflight)?
+        let _=sync(mut db,mut s)?
+        let retried=s.projects[0].runs[0]
+        let saved=std.json.decode<RetryWait>(option_of(s,retry_wait_key(id))) ?? fail bsqlite.Error.Corrupt
+        assert retried.tries==2 && retried.session=="older-session" && std.json.encode(saved.source ?? fail bsqlite.Error.Corrupt)==std.json.encode(proof)
+    }
+}

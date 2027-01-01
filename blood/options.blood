@@ -119,6 +119,8 @@ fn taken(s: State, node: str, role: str) -> u64 {
     for job in s.live {
         let r = s.projects[job.project].runs[job.index]
         if job.dir.is_empty() || r.publish { continue }
+        // Keep per-role limits conservative; only physical/node admission is freed.
+        if role.is_empty() && run_wait(r,0) is .LaunchConsent { continue }
         if if role.is_empty() { r.node == node } else { r.role == role } { n += 1 }
     }
     n

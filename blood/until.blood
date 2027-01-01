@@ -5,6 +5,23 @@ const UNTIL_STEP: i64 = 60
 // How long it waits when the agent names no time.
 const UNTIL_MOST: str = "1d"
 
+@derive(Copy, Eq) enum RunWait { Ready, Timer, External, Retry, LaunchConsent }
+
+const PARKED_LAUNCH: str = "Waiting for launch approval; no compute slot held."
+
+fn run_wait(r: Run, now: u64) -> RunWait {
+    if r.live && !r.stop && r.status==WAITING && r.waiting==PARKED_LAUNCH && !r.job.is_empty() && !r.request.is_empty() && !r.began { return .LaunchConsent }
+    if !r.live || r.stop || r.status!=QUEUED || !r.job.is_empty() || r.due<=now {return .Ready}
+    if r.tries>0 {return .Retry}
+    if until_of(r).is_some() {return .External}
+    .Timer
+}
+
+fn waits_for_time(r: Run, now: u64) -> bool {
+    let wait=run_wait(r,now)
+    wait is .Timer || wait is .External || wait is .Retry
+}
+
 /// The kind and the number or name in a wait such as "checks 7" or "release v1.2", or nothing.
 priv fn read_until(text: str) -> Option<(str, str)> {
     let parts = text.trim().split(" ")
@@ -115,13 +132,24 @@ fn check_untils(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.
             let held = if kind == "run" && got.status == DONE && end.is_empty() { run_progress(got.output) } else { "" }
             let words = "${wait_words(plan.until, r.due.to_i64())}${if held.is_empty() { "" } else { " $held" }}${if trouble { " Cannot look now: ${if got.status == NO_START { "gh, the GitHub CLI, is not installed." } else { headline(gh_reason(got.output), 120) }}" } else { "" }}"
             // The person may have written in the meantime. Then this run is over.
-            if !end.is_empty() {
-                let _ = run_sql(mut db, "UPDATE runs SET due = ?, waiting = '', plan = '', prompt = ? WHERE id = ? AND live = 1 AND job = '' AND tries = 0", [num(unix_now().to_u64()), txt("$end\n\n${until_text(plan)}"), num(r.id)])?
-            } else if words != r.waiting {
-                let _ = run_sql(mut db, "UPDATE runs SET waiting = ? WHERE id = ? AND live = 1 AND job = '' AND tries = 0", [txt(words), num(r.id)])?
-            }
+            let _=settle_until_observation(mut db,s.home,r,end,words,unix_now().to_u64())?
+
         }
     }
+}
+
+// The exact parked plan owns this observation. A late/duplicate poll must not
+// change a newer wait, an owner cancellation, or a run whose deadline came.
+fn settle_until_observation(mut db: bsqlite.Database, home: str, r: Run, end: str, words: str, now: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if r.plan.is_empty() || r.due<=now || !(run_wait(r,now) is .External) {return false}
+    let plan=until_of(r) ?? return false
+    let changed=if !end.is_empty() {
+        run_sql(mut db,"UPDATE runs SET due=?,waiting='',plan='',prompt=? WHERE id=? AND live=1 AND stop=0 AND status='$QUEUED' AND job='' AND request='' AND auto=1 AND tries=0 AND rev=? AND due=? AND due>? AND plan=? AND prompt=? AND session=? AND node=? AND agent=? AND model=?",[num(now),txt("$end\n\n${until_text(plan)}"),num(r.id),num(r.rev),num(r.due),num(now),txt(r.plan),txt(r.prompt),txt(r.session),txt(r.node),txt(r.agent),txt(r.model)])?==1
+    } else if words!=r.waiting {
+        run_sql(mut db,"UPDATE runs SET waiting=? WHERE id=? AND live=1 AND stop=0 AND status='$QUEUED' AND job='' AND request='' AND auto=1 AND tries=0 AND rev=? AND due=? AND due>? AND plan=? AND prompt=? AND session=? AND node=? AND agent=? AND model=?",[txt(words),num(r.id),num(r.rev),num(r.due),num(now),txt(r.plan),txt(r.prompt),txt(r.session),txt(r.node),txt(r.agent),txt(r.model)])?==1
+    } else {false}
+    if changed && !end.is_empty() && !home.is_empty() {let _=save_projects("$home/decision-ready","wait:${r.id}")}
+    changed
 }
 
 fn until_text(plan: Plan) -> str { if plan.text.trim().is_empty() { "Go on." } else { plan.text.trim() } }

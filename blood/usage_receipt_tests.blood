@@ -158,10 +158,11 @@ test "a crash after accounting before a quota retry keeps retry usage separate" 
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
         add_project(mut db, "/code")?
+        set_mode(mut db,1,0)?
         let task = add_task(mut db, 1, "Quota retry", TASK, [])?
-        let id = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", status: "", node: "Local", prompt: "x", tree: "*" })?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Claude", model:"opus", status: "", node: "Local", prompt: "x", tree: "T-1-quota" })?
         let _ = run_sql(mut db, "UPDATE runs SET job = ?, status = ? WHERE id = ?", [txt(first_dir), txt(RUNNING), num(id)])?
-        let limited = Reply { status: "Failed (exit 1)", output: "Free usage limit reached", session: "retry-s", limit: true, wait: 600, used: Used { input: 30, output: 3 } }
+        let limited = Reply { status: "Failed (exit 1)", output: "Free usage limit reached", session: "retry-s", limit: true, wait: 600, retry_source: .Some(RetrySource {head:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",proof:ReviewProof {base:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",identity:"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},account:42,scope:retry_scope("Claude","opus","Local","retry-s"),effective:"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}), used: Used { input: 30, output: 3 } }
         assert save_projects("$first_dir/result", std.json.encode(limited))
         let s = State { projects: [], home: "/board" }
         let _ = sync(mut db, mut s)?

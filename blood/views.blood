@@ -159,6 +159,7 @@ priv fn machine_line(mut v: ui.View<Msg>, machine: str) {
 // dependency edges authoritative, including edited or removed predecessors.
 priv fn start_detail(p: Project, k: u64, status: str) -> str {
     if p.tasks[k].gone > 0 { return "Archived or set aside" }
+    if last_run(p,k) is .Some(j) && p.runs[j].stop && p.runs[j].waiting==STOP_UNCONFIRMED {return STOP_UNCONFIRMED.clone()}
     let (review,_) = task_review_delivery(p,k)
     if !review.is_empty() { return review }
     if status=="In review · blocked" && p.tasks[k].review_link is .Some(link) && link.queued==0 && link.reason.contains("Waiting for an exact published pull request") { return "Waiting for an exact published PR on the Reviewer’s worker" }
@@ -646,7 +647,7 @@ priv fn run_buttons(s: State, k: u64, running: bool, mut v: ui.View<Msg>) {
             // The small window has no room for this beside "Stopping…", and the title's badge says it too.
             if !narrow(mut v) { v.text("label", if state(p, k) == RUNNING { "In progress" } else { state(p, k) }, quiet) }
             push(mut v)
-            if last_run(p, k) is .Some(j) { button(mut v, "stop", "stop.fill", if p.runs[j].stop { "Stopping…" } else { "Stop" }, .Secondary, .Stop(p.runs[j].id)) }
+            if last_run(p, k) is .Some(j) { button(mut v, "stop", "stop.fill", if p.runs[j].stop { if p.runs[j].waiting==STOP_UNCONFIRMED {"Stop unconfirmed"} else {"Stopping…"} } else { "Stop" }, .Secondary, .Stop(p.runs[j].id)) }
         }
         if last_run(p, k) is .Some(j) { give_button(s, j, mut v) }
     } else if away(p, k) > 0 || p.gone_as > 0 {
@@ -990,7 +991,7 @@ priv fn ask_line(s: State, job: Live, mut v: ui.View<Msg>) {
 fn upgrade_words(s: State) -> str {
     if s.upgrading { return if s.upgrade.version.is_empty() { "Checking…" } else { "Installing version ${s.upgrade.version}…" } }
     if !s.upgrade.problem.is_empty() { return s.upgrade.problem.clone() }
-    if !s.upgrade.version.is_empty() { return "Version ${s.upgrade.version} is available. Running agents continue while Threadlane restarts." }
+    if !s.upgrade.version.is_empty() { return "Version ${s.upgrade.version} is available. Running agents continue while Threadlane restarts.${if s.upgrade.warning.is_empty() {""} else {" ${s.upgrade.warning}"}}" }
     if s.upgrade.checked { "This is the newest version." } else { "Updates are checked against the project's signature before they are installed." }
 }
 

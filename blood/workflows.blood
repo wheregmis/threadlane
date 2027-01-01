@@ -11,6 +11,8 @@ const WORKFLOW_STAGES: u64 = 64
     title: str
     instruction: str
     agent: str
+    @std.Json(omit_empty) after: Vec<u64> = []
+    @std.Json(omit_empty) observe: Option<bool> = .None
 }
 
 @derive(std.Json) struct WorkflowTemplate {
@@ -58,10 +60,13 @@ fn software_workflow_for(team: Vec<Member>) -> WorkflowTemplate {
 
 priv fn workflow_problem(t: WorkflowTemplate, goal: str, team: Vec<Member>) -> str {
     if std.json.encode(t).len() > WORKFLOW_BYTES { return "The template is larger than $WORKFLOW_BYTES bytes." }
-    if t.version != WORKFLOW_VERSION { return "Unsupported workflow version. Use version 1." }
+    if t.version != WORKFLOW_VERSION && t.version != 2 { return "Unsupported workflow version. Use version 1 or 2." }
+    let graph=workflow_graph_problem(t)
+    if !graph.is_empty() {return graph}
     if t.name.trim().is_empty() || t.name.len() > 100 || t.name.contains("\n") || t.name.contains("\r") { return "Give the workflow a short, one-line name." }
     if goal.trim().is_empty() || goal.len() > 8000 { return "Give a nonempty workflow goal (up to 8000 bytes)." }
     if t.stages.is_empty() || t.stages.len() > WORKFLOW_STAGES { return "A workflow needs 1 to $WORKFLOW_STAGES stages." }
+    if t.version==2 && (t.reviewer!="Reviewer" || find_member(team,"Reviewer").is_none()) {return "Graph workflows need the existing independent Reviewer role before creating the graph."}
     let reviewer = cast(team, t.reviewer, "") ?? return "Unknown reviewer ${t.reviewer}."
     let names: Vec<str> = []
     for stage in t.stages {
@@ -70,6 +75,7 @@ priv fn workflow_problem(t: WorkflowTemplate, goal: str, team: Vec<Member>) -> s
         names.push(stage.title.trim().lower())
         if stage.instruction.trim().is_empty() || stage.instruction.len() > 8000 { return "Stage ${stage.title} needs instructions (up to 8000 bytes)." }
         let worker = cast(team, stage.agent, "") ?? return "Unknown agent ${stage.agent} for stage ${stage.title}."
+        if stage.observe==.Some(true) && worker.agent!="Codex" {return "Read-only graph observations currently require a Codex role or provider."}
         let same_role = !reviewer.role.is_empty() && !worker.role.is_empty() && reviewer.role.lower() == worker.role.lower()
         let same_raw = reviewer.role.is_empty() && worker.role.is_empty() && reviewer.agent.lower() == worker.agent.lower()
         if same_role || same_raw { return "The independent reviewer must use a separate role or provider from stage ${stage.title}." }
@@ -89,7 +95,7 @@ priv fn read_workflow(path: str, cwd: str, team: Vec<Member> = []) -> Result<Wor
 
 fn workflow_text(t: WorkflowTemplate, goal: str, i: u64) -> str {
     let stage = t.stages[i]
-    "${t.name}: ${stage.title} (${i + 1}/${t.stages.len()})\n\nWorkflow template version ${t.version}. Goal:\n${goal.trim()}\n\nStage instructions:\n${stage.instruction.trim()}\n\nReport the actual result for the person to inspect before the next stage. Do not push, merge or publish as part of this stage."
+    "${t.name}: ${stage.title} (${i + 1}/${t.stages.len()})\n\nWorkflow template version ${t.version}. Goal:\n${goal.trim()}\n\nStage instructions:\n${stage.instruction.trim()}\n\n${if stage.observe==.Some(true) {"Read-only observation: do not modify files or make a commit. "} else {""}}Report the actual result for the person to inspect before the next stage. Do not push, merge or publish as part of this stage."
 }
 
 /// The concrete machine a stage prefers before dispatch. Empty means automatic placement.
@@ -124,7 +130,7 @@ fn workflow_preview(t: WorkflowTemplate, goal: str, team: Vec<Member> = [], s: S
     let last_node = ""
     for i in 0..t.stages.len() {
         let stage = t.stages[i]
-        rows.push("${i + 1}. ${stage.title} — ${workflow_actor_words(team, stage.agent, s, project)}${if i == 0 { "" } else { ", after ${i}" }}\n   ${stage.instruction.trim()}")
+        rows.push("${i + 1}. ${stage.title} — ${workflow_actor_words(team, stage.agent, s, project)}${if i == 0 { "" } else { ", after ${(workflow_parent(t,i) ?? 0)+1}" }}\n   ${stage.instruction.trim()}")
         last_node = workflow_stage_node(team, stage.agent, s, project)
     }
     rows.push("Final review: ${workflow_actor_words(team, t.reviewer, s, project, true, last_node)}, in a separate session.\nInspect checks and review findings, open a pull request, and approve any merge yourself. Nothing starts or publishes from the template alone.")
@@ -143,7 +149,7 @@ priv fn create_workflow(mut db: bsqlite.Database, project: u64, t: WorkflowTempl
 fn insert_workflow(mut db: bsqlite.Database, project: u64, t: WorkflowTemplate, goal: str) -> WorkflowInstance needs { std.sys.Fs } fails { bsqlite.Error } {
     let ids: Vec<u64> = []
     for i in 0..t.stages.len() {
-        let id = add_task(mut db, project, workflow_text(t, goal, i), TASK, if i == 0 { [] } else { [ids[i - 1]] })?
+        let id = add_task(mut db, project, workflow_text(t, goal, i), TASK, workflow_dependencies(t,ids,i))?
         ids.push(id)
     }
     let w = WorkflowInstance { template: t.clone(), goal: goal.trim(), project, tasks: ids.clone() }
@@ -160,7 +166,7 @@ fn get_workflow(mut db: bsqlite.Database, id: u64) -> Option<WorkflowInstance> n
 /// Check that all workflow stages still exist on the board and are active tasks.
 /// Stage text and dependencies may be edited by the user without breaking the workflow.
 fn workflow_matches(p: Project, w: WorkflowInstance) -> bool {
-    if p.id != w.project || w.tasks.is_empty() || w.tasks.len() != w.template.stages.len() || w.template.version < WORKFLOW_VERSION { return false }
+    if p.id != w.project || w.tasks.is_empty() || w.tasks.len() != w.template.stages.len() || (w.template.version != 1 && w.template.version != 2) || !workflow_graph_problem(w.template).is_empty() { return false }
     for i in 0..w.tasks.len() {
         let k = spot(p, w.tasks[i]) ?? return false
         if p.tasks[k].kind != TASK || away(p, k) != 0 { return false }
@@ -171,6 +177,7 @@ fn workflow_matches(p: Project, w: WorkflowInstance) -> bool {
 /// The first stage without a finished run. Explicit commands never advance past
 /// a failed stage or launch a second run while that stage is in progress.
 fn workflow_next(p: Project, w: WorkflowInstance) -> u64 {
+    if w.template.version==2 {return workflow_graph_next(p,w)}
     for i in 0..w.tasks.len() {
         let k = spot(p, w.tasks[i]) ?? return i
         if !finished(p, k) { return i }
@@ -182,6 +189,7 @@ fn workflow_next(p: Project, w: WorkflowInstance) -> u64 {
 /// the earlier worktree's exact commit. Keep definitely stale evidence visible
 /// and refuse workflow advancement; never infer an inherited author here.
 fn workflow_work_problem(p: Project, w: WorkflowInstance, completed: u64) -> str {
+    if w.template.version==2 {return workflow_graph_work_problem(p,w)}
     let previous=0u64
     for i in 0..w.tasks.len() {
         let k = spot(p, w.tasks[i]) ?? return "Stage missing."
@@ -222,7 +230,7 @@ fn workflow_review_stale(p: Project,w: WorkflowInstance) -> bool {
     let checked=last_work(p,child) ?? return true
     let by=p.runs[checked]
     let link=p.tasks[k].review_link ?? return true
-    if !workflow_receipt_chain(p,w,w.tasks.len()) && w.tasks.any(|id| if spot(p,id) is .Some(k) && last_work(p,k) is .Some(at) {p.runs[at].id>=by.id} else {true}) {return true}
+    if (w.template.version==2 || !workflow_receipt_chain(p,w,w.tasks.len())) && w.tasks.any(|id| if spot(p,id) is .Some(k) && last_work(p,k) is .Some(at) {p.runs[at].id>=by.id} else {true}) {return true}
     if by.id<=source.id || link.run!=source.id || link.author_digest.is_empty() || link.author_digest!=review_author_digest(source) || (link.queued!=w.review && link.publication_review!=w.review) || by.delegated!="review" || by.role!="Reviewer" || by.role==source.role { return true }
     if review_pin(p.tasks[child].base) is .Some((_,_,head,_)) { return head!=link.head }
     if local_review_pin(p.tasks[child].base) is .Some((head,tree,proof)) {
@@ -292,6 +300,8 @@ fn workflow_queued(task: u64, review: bool) -> str {
 fn workflow_launch_problem(s: State, p: Project, w: WorkflowInstance, review: bool) -> str {
     if !workflow_matches(p, w) { return WORKFLOW_CHANGED.clone() }
     if p.gone_as > 0 || p.paused { return "Resume the workflow's project first." }
+    if w.template.version==2 && !auto_enabled(s,p.id,"reviews") {return "Graph completion requires the existing independent Review policy. Enable it for the project before starting."}
+    if w.template.version==2 && (w.template.reviewer!="Reviewer" || find_member(s.team,"Reviewer").is_none()) {return "Graph completion needs an independent Reviewer role before starting."}
     let next = workflow_next(p, w)
     let stop = workflow_stop(p,w)
     if !stop.is_empty() { return stop }
@@ -301,6 +311,7 @@ fn workflow_launch_problem(s: State, p: Project, w: WorkflowInstance, review: bo
         if next == w.tasks.len() { return "All stage runs ended. Inspect their evidence and request the independent review." }
         let k = spot(p, w.tasks[next]) ?? return "Stage missing."
         if p.runs.any(|r| r.task == k && r.live) { return "This stage already has a run in progress." }
+        if w.template.version==2 && workflow_parent(w.template,next) is .Some(n) && workflow_graph_receipt(p,w,n).is_none() {return "Waiting for the exact parent result."}
         let .Some(by) = cast(s.team, w.template.stages[next].agent, "") else { return WHO.clone() }
         let off = switched_off(p, by.agent, by.role)
         if !off.is_empty() { return "$off is switched off in this project." }
@@ -369,8 +380,7 @@ fn launch_workflow(mut db: bsqlite.Database, s: State, id: u64, project: u64, re
     let tail:Option<WorkflowReceipt>=if workflow_receipt_chain(p,w,w.tasks.len()) {current_workflow_receipt(p,w,w.tasks.len()-1)} else {.None}
     let task = review_task(mut db, mut fresh, i, k, w.template.reviewer,tail)?
     if task == 0 { return (fresh.view.notice.clone(), 0) }
-    w.review = task
-    set_option(mut db, workflow_key(id), std.json.encode(w))?
+    if w.template.version==1 {w.review = task;set_option(mut db, workflow_key(id), std.json.encode(w))?}
     ("", task)
 }
 

@@ -278,6 +278,7 @@ fn follow_through(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut 
         for n in 0..next.len() {
             let c = a.plan.board[n]
             let name = "T-${c.task}"
+            if retry_review_needed(mut tx,c.task)? {said.push("$name: $RETRY_REVIEW_WORDS");continue}
             let words = if c.text.trim().is_empty() { "" } else { ":\n> ${c.text.trim().replace("\n", "\n> ")}" }
             // The person may have stopped it while the lead was thinking.
             if news && num_at(read_sql(mut tx, "SELECT reported FROM tasks WHERE id = ?", [num(c.task)])?, 0, 0) == STAYS_STOPPED { said.push("$name stays stopped, because you stopped it."); continue }

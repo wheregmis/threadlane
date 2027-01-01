@@ -649,6 +649,33 @@ test "gallery renders visual workflow editor and run timeline" {
     }
 }
 
+test "gallery renders bounded parallel workflow editor and sibling graph" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir=std.os.env("THREADLANE_GALLERY") ?? return
+        let s=sample()
+        s.projects[0].id=1
+        s.team=[Member {name:"Engineer",agent:"Codex"},Member {name:"Reviewer",agent:"Claude"}]
+        navigate(mut s,.Workflows)
+        open_workflow_editor(mut s,0)
+        edit_workflow_field(mut s,"goal",0,"Add audit log export with parallel inspections.")
+        edit_workflow_step(mut s,"fanout",0)
+        let draft=(s.view.workflow_draft ?? fail bsqlite.Error.Corrupt).clone()
+        assert draft.template.version==2 && workflow_graph_problem(draft.template).is_empty()
+        shot(mut s,dir,"workflow-graph-editor",1240.0,760.0)
+        s.view.workflow_draft=.None
+        let ids:Vec<u64>=[]
+        for i in 0..draft.template.stages.len() {
+            let id=8+i
+            s.projects[0].tasks.push(Task {id,text:workflow_text(draft.template,draft.goal,i),after:workflow_dependencies(draft.template,ids,i),workflow_stage:.Some(true)})
+            ids.push(id)
+        }
+        let w=WorkflowInstance {template:draft.template.clone(),goal:draft.goal.clone(),project:1,tasks:ids.clone()}
+        s.options.push(Choose {name:workflow_key(ids[0]),value:std.json.encode(w)})
+        shot(mut s,dir,"workflow-graph-wide",1440.0,1000.0)
+        shot(mut s,dir,"workflow-graph-narrow",860.0,1100.0)
+    }
+}
+
 test "gallery renders how an iPhone is connected" {
     provide { std.sys.Host, ui.WindowHost } {
         let dir = std.os.env("THREADLANE_GALLERY") ?? return

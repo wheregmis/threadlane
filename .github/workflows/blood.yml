@@ -58,7 +58,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-19 pkg-config libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
-            libharfbuzz-dev libfontconfig-dev libfreetype-dev fonts-noto-core bubblewrap openssh-server sqlite3 \
+            libharfbuzz-dev libfontconfig-dev libfreetype-dev fonts-noto-core bubblewrap openssh-server sqlite3 minisign \
             libvulkan1 mesa-vulkan-drivers vulkan-tools
           # Headless UI fixtures still exercise the real wgpu renderer. Hosted
           # Ubuntu runners have no physical GPU; use Mesa's CPU Vulkan adapter
@@ -88,6 +88,9 @@ jobs:
           unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu"
           sudo cp -r "$RUNNER_TEMP/wgpu/include/webgpu" /usr/local/include/
           sudo cp "$RUNNER_TEMP/wgpu/lib/libwgpu_native.a" /usr/local/lib/
+      - name: Prepare macOS manifest verification
+        if: runner.os == 'macOS'
+        run: command -v minisign >/dev/null || brew install minisign
       - name: Install Blood
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" \
@@ -129,6 +132,9 @@ jobs:
       - run: python3 -B scripts/test-blood-cache.py
       - run: python3 -B scripts/test_publish_blood.py
       - run: scripts/test-ios-scroll-velocity.sh
+      - name: Test macOS installer signature continuity
+        if: runner.os == 'macOS'
+        run: scripts/test-macos-update-identity.sh
       - run: blood check
       - run: blood lint
       - run: blood test

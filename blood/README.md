@@ -118,11 +118,65 @@ at login, updates and all shortcuts.
 `blood/install.sh` installs the latest release in `~/Applications` and links the
 terminal command as `threadlane` in `~/.local/bin`. The Rust app uses the same names, so
 the script stops and says what to remove if it finds that one. **Settings** in the app, or `threadlane update`, looks for a new
-version and installs it. Both check the project's signature. `install.sh` only
-compares the download with the checksum in the same GitHub release, because
-systems have no built-in tool for this kind of signature, so use the app or
-`threadlane update` once it is installed. The hub
+version and installs it. Both check the project's detached manifest signature
+and the archive checksum before installing. The standalone `install.sh`
+requires the `minisign` CLI (`brew install minisign` on macOS or install the
+`minisign` package on Linux); it refuses missing or invalid release signatures.
+The in-app updater verifies the pinned key itself and needs no extra tool. The hub
 restarts with it, and running agents continue.
+
+### macOS signing and permissions across updates
+
+The bundle identifier stays `dev.threadlane.blood`. The current public macOS
+release channel uses ad-hoc signing: its designated requirement is bound to
+that executable's hash, so macOS can ask again for privacy or notification
+permissions after an update. The project's signed release manifest protects
+archive integrity, but does not provide an Apple signing identity. See Apple's
+[TN3127: Inside Code Signing: Requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/).
+
+The installer and app updater verify the old and incoming app signatures and
+bundle identifiers before replacing anything. For a certificate-signed app,
+both versions must satisfy each other's designated requirements and use the
+same signing team; a release with an ad-hoc or different identity is refused.
+Existing ad-hoc installations can still update, with a warning that macOS may
+ask again. Switching signing channels can require a new, ordinary OS approval.
+
+For a personal Mac with an existing Apple Development or Developer ID
+Application identity, there are two explicit local options:
+
+- Build a reviewed release checkout with `SIGN="<your existing identity>" scripts/bundle-blood.sh`.
+- Stage an official release archive after verifying its detached manifest
+  signature and checksum (requires `minisign` and Python 3):
+  `CURRENT=/Applications/Threadlane.app SIGN="<your existing identity>" scripts/sign-local-macos-release.sh 0.2.8 "$HOME/Threadlane-personal.app"`.
+
+The second command signs only the verified staged archive using your existing
+keychain identity, signs the nested helper first, checks the result, and never
+installs it. Choose an unused output path in a folder you own that is not writable
+by other users. The verified private staging bundle is published by an atomic
+exclusive rename; an existing output is never replaced. `CURRENT` is optional; when provided, an existing signed app and
+the staged build must satisfy each other's designated requirements before the
+staged output is made available. Review the old and staged designated requirements using
+`codesign --display -r- /path/to/Threadlane.app`. Quit Threadlane and use the
+normal macOS installation procedure to explicitly choose the signed app. Use
+that same signing identity/team on every later release. For certificate-signed
+local installations, the in-app updater refuses today's ad-hoc public release;
+stage each later release with your identity rather than silently changing it.
+Neither command imports certificates, modifies the keychain's trust settings,
+removes quarantine, resets permissions or bypasses macOS approval.
+
+For public distribution, configure a dedicated **Developer ID Application**
+identity belonging to the release team's stable Apple team. Use an ephemeral
+CI keychain and secured certificate credentials, sign the nested executable
+and app with hardened runtime (`--options runtime`) and secure timestamp
+(`--timestamp`), submit the signed archive to Apple's notary service, staple
+and assess the app, then pack the final signed/stapled app and sign its release
+manifest. Do not use an Apple Development identity for public notarization.
+Apple's [notarization guide](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+explains these requirements. Current release CI has no Developer ID/notary
+credential configuration; enabling that distribution channel requires the
+release owner to provide valid credentials. Keep credentials outside the
+source and artifacts; never fall back silently to ad hoc once a signed public
+channel is configured.
 
 On Linux with glibc 2.38 or later, such as Ubuntu 24.04, on x86_64 or arm64, the same
 `install.sh` puts one program in `~/.local/bin`, with the command `threadlane`: the window, the worker,
@@ -423,16 +477,27 @@ It also sees each member's CLI, the machine its work runs on and whether that ma
 busy, paused or offline, and why a member cannot take work. A plan for a member with another
 machine than the lead's always waits for your approval.
 
-A member can have a backup CLI. When a new run reaches a usage limit, the backup takes
-over at once in the same worktree, with the same instructions and its own default
-model. You approved the run already, so it does not ask again. A follow-up on a task waits
-for the limit instead, because only its own CLI knows the conversation.
+A member can have a backup CLI. A new, unstarted Chat message may select an
+explicitly configured backup when the primary is cooling down. A started
+session never switches CLI, model, machine, account or checkout automatically.
+A fresh message is not a replay of a previously launched task. Antigravity
+still asks before it starts a chat when its access cannot be limited.
 
-Chat goes on with the backup too. It gets the latest messages, the project's notes and the
-board, and answers in the same chat until the limit resets. Then the member's own CLI has
-it again. If a member without a backup reaches a limit, choose one in **Team**, and the
-waiting message goes to it at once. Antigravity asks before it takes over a chat, because
-it has no read-only switch.
+When a worker reports that account selection is cooling down **before launch**,
+the run parks with a persisted next eligible time and bounded retry count. It
+holds no compute slot. A started ordinary Codex or Claude session can retry
+only with its explicit original model, authenticated account alias, unchanged
+sandbox policy and native session, and its exact clean single-repository Git
+worktree checkpoint and station identity. The worker verifies those again
+before starting. Older workers reject the retry marker. Glitches back off at
+30, 120 and 480 seconds (at most three retries); account/quota waits respect
+the provider's stated wait and stop after at most 48 retries. A default model,
+OpenCode or another unverifiable CLI login, missing/replaced/dirty checkout,
+changed policy, a separate report-format launch receipt or exhausted retry budget leaves the work retained for explicit
+review. No automatic backup resumes it. The Lead also cannot replay a held
+retry or uncertain stopped/disconnected claim. Start it directly from its task
+after reviewing prior effects. These checks grant no permission to push, merge,
+or perform a tool action.
 
 A member can have a limit on how many runs it has at once. The next ones wait.
 
@@ -739,6 +804,12 @@ unknown even when the exit code or message changes. Retries within a run
 count only once, when the run ends. Success clears the streak. Home shows
 one flag with the category, count and first and last failure times. Start
 the goal again, message the lead or use **Run now** on its routine to resume.
+
+An external GitHub wait uses the persisted plan and deadline. A fresh observation
+that checks ended, a PR closed/merged, a run ended or a release appeared wakes
+only that exact waiting run once; a stale or duplicate observation cannot replace
+a later plan or skip the owner's deadline. Cancelling an external wait or a parked retry does not complete its task. The observation is information for
+the next turn, not a passing check or approval. While waiting, no agent runs.
 
 ## Reusable software workflows
 
@@ -1367,10 +1438,10 @@ keeps going when the window closes, and there is one per account.
 - Runs queue instead of being refused. This computer runs two agents at a time, and a
   machine over SSH one. Choose 1 to 8 in **Machines**, or up to 16 with
   `threadlane machines slots Local 3`. Every question shows in the Inbox at once, and
-  approved runs take turns. One that waits for its turn stays **Approved**, counts as queued
+  approved runs take turns. A verified prelaunch approval question holds no physical slot; runtime tool questions and unknown claims stay conservative. Role limits still count their own outstanding work. One that waits for its turn stays **Approved**, counts as queued
   and says why it waits. It turns **Running** when its agent starts. A machine over SSH does
   not say that it is full, only that the agent has not started. A machine that shares a
-  folder always runs one.
+  folder always runs one. An offline stop remains unconfirmed; its exact ticket and stop request are preserved until the original worker reports a terminal result. No new run is inferred from silence.
   After approval and the account check, workers register for a slot on the computer.
   The earliest eligible request goes first, even across spaces and hub restarts.
   Local waits show the occupied slots and effective limit, a hold such as a benchmark,

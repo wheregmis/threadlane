@@ -283,6 +283,11 @@ fn verified_review_checkout(home: str,cwd: str,t: Ticket) -> bool needs {std.sys
 fn worker_checkout(home: str, cwd: str, t: Ticket, prefix: Reply, stop: str = "") -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     if prepare_stopped(stop) { return stopped_prepare() }
     if t.workflow_input.is_some() {return workflow_worker_checkout(home,cwd,t,stop)}
+    if t.base.starts_with(RETRY_SOURCE_PREFIX) {
+        let (tree,src)=retry_source_pin(t.base) ?? return workspace_problem("Invalid exact retry source.")
+        if !t.existing || t.tree!=tree || !retry_source_matches(home,cwd,tree,src) {return workspace_problem("Original retry source changed or is missing. No replacement created.")}
+        return existing_copy(home,cwd,tree)
+    }
     if local_review_pin(t.base).is_some() { return local_review_checkout(home,cwd,t,stop) }
     if !t.base.starts_with("pull/") {
         if prefix.status != DONE { return Reply { status: DONE, output: "" } }

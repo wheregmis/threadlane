@@ -108,9 +108,21 @@ fn review_task(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, name: str
         s.view.notice = "Choose an enabled Reviewer distinct from the author."
         return 0
     }
+    let graph:Option<WorkflowInstance>=.None
+    if workflow_tail is .Some(tail) {
+        if get_workflow(mut db,tail.input.workflow)? is .Some(w) && w.template.version==2 {
+            let prior=p.tasks[k].review_link ?? return 0
+            if prior.publication_review>0 || prior.queued!=w.review {s.view.notice="An unrelated or pre-join review exists. Inspect the exact PR review separately.";return 0}
+            if w.review>0 {
+                let at=spot(p,w.review) ?? return 0
+                if away(p,at)!=0 || p.tasks[at].base!=local_review_pin_text(prior.head,r.tree,prior.proof) || p.runs.any(|run| run.task==at && run.live) {s.view.notice="The graph's previous review is not a terminal exact local review.";return 0}
+            }
+            graph=.Some(w)
+        }
+    }
     // A current exact PR child is portable and can be inspected even when
     // the original author worker is different or legacy proof was absent.
-    if p.tasks[k].review_link is .Some(existing) && existing.run==r.id && !existing.author_digest.is_empty() && existing.author_digest==review_author_digest(r) {
+    if graph.is_none() && p.tasks[k].review_link is .Some(existing) && existing.run==r.id && !existing.author_digest.is_empty() && existing.author_digest==review_author_digest(r) {
         for child_id in [existing.publication_review,existing.queued] {
             if child_id>0 && spot(p,child_id) is .Some(at) && away(p,at)==0 && review_pin(p.tasks[at].base) is .Some((_,_,head,_)) && head==existing.head {
                 s.view.notice="Inspect the existing exact PR reviewer T-$child_id."
@@ -128,7 +140,7 @@ fn review_task(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, name: str
         s.view.notice="The original author checkpoint or review baseline is unverified. Publish an exact pull request and choose Review there."
         return 0
     }
-    if link.queued>0 {
+    if graph.is_none() && link.queued>0 {
         if spot(p,link.queued) is .Some(at) && away(p,at)==0 && (p.tasks[at].base==local_review_pin_text(link.head,r.tree,link.proof) || review_pin(p.tasks[at].base) is .Some((_,_,head,_)) && head==link.head) {
             s.view.notice="Inspect the existing exact reviewer T-${link.queued}."
             return link.queued
@@ -140,16 +152,30 @@ fn review_task(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, name: str
     db.transaction_immediate { mut tx =>
         if workflow_tail is .Some(tail) {
             let raw=text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(workflow_receipt_key(tail.input.run))])?,0,0)
-            if raw!=std.json.encode(tail) || tail.digest!=stored_review_author_digest(mut tx,tail.input.run)? || !workflow_input_current(mut tx,tail.input)? {return 0u64}
+            if raw!=std.json.encode(tail) || tail.digest!=stored_review_author_digest(mut tx,tail.input.run)? || !workflow_input_current(mut tx,tail.input)? || !workflow_graph_join_current(mut tx,tail)? {return 0u64}
         }
         let key="auto-review-outcome:$id"
         let saved=std.json.decode<AutoReviewOutcome>(text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)) ?? return 0u64
         let current=num_at(read_sql(mut tx,"SELECT COALESCE(MAX(id),0) FROM runs WHERE task=? AND publish=0",[num(id)])?,0,0)
-        if current!=r.id || saved.run!=r.id || saved.queued!=0 || saved.head!=link.head || saved.proof.base!=link.proof.base || saved.proof.identity!=link.proof.identity || saved.author_digest!=link.author_digest || saved.author_digest!=stored_review_author_digest(mut tx,r.id)? { return 0u64 }
+        let previous=if graph is .Some(w) {w.review} else {0}
+        if graph is .Some(w) {
+            let fresh=get_workflow(mut tx,w.tasks[0])? ?? return 0u64
+            if fresh.review!=previous || fresh.template.version!=2 || saved.publication_review!=0 {return 0u64}
+            if previous>0 && !workflow_graph_review_terminal(mut tx,w.project,previous,id,link.head,r.tree,link.proof)? {return 0u64}
+        }
+        if current!=r.id || saved.run!=r.id || saved.queued!=previous || saved.head!=link.head || saved.proof.base!=link.proof.base || saved.proof.identity!=link.proof.identity || saved.author_digest!=link.author_digest || saved.author_digest!=stored_review_author_digest(mut tx,r.id)? { return 0u64 }
         let child=queue_change_review(mut tx,s,r,by,saved.head,saved.proof)?
         if child==0 { return 0u64 }
         saved.queued=child
         saved.required=true
+        if graph is .Some(w) {
+            saved.reviewer_run=0
+            saved.reviewed_head=""
+            saved.verdict=""
+            let joined=w.clone()
+            joined.review=child
+            set_option(mut tx,workflow_key(joined.tasks[0]),std.json.encode(joined))?
+        }
         saved.reason="Requested review of the exact original author checkpoint."
         set_option(mut tx,key,std.json.encode(saved))?
         child
@@ -566,10 +592,17 @@ test "portable PR reviews wait for their role worker and dispatch once" {
         assert review_pull(mut db, mut s, 0, "https://github.com/acme/repo/pull/7", "Reviewer")? == 2
         assert text_at(read_sql(mut db, "SELECT waiting FROM runs WHERE id = ? AND job = '' AND node = ''", [num(r.id)])?, 0, 0).contains("not available")
         s.nodes = ["Local-test", "Office-Linux"]
-        s.projects[0].runs[1].session="old-review"
-        s.projects[0].runs[1].tries=1
-        s.projects[0].runs[1].node="Office-Linux"
+        // A synthetic legacy started review cannot resume as a new
+        // provider/checkout without its trusted retry evidence.
         let _=run_sql(mut db,"UPDATE runs SET session='old-review',tries=1,node='Office-Linux' WHERE id=?",[num(r.id)])?
+        let _=sync(mut db,mut s)?
+        dispatch(mut db, s, 0, 1)?
+        assert text_at(read_sql(mut db,"SELECT waiting FROM runs WHERE id=? AND job=''",[num(r.id)])?,0,0).contains("Previous retry has no exact execution evidence")
+        // Restore this isolated fixture's originally queued fresh review to
+        // independently exercise the permitted first dispatch path. This is
+        // not a production resume or automatic reset of prior effects.
+        let _=run_sql(mut db,"UPDATE runs SET session='',tries=0,node='',waiting='' WHERE id=?",[num(r.id)])?
+        let _=sync(mut db,mut s)?
         dispatch(mut db, s, 0, 1)?
         let job = text_at(read_sql(mut db, "SELECT job FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)
         let ticket = read_ticket(job) ?? fail bsqlite.Error.Io

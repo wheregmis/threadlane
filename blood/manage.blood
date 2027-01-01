@@ -127,6 +127,7 @@ fn change_board(mut db: bsqlite.Database, s: State, i: u64, lead: Run, c: Change
     let name = "T-${c.task}"
     let k = spot(p, c.task) ?? p.tasks.len()
     if k == p.tasks.len() || away(p, k) == DELETED || p.tasks[k].kind == CHAT || p.tasks[k].kind == RECOVERY_TASK { return "$name is not a task of this project." }
+    if (c.act=="run" || c.act=="message") && retry_review_needed(mut db,c.task)? {return "$name: $RETRY_REVIEW_WORDS"}
     let busy = "$name has a run in progress."
     let last = last_run(p, k)
     match c.act {
@@ -144,7 +145,7 @@ fn change_board(mut db: bsqlite.Database, s: State, i: u64, lead: Run, c: Change
             if r.request == ASK_REQUEST { return if reply_to(mut db, c.task, r, c.text, [], false, "Lead")? { "Answered $name." } else { busy } }
             clear_wait(mut db, c.task)?
             let next = Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session: r.session.clone(), tree: r.tree.clone(), prompt: c.text.trim(), approved: true }
-            if enqueue(mut db, c.task, next)? == 0 { busy } else { "Sent your message to $name." }
+            if enqueue(mut db, c.task, next, .Now,"lead message")? == 0 { busy } else { "Sent your message to $name." }
         }
         _ => {
             let r = Run { task: 0, agent: lead.agent.clone(), model: lead.model.clone(), status: "", node: lead.node.clone() }
@@ -234,7 +235,7 @@ fn waits_only(r: Run) -> bool { r.live && r.auto && r.job.is_empty() && r.due > 
 const WAIT_ONLY_SQL: str = "auto = 1 AND job = '' AND due > 0 AND tries = 0"
 
 fn clear_wait(mut db: bsqlite.Database, task: u64, why: str = "Not needed. You wrote first.") needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = run_sql(mut db, "UPDATE runs SET status = '$DONE', waiting = '', output = ?, live = 0 WHERE task = ? AND live = 1 AND $WAIT_ONLY_SQL", [txt(why), num(task)])?
+    let _ = run_sql(mut db, "UPDATE runs SET status = CASE WHEN plan = '' THEN '$DONE' ELSE '$CANCELLED' END, waiting = '', plan = '', output = ?, live = 0 WHERE task = ? AND live = 1 AND $WAIT_ONLY_SQL", [txt(why), num(task)])?
 }
 
 /// What a lead sees of one task.

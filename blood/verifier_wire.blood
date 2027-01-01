@@ -13,8 +13,8 @@ namespace threadlane
 // owner/worker with a bounded tombstone budget; remove a terminal tombstone
 // only after its issued request can never start again and process quiescence
 // is known. Never reclaim ambiguous work merely because a deadline passed.
-// Matched protocol/build required: old50 rejects v51 and .verify ids, but may
-// also reject 51 responses to ordinary frames (not a bidirectional downgrade).
+// Matched current protocol/build required. Old peers reject .verify ids;
+// verifier requests and responses never negotiate an ordinary downgrade.
 // The receipt field hashes the full durable producer receipt, identity is its
 // station proof, and tree is a Git object ID (not a worktree name or path).
 const VERIFIER_RECIPE: str = LINUX_VERIFY_PROFILE
@@ -84,7 +84,7 @@ fn verifier_request_shape(r: VerifyRequest) -> bool {
 }
 
 fn verifier_frame_shape(q: Exchange, f: VerifyFrame) -> bool {
-    q.version==51 && q.id=="$VERIFIER_ID${f.request.nonce}" &&
+    q.version==RELAY_VERSION && q.id=="$VERIFIER_ID${f.request.nonce}" &&
     safe_component(q.id,VERIFIER_ID) && q.node==f.request.node &&
     q.ticket.is_empty() && q.request.is_empty() && q.answer.is_empty() &&
     !q.ack && !q.stop && q.cleanup.is_empty() &&
@@ -138,7 +138,7 @@ fn verifier_unauthorized(q:Exchange) -> Option<VerifyStatus> {
 fn verifier_update_shape(q:Exchange,u:Update) -> bool {
     if q.verifier is .Some(f) {
         let v=u.verifier ?? return false
-        return verifier_frame_shape(q,f) && u.version==51 && u.node==q.node && u.id==q.id &&
+        return verifier_frame_shape(q,f) && u.version==RELAY_VERSION && u.node==q.node && u.id==q.id &&
             v.digest==f.digest && v.nonce==f.request.nonce &&
             v.state=="unauthorized" &&
             u.request.is_empty() && u.question.is_empty() && u.result.is_empty() &&
@@ -175,11 +175,14 @@ test "verifier protocol is disjoint and journal refusal never executes or replay
         assert !std.json.encode(Exchange {node:"office"}).contains("verifier")
         let round=std.json.decode<Exchange>(std.json.encode(q)) ?? fail bsqlite.Error.Io
         assert valid_exchange(round,cfg.node)
-        let old=q.clone()
-        old.version=50
-        assert !valid_exchange(old,cfg.node)
-        old.verifier=.None
-        assert !valid_exchange(old,cfg.node)
+        for version in [50u64,51] {
+            let old=q.clone()
+            old.version=version
+            assert !valid_exchange(old,cfg.node)
+            assert worker_sync(old,cfg,root,["Codex"]).is_none()
+            old.verifier=.None
+            assert !valid_exchange(old,cfg.node)
+        }
         let mixed=q.clone()
         mixed.ticket=std.json.encode(Ticket {node:"office",agent:0,prompt:"run",review:true})
         assert worker_sync(mixed,cfg,root,["Codex"]).is_none()
@@ -199,6 +202,11 @@ test "verifier protocol is disjoint and journal refusal never executes or replay
             let denied=worker_sync(g,cfg,root,["Codex"]) ?? fail bsqlite.Error.Io
             let ds=denied.verifier ?? fail bsqlite.Error.Io
             assert ds.state=="unauthorized" && verifier_update_shape(g,denied)
+            for version in [50u64,51] {
+                let stale=denied.clone()
+                stale.version=version
+                assert !verifier_update_shape(g,stale)
+            }
             assert !(std.sys.Fs.exists(at) ?? true)
         }
         let poll=f.clone()
