@@ -275,6 +275,21 @@ fn mission_preview_panel(s:State,p:Project,m:Mission,mut v:ui.View<Msg>) {
     }
 }
 
+// The real detached-process fixture waits for its exact durable terminal
+// event, never infers completion from elapsed time. Bound the wait as in the
+// native verifier fixtures. No production caller or guessed PID.
+priv fn mission_fixture_wait_receipt(mut db:bsqlite.Database,nonce:str)->Option<MissionJob> needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
+    let until=std.sys.Clock.now()+120000000000
+    while std.sys.Clock.now()<until {
+        let saved=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(1))])?,0,0)) ?? return .None
+        let job=saved.job ?? return .None
+        if job.nonce!=nonce {return .None}
+        if job.status=="complete" || job.status=="blocked" {return .Some(job.clone())}
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    .None
+}
+
 test "mission preview reads real Git diffs, sequences dependencies and creates no candidate" {
     provide {std.sys.Host,std.os.Libc,Setenv} {
         let tmp=std.test.TempDir.with_prefix("threadlane-mission-order-")?
@@ -300,7 +315,7 @@ test "mission preview reads real Git diffs, sequences dependencies and creates n
         let revision=3u64
         for task in [a,b] {
             let tree="mission-writer-$task"
-            let made=prepare(home,repo,tree,[],base.clone(),"","",base.clone(),true)
+            let made=prepare(home,repo,tree,[],base,"","",base,true)
             assert made.status==DONE
             let proof=review_checkout_proof(home,repo,tree)
             let run=enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"Local",tree})?
@@ -449,23 +464,21 @@ test "mission preview reads real Git diffs, sequences dependencies and creates n
             let request=started.job ?? fail bsqlite.Error.Corrupt
             assert request.nonce!=pending_nonce && request.created>=issued
             let detached_nonce=request.nonce.clone()
-            let receipt:Option<MissionJob>=.None
-            for _ in 0..480u64 {
-                let saved=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(1))])?,0,0)) ?? fail bsqlite.Error.Corrupt
-                let job=saved.job ?? fail bsqlite.Error.Corrupt
-                if job.status=="complete" || job.status=="blocked" {receipt=.Some(job.clone());break}
-                std.sys.Clock.sleep(std.time.millis(250))
-            }
-            let done=receipt ?? fail bsqlite.Error.Corrupt
+            let done=mission_fixture_wait_receipt(mut db,detached_nonce)? ?? fail bsqlite.Error.Corrupt
             let _=dbg("Native Run click → detached worker: ${done.status} ${done.problem}")
             assert done.status=="complete" && done.nonce==detached_nonce && done.claimed>=issued
             assert std.json.encode(done.result ?? fail bsqlite.Error.Corrupt)==std.json.encode(valid)
             assert !(std.sys.Fs.exists("$home/.threadlane-mission-candidates") ?? true)
             let wrong="$home/wrong-board"
             std.sys.Fs.create_dir_mode(wrong,448u32)?
-            assert mission_job_spawn(wrong,binary,request)
-            assert mission_job_spawn(home,binary,request)
-            std.sys.Clock.sleep(std.time.millis(200))
+            // These are negative worker CLI probes, not owner gestures. Wait
+            // for the real exit instead of assuming 200 ms was sufficient.
+            for board in [wrong,home] {
+                let cmd=std.sys.argv_command(["/usr/bin/env","-i","HOME=$board","THREADLANE_BLOOD_HOME=$board","PATH=/usr/bin:/bin",binary.clone(),"--mission-preview-job","${request.project}:${request.nonce}"])
+                std.sys.timeout(mut cmd,15000000000)
+                let refused=std.sys.run_bytes(cmd,4096)?
+                assert refused.status is .Code {code:2} && !refused.timed_out && !refused.truncated
+            }
             assert !(std.sys.Fs.exists("$wrong/threadlane.db") ?? true)
             let after=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(1))])?,0,0)) ?? fail bsqlite.Error.Corrupt
             let prior:Option<MissionJob>=.Some(done.clone())

@@ -175,7 +175,7 @@ fn mission_job_run(mut db:bsqlite.Database,home:str,project:u64,nonce:str)->bool
     let job=mission_job_claim(mut db,project,nonce,unix_now().to_u64())? ?? return false
     let names:Vec<str>=[]
     for pin in job.pins {names.push("T-${pin.task}")}
-    let result=if !host_git_canonical_dir(job.repo) {MissionPreview {project,revision:job.revision,problem:"Canonical Local repository required."}} else {mission_preview(mut db,home,project,job.revision,std.text.join(names,",")) catch {e=>MissionPreview {project,revision:job.revision,problem:"Confined preview could not finish."}}}
+    let result=if !host_git_canonical_dir(job.repo) {MissionPreview {project,revision:job.revision,problem:"Canonical Local repository required."}} else {mission_preview(mut db,home,project,job.revision,std.text.join(names,",")) catch {e=>MissionPreview {project,revision:job.revision,problem:"Confined preview could not finish: ${bsqlite.error_text(e)}."}}}
     mission_job_finish(mut db,job,result,unix_now().to_u64())?
 }
 fn mission_preview_worker(raw:str)->u8 needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.os.Libc} {

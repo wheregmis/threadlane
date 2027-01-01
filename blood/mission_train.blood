@@ -362,7 +362,8 @@ fn train_merge_step(mut db:bsqlite.Database,repo:str,before:MissionTrain,source:
     if !train_set(mut db,current,next)? {return .None}
     .Some(next)
 }
-fn mission_train_launch(mut db:bsqlite.Database,home:str,shown:MissionPreview)->str needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc} fails {bsqlite.Error} {
+// Test-only foundation: no production owner action can call this.
+priv fn mission_train_launch(mut db:bsqlite.Database,home:str,shown:MissionPreview)->str needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc} fails {bsqlite.Error} {
     if !shown.problem.is_empty() || shown.sources.is_empty() {return "Prepare a valid read-only preview first."}
     let ids:Vec<str>=[]
     for r in shown.sources {ids.push("T-${r.task}")}
@@ -424,7 +425,7 @@ test "mission creates an isolated unverified candidate and never repeats a durab
         let revision=3u64
         for task in [a,b] {
             let tree="train-author-$task"
-            let made=prepare(home,repo,tree,[],base.clone(),"","",base.clone(),true)
+            let made=prepare(home,repo,tree,[],base,"","",base,true)
             assert made.status==DONE
             let proof=review_checkout_proof(home,repo,tree)
             let run=enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"Local",tree})?
