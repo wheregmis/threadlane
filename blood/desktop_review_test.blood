@@ -211,7 +211,7 @@ test "desktop workspace PR review and fix wait for live exact admission without 
         assert save_projects("$repo/response",fake_live_pin("acme/repo",7,"OPEN",head,head,base,base,"feature",false))
         // The same visible Reviewer name is not proof of the same provider,
         // model or route. A delayed exact result must not substitute any of them.
-        for change in [0,1,2] {
+        for change in [0u64,1,2] {
             let at=std.sys.Clock.now()
             act(mut db,mut s,.PrWork(1,url.clone(),head.clone(),base.clone(),false))?
             assert s.pending_review.is_some()

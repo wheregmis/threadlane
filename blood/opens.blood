@@ -235,7 +235,7 @@ fn workspace_actor_scope(s:State,p:Project,fix:bool,requested:str="")->str {
     let name=if !requested.is_empty() {requested.clone()} else if fix {able(s,p)} else {project_reviewer(s,p)}
     let by=cast(s.team,name,"") ?? return ""
     if !switched_off(p,by.agent,by.role).is_empty() {return ""}
-    std.json.encode([by.agent.clone(),by.role.clone(),by.model.clone(),picked(s),option_of(s,"model:${by.agent}"),std.json.encode(find_member(s.team,by.role)),std.json.encode(mode_for(s.team,p,by.role)),home_of(s,p.id),role_home_of(s,p.id,by.role)])
+    std.json.encode([by.agent.clone(),by.role.clone(),by.model.clone(),picked(s),option_of(s,"model:${by.agent}"),std.json.encode(find_member(s.team,by.role)),std.json.encode(mode_for(s.team,p,by.role)),home_of(s,p.id),role_home_of(s,p.id,by.role)].to_vec())
 }
 
 // Re-read persisted policy and exact checkout under the task-create lock.
