@@ -343,7 +343,353 @@ priv fn board_tasks(p: Project,templates:Vec<u64> = []) -> (Vec<u64>, Vec<u64>, 
     (move open, move old, move later)
 }
 
+// Mobile Tasks buckets keep the existing task_lane/status semantics but put
+// day-to-day work first and collapse terminal outcomes into History.
+const M_NEEDS: u64 = 0
+const M_RUNNING: u64 = 1
+const M_REVIEW: u64 = 2
+const M_QUEUED: u64 = 3
+const M_HISTORY: u64 = 4
+const M_LATER: u64 = 5
+const M_ARCHIVED: u64 = 6
+
+priv fn mobile_bucket_name(bucket: u64) -> str {
+    if bucket == M_NEEDS { "Needs you" } else if bucket == M_RUNNING { "Running" } else if bucket == M_REVIEW { "In review" } else if bucket == M_QUEUED { "Queued" } else if bucket == M_HISTORY { "Completed / cancelled" } else if bucket == M_LATER { "Later" } else { "Archived" }
+}
+
+priv fn mobile_filter_name(filter: u64) -> str {
+    if filter == 1 { "Needs you" } else if filter == 2 { "Running" } else if filter == 3 { "In review" } else if filter == 4 { "Queued" } else { "All" }
+}
+
+priv fn mobile_task_count(n: u64) -> str {
+    if n == 1 { "1 task" } else { "${n} tasks" }
+}
+
+/// The mobile list bucket for a task, with the existing lane/status meaning.
+/// Done and cancelled-like terminal outcomes are History; broken/failed active
+/// work stays in Queued (To do) so it is not hidden as finished.
+priv fn mobile_bucket(p: Project, k: u64, info: TaskDisplay) -> Option<u64> {
+    let gone = away(p, k)
+    if gone == DELETED { return .None }
+    if gone == LATER { return .Some(M_LATER) }
+    if gone == ARCHIVED { return .Some(M_ARCHIVED) }
+    if info.lane == 2 { return .Some(M_NEEDS) }
+    if info.lane == 1 { return .Some(M_RUNNING) }
+    if info.lane == 4 { return .Some(M_REVIEW) }
+    let status = info.status
+    if info.lane == 3 || one_of([DONE, "Checked, no change", CANCELLED, STOPPED, DECLINED], status) { return .Some(M_HISTORY) }
+    .Some(M_QUEUED)
+}
+
+/// A reviewer task belongs under its original task only through the durable
+/// review link synced from the board outcome, never from a title or prefix.
+priv fn verified_review_parent(p: Project, k: u64) -> Option<u64> {
+    if k >= p.tasks.len() { return .None }
+    let parent_id = p.tasks[k].review_parent ?? return .None
+    let at = spot(p, parent_id) ?? return .None
+    if at == k { return .None }
+    let link = p.tasks[at].review_link ?? return .None
+    let child_id = p.tasks[k].id
+    if link.queued == child_id || link.publication_review == child_id { return .Some(at) }
+    .None
+}
+
+priv fn mobile_secondary(p: Project, k: u64, info: TaskDisplay) -> str {
+    let parts: Vec<str> = []
+    parts.push(tag(p, k))
+    if !info.who.is_empty() { parts.push(info.who.clone()) }
+    if !info.machine.is_empty() { parts.push(info.machine.clone()) }
+    if verified_review_parent(p,k) is .Some(parent) { parts.push("Review of ${tag(p,parent)}") }
+    if !info.when.is_empty() { parts.push(info.when.clone()) }
+    short_label(std.text.join(parts, " · "), 84)
+}
+
+/// Repeated review delivery wording is shown on the task page and through the
+/// grouped reviewer attempt; keep it out of the compact row's extra lines.
+priv fn mobile_meta_lines(info: TaskDisplay) -> Vec<str> {
+    let lines: Vec<str> = []
+    if !info.workflow.is_empty() { lines.push(info.workflow.clone()) }
+    let dep = info.dependency.clone()
+    if !dep.is_empty() && !dep.starts_with("Waiting for an exact published PR") && (dep.starts_with("Waiting for ") || dep == "Awaiting start" || dep == "Archived or set aside" || dep == STOP_UNCONFIRMED) {
+        lines.push(move dep)
+    }
+    if !info.recovery.is_empty() { lines.push(info.recovery.clone()) }
+    move lines
+}
+
+priv fn mobile_task_matches(p: Project, k: u64, info: TaskDisplay, words: Vec<str>) -> bool {
+    if words.is_empty() { return true }
+    let row = "${tag(p, k)} ${p.tasks[k].text} ${info.status} ${info.who} ${info.machine} ${info.workflow} ${info.dependency} ${info.recovery}".lower()
+    words.all(|w| row.contains(w))
+}
+
+priv fn mobile_row_style(mut v: ui.View<Msg>) -> ui.Style {
+    ui.Style {
+        bg: .Some(rgb(v, CARD)), hover_bg: .Some(rgb(v, HOVER)), radius: 8.0
+        pad: ui.Insets { left: 10.0, top: 7.0, right: 10.0, bottom: 7.0 }
+    }
+}
+
+priv fn mobile_status_text(status: str) -> str {
+    if status.starts_with("Failed (") { "Failed" } else { status.clone() }
+}
+
+priv fn mobile_task_row(s: State, p: Project, k: u64, info: TaskDisplay, mut v: ui.View<Msg>) {
+    let status = info.status
+    let shown = mobile_status_text(status)
+    let name = headline(p.tasks[k].text, 110)
+    let secondary = mobile_secondary(p, k, info)
+    let extra = mobile_meta_lines(info)
+    let review = if verified_review_parent(p,k) is .Some(parent) { ", Review of ${tag(p,parent)}" } else { "" }
+    let label = "${tag(p, k)}, $name, $status${if info.machine.is_empty() { "" } else { ", ${info.machine}" }}${if info.who.is_empty() { "" } else { ", ${info.who}" }}${if info.workflow.is_empty() { "" } else { ", ${info.workflow}" }}${if info.dependency.is_empty() { "" } else { ", ${info.dependency}" }}${if info.recovery.is_empty() { "" } else { ", ${info.recovery}" }}$review"
+    let st = mobile_row_style(mut v)
+    press(mut v, "task$k", label, 0u8, ui.Box { w: .Fill, h: .Hug }, st, .Task(k)) { mut v =>
+        let title = face(mut v, 14.0, ui.FACE_MEDIUM, INK)
+        let quiet = meta(mut v)
+        v.col("lines", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Start }) { mut v =>
+                v.text_box("title", name, .Fill, .Hug, title)
+                chip(mut v, "state", shown.clone())
+            }
+            v.text_box("detail", secondary, .Fill, .Hug, quiet)
+            for n in 0..extra.len() { v.text_box("meta$n", short_label(extra[n], 90), .Fill, .Hug, quiet) }
+        }
+    }
+}
+
+priv fn mobile_attempt_row(s: State, p: Project, k: u64, info: TaskDisplay, mut v: ui.View<Msg>) {
+    let status = info.status
+    let shown = mobile_status_text(status)
+    let name = p.tasks[k].text
+    let secondary = mobile_secondary(p, k, info)
+    let label = "${tag(p, k)}, $name, $status${if info.machine.is_empty() { "" } else { ", ${info.machine}" }}${if info.who.is_empty() { "" } else { ", ${info.who}" }}"
+    let st = mobile_row_style(mut v)
+    press(mut v, "task$k", label, 0u8, ui.Box { w: .Fill, h: .Hug }, st, .Task(k)) { mut v =>
+        let title = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
+        let quiet = meta(mut v)
+        v.col("lines", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Start }) { mut v =>
+                v.text_box("title", "Reviewer attempt · ${tag(p, k)}", .Fill, .Hug, title)
+                chip(mut v, "state", shown.clone())
+            }
+            v.text_box("detail", secondary, .Fill, .Hug, quiet)
+        }
+    }
+}
+
+priv fn mobile_group(s: State, p: Project, k: u64, info: TaskDisplay, children: Vec<u64>, info_all: Vec<TaskDisplay>, mut v: ui.View<Msg>) {
+    v.col("group$k", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        mobile_task_row(s, p, k, info, mut v)
+        if !children.is_empty() {
+            v.col("attempts$k", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                for child in children { mobile_attempt_row(s, p, child, info_all[child], mut v) }
+            }
+        }
+    }
+}
+
+priv fn mobile_section_header(mut v: ui.View<Msg>, title: str, count: u64) {
+    v.row("head", ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: 2.0, top: 2.0, right: 2.0, bottom: 0.0 } }) { mut v =>
+        v.text("title", title, face(mut v, 13.0, ui.FACE_SEMIBOLD, INK))
+        v.describe_heading()
+        v.text("count", "$count", meta(mut v))
+    }
+}
+
+priv fn mobile_filter_chip(s: State, idx: u64, counts: Vec<u64>, mut v: ui.View<Msg>) {
+    let selected = s.view.task_filter == idx
+    let count = if idx == 0 { counts[0] + counts[1] + counts[2] + counts[3] + counts[4] + counts[5] + counts[6] } else if idx <= 4 { counts[idx - 1] } else { 0u64 }
+    let full = if idx == 0 { "All tasks" } else { mobile_filter_name(idx) }
+    let shown = if idx == 0 { "All $count" } else { "${mobile_filter_name(idx)} $count" }
+    let st = ui.Style {
+        bg: .Some(if selected { rgb(v, PICKED) } else { rgb(v, CARD) }), hover_bg: .Some(rgb(v, HOVER)), radius: 7.0
+        pad: ui.Insets.xy(9.0, 0.0)
+    }
+    press(mut v, "filter$idx", "Filter: $full, ${mobile_task_count(count)}", if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center }, st, .TaskFilter(idx)) { mut v =>
+        v.text("label", shown, face(mut v, 11.0, ui.FACE_MEDIUM, if selected { INK } else { MUTED }))
+    }
+}
+
+priv fn mobile_task_controls(s: State, counts: Vec<u64>, mut v: ui.View<Msg>) {
+    v.col("controls", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        let box = inset(mut v)
+        v.row("search", ui.Box { w: .Fill, style: box, align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+            icon(mut v, "icon", "magnifyingglass", 13.0, MUTED)
+            entry(mut v, "text", "Search tasks", s.view.task_query) { move text => .TaskSearch(move text) }
+            if !s.view.task_query.is_empty() { icon_button(mut v, "clear", "Clear search", "xmark.circle.fill", .Quiet, .TaskSearch("")) }
+        }
+        v.col("filters", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            v.row("primary", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                mobile_filter_chip(s, 0, counts.clone(), mut v)
+                mobile_filter_chip(s, 1, counts.clone(), mut v)
+                mobile_filter_chip(s, 2, counts.clone(), mut v)
+            }
+            v.row("secondary", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                mobile_filter_chip(s, 3, counts.clone(), mut v)
+                mobile_filter_chip(s, 4, counts.clone(), mut v)
+            }
+        }
+    }
+}
+
+// One shared row budget across visible buckets, including reviewer attempts.
+// Stop at the first full group to preserve stable order when more is requested.
+priv fn mobile_page(top: Vec<Vec<u64>>, children: Vec<Vec<u64>>, matches: Vec<bool>, filter: Option<u64>, history: bool, room: u64) -> (Vec<Vec<u64>>,u64) {
+    let visible: Vec<Vec<u64>> = [[], [], [], [], [], [], []]
+    let used = 0u64
+    let left = 0u64
+    for b in 0..7u64 {
+        if filter is .Some(f) && f != b { continue }
+        if b >= M_HISTORY && !history { continue }
+        for k in top[b] {
+            if !matches[k] { continue }
+            let cost = 1 + children[k].len()
+            if left > 0 || used + cost > room { left += cost; continue }
+            visible[b].push(k)
+            used += cost
+        }
+    }
+    (move visible,left)
+}
+
+priv fn phone_board(s: State, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    let templates=s.reusable_template_tasks
+    let (open, old, later) = board_tasks(p,templates)
+    if open.is_empty() && old.is_empty() && later.is_empty() {
+        if p.tasks.any(|t| templates.contains(t.id)) {
+            nothing(mut v,"checklist","No active tasks","Reusable routine templates are in Workflows. Their stages are not queued work.") {mut v =>
+                button(mut v,"templates","","View Workflows",.Secondary,.Go(.Workflows))
+            }
+            return
+        }
+        nothing(mut v, "checklist", "No tasks yet", if p.gone_as > 0 { "Restore the project to add one." } else { "Describe a piece of work. An agent does it on its own branch, and you review the result." }) { mut v =>
+            if p.gone_as == 0 { button(mut v, "create", "plus", "Create first task", .Accent, .NewTask) }
+        }
+        return
+    }
+    if p.gone_as == 0 {
+        v.row("modes", ui.Box { align: .Center, h: .Fixed(30.0) }) { mut v =>
+            push(mut v)
+            button(mut v, "hold", if p.paused { "play.fill" } else { "pause.fill" }, if p.paused { "Resume project" } else { "Pause project" }, .Quiet, .Hold(!p.paused))
+        }
+    }
+    if p.paused { banner(mut v, "paused", "pause.fill", AMBER, "This project is paused. Running agents finish, and nothing new starts.", "", .Refresh) }
+    let info = task_displays(p, s.now, s)
+    let workflows = project_workflows(s, p.id)
+    let buckets: Vec<Vec<u64>> = [[], [], [], [], [], [], []]
+    let where: Vec<Option<u64>> = Vec.filled(p.tasks.len(), .None)
+    for k in ordered_tasks(p, open, workflows) {
+        if mobile_bucket(p, k, info[k]) is .Some(b) { where[k] = .Some(b); buckets[b].push(k) }
+    }
+    for k in ordered_tasks(p, later, workflows) { where[k] = .Some(M_LATER); buckets[M_LATER].push(k) }
+    for k in ordered_tasks(p, old, workflows) { where[k] = .Some(M_ARCHIVED); buckets[M_ARCHIVED].push(k) }
+
+    let child_of: Vec<Option<u64>> = Vec.filled(p.tasks.len(), .None)
+    for b in 0..7u64 {
+        for k in buckets[b] {
+            let .Some(at) = verified_review_parent(p, k) else { continue }
+            if at == k || verified_review_parent(p, at) is .Some(_) { continue }
+            let .Some(pb) = where[at] else { continue }
+            // Different states must remain in their own filters and counts.
+            // In particular, an owner question on a reviewer is not In review.
+            if pb == b { child_of[k] = .Some(at) }
+        }
+    }
+    let children: Vec<Vec<u64>> = []
+    for _ in 0..p.tasks.len() { children.push([]) }
+    for k in 0..p.tasks.len() { if child_of[k] is .Some(at) { children[at].push(k) } }
+    let top: Vec<Vec<u64>> = [[], [], [], [], [], [], []]
+    for b in 0..7u64 { for k in buckets[b] { if child_of[k] is .None { top[b].push(k) } } }
+
+    let words: Vec<str> = []
+    for w in s.view.task_query.trim().lower().split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    let searching = !words.is_empty()
+    let matches: Vec<bool> = Vec.filled(p.tasks.len(), false)
+    for k in 0..p.tasks.len() { matches[k] = mobile_task_matches(p, k, info[k], words) }
+    let group_matches: Vec<bool> = Vec.filled(p.tasks.len(), false)
+    for k in 0..p.tasks.len() {
+        let m = matches[k]
+        let any = false
+        for child in children[k] { if matches[child] { any = true } }
+        group_matches[k] = m || any
+    }
+    let counts: Vec<u64> = Vec.filled(7, 0u64)
+    for b in 0..7u64 {
+        for k in top[b] { if !searching || group_matches[k] { counts[b] += 1 + children[k].len() } }
+    }
+    let filter_bucket: Option<u64> = if s.view.task_filter >= 1 && s.view.task_filter <= 4 { .Some(s.view.task_filter - 1) } else { .None }
+    let history_total = counts[M_HISTORY] + counts[M_LATER] + counts[M_ARCHIVED]
+    let opened = s.view.task_history || searching
+    let room = 100 * (s.view.more + 1)
+    let (visible, left) = mobile_page(top, children, group_matches, filter_bucket, opened, room)
+
+    v.scroll("list", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
+        mobile_task_controls(s, counts.clone(), mut v)
+        let shown = 0u64
+        let order: [u64; 4] = [M_NEEDS, M_RUNNING, M_REVIEW, M_QUEUED]
+        for b in order {
+            if filter_bucket is .Some(f) && f != b { continue }
+            if counts[b] == 0 { continue }
+            shown += 1
+            let title = mobile_bucket_name(b)
+            v.col(title, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                mobile_section_header(mut v, title, counts[b])
+                v.col("rows", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    for k in visible[b] {
+                        mobile_group(s, p, k, info[k], children[k], info, mut v)
+                    }
+                }
+            }
+        }
+        if shown == 0 {
+            if filter_bucket is .Some(_) {
+                let name = mobile_filter_name(s.view.task_filter)
+                para(mut v, "empty", if searching { "No tasks match \"${s.view.task_query.trim()}\" in $name." } else { "No tasks in $name." }, muted(mut v))
+            } else if searching {
+                if history_total == 0 { para(mut v, "empty", "No tasks match \"${s.view.task_query.trim()}\".", muted(mut v)) }
+            } else {
+                para(mut v, "empty", "No active tasks.", muted(mut v))
+            }
+        }
+        if filter_bucket is .None && history_total > 0 {
+            v.col("History", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                let st = mobile_row_style(mut v)
+                press(mut v, "toggle", "History, ${mobile_task_count(history_total)}, ${if opened { "expanded" } else { "collapsed" }}", if opened { ui.EXPANDED } else { 0u8 }, ui.Box { w: .Fill, h: .Fixed(42.0), align: .Center, gap: 8.0 }, st, .TaskHistory) { mut v =>
+                    icon(mut v, "icon", if opened { "chevron.down" } else { "chevron.right" }, 13.0, MUTED)
+                    v.text_box("title", "History", .Fill, .Hug, face(mut v, 13.0, ui.FACE_SEMIBOLD, INK))
+                    v.text("count", "$history_total", meta(mut v))
+                }
+                if opened {
+                    v.col("rows", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                        if counts[M_HISTORY] > 0 {
+                            v.col("history-tasks", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                                mobile_section_header(mut v, "Completed / cancelled", counts[M_HISTORY])
+                                v.col("rows", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                                    for k in visible[M_HISTORY] { mobile_group(s, p, k, info[k], children[k], info, mut v) }
+                                }
+                            }
+                        }
+                        for b in [M_LATER, M_ARCHIVED] {
+                            if counts[b] == 0 { continue }
+                            let title = mobile_bucket_name(b)
+                            v.col(title, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                                mobile_section_header(mut v, title, counts[b])
+                                v.col("rows", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                                    for k in visible[b] { mobile_group(s, p, k, info[k], children[k], info, mut v) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if left > 0 { rest(mut v,"Show more tasks",left) }
+    }
+}
+
 fn board(s: State, mut v: ui.View<Msg>) {
+    if phone(mut v) { phone_board(s, mut v); return }
     let p = s.projects[s.project]
     let templates=s.reusable_template_tasks
     let (open, old, later) = board_tasks(p,templates)
@@ -1541,7 +1887,7 @@ test "technical failures stay in To do while a live owner gate is the only thing
     pw.invalidate()
     let _ = pw.step_with(s, mut psh, ui.OutlineText {}, draw)
     for k in [0u64, 1, 2, 3, 4, 7] {
-        assert pw.rect_of(ui.key("window").child("middle").child("project").child("list").child("task$k").child("face").child("lines").child("state")).is_some()
+        assert pw.rect_of(ui.key("window").child("middle").child("project").child("list").child("Queued").child("rows").child("group$k").child("task$k").child("face").child("lines").child("top").child("state")).is_some()
     }
 
     // Zero Inbox: only the technical states and review lane. Nothing waits for the owner.
@@ -1784,4 +2130,279 @@ test "phone task detail keeps Continue and every permitted action visible at 320
             for light in [false, true] { check_phone_task_detail(width, light) }
         }
     }
+}
+
+priv fn mobile_tasks_sample() -> State {
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let proof = fixture_review_proof()
+    let author = Run { id: 11, task: 0, agent: "OpenCode", role: "Engineer", node: "office", tree: "T-1-author", status: DONE, changes: "diff --git a/x b/x\n" }
+    let reviewer = Run { id: 12, task: 1, agent: "Codex", role: "Reviewer", delegated: "review", node: "Local", status: RUNNING, live: true, prompt: review_source_line(1, 11) }
+    let link = AutoReviewOutcome { run: 11, queued: 2, head: head.clone(), required: true, proof: proof.clone(), author_digest: review_author_digest(author) }
+    let p = Project { id: 1, directory: "/dev/threadlane", tasks: [
+        Task { id: 1, text: "Ship the export feature", review_link: .Some(link) },
+        Task { id: 2, text: "Review T-1: Ship the export feature", after: [1], review_parent: .Some(1), base: local_review_pin_text(head, "T-1-author", proof) },
+        Task { id: 3, text: "Approve the release plan" },
+        Task { id: 4, text: "Build the export worker" },
+        Task { id: 5, text: "Verify CSV escaping" },
+        Task { id: 6, text: "Document the new API" },
+        Task { id: 7, text: "Clean up old flags" },
+        Task { id: 8, text: "Drop unused dependency" },
+        Task { id: 9, text: "Rename legacy columns", gone: ARCHIVED },
+        Task { id: 10, text: "Explore offline mode", gone: LATER },
+        Task { id: 11, text: "Review T-1: Pretend reviewer" }
+    ], runs: [
+        author,
+        reviewer,
+        Run { id: 13, task: 2, agent: "Claude", node: "Local", status: WAITING, live: true, request: ASK_REQUEST, question: "Approve the release plan?" },
+        Run { id: 14, task: 3, agent: "OpenCode", node: "Office-Linux", status: RUNNING, live: true },
+        Run { id: 15, task: 4, agent: "Codex", node: "Local", status: QUEUED, live: true },
+        Run { id: 16, task: 6, agent: "Claude", node: "Local", status: DONE, at: 900, output: "Cleaned up" },
+        Run { id: 17, task: 7, agent: "Codex", node: "Local", status: CANCELLED, at: 910, output: "Cancelled by the owner" },
+        Run { id: 18, task: 8, agent: "Codex", node: "Local", status: DONE, at: 920, output: "Renamed" },
+        Run { id: 19, task: 10, agent: "OpenCode", node: "Office-Linux", status: RUNNING, live: true }
+    ] }
+    State { now: 1000, space: MAIN, spaces: [Space { name: MAIN, host: THE_MAC }], projects: [p], view: View { page: .Tasks } }
+}
+
+priv fn mobile_has_label(scene: ui.Scene<Msg>, label: str) -> bool {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let gone: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = scene.a11y.pack_full(mut nodes, mut gone, mut bytes)
+    for n in nodes {
+        let start = n.label_at.to_u64()
+        let text = std.bytes.to_str(bytes.view_of()[start..(start + n.label_len.to_u64())]) ?? ""
+        if text == label || text.starts_with("$label,") { return true }
+    }
+    false
+}
+
+test "mobile task buckets preserve status semantics and verified reviewer links" {
+    let p = Project { tasks: [Task { id: 1 }] }
+    for (status, lane, expected) in [
+        ("Done", 3u64, M_HISTORY), ("Merged", 3, M_HISTORY), ("Checked, no change", 3, M_HISTORY), (CANCELLED, 0, M_HISTORY),
+        (STOPPED, 0, M_HISTORY), (DECLINED, 0, M_HISTORY), ("Failed (exit 1)", 0, M_QUEUED),
+        ("Partial", 0, M_QUEUED), ("Not started", 0, M_QUEUED), (WAITING, 2, M_NEEDS),
+        (RUNNING, 1, M_RUNNING), ("In review · running", 4, M_REVIEW)
+    ] {
+        assert mobile_bucket(p, 0, TaskDisplay { status: status.clone(), lane }) == .Some(expected)
+    }
+    let later = Project { tasks: [Task { id: 1, gone: LATER }] }
+    let archived = Project { tasks: [Task { id: 1, gone: ARCHIVED }] }
+    let deleted = Project { tasks: [Task { id: 1, gone: DELETED }] }
+    assert mobile_bucket(later, 0, TaskDisplay { status: QUEUED, lane: 0 }) == .Some(M_LATER)
+    assert mobile_bucket(archived, 0, TaskDisplay { status: DONE, lane: 3 }) == .Some(M_ARCHIVED)
+    assert mobile_bucket(deleted, 0, TaskDisplay { status: DONE, lane: 3 }).is_none()
+
+    let proof = fixture_review_proof()
+    let link = AutoReviewOutcome { run: 11, queued: 2, publication_review: 3, required: true, proof: proof.clone() }
+    let linked = Project { tasks: [
+        Task { id: 1, review_link: .Some(link) },
+        Task { id: 2, review_parent: .Some(1) },
+        Task { id: 3, review_parent: .Some(1) }
+    ] }
+    assert verified_review_parent(linked, 1) == .Some(0)
+    assert verified_review_parent(linked, 2) == .Some(0)
+    let titled = Project { tasks: [
+        Task { id: 1, text: "Ship export" },
+        Task { id: 2, text: "Review T-1: Ship export" }
+    ] }
+    assert verified_review_parent(titled, 1).is_none()
+    let stale = Project { tasks: [
+        Task { id: 1, review_link: .Some(AutoReviewOutcome { queued: 3, required: true }) },
+        Task { id: 2, review_parent: .Some(1) }
+    ] }
+    assert verified_review_parent(stale, 1).is_none()
+    assert !for_board(.TaskSearch("export")) && !for_board(.TaskFilter(1)) && !for_board(.TaskHistory)
+}
+
+test "mobile Tasks keeps active work first, preserves reviewer links and collapses History at 320 and 390 in both themes" {
+    let sample = mobile_tasks_sample()
+    let body = ui.key("window").child("middle").child("project")
+    let list = body.child("list")
+    let cmds = ui.Cmds.new<Msg>()
+    for width in [320.0f32, 390.0] {
+        for light in [false, true] {
+            let s = sample.clone()
+            s.light = light
+            let w = ui.Scene.open<Msg>(4096, width, 1500.0)
+            let sh = ui.Window.headless(if light { .Light } else { .Dark })
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            // Priority sections and visible counts.
+            for (section, k) in [("Needs you", 2u64), ("Running", 3), ("In review", 0), ("Queued", 4)] {
+                assert w.control(list.child(section).child("rows").child("group$k").child("task$k").child("action")).is_some()
+                assert w.rect_of(list.child(section).child("head").child("count")).is_some()
+            }
+            assert w.rect_of(list.child("Running").child("rows").child("group10").child("task10")).is_some()
+            // The verified reviewer has a different live status, so it remains
+            // independently reachable under Running rather than buried in review.
+            assert w.control(list.child("Running").child("rows").child("group1").child("task1").child("action")).is_some()
+            assert w.rect_of(list.child("In review").child("rows").child("group0").child("attempts0")).is_none()
+            assert mobile_secondary(s.projects[0],1,task_displays(s.projects[0],s.now,s)[1]).contains("Review of T-1")
+            // History is collapsed by default and reachable on demand.
+            assert mobile_has_label(w, "History, 4 tasks, collapsed")
+            assert w.rect_of(list.child("History").child("rows")).is_none()
+            // Compact row: title and status on the first line, agent/machine below.
+            let row = list.child("Running").child("rows").child("group3").child("task3")
+            let .Some(rect) = w.rect_of(row) else { assert false; return }
+            assert rect.x >= 0.0 && rect.x + rect.w <= width && rect.h <= 92.0
+            let .Some(title) = w.rect_of(row.child("face").child("lines").child("top").child("title")) else { assert false; return }
+            let .Some(state) = w.rect_of(row.child("face").child("lines").child("top").child("state")) else { assert false; return }
+            let .Some(detail) = w.rect_of(row.child("face").child("lines").child("detail")) else { assert false; return }
+            assert title.y <= state.y + 2.0 && detail.y > title.y
+            assert mobile_has_label(w, "T-4, Build the export worker, Running, Machine: Office-Linux, OpenCode")
+            // Search and filters are local accessible controls.
+            assert mobile_has_label(w, "Search tasks")
+            assert mobile_has_label(w, "Filter: All tasks, 11 tasks")
+            for idx in 0..5u64 {
+                let id = list.child("controls").child("filters").child(if idx < 3 { "primary" } else { "secondary" }).child("filter$idx")
+                let .Some(fr) = w.rect_of(id) else { assert false; return }
+                assert fr.x >= 0.0 && fr.x + fr.w <= width
+            }
+            // The real compact 320x812 and 390x844 viewport keeps controls and rows in bounds.
+            let compact_h = if width < 350.0 { 812.0 } else { 844.0 }
+            let cw = ui.Scene.open<Msg>(4096, width, compact_h)
+            cw.invalidate()
+            let _ = cw.step_with(s, mut sh, ui.OutlineText {}, draw)
+            for id in [list.child("controls").child("search"), list.child("controls").child("filters").child("primary").child("filter0"), list.child("controls").child("filters").child("secondary").child("filter4"), list.child("Needs you").child("rows").child("group2").child("task2"), list.child("Running").child("rows").child("group3").child("task3")] {
+                let .Some(cr) = cw.rect_of(id) else { assert false; return }
+                assert cr.x >= 0.0 && cr.x + cr.w <= width
+            }
+            // Expanding History exposes completed, cancelled, later and archived work.
+            on(mut s, .TaskHistory, mut cmds)
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            assert mobile_has_label(w, "History, 4 tasks, expanded")
+            assert w.control(list.child("History").child("rows").child("history-tasks").child("rows").child("group6").child("task6").child("action")).is_some()
+            assert w.control(list.child("History").child("rows").child("history-tasks").child("rows").child("group7").child("task7").child("action")).is_some()
+            assert w.control(list.child("History").child("rows").child("Later").child("rows").child("group9").child("task9").child("action")).is_some()
+            assert w.control(list.child("History").child("rows").child("Archived").child("rows").child("group8").child("task8").child("action")).is_some()
+        }
+    }
+    // Filter and search preserve exact task identity and history reachability.
+    let s = mobile_tasks_sample()
+    let w = ui.Scene.open<Msg>(4096, 320.0, 1500.0)
+    let sh = ui.Window.headless(.Dark)
+    on(mut s, .TaskFilter(1), mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.control(list.child("Needs you").child("rows").child("group2").child("task2").child("action")).is_some()
+    assert w.rect_of(list.child("Running")).is_none() && w.rect_of(list.child("History")).is_none()
+    on(mut s, .TaskFilter(0), mut cmds)
+    on(mut s, .TaskSearch("cancelled"), mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.control(list.child("History").child("rows").child("history-tasks").child("rows").child("group7").child("task7").child("action")).is_some()
+    assert w.rect_of(list.child("Needs you")).is_none()
+    on(mut s, .TaskSearch(""), mut cmds)
+    assert s.view.task_query.is_empty() && s.view.task_filter == 0
+    // Exact navigation to the grouped reviewer task and back to the list.
+    on(mut s, .Task(1), mut cmds)
+    assert s.task == .Some(1) && s.view.page == .Tasks && s.view.selected == "Review T-1: Ship the export feature"
+    on(mut s, .Go(.Tasks), mut cmds)
+    assert s.task.is_none() && s.view.page == .Tasks
+}
+
+test "mobile Tasks History reaches archived work when no active tasks remain" {
+    let s = State { space: MAIN, spaces: [Space { name: MAIN, host: THE_MAC }], view: View { page: .Tasks }, projects: [Project { id: 1, directory: "/dev/threadlane", tasks: [Task { id: 1, text: "Archived task", gone: ARCHIVED }] }] }
+    let body = ui.key("window").child("middle").child("project")
+    let list = body.child("list")
+    let w = ui.Scene.open<Msg>(4096, 320.0, 812.0)
+    let sh = ui.Window.headless(.Dark)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert mobile_has_label(w, "History, 1 task, collapsed")
+    assert w.rect_of(list.child("History").child("rows")).is_none()
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .TaskHistory, mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.control(list.child("History").child("rows").child("Archived").child("rows").child("group0").child("task0").child("action")).is_some()
+}
+
+
+test "mobile Tasks reviewer requests retain their own action bucket and counts" {
+    let s = mobile_tasks_sample()
+    let list = ui.key("window").child("middle").child("project").child("list")
+    let w = ui.Scene.open<Msg>(4096,390.0,1500.0)
+    let sh = ui.Window.headless(.Dark)
+    let cmds = ui.Cmds.new<Msg>()
+    // Running review is independently reachable when the author is In review.
+    on(mut s,.TaskFilter(2),mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},draw)
+    assert mobile_has_label(w,"Filter: Running, 3 tasks")
+    assert w.control(list.child("Running").child("rows").child("group1").child("task1").child("action")).is_some()
+    // A live reviewer question cannot disappear under the author's review status.
+    s.projects[0].runs[1].status=WAITING
+    s.projects[0].runs[1].request=ASK_REQUEST
+    s.projects[0].runs[1].question="Need owner clarification"
+    on(mut s,.TaskFilter(1),mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},draw)
+    assert mobile_has_label(w,"Filter: Needs you, 2 tasks")
+    assert w.control(list.child("Needs you").child("rows").child("group1").child("task1").child("action")).is_some()
+    assert w.rect_of(list.child("In review")).is_none()
+    on(mut s,.TaskFilter(3),mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},draw)
+    assert w.control(list.child("In review").child("rows").child("group0").child("task0").child("action")).is_some()
+    assert w.rect_of(list.child("In review").child("rows").child("group0").child("attempts0")).is_none()
+    // With both tasks in the same bucket, group a verified child without
+    // reducing the count or grouping an unrelated title-only match.
+    s.projects[0].runs[0].status=RUNNING
+    s.projects[0].runs[0].live=true
+    s.projects[0].runs[1].status=RUNNING
+    s.projects[0].runs[1].request=""
+    on(mut s,.TaskFilter(2),mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},draw)
+    assert mobile_has_label(w,"Filter: Running, 4 tasks")
+    let row=list.child("Running").child("rows").child("group0")
+    let attempt=row.child("attempts0").child("task1")
+    assert w.control(row.child("task0").child("action")).is_some() && w.control(attempt.child("action")).is_some()
+    let parent_rect=w.rect_of(row.child("task0")) ?? {assert false;return}
+    let child_rect=w.rect_of(attempt) ?? {assert false;return}
+    assert child_rect.x>parent_rect.x && child_rect.y>parent_rect.y
+    assert w.control(list.child("Running").child("rows").child("group10").child("task10").child("action")).is_some()
+}
+
+test "mobile Tasks bounds rows across active history and reachable search" {
+    let p = Project {id:1,directory:"/fictional/shop"}
+    for k in 0..105u64 { p.tasks.push(Task {id:k+1,text:"Queued item $k"}) }
+    p.tasks.push(Task {id:106,text:"Needle archive",gone:ARCHIVED})
+    let s=State {space:MAIN,spaces:[Space {name:MAIN,host:THE_MAC}],view:View {page:.Tasks},projects:[p]}
+    let list=ui.key("window").child("middle").child("project").child("list")
+    let w=ui.Scene.open<Msg>(16384,390.0,844.0)
+    let sh=ui.Window.headless(.Dark)
+    let cmds=ui.Cmds.new<Msg>()
+    w.invalidate()
+    let _=w.step_with(s,mut sh,ui.OutlineText {},draw)
+    let queued=list.child("Queued").child("rows")
+    assert w.control(queued.child("group104").child("task104").child("action")).is_some()
+    assert w.control(queued.child("group5").child("task5").child("action")).is_some()
+    assert w.control(queued.child("group4").child("task4").child("action")).is_none()
+    assert mobile_has_label(w,"Show more tasks, 5 left")
+    on(mut s,.TaskHistory,mut cmds)
+    w.invalidate()
+    let _=w.step_with(s,mut sh,ui.OutlineText {},draw)
+    let archive=list.child("History").child("rows").child("Archived").child("rows").child("group105").child("task105").child("action")
+    assert w.control(archive).is_none() && mobile_has_label(w,"Show more tasks, 6 left")
+    on(mut s,.More,mut cmds)
+    w.invalidate()
+    let _=w.step_with(s,mut sh,ui.OutlineText {},draw)
+    assert w.control(queued.child("group0").child("task0").child("action")).is_some() && w.control(archive).is_some()
+    assert w.control(list.child("rest").child("more").child("action")).is_none()
+    on(mut s,.TaskHistory,mut cmds)
+    on(mut s,.TaskSearch("needle archive"),mut cmds)
+    w.invalidate()
+    let _=w.step_with(s,mut sh,ui.OutlineText {},draw)
+    assert s.view.more==0 && !s.view.task_history && w.control(archive).is_some()
+    assert w.rect_of(list.child("Queued")).is_none() && mobile_has_label(w,"Filter: All tasks, 1 task")
+    // Do not split a group to squeeze into the last available row.
+    let top:Vec<Vec<u64>>=[[0], [1], [3], [], [], [], []]
+    let children:Vec<Vec<u64>>=[[],[2],[],[]]
+    let (page,left)=mobile_page(top,children,[true,true,true,true],.None,false,2)
+    assert page[0]==[0u64] && page[1].is_empty() && page[2].is_empty() && left==3
 }
