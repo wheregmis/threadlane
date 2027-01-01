@@ -708,6 +708,8 @@ fn sync(mut db: bsqlite.Database, mut s: State, locked: bool = false) -> bool ne
             }
         }
     }
+    let templates=reusable_template_tasks(mut db,s)?
+    if templates!=s.reusable_template_tasks {s.reusable_template_tasks=move templates;changed=true}
     if load_rules(mut db, mut s)? { changed = true }
     for j in 0..s.live.len() {
         let job = s.live[j].clone()

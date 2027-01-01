@@ -177,7 +177,7 @@ priv fn workflow_card(s: State, p: Project, w: WorkflowInstance, local: bool, mu
                 }
             }
             if saved && p.gone_as == 0 && !pending_link(p,id) {
-                para(mut v,"saved","Saved template · zero runs · no queued stages",meta(mut v))
+                para(mut v,"saved",if s.reusable_template_tasks.contains(id) {"Reusable routine template · zero runs · no queued stages"} else {"Saved template · zero runs · no queued stages"},meta(mut v))
                 if w.template.version==2 {para(mut v,"manual-graph","Manual graph · start eligible stages from this card.",meta(mut v))}
                 else if s.link_review is .Some(link) && binding_target(link.request) == id {
                     para(mut v,"preview","${link.repo} · ${link.preview}",body(mut v))

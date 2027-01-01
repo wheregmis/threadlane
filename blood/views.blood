@@ -328,7 +328,7 @@ priv fn run_columns(mut v: ui.View<Msg>, who: str, when: str, status: str, tight
     v.row("slot", ui.Box { w: .Fixed(116.0) }) { mut v => chip(mut v, "state", status) }
 }
 
-priv fn board_tasks(p: Project) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+priv fn board_tasks(p: Project,templates:Vec<u64> = []) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
     let open: Vec<u64> = []
     let old: Vec<u64> = []
     let later: Vec<u64> = []
@@ -336,7 +336,7 @@ priv fn board_tasks(p: Project) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
         // An ordinary or unsaid chat never appears in the board; skip its run-history scan.
         if p.tasks[k].kind == RECOVERY_TASK || (p.tasks[k].kind == CHAT && p.tasks[k].gone == 0) { continue }
         let gone = away(p, k)
-        if gone == 0 { open.push(k) }
+        if gone == 0 { if !templates.contains(p.tasks[k].id) {open.push(k)} }
         else if gone == LATER { later.push(k) }
         else if gone == ARCHIVED { old.push(k) }
     }
@@ -345,8 +345,15 @@ priv fn board_tasks(p: Project) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
 
 fn board(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
-    let (open, old, later) = board_tasks(p)
+    let templates=s.reusable_template_tasks
+    let (open, old, later) = board_tasks(p,templates)
     if open.is_empty() && old.is_empty() && later.is_empty() {
+        if p.tasks.any(|t| templates.contains(t.id)) {
+            nothing(mut v,"checklist","No active tasks","Reusable routine templates are in Workflows. Their stages are not queued work.") {mut v =>
+                button(mut v,"templates","","View Workflows",.Secondary,.Go(.Workflows))
+            }
+            return
+        }
         nothing(mut v, "checklist", "No tasks yet", if p.gone_as > 0 { "Restore the project to add one." } else { "Describe a piece of work. An agent does it on its own branch, and you review the result." }) { mut v =>
             if p.gone_as == 0 { button(mut v, "create", "plus", "Create first task", .Accent, .NewTask) }
         }
@@ -366,7 +373,7 @@ fn board(s: State, mut v: ui.View<Msg>) {
         ui.kit.segments(mut v, "mode", ["Board", "List", "Graph"], s.view.layout, 195.0, theme(v)) { i => .Layout(i) }
     }
     if p.paused { banner(mut v, "paused", "pause.fill", AMBER, "This project is paused. Running agents finish, and nothing new starts.", "", .Refresh) }
-    if s.view.layout == 2 && !phone(mut v) { graph(p, mut v); return }
+    if s.view.layout == 2 && !phone(mut v) { graph(p, mut v,templates); return }
     let info = task_displays(p, s.now, s)
     let workflows = project_workflows(s, p.id)
     let reviewing = open.any(|k| info[k].lane == 4)
@@ -1412,6 +1419,13 @@ test "indexed board metadata matches the task detail helpers" {
     }
     assert info[3].who == "Reviewer (Claude)" && info[3].machine == "Ran on Local"
     assert info[0].status == RUNNING && info[3].status == DONE && info[2].status == "Not started" && info[4].status == QUEUED && info[6].status == DONE
+}
+
+test "board count and list projection omit saved routine templates but retain active and archived work" {
+    let p=Project {tasks:[Task {id:1,kind:GOAL},Task {id:2},Task {id:3,after:[2]},Task {id:4},Task {id:5,gone:ARCHIVED},Task {id:6,gone:LATER}]}
+    let (open,old,later)=board_tasks(p,[2,3])
+    assert open==[0u64,3] && old==[4u64] && later==[5u64]
+    assert board_tasks(p).0==[0u64,1,2,3]
 }
 
 test "indexed board task groups preserve archived, hidden and unsaid chat behavior" {
