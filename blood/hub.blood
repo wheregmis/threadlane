@@ -262,7 +262,7 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
     if agent >= AGENTS.len() { return Choice { reason: "Unknown agent ${r.agent}" } }
     if !r.publish && find_member(s.team, r.role) is .Some(m) && m.most > 0 && taken(s, "", r.role) >= m.most { return Choice { reason: "${m.name} already has ${m.most} run${if m.most == 1 { "" } else { "s" }}" } }
     let p = s.projects[i]
-    if local_correction(s,r) is .Some(c) {let hold=local_correction_hold(s,p,r,c);if !hold.is_empty() {return Choice {reason:hold}}}
+    if local_correction(s,r) is .Some(c) {let hold=local_correction_hold(s,p,r,c);if !hold.is_empty() {return Choice {reason:hold}}} else if r.prompt.starts_with(LOCAL_CORRECTION_PREFIX) {return Choice {reason:"Local correction receipt is missing. No agent started."}}
     if r.delegated=="review" && review_pin(p.tasks[r.task].base).is_none() {
         let (head,tree,proof)=local_review_pin(p.tasks[r.task].base) ?? return Choice {reason:"Review has no immutable author commit. Publish or refresh the exact work first."}
         if p.tasks[r.task].after.len()!=1 || !p.others.is_empty() { return Choice {reason:"Local review requires one original author worktree."} }
