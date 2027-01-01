@@ -379,6 +379,26 @@ test "spaces keep boards apart, and one can move to another computer" {
         assert !at_ease(space_home(root,"Work"))? && export_space(root,"Work","$root/a.tlspace")==BUSY_SPACE
         let _=db.exec("UPDATE workflow_owner_check_authorization SET acknowledged_at=3")?
         assert at_ease(space_home(root,"Work"))?
+        // A completed rejected author is eligible on its source board but
+        // its copied checkout/session must never be auto-resumed.
+        set_mode(mut db,1,3)?
+        assert save_member(mut db,[],Member {name:"Reviewer",agent:"Codex",mode:3})?.is_empty()
+        let _=db.exec("UPDATE runs SET status='Done',node='Local',changes='Original rejected diff' WHERE id=$run")?
+        let source=State {home:space_home(root,"Work"),projects:[]}
+        let _=sync(mut db,mut source)?
+        let author=source.projects[0].runs[run_in(source.projects[0],run) ?? fail bsqlite.Error.Corrupt]
+        let head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let proof=fixture_review_proof()
+        let cast=change_reviewer(source,author,author.changes) ?? fail bsqlite.Error.Corrupt
+        let rejected=queue_change_review(mut db,source,author,cast,head,proof)?
+        save_review_outcome(mut db,source.projects[0],author,head,"Queued",rejected,true,true,proof)?
+        let _=sync(mut db,mut source)?
+        let by=source.projects[0].runs[last_work(source.projects[0],spot(source.projects[0],rejected) ?? fail bsqlite.Error.Corrupt) ?? fail bsqlite.Error.Corrupt]
+        let feedback="Not ready\nChecks: fixture failed\nfile:1 Correct original code."
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,output=? WHERE id=?",[txt(DONE),txt(feedback),num(by.id)])?
+        record_task_verdict(mut db,by,Reply {status:DONE,revision:head,output:feedback})?
+        let _=sync(mut db,mut source)?
+        assert !finished(source.projects[0],0)
         // An archive preserves ordinary rules and audit records, not new
         // board-specific merge/reviewer authority or unconsumed handoff grants.
         assert save_merge_rule(mut db,0,REVIEWED_MERGE)?.is_empty()
@@ -407,6 +427,16 @@ test "spaces keep boards apart, and one can move to another computer" {
         assert copy.query("SELECT nonce FROM workflow_owner_check_authorization")?.is_empty() && db.query("SELECT nonce FROM workflow_owner_check_authorization")?.len()==1
         assert text_at(read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt("review-correction-retired:$run")])?,0,0)=="1" && read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt("review-correction-retired:$run")])?.is_empty()
         assert read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(correction_key(run))])?.is_empty() && read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(correction_key(run))])?.len()==1
+        let copied=State {home:space_home(root,"Client"),projects:[]}
+        let _=sync(mut copy,mut copied)?
+        assert !finished(copied.projects[0],0) && retry_rejected_reviews(mut copy,copied)?==0
+        assert num_at(copy.query("SELECT COUNT(*) FROM runs WHERE live=1")?,0,0)==0
+        let _=sync(mut copy,mut copied)?
+        let retired=copied.projects[0].tasks[0].review_link ?? fail bsqlite.Error.Corrupt
+        assert retired.required && retired.verdict=="Not ready" && retired.reason.contains("original board")
+        assert retry_rejected_reviews(mut db,source)?==1
+        // Only this disposable fixture cleanup; no source work executed.
+        let _=db.exec("UPDATE runs SET live=0,status='$STOPPED' WHERE live=1")?
         assert copy.query("SELECT project FROM merge_rules")?.is_empty() && copy.query("SELECT reviewer FROM merge_trust")?.is_empty()
         assert copy.query("SELECT project FROM merge_evidence_policy")?.is_empty() && copy.query("SELECT id FROM merge_local_evidence")?.is_empty() && copy.query("SELECT id FROM merge_local_verdicts")?.is_empty()
         assert !reviewed_enabled(mut copy,1)? && effective_merge_rule(stored_rules(mut copy)?,1)==APPROVED_QUEUE
