@@ -61,6 +61,13 @@ const LOCAL_CORRECTION_PREFIX: str = "Threadlane independent local review correc
 }
 fn correction_key(id:u64) -> str { "review-correction-run:$id" }
 priv fn correction_history(task:u64) -> str { "review-correction-history:$task" }
+// A copied Space retains review history, not permission to resume its
+// original source worktrees. New author submissions receive new run IDs.
+fn retire_copied_review_corrections(mut db:bsqlite.Database) needs {std.sys.Fs} fails {bsqlite.Error} {
+    let _=db.exec("INSERT OR IGNORE INTO options(name,value) SELECT 'review-correction-retired:' || id,'1' FROM runs WHERE publish=0 AND role<>'Reviewer' AND session<>'' AND tree<>''")?
+    let _=db.exec("DELETE FROM options WHERE name LIKE 'review-correction-run:%'")?
+}
+fn copied_correction_source(s:State,author:u64) -> bool {option_of(s,"review-correction-retired:$author")=="1"}
 fn local_correction(s:State,r:Run) -> Option<ReviewCorrection> {
     .Some(std.json.decode<ReviewCorrection>(option_of(s,correction_key(r.id))) ?? return .None)
 }
@@ -85,6 +92,7 @@ priv fn correction_policy(s:State,p:Project,k:u64,c:ReviewCorrection) -> str {
     ""
 }
 fn local_correction_hold(s:State,p:Project,r:Run,c:ReviewCorrection) -> str {
+    if copied_correction_source(s,c.author) {return "This source belongs to the original board. Start fresh work on this copy."}
     if c.prompt_digest.is_empty() || c.prompt_digest!=local_text_digest(r.prompt) || !r.prompt.starts_with(LOCAL_CORRECTION_PREFIX) || r.stop || c.correction!=r.id || c.task!=p.tasks[r.task].id || c.node!=r.node || c.tree!=r.tree || c.session!=r.session || c.agent!=r.agent || c.role!=r.role || r.publish || !r.delegated.is_empty() {return "Correction identity changed; no agent may start."}
     let link=p.tasks[r.task].review_link ?? return "The rejection receipt is missing."
     if link.run!=c.author || link.queued!=c.child || link.reviewer_run!=c.reviewer || link.verdict!="Not ready" || link.reviewed_head!=c.head || link.head!=c.head || link.author_digest!=c.digest || std.json.encode(link.proof)!=std.json.encode(c.proof) {return "The original rejected review changed."}
@@ -118,7 +126,7 @@ fn retry_rejected_reviews(mut db:bsqlite.Database,s:State) -> u64 needs {std.sys
                 if project.runs.any(|r| r.task==at && r.live) || project.runs.any(|r| r.task==(spot(project,c.child) ?? 999999) && r.live) {return 0u64}
                 let old=std.json.decode<ReviewCorrection>(option_of(current,correction_history(task))) ?? ReviewCorrection {}
                 if old.author==c.author && old.reviewer==c.reviewer {return 0u64}
-                let reason=correction_policy(current,project,at,c)
+                let reason=if copied_correction_source(current,c.author) {"This source belongs to the original board. Start fresh work on this copy."} else {correction_policy(current,project,at,c)}
                 if workflow_bound(mut tx,c.author)? && workflow_correction_source(current,project,at,c).is_none() {reason="The exact workflow source or predecessor receipt changed. No automatic correction was started."}
                 if !reason.is_empty() {if saved.reason!=reason {saved.reason=reason;set_option(mut tx,"auto-review-outcome:$task",std.json.encode(saved))?};return 0u64}
                 c.rounds=if old.correction==c.author && old.head==c.head {old.rounds+1} else {1}

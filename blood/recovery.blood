@@ -217,6 +217,7 @@ priv fn pause_restored(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Er
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
     db.transaction_immediate { mut tx =>
+        retire_copied_review_corrections(mut tx)?
         // The source and verified snapshot are left untouched. Historical results and
         // decision rows stay, but a crashed/restored board never replays tickets.
         for sql in ["UPDATE projects SET paused = 1, mode = 0", "UPDATE routines SET paused = 1, now = 0",
@@ -362,6 +363,7 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
         let task = add_task(mut db, 1, "Recorded task", TASK, [])?
         let run = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "previous", tree: "T-1-a", prompt: "Do not replay" })?
         let _ = db.exec("UPDATE runs SET job = '/old/jobs/test', status = '$WAITING', live = 1 WHERE id = $run")?
+        set_option(mut db,correction_key(run),"private fixture correction")?
         let _ = db.exec("INSERT INTO decisions(run, request, question, answer) VALUES($run, 'old', 'May I?', 'allow')")?
         assert add_note(mut db, 1, task, "Private note")?
         let _ = db.exec("INSERT INTO routines(project, task, rule, agent, node, due, next) VALUES(1, $task, 'every 1h', 'Codex', 'Local', 1, '')")?
@@ -407,6 +409,8 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
         assert num_at(copy.query("SELECT paused FROM routines")?, 0, 0) == 1 && num_at(copy.query("SELECT paused FROM projects")?, 0, 0) == 1
         assert copy.query("SELECT node FROM machines")?.is_empty() && copy.query("SELECT value FROM options WHERE name = 'ssh-endpoint:remote'")?.is_empty()
         assert copy.query("SELECT nonce FROM workflow_owner_check_authorization")?.is_empty() && db.query("SELECT nonce FROM workflow_owner_check_authorization")?.len()==1
+        assert text_at(read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt("review-correction-retired:$run")])?,0,0)=="1" && read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt("review-correction-retired:$run")])?.is_empty()
+        assert read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(correction_key(run))])?.is_empty() && read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(correction_key(run))])?.len()==1
         assert copy.query("SELECT value FROM options WHERE name LIKE 'prefer:%'")?.is_empty()
         assert read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(auto_key)])?.is_empty()
         assert text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(auto_key)])?,0,0)==auto_grant

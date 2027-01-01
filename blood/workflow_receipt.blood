@@ -743,17 +743,7 @@ test "exact workflow repair preserves consumed predecessor and refuses dirty or 
         std.sys.Fs.make_dir_all(job)?
         assert save_projects("$job/ticket",std.json.encode(t))
         scope {
-            let answer=fork {
-                let current=Live {project:0,index:0,dir:job.clone()}
-                for _ in 0..200u64 {
-                    pending(mut current)
-                    if !current.request.is_empty() || (std.sys.Fs.exists("$job/result") ?? false) {break}
-                    std.sys.Clock.sleep(std.time.millis(50))
-                }
-                if !current.request.is_empty() {assert save_projects("${current.request}/answer","allow")}
-                else if !(std.sys.Fs.exists("$job/result") ?? false) {assert save_projects("$job/stop","")}
-                current.question
-            }
+            let answer=fork {fixture_wait_for_job_question(job,"allow")}
             let code=work(job,"Local",repo)
             let _=std.tasks.Task.join_ok(move answer)
             assert code==0
