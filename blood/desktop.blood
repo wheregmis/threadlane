@@ -1916,16 +1916,19 @@ test "concurrent first chat send waits for another connection's uncommitted crea
         scope {
             let contender = fork {concurrent_chat_reader(home.clone())}
             let deadline=std.sys.Clock.now()+5000000000
-            while !(std.sys.Fs.exists("$home/reader-ready") ?? false) && std.sys.Clock.now()<deadline {std.sys.Clock.sleep(std.time.millis(10))}
+            while !(std.sys.Fs.exists("$home/reader-ready") ?? false) && std.sys.Clock.now()<deadline {}
             assert std.sys.Fs.exists("$home/reader-ready") ?? false
             let held = first.transaction_immediate {mut tx =>
                 let task=add_task(mut tx,1,"From window A",CHAT,[])?
                 assert enqueue(mut tx,task,Run {task:0,agent:"Codex",model:"gpt-6",role:LEAD,node:"Local",status:QUEUED,prompt:"From window A"})?>0
                 assert save_projects("$home/writer-held", "")
                 let deadline=std.sys.Clock.now()+5000000000
-                while !(std.sys.Fs.exists("$home/reader-sending") ?? false) && std.sys.Clock.now()<deadline {std.sys.Clock.sleep(std.time.millis(10))}
+                while !(std.sys.Fs.exists("$home/reader-sending") ?? false) && std.sys.Clock.now()<deadline {}
                 assert std.sys.Fs.exists("$home/reader-sending") ?? false
-                std.sys.Clock.sleep(std.time.millis(100))
+                // Bounded observed interval: an actual writer holds the lock
+                // while the second connection has declared its send attempt.
+                let held_until=std.sys.Clock.now()+100000000
+                while std.sys.Clock.now()<held_until && !(std.sys.Fs.exists("$home/reader-finished") ?? true) {}
                 assert !(std.sys.Fs.exists("$home/reader-finished") ?? true)
                 true
             } ?? false
