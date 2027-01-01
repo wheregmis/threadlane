@@ -64,7 +64,7 @@ priv fn correction_history(task:u64) -> str { "review-correction-history:$task" 
 // A copied Space retains review history, not permission to resume its
 // original source worktrees. New author submissions receive new run IDs.
 fn retire_copied_review_corrections(mut db:bsqlite.Database) needs {std.sys.Fs} fails {bsqlite.Error} {
-    let _=db.exec("INSERT OR IGNORE INTO options(name,value) SELECT 'review-correction-retired:' || id,'1' FROM runs WHERE publish=0 AND role<>'Reviewer' AND session<>'' AND tree<>''")?
+    let _=db.exec("INSERT OR REPLACE INTO options(name,value) SELECT 'review-correction-retired:' || id,'1' FROM runs WHERE publish=0 AND role<>'Reviewer' AND session<>'' AND tree<>''")?
     let _=db.exec("DELETE FROM options WHERE name LIKE 'review-correction-run:%'")?
 }
 fn copied_correction_source(s:State,author:u64) -> bool {option_of(s,"review-correction-retired:$author")=="1"}
