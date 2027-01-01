@@ -460,6 +460,7 @@ fn for_board(msg: Msg) -> bool {
     match msg {
         .WorkflowCreate | .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) => true
         .PrepareReviewedBatch | .ApproveReviewedBatch | .CancelReviewedBatch | .VerifyStage(_, _, _) | .VerifyConfirm(_) | .VerifyDismiss | .VerifyCancel(_) => false
+        .MissionDraftOpen(_) | .MissionField(_,_) | .MissionSave | .MissionChange(_,_,_) => false
         .WorkflowNew(_) | .WorkflowField(_, _, _) | .WorkflowStep(_, _) | .WorkflowCancel | .PrStatus(_) | .HomeNews(_) => false
         .SettingsTab(_, fresh) => fresh
         .Go(page) => page == .Machines || page == .Settings || page == .Usage || page == .Pulls || page == .Approvals || page == .History

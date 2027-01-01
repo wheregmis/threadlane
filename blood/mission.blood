@@ -1,0 +1,210 @@
+namespace threadlane
+
+// One owner-defined mission per project. Existing approval and dispatch
+// remain authoritative; this record only restricts explicitly linked work.
+@derive(std.Json) struct Mission {
+    project:u64=0
+    revision:u64=1
+    goal:str=""
+    scope:str=""
+    stop:str=""
+    deadline:u64=0
+    deadline_label:str=""
+    limit:u64=0
+    tasks:Vec<u64>=[]
+    workflows:Vec<u64>=[]
+    claims:Vec<u64>=[]
+    phase:str="active"
+}
+@derive(std.Json) struct MissionDraft {
+    project:u64=0
+    goal:str=""
+    scope:str=""
+    stop:str=""
+    hours:str="24"
+    limit:str="8"
+    links:str=""
+}
+fn mission_key(project:u64)->str {"mission:$project"}
+fn mission_of(s:State,project:u64)->Option<Mission> {
+    let m=std.json.decode<Mission>(option_of(s,mission_key(project))) ?? return .None
+    if m.project!=project || m.tasks.is_empty() || m.limit==0 || m.limit>100 {return .None}
+    .Some(m)
+}
+fn mission_problem(m:Mission,task:u64,run:u64,now:u64)->str {
+    if !m.tasks.contains(task) {return ""}
+    if m.phase!="active" {return "Mission stopped or paused; no new linked run starts."}
+    if now>=m.deadline {return "Mission launch deadline reached."}
+    if m.claims.contains(run) {return ""}
+    if m.claims.len()>=m.limit {return "Mission run-count limit reached."}
+    ""
+}
+fn mission_member(m:Mission,task:u64,goal:u64)->bool {
+    m.tasks.contains(task) || (goal>0 && m.tasks.contains(goal))
+}
+fn mission_hold(s:State,p:Project,r:Run,now:u64)->str {
+    if r.publish || r.task>=p.tasks.len() {return ""}
+    let t=p.tasks[r.task]
+    let parent:Option<u64>=if r.delegated=="review" && t.after.len()==1 {spot(p,t.after[0])} else {.None}
+    for o in s.options {
+        if !o.name.starts_with("mission:") {continue}
+        let m=std.json.decode<Mission>(o.value) ?? continue
+        if m.tasks.is_empty() {continue}
+        let author_linked=if parent is .Some(k) {mission_member(m,p.tasks[k].id,p.tasks[k].goal)} else {false}
+        if !mission_member(m,t.id,t.goal) && !author_linked {continue}
+        if m.project!=p.id {return "Mission scope excludes this other project."}
+        let problem=mission_problem(m,m.tasks[0],r.id,now)
+        if !problem.is_empty() {return problem}
+    }
+    ""
+}
+// Called under the existing hub claim transaction. Validate before writing
+// other claim metadata; reserve only after those other claims succeed.
+fn mission_claim(mut db:bsqlite.Database,project:u64,task:u64,run:u64,now:u64,reserve:bool=true)->bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    let goal=num_at(read_sql(mut db,"SELECT goal FROM tasks WHERE id=? AND project=?",[num(task),num(project)])?,0,0)
+    let source=read_sql(mut db,"SELECT t.after,r.delegated FROM tasks t JOIN runs r ON r.task=t.id WHERE t.id=? AND t.project=? AND r.id=?",[num(task),num(project),num(run)])?
+    let after=std.json.decode<Vec<u64>>(text_at(source,0,0)) ?? []
+    let author=if text_at(source,0,1)=="review" && after.len()==1 {after[0]} else {0}
+    let author_goal=if author>0 {num_at(read_sql(mut db,"SELECT goal FROM tasks WHERE id=? AND project=?",[num(author),num(project)])?,0,0)} else {0}
+    let rows=read_sql(mut db,"SELECT name,value FROM options WHERE name LIKE 'mission:%'",[])?
+    let matches:Vec<Mission>=[]
+    for i in 0..rows.len() {
+        let m=std.json.decode<Mission>(text_at(rows,i,1)) ?? return false
+        if m.tasks.is_empty() {return false}
+        if !mission_member(m,task,goal) && !(author>0 && mission_member(m,author,author_goal)) {continue}
+        if m.project!=project || text_at(rows,i,0)!=mission_key(project) {return false}
+        if !mission_problem(m,m.tasks[0],run,now).is_empty() {return false}
+        matches.push(m)
+    }
+    if reserve {
+        for record in matches {
+            let m=record.clone()
+            if !m.claims.contains(run) {
+                m.claims.push(run)
+                set_option(mut db,mission_key(project),std.json.encode(m))?
+            }
+        }
+    }
+    true
+}
+fn mission_change(mut db:bsqlite.Database,project:u64,revision:u64,phase:str)->bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    db.transaction_immediate {mut tx=>
+        let raw=text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(mission_key(project))])?,0,0)
+        let m=std.json.decode<Mission>(raw) ?? return false
+        if m.project!=project || m.revision!=revision || m.phase=="cancelled" || m.phase=="completed" {return false}
+        if !["paused","active","cancelled","completed"].to_vec().contains(phase) {return false}
+        m.phase=phase.clone()
+        m.revision+=1
+        set_option(mut tx,mission_key(project),std.json.encode(m))?
+        true
+    }?
+}
+fn mission_create(mut db:bsqlite.Database,d:MissionDraft,now:u64)->str needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
+    let hours=std.json.decode<u64>(d.hours.trim()) ?? 0
+    let limit=std.json.decode<u64>(d.limit.trim()) ?? 0
+    if d.goal.trim().is_empty() || d.scope.trim().is_empty() || d.stop.trim().is_empty() || d.goal.len()>2000 || d.scope.len()>2000 || d.stop.len()>2000 {return "Enter goal, scope and stopping condition (each at most 2,000 bytes)."}
+    if hours<1 || hours>168 || limit<1 || limit>100 {return "Use 1–168 hours and 1–100 distinct linked runs."}
+    db.transaction_immediate {mut tx=>
+        if !read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(mission_key(d.project))])?.is_empty() {return "This project already has a mission."}
+        let tasks:Vec<u64>=[]
+        let workflows:Vec<u64>=[]
+        for raw in d.links.split(",") {
+            let token=raw.trim()
+            if token.is_empty() {continue}
+            if token.starts_with("T-") {
+                let id=std.json.decode<u64>(token[2..token.len()].clone()) ?? return "Use task IDs such as T-12."
+                if !tasks.contains(id) {tasks.push(id)}
+            } else if token.starts_with("W-") {
+                let id=std.json.decode<u64>(token[2..token.len()].clone()) ?? return "Use workflow IDs such as W-12."
+                let w=get_workflow(mut tx,id)? ?? return "Workflow does not exist."
+                if w.project!=d.project {return "Choose a workflow in this project."}
+                if !workflows.contains(id) {workflows.push(id)}
+                for task in w.tasks {if !tasks.contains(task) {tasks.push(task)}}
+            } else {return "Separate task IDs (T-12) or workflow IDs (W-15) by commas."}
+            if tasks.len()>24 || workflows.len()>8 {return "Link at most 24 tasks and 8 workflows."}
+        }
+        if tasks.is_empty() {return "Link existing tasks, a Lead chat, or a workflow first."}
+        for task in tasks {
+            if read_sql(mut tx,"SELECT id FROM tasks WHERE id=? AND project=? AND gone=0",[num(task),num(d.project)])?.is_empty() {return "All linked tasks must exist in this project."}
+            if !read_sql(mut tx,"SELECT r.id FROM runs r JOIN tasks t ON t.id=r.task WHERE (t.id=? OR t.goal=?1) AND r.live=1",[num(task)])?.is_empty() {return "Wait for linked live runs to finish before adopting this work."}
+        }
+        set_option(mut tx,mission_key(d.project),std.json.encode(Mission {project:d.project,goal:d.goal.trim(),scope:d.scope.trim(),stop:d.stop.trim(),deadline:now+hours*3600,deadline_label:day_label((now+hours*3600).to_i64()),limit,tasks,workflows}))?
+        ""
+    }?
+}
+fn mission_context(s:State,p:Project,k:u64)->str {
+    let m=mission_of(s,p.id) ?? return ""
+    if k>=p.tasks.len() || !mission_member(m,p.tasks[k].id,p.tasks[k].goal) {return ""}
+    "Owner mission context, not permission: ${m.goal}\nScope: ${m.scope}\nStop condition: ${m.stop}\nMission phase: ${m.phase}. Propose ordinary tasks; existing approvals apply."
+}
+fn mission_panel(s:State,p:Project,mut v:ui.View<Msg>) {
+    if !s.desktop || linked(s).is_some() || p.gone_as>0 || s.view.page!=.Tasks || s.task.is_some() {return}
+    if mission_of(s,p.id) is .Some(m) {
+        v.col("mission",ui.Box {w:.Fill,gap:6.0,style:framed(mut v,12.0)}) {mut v=>
+            v.row("header",ui.Box {w:.Fill,align:.Center,gap:8.0}) {mut v=>
+                v.text("title","Mission · ${m.phase}",strong(mut v))
+                push(mut v)
+                if m.phase=="active" {button(mut v,"pause","","Pause",.Quiet,.MissionChange(m.project,m.revision,"paused"))}
+                if m.phase=="paused" {button(mut v,"resume","","Resume",.Secondary,.MissionChange(m.project,m.revision,"active"))}
+                if m.phase=="active" || m.phase=="paused" {
+                    button(mut v,"complete","","Stop: goal met",.Secondary,.MissionChange(m.project,m.revision,"completed"))
+                    button(mut v,"cancel","","Cancel mission",.Quiet,.MissionChange(m.project,m.revision,"cancelled"))
+                }
+            }
+            para(mut v,"goal",m.goal,body(mut v))
+            para(mut v,"scope","Scope: ${m.scope} · Stop: ${m.stop}",muted(mut v))
+            para(mut v,"budget","${m.claims.len()}/${m.limit} distinct linked runs reserved · Deadline: ${m.deadline_label} · Existing approvals apply.",meta(mut v))
+            let evidence:Vec<str>=[]
+            for id in m.tasks {if spot(p,id) is .Some(k) {evidence.push("T-$id: ${state(p,k)}")} else {evidence.push("T-$id: missing")}}
+            let descendants=0u64
+            for k in 0..p.tasks.len() {let t=p.tasks[k];if !m.tasks.contains(t.id) && mission_member(m,t.id,t.goal) {descendants+=1;if evidence.len()<24 {evidence.push("T-${t.id}: ${state(p,k)}")}}}
+            if descendants>0 {para(mut v,"descendants","$descendants linked Lead tasks",meta(mut v))}
+            para(mut v,"evidence",std.text.join(evidence," · "),meta(mut v))
+        }
+    } else if s.view.mission_draft is .Some(d) && d.project==p.id {
+        v.col("mission-draft",ui.Box {w:.Fill,gap:6.0,style:framed(mut v,12.0)}) {mut v=>
+            v.text("title","New mission",strong(mut v))
+            for field in ["goal","scope","stop","hours","limit","links"] {
+                let value=match field {"goal"=>d.goal.clone(),"scope"=>d.scope.clone(),"stop"=>d.stop.clone(),"hours"=>d.hours.clone(),"limit"=>d.limit.clone(),_=>d.links.clone()}
+                let hint=match field {"goal"=>"Goal","scope"=>"Scope","stop"=>"Stopping condition","hours"=>"Launch deadline (hours)","limit"=>"Maximum distinct runs",_=>"Linked task/workflow IDs (T-12, W-15)"}
+                v.text("label-$field",hint,meta(mut v))
+                entry(mut v,"field-$field",hint,value) {move text=>.MissionField(field.clone(),move text)}
+            }
+            para(mut v,"help","Creating starts no work. Retries within a run may use more model time. Linked tasks and same-project Lead children use existing approvals. Pausing prevents new linked model runs, not previously approved publication.",meta(mut v))
+            v.row("actions",ui.Box {gap:8.0}) {mut v=>
+                button(mut v,"save","","Create mission",.Primary,.MissionSave)
+                button(mut v,"close","","Cancel",.Quiet,.MissionDraftOpen(false))
+            }
+        }
+    } else {button(mut v,"new-mission","target","New mission",.Secondary,.MissionDraftOpen(true))}
+}
+
+test "mission reserves exact run once, blocks budget and stale phase edits" {
+    provide {std.sys.MemFs,std.sys.Clock.Test} {
+        std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/repo")?
+        let task=add_task(mut db,1,"Work",TASK,[])?
+        let child=add_task(mut db,1,"Lead child",TASK,[],task)?
+        let _=add_project(mut db,"/other")?
+        let alien=add_task(mut db,2,"Out of scope",TASK,[],task)?
+        let draft=MissionDraft {project:1,goal:"Goal",scope:"This project",stop:"Owner checks",hours:"1",limit:"1",links:"T-$task,T-$task"}
+        assert mission_create(mut db,draft,100)?.is_empty()
+        assert !mission_create(mut db,draft,100)?.is_empty()
+        let outside=enqueue(mut db,alien,Run {task:0,agent:"Codex",status:"",node:"Local"})?
+        let first=enqueue(mut db,child,Run {task:0,agent:"Codex",status:"",node:"Local"})?
+        let second=enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"Local"})?
+        assert !mission_claim(mut db,2,alien,outside,101)?
+        assert mission_claim(mut db,1,child,first,101)?
+        assert mission_claim(mut db,1,child,first,102)?
+        assert !mission_claim(mut db,1,task,second,103)?
+        assert !mission_claim(mut db,1,child,first,3700)?
+        assert mission_change(mut db,1,1,"paused")?
+        assert !mission_change(mut db,1,1,"active")?
+        assert !mission_claim(mut db,1,task,1,104)?
+        assert mission_change(mut db,1,2,"active")?
+        assert mission_change(mut db,1,3,"cancelled")?
+        assert !mission_change(mut db,1,4,"active")?
+    }
+}

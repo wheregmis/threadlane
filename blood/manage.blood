@@ -295,6 +295,8 @@ fn set_paused(mut db: bsqlite.Database, project: u64, paused: bool) needs { std.
 fn lead_context(s: State, i: u64, k: u64) -> str {
     let p = s.projects[i]
     let rows: Vec<str> = []
+    let mission=mission_context(s,p,k)
+    if !mission.is_empty() {rows.push(mission)}
     let board = board_lines(p, k, true)
     if !board.is_empty() { rows.push("Tasks on the board, newest first:\n$board") }
     let recovery = recovery_context(s,p)

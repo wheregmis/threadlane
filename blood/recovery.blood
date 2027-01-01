@@ -218,6 +218,7 @@ priv fn pause_restored(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Er
     defer bsqlite.Database.close(move db)
     db.transaction_immediate { mut tx =>
         retire_copied_review_corrections(mut tx)?
+        let _=tx.exec("DELETE FROM options WHERE name LIKE 'mission:%'")?
         // The source and verified snapshot are left untouched. Historical results and
         // decision rows stay, but a crashed/restored board never replays tickets.
         for sql in ["UPDATE projects SET paused = 1, mode = 0", "UPDATE routines SET paused = 1, now = 0",
@@ -495,6 +496,7 @@ test "recovery retires worker approvals and merge intents across hub restarts" {
         let _ = run_sql(mut db,"INSERT INTO merge_local_verdicts(evidence,project,repo,url,head,base,base_oid,data) VALUES(1,1,'acme/repo','https://github.com/acme/repo/pull/7','h','main','b','{}')",[])?
         let history = "SELECT run, request, question, answer, at, auto FROM decisions ORDER BY id"
         let original = db.query(history)?
+        set_option(mut db,mission_key(1),std.json.encode(Mission {project:1,goal:"Copied",tasks:[1],limit:2,deadline:9000}))?
         assert backup_now(home).is_empty()
         let dir = recovery_dir(home)
         let id = snapshot_names(dir)[0].clone()
@@ -509,6 +511,7 @@ test "recovery retires worker approvals and merge intents across hub restarts" {
             // Force a poll even when the hub would skip spawning the poller.
             let records = merge_records(mut copy)?
             for q in records { advance_merge(mut copy, recovered, q, unix_now().to_u64(), fake)? }
+            assert mission_of(s,1).is_none()
             assert !std.sys.Fs.exists("$recovered/calls")?
             assert !std.sys.Fs.exists("$root/one/request/answer")? && !std.sys.Fs.exists("$root/two/request/answer")?
             let restored = copy.query(history)?

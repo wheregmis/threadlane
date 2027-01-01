@@ -195,6 +195,7 @@ fn project_card(s: State, mut v: ui.View<Msg>) {
         }
         return
     }
+    mission_panel(s,p,mut v)
 }
 
 /// Whether the window is too low for the explanations in the settings, which would leave the repositories no room.

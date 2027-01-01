@@ -1,0 +1,52 @@
+# Mission Mode (0.3 foundation and acceptance roadmap)
+
+A mission is an owner-stated outcome, project scope, stopping condition,
+time window for new dispatches and a finite number of distinct run IDs.
+It is not a model budget in dollars or a new permission mode. An existing
+run's retry can spend additional model time. The first slice is one mission
+per project, adopted from existing task/Lead/workflow IDs. No agent-created
+mission, no automatic start or fresh grant, and no claim that a model's
+text proves completion. Owners can pause/resume or explicitly stop as goal
+met/cancelled. Previously claimed work is not interrupted by a pause.
+Independent approval and publication continue to use their existing gates.
+
+The board lists actual task state and distinct claimed IDs consumed from
+the limit. The Lead receives mission context when its chat/task is adopted.
+Its same-project children and ordinary exact review children use the same
+new-dispatch limit; cross-project Lead children cannot claim under it. A
+mission is not a general project-wide resource cap: unrelated tasks retain
+their current settings. Import/recovery does not recreate executable
+mission settings. Existing workflow and task result receipts remain the
+source of truth.
+
+## Planned after foundation validation
+
+Inspired by the community OpenCode Mission Control plugin (not an official
+OpenCode feature), deliver these as separate verifiable slices:
+
+1. Live mission dashboard: show the exact latest run, dependency edges,
+   current tool/activity, approval wait, reviewer, branch and pinned
+   evidence. Derive status from existing durable run/step records; keep
+   bounded pages and expose errors/stale worker state rather than guessing.
+   Owner can attach new tasks explicitly and revise scope without changing
+   prior grants. History separates revisions and terminal outcomes.
+2. Checkpoints and correction/retry: retain run/receipt identity, exact
+   commit and test observations; expose existing review correction and
+   bounded fresh retry pathways. Never reset or delete a user's work.
+   Changed heads invalidate stale proof and dependent integration plans.
+3. File touch-set ownership: owner-visible declared paths, normal path
+   validation and overlap detection, scaffolding/sequencing for shared
+   paths. A declaration is a scheduling hint unless enforced and verified
+   by the existing worker sandbox. Compare the actual changed tree against
+   claimed scope; insist on approval for exceptions.
+4. Isolated integration train: owner explicitly chooses current exact
+   receipts; deterministic dependency order and disposable candidate branch.
+   Verify the candidate after each successful integration using existing
+   trusted checks; stop on conflicts, stale commits or failed tests with
+   evidence. Do not alter source branches, reset agents, publish or merge
+   without the existing exact owner authorization. Candidate success is
+   not permission to publish.
+
+Each slice needs native tests for race/stale evidence, failed/restarted work,
+capacity/approval waits and prohibited side effects before it can be called
+implemented.
