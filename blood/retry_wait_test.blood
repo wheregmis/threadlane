@@ -441,3 +441,175 @@ test "typed wait resumed preflight requires an earlier exact started-source rece
         assert retried.tries==2 && retried.session=="older-session" && std.json.encode(saved.source ?? fail bsqlite.Error.Corrupt)==std.json.encode(proof)
     }
 }
+
+test "legacy SSH reservations survive hub restart and synthetic local stop until exact remote receipt" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,std.sys.Env.Test,std.sys.Process.Test} {
+        let dir="/links/office/.job-legacy"
+        std.sys.Fs.make_dir_all(dir)?;std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _=run_sql(mut db,"INSERT INTO machines(node,pool) VALUES('office','')",[])?
+        add_project(mut db,"/code")?
+        let task=add_task(mut db,1,"Legacy remote",TASK,[])?
+        let id=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"office",status:"",prompt:"Go",tree:"T-1-legacy"})?
+        let raw=std.json.encode(Ticket {node:"office",agent:CODEX,tree:"T-1-legacy",review:true,prompt:"Go"})
+        assert save_projects("$dir/ticket",raw)
+        let _=run_sql(mut db,"UPDATE runs SET job=?,status='$APPROVED' WHERE id=?",[txt(dir),num(id)])?
+        let s=State {projects:[],home:"/board",links:"/links"}
+        hub_step(mut db,mut s)?
+        assert s.projects[0].runs[0].live && s.projects[0].runs[0].job==dir && s.projects[0].runs[0].waiting==LEGACY_SPOOL_HOLD
+        // Even a historical claimed marker plus a synthetic local result is
+        // not verified remote terminal evidence.
+        assert claim(dir) && save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"Legacy local synthetic refusal"}))
+        hub_step(mut db,mut s)?
+        assert s.projects[0].runs[0].live && s.projects[0].runs[0].waiting==LEGACY_SPOOL_HOLD
+        assert !legacy_receipt_valid(dir,"office",std.sys.Fs.read_text("$dir/result")?)
+        assert stop_run(mut db,id)?
+        let restart=State {projects:[],home:"/board",links:"/links"}
+        hub_step(mut db,mut restart)?
+        std.sys.Clock.sleep(std.time.seconds(31))
+        hub_step(mut db,mut restart)?
+        assert restart.projects[0].runs[0].live && restart.projects[0].runs[0].job==dir && restart.projects[0].runs[0].waiting==STOP_UNCONFIRMED
+        assert std.sys.Fs.exists("$dir/stop")??false
+        assert std.sys.Fs.read_text("$dir/ticket")?==raw
+        assert taken(restart,"office","")==1 && (std.sys.Fs.exists("$dir/claimed")??false)
+        // Positive worker receipt, as persisted by the exact probe callback.
+        let q=request_for(dir,"office",".job-legacy") ?? fail bsqlite.Error.Corrupt
+        let actual=Update {node:"office",id:q.id.clone(),legacy_digest:q.legacy_digest.clone(),legacy_state:"result",result:std.json.encode(Reply {status:STOPPED,output:"Original worker confirmed stop."})}
+        assert receive_legacy_update(dir,q,actual)
+        assert legacy_receipt_valid(dir,"office",actual.result)
+        assert !legacy_receipt_valid(dir,"office",std.json.encode(Reply {status:STOPPED,output:"tampered"}))
+        hub_step(mut db,mut restart)?
+        assert !restart.projects[0].runs[0].live && restart.projects[0].runs[0].status==STOPPED && taken(restart,"office","")==0
+        assert retry_review_needed(mut db,task)?
+        let next=Run {task:0,agent:"Codex",node:"office",status:"",prompt:"Explicit reviewed retry"}
+        assert enqueue(mut db,task,Run {auto:true,..next.clone()})?==0
+        assert enqueue(mut db,task,next,.Now,"lead assignment")?==0
+        assert enqueue(mut db,task,next,.Now,"run choice")?>0
+    }
+}
+
+test "missing or unreadable SSH tickets preserve reservations and refuse unbound terminal results" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,std.sys.Env.Test,std.sys.Process.Test} {
+        let db_path="/board"
+        std.sys.Fs.make_dir_all(db_path)?
+        let db=open_store(db_path)?
+        defer bsqlite.Database.close(move db)
+        let _=run_sql(mut db,"INSERT INTO machines(node,pool) VALUES('office','')",[])?
+        add_project(mut db,"/code")?
+        for (name,corrupt) in [("missing",false),("corrupt",true)] {
+            let dir="/links/office/.job-$name"
+            std.sys.Fs.make_dir_all(dir)?
+            if corrupt {assert save_projects("$dir/ticket","not-json")}
+            let task=add_task(mut db,1,name,TASK,[])?;
+            let id=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"office",status:"",prompt:"Go",tree:"T-1-$name"})?
+            let _=run_sql(mut db,"UPDATE runs SET job=?,status='$APPROVED' WHERE id=?",[txt(dir),num(id)])?
+            assert claim(dir) && save_projects("$dir/result",std.json.encode(Reply {status:STOPPED,output:"Unverified local result"}))
+        }
+        let s=State {projects:[],home:db_path.clone(),links:"/links"}
+        hub_step(mut db,mut s)?
+        assert s.projects[0].runs.len()==2
+        for r in s.projects[0].runs {assert r.live && r.waiting==MISSING_SPOOL_HOLD;assert stop_run(mut db,r.id)?}
+        let restart=State {projects:[],home:db_path,links:"/links"}
+        hub_step(mut db,mut restart)?
+        std.sys.Clock.sleep(std.time.seconds(31))
+        hub_step(mut db,mut restart)?
+        for r in restart.projects[0].runs {assert r.live && r.waiting==STOP_UNCONFIRMED && (std.sys.Fs.exists("${r.job}/stop")??false)}
+        assert taken(restart,"office","")==2
+    }
+}
+
+test "legacy verified done remains review-only and cannot release dependent work" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,std.sys.Env.Test,std.sys.Process.Test} {
+        let dir="/links/office/.job-legacy-done"
+        std.sys.Fs.make_dir_all(dir)?;std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _=run_sql(mut db,"INSERT INTO machines(node,pool) VALUES('office','')",[])?
+        add_project(mut db,"/code")?
+        let task=add_task(mut db,1,"Original",TASK,[])?;
+        let dependent=add_task(mut db,1,"Dependent",TASK,[task])?;
+        let id=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"office",status:"",prompt:"Go",tree:"T-1-original"})?
+        let _=run_sql(mut db,"UPDATE runs SET job=?,status='$APPROVED' WHERE id=?",[txt(dir),num(id)])?
+        assert save_projects("$dir/ticket",std.json.encode(Ticket {node:"office",agent:CODEX,tree:"T-1-original",review:true,prompt:"Go"}))
+        let q=request_for(dir,"office",".job-legacy-done") ?? fail bsqlite.Error.Corrupt
+        let actual=Update {node:"office",id:q.id.clone(),legacy_digest:q.legacy_digest.clone(),legacy_state:"result",result:std.json.encode(Reply {status:DONE,output:"Agent reported completed work.\n```threadlane\n{\"tasks\":[{\"title\":\"Unexpected task\"}]}\n```",changes:"Retained edits",session:"old-session"})}
+        assert receive_legacy_update(dir,q,actual)
+        let s=State {projects:[],home:"/board",links:"/links"}
+        hub_step(mut db,mut s)?
+        assert s.projects[0].runs.len()==1 && s.projects[0].tasks.len()==2
+        let original=spot(s.projects[0],task) ?? fail bsqlite.Error.Corrupt
+        let next=spot(s.projects[0],dependent) ?? fail bsqlite.Error.Corrupt
+        assert !s.projects[0].runs[0].live && s.projects[0].runs[0].status=="Legacy result needs review" && s.projects[0].runs[0].changes=="Retained edits"
+        assert !finished(s.projects[0],original) && unmet(s.projects[0],next)=="T-$task"
+        assert legacy_receipt_valid(dir,"office",actual.result)
+        assert retry_review_needed(mut db,task)?
+        let again=Run {task:0,agent:"Codex",node:"office",status:"",prompt:"Explicit reviewed retry"}
+        assert enqueue(mut db,task,Run {auto:true,..again.clone()})?==0
+        assert enqueue(mut db,task,again,.Now,"lead assignment")?==0
+        assert change_board(mut db,s,0,again,Change {act:"run",task})?.contains("No automatic retry")
+        assert enqueue(mut db,task,again,.Now,"run choice")?>0
+    }
+}
+
+test "legacy reconciled chat does not automatically resume a prequeued next message" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,std.sys.Env.Test,std.sys.Process.Test} {
+        let dir="/links/office/.job-old-chat"
+        std.sys.Fs.make_dir_all(dir)?;std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _=run_sql(mut db,"INSERT INTO machines(node,pool) VALUES('office','')",[])?
+        add_project(mut db,"/code")?
+        let task=add_task(mut db,1,"Old chat",CHAT,[])?;
+        let run=Run {task:0,agent:"Codex",node:"office",status:"",prompt:"Go",session:"old-session"}
+        let id=enqueue(mut db,task,run)?
+        let _=run_sql(mut db,"UPDATE runs SET job=?,status='$APPROVED' WHERE id=?",[txt(dir),num(id)])?
+        let next=enqueue(mut db,task,Run {prompt:"Queued follow-up",..run.clone()},.Next,"chat")?
+        assert next>id
+        assert save_projects("$dir/ticket",std.json.encode(Ticket {node:"office",agent:CODEX,review:true,prompt:"Go",session:"old-session"}))
+        let q=request_for(dir,"office",".job-old-chat") ?? fail bsqlite.Error.Corrupt
+        let actual=Update {node:"office",id:q.id.clone(),legacy_digest:q.legacy_digest.clone(),legacy_state:"result",result:std.json.encode(Reply {status:STOPPED,output:"Original worker confirmed stop.",session:"old-session"})}
+        assert receive_legacy_update(dir,q,actual)
+        let s=State {projects:[],home:"/board",links:"/links"}
+        for _ in 0..3u64 {hub_step(mut db,mut s)?}
+        assert text_at(read_sql(mut db,"SELECT status FROM runs WHERE id=?",[num(next)])?,0,0)==NEXT
+        assert retry_review_needed(mut db,task)? && legacy_followup_held(mut db,task)?
+        assert enqueue(mut db,task,Run {auto:true,..run.clone()})?==0
+        assert enqueue(mut db,task,run,.Now,"run choice")?>0
+    }
+}
+
+test "legacy publication receipt blocks all new publication until owner reviews ordinary work" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,std.sys.Env.Test,std.sys.Process.Test} {
+        let dir="/links/office/.job-old-publish"
+        std.sys.Fs.make_dir_all(dir)?;std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _=run_sql(mut db,"INSERT INTO machines(node,pool) VALUES('office','')",[])?
+        add_project(mut db,"/code")?
+        let task=add_task(mut db,1,"Original",TASK,[])?;
+        let run=Run {task:0,agent:"Codex",node:"office",status:"",prompt:"Go",tree:"T-1-old"}
+        let author=enqueue(mut db,task,run)?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status='$DONE' WHERE id=?",[num(author)])?
+        let publication=Run {publish:true,..run.clone()}
+        let id=enqueue(mut db,task,publication)?
+        let _=run_sql(mut db,"UPDATE runs SET job=?,status='$APPROVED' WHERE id=?",[txt(dir),num(id)])?
+        assert save_projects("$dir/ticket",std.json.encode(Ticket {node:"office",agent:CODEX,review:true,publish:true,tree:"T-1-old",prompt:"Go"}))
+        let q=request_for(dir,"office",".job-old-publish") ?? fail bsqlite.Error.Corrupt
+        let actual=Update {node:"office",id:q.id.clone(),legacy_digest:q.legacy_digest.clone(),legacy_state:"result",result:std.json.encode(Reply {status:DONE,output:"Remote publication was reported completed."})}
+        assert receive_legacy_update(dir,q,actual)
+        let s=State {projects:[],home:"/board",links:"/links"}
+        hub_step(mut db,mut s)?
+        assert retry_review_needed(mut db,task)? && legacy_followup_held(mut db,task)?
+        assert enqueue(mut db,task,Run {auto:true,..run.clone()})?==0
+        assert enqueue(mut db,task,publication)?==0
+        assert enqueue(mut db,task,run,.Now,"run choice")?>0
+        // Ordinary publication outcome does not add this new legacy hold.
+        let other=add_task(mut db,1,"Ordinary",TASK,[])?;
+        let authored=enqueue(mut db,other,run)?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status='$DONE' WHERE id=?",[num(authored)])?
+        let published=enqueue(mut db,other,publication)?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status='$STOPPED' WHERE id=?",[num(published)])?
+        assert !retry_review_needed(mut db,other)? && enqueue(mut db,other,publication)?>0
+    }
+}

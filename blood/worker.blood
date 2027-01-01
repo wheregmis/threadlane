@@ -1149,15 +1149,13 @@ test "a shared ticket can only be claimed once" {
     }
 }
 
-// For remote hub-side recovery, only reject legacy tickets which were
-// impossible to forward through read_ticket in every compatible build. A
-// different invalid or changed ticket may already have reached a remote claim.
-fn reject_invalid_ticket(dir: str, node: str, legacy_remote: bool = false) -> bool needs { std.sys.Fs } {
+// Only a worker may reject its own unclaimed invalid ticket. A hub
+// cannot infer that an old remote reservation was never launched.
+fn reject_invalid_ticket(dir:str,node:str)->bool needs {std.sys.Fs} {
     if !safe_component(std.path.file_name(dir) ?? "", ".job-") { return false }
     let raw=std.sys.Fs.read_text("$dir/ticket") ?? return false
     let t=std.json.decode<Ticket>(raw) ?? return false
     if t.node!=node || decode_ticket(raw).is_some() { return false }
-    if legacy_remote && (t.delegated.is_empty() || t.session.is_empty() || (std.sys.Fs.exists("$dir/relay-attempted") ?? true)) { return false }
     let halted=std.sys.Fs.exists("$dir/stop") ?? false
     finish_unclaimed(dir,if halted { Reply {status:STOPPED,output:"Stopped before launch."} } else { Reply {status:NO_START,output:INVALID_TICKET.clone()} })
 }

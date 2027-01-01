@@ -159,7 +159,7 @@ priv fn workflow_card(s: State, p: Project, w: WorkflowInstance, local: bool, mu
                 para(mut v, "meta", "W-$id · Template v${w.template.version} · ${ended}/${w.tasks.len()} stages ended", meta(mut v))
             }
             if local && p.gone_as == 0 {
-                if w.template.version==1 {button(mut v,"export","square.and.arrow.up","Export YAML",.Quiet,.WorkflowStep("export-template",id))}
+                if w.template.version==1 || (w.template.version==2 && w.template.reviewer=="Reviewer" && workflow_graph_problem(w.template).is_empty()) {button(mut v,"export","square.and.arrow.up","Export YAML",.Quiet,.WorkflowStep("export-template",id))}
                 button(mut v, "copy", "", "Reuse template", .Quiet, .WorkflowNew(id))
             }
         }

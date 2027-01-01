@@ -3,7 +3,7 @@ namespace threadlane
 // Chat is one conversation with a project. A message is only a message: it stays here, and off the board. When there is
 // work to hand off, the agent proposes tasks, and once you agree they show up below its words.
 
-const CHAT_WIDE: f32 = 780.0
+const CHAT_WIDE: f32 = 680.0
 
 /// What a row calls the work of a run: a task by its number, or Chat.
 fn called(p: Project, k: u64) -> str { if k < p.tasks.len() && p.tasks[k].kind == CHAT { "Chat" } else { tag(p, k) } }
@@ -188,13 +188,13 @@ fn follow_talk(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) {
 fn transcript(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     v.row("page", ui.Box { h: .Fill, justify: .Center }) { mut v =>
-        v.col("column", ui.Box { h: .Fill, gap: 12.0, max_w: CHAT_WIDE }) { mut v =>
+        v.col("column", ui.Box { h: .Fill, gap: 10.0, max_w: CHAT_WIDE }) { mut v =>
             if !p.runs.any(|r| in_talk(p, r)) && p.messages.is_empty() {
                 nothing(mut v, "bubble.left.and.bubble.right", "Talk about this project", "${chosen(s)} reads the code${if chat_machine(s) == "Local" { "" } else { " on ${chat_machine(s)}" }} and answers here. When there is work to do, it proposes tasks.${if !send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) { " You approve each message before it is read." } else { "" }}") { mut _v => }
             } else {
                 // The scroll itself cannot tell that it was turned, so a box around it does.
                 v.col("talk", ui.Box { h: .Fill }) { mut v =>
-                    v.scroll("thread", ui.Box { h: .Fill, w: .Fill, gap: 22.0 }) { mut v =>
+                    v.scroll("thread", ui.Box { h: .Fill, w: .Fill, gap: if phone(mut v) {14.0} else {18.0} }) { mut v =>
                         let quiet = muted(mut v)
                         for i in 0..p.messages.len() { para(mut v, "draft$i", "Never sent: ${p.messages[i]}", quiet) }
                         let all = chat_rows(p)
@@ -226,11 +226,18 @@ priv fn message_box(s: State, mut v: ui.View<Msg>) {
     }
     let asked = send is .ChatReply(_, _)
     let small = narrow(mut v)
+    let fresh: Option<u64> = if k is .Some(at) && !active(s, at) { .Some(p.tasks[at].id) } else { .None }
     let box = framed(mut v, 10.0)
-    v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
+    v.col("composer", ui.Box { style: box, gap: 6.0 }) { mut v =>
         let (node, reason) = chat_placement(s)
-        let hint = if reason == "existing conversation" { " · New chat uses current placement" } else { "" }
-        para(mut v, "destination", "Next message · ${worker_name(s, node)} · $reason$hint", muted(mut v))
+        let station=worker_name(s,node)
+        let route=if reason=="existing conversation" {"Continuing"} else if reason=="run choice" {"Selected machine"} else {"New conversation"}
+        let hint=if reason=="existing conversation" && fresh.is_some() {" · New chat uses current placement"} else {""}
+        v.row("route",ui.Box {align:.Center,gap:6.0}) {mut v =>
+            para(mut v,"destination","$route · $station",meta(mut v))
+            v.describe_label("Next message on $station · $reason$hint")
+            if small && fresh is .Some(id) {button(mut v,"fresh","plus","New chat",.Quiet,.PutAway(id,ARCHIVED))}
+        }
         waiting_pictures(s, text_room(mut v, CHAT_WIDE, 20.0), mut v)
         // Keep the editable line in view even when a paste spans many screens.
         let (start, end) = chat_line(p.draft, chat_field(s, p.draft).selection.caret)
@@ -247,7 +254,7 @@ priv fn message_box(s: State, mut v: ui.View<Msg>) {
         v.row("foot", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             who_menu(s, mut v)
             push(mut v)
-            if k is .Some(at) && !active(s, at) { button(mut v, "fresh", "plus", "New chat", .Quiet, .PutAway(p.tasks[at].id, ARCHIVED)) }
+            if !small && fresh is .Some(id) { button(mut v, "fresh", "plus", "New chat", .Quiet, .PutAway(id, ARCHIVED)) }
             // The phone's photos cannot be chosen yet.
             if phone(mut v) {} else if small { icon_button(mut v, "attach", "Attach", "photo", .Quiet, .AddPics) } else { button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics) }
             button(mut v, "Send", "arrow.up", "Send", .Primary, send.clone())
@@ -280,12 +287,53 @@ test "Chat leaves out what GitHub answered to an agent, and keeps what a person 
     assert github_data(r) == 0
 }
 
+/// A human message keeps its identity with its content, not as a separate
+/// transcript row. Agent output still uses the complete Markdown renderer.
+priv fn chat_said(mut v:ui.View<Msg>,text:str) {
+    let compact=phone(mut v)
+    let room=text_room(mut v,CHAT_WIDE,0.0)*(if compact {0.9} else {0.78})
+    let bubble=v.style(ui.Style {bg:.Some(rgb(v,PICKED)),radius:14.0,pad:ui.Insets.xy(12.0,9.0)})
+    v.row("said",ui.Box {justify:.End}) {mut v =>
+        v.col("bubble",ui.Box {w:.Hug,max_w:room,gap:3.0,style:bubble}) {mut v =>
+            if !compact {v.text("sender","You",meta(mut v))}
+            v.text("text",text.trim(),body(mut v))
+            if compact {v.describe_label("You: ${text.trim()}")}
+        }
+    }
+}
+
+priv fn chat_meta(s:State,r:Run,compact:bool=false) -> str {
+    let parts:Vec<str>=[]
+    if !r.publish && !r.role.is_empty() {parts.push(r.agent.clone())}
+    if !r.publish && !r.model.is_empty() {
+        let model=if compact {base_model(r.model)} else {model_words(r.model)}
+        if !model.is_empty() {parts.push(model)}
+    }
+    if !r.node.is_empty() && (!compact || r.node!="Local") {parts.push(worker_name(s,r.node))}
+    if !r.live && r.at>0 {let when=ago(s.now,r.at);if !when.is_empty() {parts.push(when)}}
+    if !r.live && r.status!=DONE && !r.status.is_empty() {parts.push(r.status.clone())}
+    std.text.join(parts," · ")
+}
+
+test "chat identity keeps provider model station and failure distinct" {
+    let s=State {now:1000000}
+    let r=Run {task:0,agent:"Claude",role:"Lead",model:"opus#high",node:"build-1",status:"Failed (exit 1)",at:999900}
+    let label=chat_meta(s,r)
+    assert label.contains("Claude") && label.contains("opus, high effort") && label.contains("build-1") && label.contains("Failed (exit 1)")
+    let narrow=chat_meta(s,r,true)
+    assert narrow.contains("Claude · opus · build-1") && !narrow.contains("effort")
+    r.live=true
+    r.node="Local"
+    assert !chat_meta(s,r,true).contains("Local") && chat_meta(s,r).contains("Local")
+    assert !chat_meta(s,r).contains("Failed (exit 1)")
+}
+
 /// One message and what came of it.
 priv fn exchange(s: State, i: u64, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     let r = p.runs[i]
-    v.col("turn$i", ui.Box { gap: 10.0 }) { mut v =>
-        if r.publish { prose(mut v, "asked", r.prompt, text_room(mut v, CHAT_WIDE, 0.0)) } else if r.auto { by_itself(mut v, r.prompt) } else { said(mut v, r.prompt) }
+    v.col("turn$i", ui.Box { gap: if phone(mut v) {6.0} else {8.0} }) { mut v =>
+        if r.publish { prose(mut v, "asked", r.prompt, text_room(mut v, CHAT_WIDE, 0.0)) } else if r.auto { by_itself(mut v, r.prompt) } else { chat_said(mut v, r.prompt) }
         sent_pictures(mut v, r.names)
         let at: Option<u64> = .None
         for n in 0..s.live.len() { if s.live[n].project == s.project && s.live[n].index == i && !s.live[n].request.is_empty() { at = .Some(n) } }
@@ -296,15 +344,16 @@ priv fn exchange(s: State, i: u64, mut v: ui.View<Msg>) {
             return
         }
         v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            if r.publish { icon(mut v, "icon", "arrow.triangle.pull", 13.0, MUTED) } else { portrait(mut v, "face", whose(r), 26.0) }
-            let name = strong(mut v)
-            let quiet = meta(mut v)
-            v.text("agent", if r.publish { publish_name(r) } else { run_name(r) }, name)
-            if r.node != "Local" && !r.node.is_empty() { v.text("where", "on ${worker_name(s, r.node)}", quiet) }
-            if !r.live && r.status != DONE { chip(mut v, "state", r.status) }
-            let when = if r.live { "" } else { ago(s.now, r.at) }
-            if !when.is_empty() { v.text("when", when, quiet) }
-            push(mut v)
+            if r.publish { icon(mut v, "icon", "arrow.triangle.pull", 16.0, MUTED) } else { portrait(mut v, "face", whose(r), 22.0) }
+            v.col("identity",ui.Box {w:.Fill,gap:2.0}) {mut v =>
+                para(mut v,"agent",if r.publish {publish_name(r)} else {whose(r)},strong(mut v))
+                let compact=narrow(mut v)
+                let details=chat_meta(s,r,compact)
+                if !details.is_empty() {
+                    para(mut v,"details",details,if !r.live && r.status!=DONE {face(mut v,12.0,ui.FACE_REGULAR,tone(r.status).1)} else {meta(mut v)})
+                    if compact {v.describe_label(chat_meta(s,r))}
+                }
+            }
             copy_button(s, r, mut v)
         }
         if github_data(r) > 0 {
@@ -315,9 +364,18 @@ priv fn exchange(s: State, i: u64, mut v: ui.View<Msg>) {
         if at is .Some(n) { request_card(s, n, 0, mut v) }
         else if r.live { busy_line(s, r, mut v) }
         let made = made_by(r)
-        for id in made { handed(s, id, mut v) }
-        if !made.is_empty() && s.projects.any(|q| !under_way(q, made).is_empty()) {
-            v.row("all", ui.Box { justify: .End }) { mut v => row_button(mut v, "stop-all", "Stop all", "Stop all tasks from this message", .StopAll(r.id)) }
+        let visible=made.any(|id| s.projects.any(|q| if spot(q,id) is .Some(k) {away(q,k)!=DELETED} else {false}))
+        let stopping=!made.is_empty() && s.projects.any(|q| !under_way(q,made).is_empty())
+        if visible || stopping {
+            let card=framed(mut v,8.0)
+            v.col("hand-offs",ui.Box {style:card,gap:3.0}) {mut v =>
+                v.row("heading",ui.Box {align:.Center,gap:6.0}) {mut v =>
+                    v.text("title","Tasks from this message",strong(mut v))
+                    push(mut v)
+                    if stopping {row_button(mut v,"stop-all","Stop all","Stop all tasks from this message",.StopAll(r.id))}
+                }
+                for id in made {handed(s,id,mut v)}
+            }
         }
     }
 }
@@ -326,7 +384,7 @@ priv fn exchange(s: State, i: u64, mut v: ui.View<Msg>) {
 priv fn unread_line(s: State, r: Run, mut v: ui.View<Msg>) {
     v.row("unread", ui.Box { justify: .End, align: .Center, gap: 2.0 }) { mut v =>
         let quiet = meta(mut v)
-        v.text("words", if r.waiting.is_empty() || r.waiting == SOON { unread_words(s, r) } else { worker_wait_words(s, r.waiting) }, quiet)
+        para(mut v,"words",if r.waiting.is_empty() || r.waiting==SOON {unread_words(s,r)} else {worker_wait_words(s,r.waiting)},quiet)
         row_button(mut v, "back", "Take back", "Take back", .TakeBack(r.id))
     }
 }
@@ -338,23 +396,34 @@ priv fn launch_line(s: State, at: u64, mut v: ui.View<Msg>) -> bool {
     let first = std.text.lines(job.question).get(0) ?? ""
     if first.is_empty() || job.question != "$first\n${r.prompt}" { return false }
     let st = framed(mut v, 10.0)
-    v.row("launch", ui.Box { style: st, align: .Center, gap: 9.0 }) { mut v =>
-        icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER)
-        let ink = body(mut v)
-        para(mut v, "words", ask_title(first), ink)
-        button(mut v, "back", "", "Take back", .Quiet, .TakeBack(r.id))
-        button(mut v, "Approve once", "checkmark", "Approve once", .Primary, .Answer(r.id, r.rev, job.request.clone(), true))
+    v.col("launch",ui.Box {style:st,gap:6.0}) {mut v =>
+        v.row("question",ui.Box {gap:8.0,align:.Center}) {mut v =>
+            icon(mut v,"icon","questionmark.circle.fill",12.0,AMBER)
+            para(mut v,"words",ask_title(first),body(mut v))
+        }
+        v.row("answers",ui.Box {justify:.End,gap:6.0}) {mut v =>
+            button(mut v,"back","","Take back",.Quiet,.TakeBack(r.id))
+            button(mut v,"Approve once","checkmark","Approve once",.Primary,.Answer(r.id,r.rev,job.request.clone(),true))
+        }
     }
     true
 }
 
 priv fn busy_line(s: State, r: Run, mut v: ui.View<Msg>) {
-    v.row("busy", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        let waits = !r.waiting.is_empty() && r.waiting != SOON
-        if waits { icon(mut v, "icon", "clock", 12.0, MUTED) } else { spinner(mut v, "spin", 12.0, rgb(v, BLUE)) }
-        let quiet = muted(mut v)
-        v.text("words", if r.stop { if r.waiting==STOP_UNCONFIRMED {STOP_UNCONFIRMED.clone()} else {"Stopping…"} } else if waits { worker_wait_words(s, r.waiting) } else if spoken(r).is_empty() { "Reading…" } else { "Still working…" }, quiet)
-        if !r.stop { row_button(mut v, "stop", "Stop", "Stop", .Stop(r.id)) }
+    let card=framed(mut v,8.0)
+    v.col("busy",ui.Box {style:card,gap:5.0}) {mut v =>
+        v.row("status",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            let waits=!r.waiting.is_empty() && r.waiting!=SOON
+            if waits {icon(mut v,"icon","clock",12.0,MUTED)} else {spinner(mut v,"spin",12.0,rgb(v,BLUE))}
+            para(mut v,"words",if r.stop {if r.waiting==STOP_UNCONFIRMED {STOP_UNCONFIRMED.clone()} else {"Stopping…"}} else if waits {worker_wait_words(s,r.waiting)} else if spoken(r).is_empty() {"Reading…"} else {"Still working…"},muted(mut v))
+            if !r.stop {row_button(mut v,"stop","Stop","Stop",.Stop(r.id))}
+        }
+        if !r.todo.is_empty() {
+            let done=0u64
+            for x in r.todo {if x.state==TODO_DONE {done+=1}}
+            para(mut v,"checklist","Checklist · $done of ${r.todo.len()} complete",meta(mut v))
+            for x in r.todo {if x.state==TODO_UNDERWAY {para(mut v,"doing",x.text,body(mut v));break}}
+        }
     }
 }
 
@@ -366,8 +435,8 @@ priv fn handed(s: State, id: u64, mut v: ui.View<Msg>) {
         if away(p, k) == DELETED { return }
         let status = if away(p, k) == LATER { "Later" } else if away(p, k) == ARCHIVED { "Archived" } else { state(p, k) }
         let name = headline(p.tasks[k].text, 90)
-        let st = ui.Style { bg: .Some(rgb(v, CARD)), hover_bg: .Some(rgb(v, HOVER)), border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 9.0, pad: ui.Insets.xy(12.0, 9.0) }
-        press(mut v, "made$id", "${tag(p, k)}, $name, $status", 0u8, ui.Box { align: .Center, gap: 11.0 }, st, .Open(n, k)) { mut v =>
+        let st=ui.Style {bg:.Some(ui.Color.clear()),hover_bg:.Some(rgb(v,HOVER)),radius:6.0,pad:ui.Insets.xy(5.0,5.0)}
+        press(mut v, "made$id", "${tag(p, k)}, $name, $status", 0u8, ui.Box {align:.Center,gap:8.0},st,.Open(n, k)) { mut v =>
             icon(mut v, "icon", "checklist", 13.0, MUTED)
             v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                 let title = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
@@ -375,9 +444,17 @@ priv fn handed(s: State, id: u64, mut v: ui.View<Msg>) {
                 let who = worker_line(p, k, s.options)
                 let when = ended_ago(p, k, s.now)
                 para(mut v, "title", name, title)
-                para(mut v, "meta", "${if n == s.project { "" } else { "${project_name(p)} · " }}${tag(p, k)}${if who.is_empty() { "" } else { " · $who" }}${if when.is_empty() { "" } else { " · $when" }}", quiet)
+                let details="${if n==s.project {""} else {"${project_name(p)} · "}}${tag(p,k)}${if who.is_empty() {""} else {" · $who"}}${if when.is_empty() {""} else {" · $when"}}"
+                if phone(mut v) {
+                    if status.len()<=18 {
+                        v.row("meta-state",ui.Box {align:.Center,gap:5.0}) {mut v =>
+                            para(mut v,"meta",details,quiet)
+                            chip(mut v,"state",status)
+                        }
+                    } else {para(mut v,"meta","$details · $status",quiet)}
+                } else {para(mut v,"meta",details,quiet)}
             }
-            chip(mut v, "state", status)
+            if !phone(mut v) {chip(mut v, "state", status)}
         }
         return
     }

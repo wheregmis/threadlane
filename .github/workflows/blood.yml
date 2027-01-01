@@ -129,6 +129,7 @@ jobs:
       # No workspace/store, cached test verdicts, executable packages, or signing material.
       - run: blood pkg fetch && git diff --exit-code -- package.lock
       - run: scripts/check-build-stamp.sh
+      - run: python3 -B scripts/test_provision_verifier_linux.py
       - run: python3 -B scripts/test-blood-cache.py
       - run: python3 -B scripts/test_publish_blood.py
       - run: scripts/test-ios-scroll-velocity.sh

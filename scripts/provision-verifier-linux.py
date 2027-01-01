@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 
 BLOOD_SHA = "988ce52183d0709b86602a9cc49d8a83282b25a636c196c384806868568cba10"
-RELAY = 51
+RELAY = 53
 READER = "threadlane-host-git-linux-v1"
 SOURCE = Path(__file__).resolve().parent.parent
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C", "HOME": str(Path.home())}
@@ -54,6 +54,20 @@ def sync_dir(path):
         os.close(fd)
 
 
+def check_release_identity(source, build, stamp):
+    # Source is the clean, exact release checkout. Fail closed if the explicit
+    # provisioner pin ever drifts from the native protocol, even when a worker
+    # happens to advertise the stale value.
+    declarations = re.findall(
+        r"^const RELAY_VERSION: u64 = ([0-9]+)$",
+        (source / "blood" / "relay.blood").read_text(), re.MULTILINE,
+    )
+    if declarations != [str(RELAY)]:
+        raise ValueError("Verifier provisioner relay pin differs from exact source")
+    if not isinstance(stamp, dict) or stamp.get("build") != build or type(stamp.get("relay")) is not int or stamp["relay"] != RELAY:
+        raise ValueError("Released worker and source/relay do not match")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--node", required=True, help="Existing enrolled SSH station name")
@@ -74,8 +88,7 @@ def main():
         raise ValueError("Use the clean exact source checkout from the release")
     expected(args.worker, args.worker_sha256)
     stamp = json.loads(run(str(args.worker), "--worker-build"))
-    if stamp.get("build") != build or stamp.get("relay") != RELAY:
-        raise ValueError("Released worker and source/relay do not match")
+    check_release_identity(SOURCE, build, stamp)
     expected(args.toolchain_archive, args.toolchain_archive_sha256)
     toolchain = args.toolchain
     if not toolchain.is_absolute() or toolchain.resolve(strict=True) != toolchain or toolchain.stat().st_mode & 0o022:

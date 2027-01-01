@@ -596,6 +596,46 @@ test "gallery renders Chat to THREADLANE_GALLERY" {
     }
 }
 
+// Same fictional board at every width, including a genuinely connected phone.
+test "gallery renders compact project chat hierarchy" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let dir=std.os.env("THREADLANE_GALLERY")??return
+        let s=talked()
+        s.projects[0].id=1
+        s.team=[Member {name:LEAD,agent:"Claude",model:"opus#high"},Member {name:"Engineer",agent:"Codex"}]
+        s.options=[Choose {name:"lead:1",value:LEAD}]
+        for i in 0..3u64 {
+            s.projects[0].runs[i].agent="Claude"
+            s.projects[0].runs[i].role=LEAD
+            s.projects[0].runs[i].model="opus#high"
+        }
+        s.projects[0].runs[2].output="I split the work into two tasks. The API fix is complete; the page update waits for its result.\n\n**Next:** inspect the retry tests before review."
+        on(mut s,.Go(.Chat),mut ui.Cmds.new<Msg>())
+        assert chosen(s)==LEAD
+        assert chat_rows(s.projects[0]).len()==3
+        shot(mut s,dir,"chat-polish-handoffs-wide",1240.0,760.0)
+        shot(mut s,dir,"chat-polish-handoffs-compact",860.0,760.0)
+        let phone=s.clone()
+        phone.space=MAIN
+        phone.spaces=[Space {name:MAIN,host:"your Mac"}]
+        assert linked(phone).is_some()
+        shot(mut phone,dir,"chat-polish-handoffs-phone",390.0,844.0)
+        s.projects[0].runs.push(Run {id:45,task:6,agent:"Claude",role:LEAD,model:"opus#high",node:"build-1",status:RUNNING,live:true,session:"c",job:"fictional-job",since:999900,prompt:"Please check the retry tests before the independent review.",output:"I found the existing retry fixture. I am checking the final-attempt edge case.",todo:[Todo {text:"Read retry fixture",state:TODO_DONE},Todo {text:"Inspect final-attempt behavior and compare the required cap",state:TODO_UNDERWAY},Todo {text:"Report remaining test coverage"}]})
+        s.live.push(Live {project:0,index:5,dir:"fictional-job"})
+        assert !unread(s.projects[0].runs[5]) && active(s,6)
+        shot(mut s,dir,"chat-polish-live-wide",1240.0,760.0)
+        shot(mut s,dir,"chat-polish-live-compact",860.0,760.0)
+        s.space=MAIN
+        s.spaces=[Space {name:MAIN,host:"your Mac"}]
+        shot(mut s,dir,"chat-polish-live-phone",390.0,844.0)
+        // The OS keyboard itself is not drawn headlessly; this is its reduced
+        // content viewport with the same connected conversation and draft.
+        s.typing=true
+        s.projects[0].draft="Please include the failing test.\nThen show the exact commit for review."
+        shot(mut s,dir,"chat-polish-keyboard-phone",402.0,573.0)
+    }
+}
+
 test "gallery renders Settings and Approvals to THREADLANE_GALLERY" {
     provide { std.sys.Host, ui.WindowHost } {
         let dir = std.os.env("THREADLANE_GALLERY") ?? return

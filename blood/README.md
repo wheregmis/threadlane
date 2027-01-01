@@ -147,7 +147,7 @@ Application identity, there are two explicit local options:
 - Build a reviewed release checkout with `SIGN="<your existing identity>" scripts/bundle-blood.sh`.
 - Stage an official release archive after verifying its detached manifest
   signature and checksum (requires `minisign` and Python 3):
-  `CURRENT=/Applications/Threadlane.app SIGN="<your existing identity>" scripts/sign-local-macos-release.sh 0.2.8 "$HOME/Threadlane-personal.app"`.
+  `CURRENT=/Applications/Threadlane.app SIGN="<your existing identity>" scripts/sign-local-macos-release.sh 0.2.9 "$HOME/Threadlane-personal.app"`.
 
 The second command signs only the verified staged archive using your existing
 keychain identity, signs the nested helper first, checks the result, and never
@@ -879,18 +879,49 @@ stages:
     instruction: Check the inherited work and report any failures.
 ```
 
-The YAML reader rejects unknown/duplicate fields, aliases, anchors, explicit
-tags, directives and multi-document files. This is a template format, not a
-shell/scheduler/permissions language: triggers, graph dependencies, model
-or machine overrides, retries and approval policies are not version 1
-fields. Stage agents use the project's existing Team roles and normal
+Version 2 serializes the bounded parallel inspection graph. It uses the same
+top-level fields and adds only `after` (a sequence containing exactly one
+earlier zero-based stage index, omitted at the root) and `observe: true`
+for read-only observation leaves. Writers form one chain; at least two
+observation leaves depend on its final writer. A separate existing
+`Reviewer` Team role is the only join. Example:
+
+```yaml
+version: 2
+name: Parallel inspection
+reviewer: Reviewer
+stages:
+  - title: Build
+    agent: Codex
+    instruction: Implement the goal and run relevant tests.
+  - title: Inspect behavior
+    agent: Codex
+    instruction: Review behavior without changing files.
+    after: [0]
+    observe: true
+  - title: Inspect regressions
+    agent: Codex
+    instruction: Look for regressions without changing files.
+    after: [0]
+    observe: true
+```
+
+The graph needs an existing independent Reviewer role and Codex providers or
+roles for its read-only observations. The YAML reader rejects unknown/duplicate
+fields, aliases, anchors, explicit tags, directives and multi-document files.
+This is a template format, not a shell/scheduler/permissions language: triggers,
+arbitrary conditions, model or machine overrides, retries and approval policies
+are unsupported in both versions. Version 1 still rejects graph dependencies.
+Stage agents use the project's existing Team roles and normal
 approval/placement rules. The goal and template are copied into the board
 at creation, so later repository edits never change an existing workflow.
 Invalid templates are rejected before creating tasks. Use a registered
 project and a regular UTF-8 template file of at most 64 KiB.
 
-Each stage depends on the preceding task and `start` only queues the next
-unfinished stage, using the stage's named agent or team role, on Local.
+For version 1 each stage depends on the preceding task. Version 2 uses the
+explicit validated graph edges; see [parallel inspection workflows](workflow-graph.md).
+`start` queues only an eligible unfinished stage using its named agent or team
+role, with existing placement rules.
 Normal project approvals and worker restrictions still apply. The separate
 review uses the existing review action on the last stage's worktree (including
 the inherited changes). An edited or archived stage, a project pinned to
@@ -1165,7 +1196,7 @@ The hub, relay and mounted workers also preserve clock observations across proce
 
 An existing relay ticket is reconciled by its original ID. A claimed worker whose process lock is still held is not restarted. A genuinely abandoned claim gets a terminal failure with its existing edits left in the original worktree; it is not automatically replayed. See [Noop's sleep watchdog](https://github.com/huacnlee/noop/blob/03047dcd19ac0cd029234380064183be8319faa1/backend/src/stall.ts) for the motivating maintenance-wake failure mode.
 
-Enrollment and **Update Threadlane there** use the hub's build, not merely the latest GitHub release or a matching version string. The hub checks platform, version, worker protocol and embedded build fingerprint, verifies a signed release or exact trusted successful CI artifact, then transfers the candidate through the pinned SSH connection and checks it can start before atomically replacing the worker. Existing station configuration and in-flight work are preserved; an unfinished remote job blocks replacement. A worker that proves the exact same build is not reinstalled; a different build can be updated even if its protocol is compatible. The SSH transport and observed build are shown separately in Machines and the CLI; prior update results retain the hub target and are historical rather than evidence of current compatibility. When both computers use the same platform, the hub can transfer its own stamped executable. A missing or incompatible artifact leaves the previous installation untouched.
+Enrollment and **Update Threadlane there** use the hub's build, not merely the latest GitHub release or a matching version string. The hub checks platform, version, worker protocol and embedded build fingerprint, verifies a signed release or exact trusted successful CI artifact, then transfers the candidate through the pinned SSH connection and checks it can start before atomically replacing the worker. Existing station configuration and in-flight work are preserved; an unfinished remote job blocks replacement. When upgrading from an older release, a queued SSH spool without the current typed intent keeps its original reservation and ticket. The hub does not resend it as new work or infer completion from silence. Matching relay53 workers can inspect or stop an exact already-stored remote ticket by its digest, without creating or launching a job; missing or mismatched evidence remains held. A legacy terminal result is accepted only with a new exact ticket/result digest receipt from the original worker, never a historical claim marker alone. Recovered terminal output is stored for review without executing old action proposals, retries, review approvals or downstream work. The original task remains available for explicit reconciliation; never delete its spool to force an update. A worker that proves the exact same build is not reinstalled; a different build can be updated even if its protocol is compatible. The SSH transport and observed build are shown separately in Machines and the CLI; prior update results retain the hub target and are historical rather than evidence of current compatibility. When both computers use the same platform, the hub can transfer its own stamped executable. A missing or incompatible artifact leaves the previous installation untouched.
 
 For clean development builds, `make build` stamps the exact commit. The normal Ubuntu CI job saves a Linux x86_64 worker for seven days, and a validation-only Blood dispatch can select a different platform (`publish=false`, `worker_target=linux-arm64` or `macos-arm64`); no additional CI runners are added to ordinary checks. The signed stable release still requires all three platform jobs. A dirty development build requires a matching source-tree build on the target platform: run `make build` there (or in your trusted build environment), then `scripts/worker-artifact.sh /absolute/output/dir`, and copy the generated binary and `.sha256` into the hub's selected **Worker updates** folder (or set `THREADLANE_WORKER_ARTIFACTS` for CLI use). Do not select an untrusted folder. Bare `blood build` is unstamped; use `make build` for managed worker installation.
 

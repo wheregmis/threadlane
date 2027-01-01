@@ -52,6 +52,11 @@ phones/desktops on the immediately preceding FAR46 profile receive their
 original envelope for linear-only boards, but cannot send graph
 draft wishes or receive a misleading linear view of a graph. Before deploying
 version 2, verify matching worker/hub protocol and exact marker compatibility; a worker that lacks the
-read-only field must not run a version 2 observer. YAML version 1 export
-cannot represent graph semantics and must refuse them rather than flatten the
-graph.
+read-only field must not run a version 2 observer. YAML version 1 remains the ordered format and refuses graph fields. Version 2
+YAML import/export preserves the exact graph fields (`after` zero-based indexes
+and `observe: true`) through the same validated `WorkflowTemplate`. Import only
+creates a visual draft; explicit creation copies the template into dependent
+task rows without running any agent. Export writes the pinned definition only,
+not goals, results, permission grants, machine paths or credentials. This is
+not an arbitrary DAG/shell/conditional execution format. See the
+[workflow YAML examples](README.md) for usage.
