@@ -554,18 +554,19 @@ test "remote receipt is scoped expiring and hub recheck denies revoked authority
         let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Office-Linux", tree: "T-1-copy", prompt: "go" })?
         let _ = sync(mut db, mut s)?
         let author = s.projects[0].runs[0].clone()
-        let deeds: Vec<Deed> = [Deed { act: "issue", title: "Bug", text: "Detail" }]
+        let deeds: Vec<Deed> = [Deed {act:"issue",title:"Bug one",text:"Detail one"},Deed {act:"issue",title:"Bug two",text:"Detail two"},Deed {act:"issue",title:"Bug three",text:"Detail three"},Deed {act:"issue",title:"Bug four",text:"Detail four"},Deed {act:"issue",title:"Bug five",text:"Detail five"}]
         hand_over(mut db, s, author, "$home/old", Reply { status: DONE, output: "" }, Answer { message: "", plan: Plan { github: deeds.clone() } })?
         let _ = run_sql(mut db, "UPDATE runs SET job = ? WHERE publish = 1 AND live = 1", [txt(job.clone())])?
         let _ = sync(mut db, mut s)?
         let live = s.projects[0].runs[1].clone()
         let .Some(rc) = bound_receipt(live) else { assert false; return }
         assert rc.node == "Office-Linux" && live.approved && rc.scopes == ["issue"]
-        let q = Request { seen: [Seen { dir: dir.clone(), repo: "acme/repo" }] }
+        let seen=Seen {dir:dir.clone(),repo:"acme/repo"}
+        let q = Request { seen: [seen.clone(),seen.clone(),seen.clone(),seen.clone(),seen.clone()] }
         let frozen=deeds_of(live)
         // The receipt covers the hub-frozen agent publication including the
         // watermark. The unsigned model proposal is not approved bytes.
-        assert frozen.len()==1 && split_footer(frozen[0].text).0==deeds[0].text && split_footer(frozen[0].text).1.contains(AGENT_FOOTER)
+        assert frozen.len()==deeds.len() && split_footer(frozen[0].text).0==deeds[0].text && split_footer(frozen[0].text).1.contains(AGENT_FOOTER)
         let ticket = Ticket { node: "Office-Linux", agent: 0, prompt: "", review: true, tree: live.tree.clone(), publish: true, github_receipt: .Some(rc.clone()), deeds: frozen }
         assert receipt_ticket_problem(ticket).is_empty() && receipt_local_ok(ticket, q, 0)
         assert !receipt_ticket_problem(Ticket {deeds:deeds.clone(),..ticket.clone()}).is_empty()
@@ -590,8 +591,11 @@ test "remote receipt is scoped expiring and hub recheck denies revoked authority
         assert read_ticket(tdir) is .None
         assert save_projects("$tdir/ticket", std.json.encode(ticket))
         // The hub rechecks the exact receipt before allowing a per-effect recheck question.
-        let recheck = receipt_recheck_question(0, rc.clone())
-        assert publish_question_allowed(mut db, s, live, recheck)?
+        let premature=receipt_recheck_question(0,rc.clone())
+        let recheck=receipt_recheck_question(1,rc.clone())
+        let revoke_check=receipt_recheck_question(4,rc.clone())
+        assert !publish_question_allowed(mut db,s,live,premature)?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
         assert publish_question_allowed(mut db, s, live, "Do this on GitHub in acme/repo from Office-Linux?\n1. Open an issue")?
         assert !publish_question_allowed(mut db, s, live, "Read something else")?
         assert !publish_question_allowed(mut db, s, live, "${recheck}tampered")?
@@ -599,10 +603,19 @@ test "remote receipt is scoped expiring and hub recheck denies revoked authority
         // initial batch answer consumes approved, then the worker asks for
         // the exact per-effect recheck. Polling twice must not duplicate it.
         assert save_projects("$job/ticket", "test")
+        let early="$job/.ask-before-batch"
+        std.sys.Fs.make_dir_all(early.clone())?
+        assert save_projects("$early/question",premature)
+        watch(mut db,s,live,false)?
+        deliver(mut db,s)?
+        let _=sync(mut db,mut s)?
+        assert (std.sys.Fs.read_text("$early/answer")??"").starts_with("deny\nGitHub permission") && s.projects[0].runs[1].request.is_empty()
+        // Denial did not create or consume an initial batch authorization.
+        assert s.projects[0].runs[1].approved
         let batch="$job/.ask-batch"
         std.sys.Fs.make_dir_all(batch.clone())?
         assert save_projects("$batch/question","Do this on GitHub in acme/repo from Office-Linux?\n1. Open an issue")
-        watch(mut db,s,live,false)?
+        watch(mut db,s,s.projects[0].runs[1],false)?
         deliver(mut db,s)?
         assert (std.sys.Fs.read_text("$batch/answer")??"")=="allow"
         let _=sync(mut db,mut s)?
@@ -620,9 +633,16 @@ test "remote receipt is scoped expiring and hub recheck denies revoked authority
         assert (std.sys.Fs.read_text("$ask/answer")??"")=="allow"
         let _=sync(mut db,mut s)?
         assert !s.projects[0].runs[1].approved && s.projects[0].runs[1].request.is_empty()
+        let replay="$job/.ask-repeated-effect"
+        std.sys.Fs.make_dir_all(replay.clone())?
+        assert save_projects("$replay/question",recheck)
+        watch(mut db,s,s.projects[0].runs[1],false)?
+        deliver(mut db,s)?
+        let _=sync(mut db,mut s)?
+        assert (std.sys.Fs.read_text("$replay/answer")??"").starts_with("deny\nGitHub permission") && s.projects[0].runs[1].request.is_empty()
         // Malformed, wrong nonce/digest, out-of-range and mismatched receipt
         // questions never become owner cards, even with standing scope rules.
-        let bads=[RECHECK_PREFIX.trim(),"${RECHECK_PREFIX}0 bogus ${rc.nonce}","${recheck}tampered",receipt_recheck_question(1,rc.clone())]
+        let bads=[RECHECK_PREFIX.trim(),"${RECHECK_PREFIX}0 bogus ${rc.nonce}","${recheck}tampered",receipt_recheck_question(9,rc.clone())]
         for k in 0..bads.len() {
             let bad="$job/.ask-bad-$k"
             std.sys.Fs.make_dir_all(bad.clone())?
@@ -646,7 +666,7 @@ test "remote receipt is scoped expiring and hub recheck denies revoked authority
         let _=sync(mut db,mut s)?
         let ex="$job/.ask-expired"
         std.sys.Fs.make_dir_all(ex.clone())?
-        assert save_projects("$ex/question",receipt_recheck_question(0,expired_rc))
+        assert save_projects("$ex/question",receipt_recheck_question(2,expired_rc))
         watch(mut db,s,s.projects[0].runs[1],false)?
         deliver(mut db,s)?
         let _=sync(mut db,mut s)?
@@ -658,7 +678,7 @@ test "remote receipt is scoped expiring and hub recheck denies revoked authority
         let _=sync(mut db,mut s)?
         let manual="$job/.ask-manual"
         std.sys.Fs.make_dir_all(manual.clone())?
-        assert save_projects("$manual/question",recheck)
+        assert save_projects("$manual/question",receipt_recheck_question(3,rc.clone()))
         watch(mut db,s,s.projects[0].runs[1],false)?
         deliver(mut db,s)?
         let _=sync(mut db,mut s)?
@@ -667,11 +687,11 @@ test "remote receipt is scoped expiring and hub recheck denies revoked authority
         // revocation between hub watch and answer file. Deliberately pass
         // stale in-memory policy into deliver; it must reload under lock.
         save_receipt(mut db,rc.clone())?
-        let _=run_sql(mut db,"UPDATE runs SET plan=? WHERE id=?",[txt(std.json.encode(plan)),num(live.id)])?
+        let _=run_sql(mut db,"UPDATE runs SET plan=?,approved=0 WHERE id=?",[txt(std.json.encode(plan)),num(live.id)])?
         let _=sync(mut db,mut s)?
         let revoked="$job/.ask-revoke"
         std.sys.Fs.make_dir_all(revoked.clone())?
-        assert save_projects("$revoked/question",recheck)
+        assert save_projects("$revoked/question",revoke_check)
         watch(mut db,s,s.projects[0].runs[1],false)?
         assert text_at(read_sql(mut db,"SELECT answer FROM decisions WHERE run=? AND request=? AND delivered=0",[num(live.id),txt(revoked.clone())])?,0,0)=="allow"
         assert change_github(mut db,s,s.projects[0],"acme/repo","issue",false)?
@@ -687,7 +707,7 @@ test "remote receipt is scoped expiring and hub recheck denies revoked authority
         assert !publish_question_allowed(mut db,s,s.projects[0].runs[1],recheck)?
         let after="$job/.ask-after-revoke"
         std.sys.Fs.make_dir_all(after.clone())?
-        assert save_projects("$after/question",recheck)
+        assert save_projects("$after/question",revoke_check)
         watch(mut db,s,s.projects[0].runs[1],false)?
         deliver(mut db,s)?
         assert (std.sys.Fs.read_text("$after/answer")??"").starts_with("deny\nGitHub permission")

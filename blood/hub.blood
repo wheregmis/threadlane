@@ -885,10 +885,16 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     if r.publish && !job.request.is_empty() && is_receipt_recheck(job.question) {
         if r.stop { return }
         db.transaction_immediate { mut tx =>
-            let answer=if publish_ok {"allow"} else {GITHUB_RECHECK_DENIED.clone()}
+            // A worker performs one recheck per deed. A different ask token
+            // for the same canonical receipt/index is a replay, not a fresh
+            // authorization, even if the first answer has not been delivered.
+            let earlier=read_sql(mut tx,"SELECT 1 FROM decisions WHERE run=? AND question=? AND request<>? LIMIT 1",[num(r.id),txt(job.question.clone()),txt(job.request.clone())])?
+            let answer=if publish_ok && earlier.is_empty() {"allow"} else {GITHUB_RECHECK_DENIED.clone()}
             let made=run_sql(mut tx,"INSERT INTO decisions(run,request,question,answer,at,auto,source,scope) SELECT id,?,?,?, ?,1,?,'This GitHub batch only' FROM runs WHERE id=? AND rev=? AND publish=1 AND live=1 AND stop=0 AND job=? AND request=? AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.run=runs.id AND d.request=?)",[txt(job.request.clone()),txt(job.question.clone()),txt(answer),num(unix_now().to_u64()),txt(GRANT_SOURCE.clone()),num(r.id),num(r.rev),txt(dir),txt(r.request.clone()),txt(job.request.clone())])?
             if made==1 {
-                let _=run_sql(mut tx,"UPDATE runs SET approved=0,request='',question='',status='$APPROVED' WHERE id=?",[num(r.id)])?
+                // Rechecks do not consume or recreate the launch bit. A
+                // denied out-of-order request has not approved the batch.
+                let _=run_sql(mut tx,"UPDATE runs SET request='',question='',status='$APPROVED' WHERE id=?",[num(r.id)])?
             }
         }?
         return
@@ -905,7 +911,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         } else if delegated { ("Automatic · delegated start", "This launch only") }
         else if format_start { (FORMAT_START_SOURCE.clone(), "Existing launch policy only") }
         else if !bound_repo(r).is_empty() {
-            if bound_receipt(r) is .Some(rc) { (GRANT_SOURCE.clone(), "${rc.repo} · ${std.text.join(rc.scopes, ", ")} · ${r.prompt}") }
+            if bound_receipt(r) is .Some(rc) { (GRANT_SOURCE.clone(), receipt_scope_words(r,rc)) }
             else { (GRANT_SOURCE.clone(), "${bound_repo(r)} · ${r.prompt}") }
         }
         else if r.publish && reads_github(deeds_of(r)) { ("Automatic · read-only GitHub", "This GitHub batch only") }
@@ -966,7 +972,8 @@ priv fn deliver_github_recheck(mut db:bsqlite.Database,s:State,id:u64,run_id:u64
             let _=run_sql(mut tx,"UPDATE decisions SET delivered=2 WHERE id=?",[num(id)])?
             return
         }
-        let allowed=text_at(rows,0,0)=="allow" && publish_question_allowed(mut tx,current,run,question)?
+        let earlier=read_sql(mut tx,"SELECT 1 FROM decisions WHERE run=? AND question=? AND request<>? AND id<? LIMIT 1",[num(run_id),txt(question),txt(path),num(id)])?
+        let allowed=text_at(rows,0,0)=="allow" && earlier.is_empty() && publish_question_allowed(mut tx,current,run,question,id)?
         let answer=if allowed {"allow"} else {GITHUB_RECHECK_DENIED.clone()}
         if !save_projects("$path/answer",answer) {return}
         let _=run_sql(mut tx,"UPDATE decisions SET delivered=1,answer=? WHERE id=?",[txt(answer),num(id)])?
