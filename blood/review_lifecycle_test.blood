@@ -1,5 +1,20 @@
 namespace threadlane
 
+// Native fake-worker fixtures communicate through the actual request files.
+// Wait for that event (or a terminal result), not a predetermined delay before answering.
+priv fn fixture_wait_for_job_question(job:str,answer:str) -> str needs {std.sys.Fs,std.sys.Clock} {
+    let waiting=Live {project:0,index:0,dir:job.clone()}
+    let until=std.sys.Clock.now()+10000000000
+    loop {
+        pending(mut waiting)
+        if !waiting.request.is_empty() || (std.sys.Fs.exists("$job/result") ?? false) || std.sys.Clock.now()>=until {break}
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    if !waiting.request.is_empty() {assert save_projects("${waiting.request}/answer",answer)}
+    else {assert save_projects("$job/stop","")}
+    waiting.question
+}
+
 // Real Git fixtures stand in for two machines. The author exists only in the
 // remote source/board history and the separate reviewer checkout gets Git's
 // exact published pull ref. No provider or external service is called.
@@ -117,17 +132,7 @@ test "assisted Linux author enters review and Mac reviewer fetches exact publish
         defer set_env("HOME",oldhome)
         set_env("HOME",home)
         scope {
-            let answer=fork {
-                let pending_job=Live {project:0,index:0,dir:job.clone()}
-                for _ in 0..200u64 {
-                    pending(mut pending_job)
-                    if !pending_job.request.is_empty() || (std.sys.Fs.exists("$job/result") ?? false) { break }
-                    std.sys.Clock.sleep(std.time.millis(50))
-                }
-                if !pending_job.request.is_empty() { assert save_projects("${pending_job.request}/answer","allow") }
-                else { assert save_projects("$job/stop","") }
-                pending_job.question
-            }
+            let answer=fork {fixture_wait_for_job_question(job,"allow")}
             let code=work(job,"Local",checkout)
             let question=std.tasks.Task.join_ok(move answer)
             assert code==0 && question.starts_with("Start Codex")

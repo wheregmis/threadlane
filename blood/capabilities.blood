@@ -18,7 +18,7 @@ fn blood_probe(status: str, output: str) -> str {
     let pat = std.text.parse_u64(parts[2]) ?? return "blood-unverified"
     "blood:${maj}_${min}_${pat}"
 }
-fn blood_detected(c: Capabilities) -> bool {
+priv fn blood_detected(c: Capabilities) -> bool {
     c.detected.any(|t| t == "blood" || (t.starts_with("blood:") && t != "blood-unverified"))
 }
 fn detect_capabilities() -> Capabilities needs { std.sys.Fs, std.sys.Env, std.sys.Process } {

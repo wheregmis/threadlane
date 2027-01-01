@@ -151,7 +151,10 @@ priv fn import_rule_state_key(s: State) -> str {
 
 fn import_rule_candidate(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, space: str, s: State, p: Project, x: RustRule) -> ImportedRuleCandidate needs { std.sys.Fs,std.sys.Process } fails { bsqlite.Error } {
     let out = ImportedRuleCandidate {id:x.id,summary:rust_rule_summary(x,from),reason:"Unsupported or wider than the available scoped import."}
-    let (words,gate,primary) = source_gate(mut old,from,x.agent) catch { _ => ("unknown","","") }
+    let (words,gate,primary) = source_gate(mut old,from,x.agent) catch { e => {
+        out.reason="Source permissions could not be verified (${bsqlite.error_text(e)}); stays inactive."
+        return move out
+    } }
     out.source_mode=words
     // Show the mapped destination mode even for rules that cannot transfer.
     if p.id>0 {

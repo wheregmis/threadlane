@@ -241,7 +241,7 @@ fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock,
         return 0u8
     }
     if args[0] == "import" && args.len() >= 4 && one_of(["--preview-rules","--confirm-rule"],args[3]) {
-        return import_rules_command(args.clone(),workspace(),base_dir()) catch { _ => problem("Cannot compare or confirm rules safely. Check the Rust snapshot and current Blood board; nothing was granted.") }
+        return import_rules_command(args,workspace(),base_dir()) catch { e => problem("Cannot compare or confirm rules safely (${bsqlite.error_text(e)}). Check the Rust snapshot and current Blood board; nothing was granted.") }
     }
     let cwd = workspace()
     if args[0] == "space" { return space_command(root_dir(), args, cwd) }

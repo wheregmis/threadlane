@@ -246,8 +246,8 @@ fn mapped_parts(s: State,p: Project,node: str) -> MappedParts needs { std.sys.Fs
     for b in besides(s,p) { wanted.push(b.clone()) }
     let out = MappedParts {}
     for b in wanted {
-        let other = if b.name.is_empty() { p.clone() } else { linked_project(s,b.dir) ?? return MappedParts {problem:"Missing linked project."} }
-        let label = place_on(s,node,other.id)
+        let project = if b.name.is_empty() { p.id } else { (linked_project(s,b.dir) ?? return MappedParts {problem:"Missing linked project."}).id }
+        let label = place_on(s,node,project)
         let proof = mapped_identity(b.dir)
         let head = mapped_head(c,label)
         if proof.is_empty() || head.is_empty() { return MappedParts {problem:"Cannot verify the exact mapped Git checkout for ${if b.name.is_empty() { "main project" } else { b.name.clone() }}. Choose Local or restore the mapping."} }
@@ -574,17 +574,7 @@ test "remote linked mapping is all or none and preserves worktrees across discon
         assert save_projects("$ordinary_job/ticket",std.json.encode(ordinary)) && save_projects("$station/.threadlane-worker.json",std.json.encode(cfg))
         set_env("THREADLANE_RELAY_HOME",station)
         scope {
-            let answer = fork {
-                let pending_job = Live {project:0,index:0,dir:ordinary_job.clone()}
-                for _ in 0..200u64 {
-                    pending(mut pending_job)
-                    if !pending_job.request.is_empty() || (std.sys.Fs.exists("$ordinary_job/result") ?? false) { break }
-                    std.sys.Clock.sleep(std.time.millis(50))
-                }
-                if !pending_job.request.is_empty() { assert save_projects("${pending_job.request}/answer","deny") }
-                else { assert save_projects("$ordinary_job/stop","") }
-                pending_job.question
-            }
+            let answer = fork {fixture_wait_for_job_question(ordinary_job,"deny")}
             let ended = work(ordinary_job,"office",target)
             let prompt = std.tasks.Task.join_ok(move answer)
             assert ended == 0 && prompt.contains("fixture/api") && prompt.contains("Fixture comment") && prompt.contains("issue list")

@@ -148,7 +148,7 @@ fn old_projects(mut old: bsqlite.Database) -> Vec<(u64, str)> needs { std.sys.Fs
 }
 
 /// Summarize Rust permissions without granting them.
-fn compare_rules(mut old: bsqlite.Database, from: u64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn compare_rules(mut old: bsqlite.Database, from: u64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let lines: Vec<str> = []
     for x in rust_rules(mut old,from)? {
         lines.push("${rust_rule_summary(x,from)}. Disabled. Blood project rules cover all agents. Review individual equivalent scope in --preview-rules. GitHub gates apply.")
