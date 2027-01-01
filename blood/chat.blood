@@ -360,7 +360,7 @@ priv fn exchange(s: State, i: u64, mut v: ui.View<Msg>) {
             let quiet = muted(mut v)
             para(mut v, "read", "GitHub's answer went to the agent, ${github_data(r)} line${if github_data(r) == 1 { "" } else { "s" }}.", quiet)
         }
-        else if !spoken(r).is_empty() { prose(mut v, "output", spoken(r), text_room(mut v, CHAT_WIDE, 0.0)) }
+        else if !spoken(r).is_empty() { chat_activity_output(s,r,mut v) }
         if at is .Some(n) { request_card(s, n, 0, mut v) }
         else if r.live { busy_line(s, r, mut v) }
         let made = made_by(r)
@@ -410,12 +410,14 @@ priv fn launch_line(s: State, at: u64, mut v: ui.View<Msg>) -> bool {
 }
 
 priv fn busy_line(s: State, r: Run, mut v: ui.View<Msg>) {
-    let card=framed(mut v,8.0)
-    v.col("busy",ui.Box {style:card,gap:5.0}) {mut v =>
-        v.row("status",ui.Box {align:.Center,gap:8.0}) {mut v =>
-            let waits=!r.waiting.is_empty() && r.waiting!=SOON
-            if waits {icon(mut v,"icon","clock",12.0,MUTED)} else {spinner(mut v,"spin",12.0,rgb(v,BLUE))}
-            para(mut v,"words",if r.stop {if r.waiting==STOP_UNCONFIRMED {STOP_UNCONFIRMED.clone()} else {"Stopping…"}} else if waits {worker_wait_words(s,r.waiting)} else if spoken(r).is_empty() {"Reading…"} else {"Still working…"},muted(mut v))
+    // Conversation first: a compact status line, not a framed terminal panel.
+    // A spinner means the worker actually reported Running, never a queue or
+    // approval wait. The stop and exact wait reason remain available.
+    v.col("busy",ui.Box {w:.Fill,gap:3.0}) {mut v=>
+        v.row("status",ui.Box {align:.Center,gap:7.0}) {mut v=>
+            let working=r.status==RUNNING && !r.stop && (r.waiting.is_empty() || r.waiting==SOON)
+            if working {spinner(mut v,"spin",12.0,rgb(v,BLUE))} else {icon(mut v,"icon","clock",12.0,MUTED)}
+            para(mut v,"words",chat_busy_words(s,r),muted(mut v))
             if !r.stop {row_button(mut v,"stop","Stop","Stop",.Stop(r.id))}
         }
         if !r.todo.is_empty() {
