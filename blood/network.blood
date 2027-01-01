@@ -529,8 +529,18 @@ test "an agent reads its copy and tools, and has no way out but the proxy" {
         let script = "cat file; cat ../note ../pool/other/ticket; ls ..; ls $$HOME/Documents; git --version
 curl -sS -m 5 http://x.datadoghq.com/; curl -sS -m 5 --noproxy '*' http://1.1.1.1/ && echo OUT; /usr/bin/python3 -c 'import socket; socket.getaddrinfo(\"example.com\", 80); print(\"LOOKED UP\")'
 echo \"$$CARGO_HOME\"; mkdir -p \"$$CARGO_HOME\" && echo CACHED"
-        if mac { script = "$script
-for t in 'security list-keychains' 'pbpaste' 'defaults read com.apple.finder' 'xcrun simctl list'; do $$t >/dev/null 2>&1 && echo \"REACHED $$t\"; done; mdfind -count kMDItemFSName=x 2>/dev/null | grep '[0-9]' && echo SEARCHED
+        if mac {
+            // Finder defaults can return success for synthesized settings without reading private preferences.
+            // Probe a known private synthetic plist instead, with an unguarded positive control.
+            let prefs = "$root/preferences.plist"
+            assert save_projects(prefs, "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>probe</key><string>PRIVATE-PREFERENCE</string></dict></plist>")
+            let read_pref = std.sys.argv_command(["/usr/bin/plutil", "-extract", "probe", "raw", prefs.clone()])
+            read_pref.stdout = .Capture
+            let control = execute(read_pref)
+            assert control.status == DONE && control.output.trim() == "PRIVATE-PREFERENCE"
+            script = "$script
+/usr/bin/plutil -extract probe raw '$prefs' 2>/dev/null; /usr/bin/defaults read '$prefs' probe 2>/dev/null
+for t in 'security list-keychains' 'pbpaste' 'xcrun simctl list'; do $$t >/dev/null 2>&1 && echo \"REACHED $$t\"; done; mdfind -count kMDItemFSName=x 2>/dev/null | grep '[0-9]' && echo SEARCHED
 /usr/bin/python3 -c 'import os,socket,sys
 for p in range($PROXY_PORT, $PROXY_PORT + $PROXY_PORTS):
     if str(p) == os.environ[\"THREADLANE_PROXY\"]: continue
