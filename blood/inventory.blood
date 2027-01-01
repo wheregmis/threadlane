@@ -76,7 +76,7 @@ fn inventory_action_problem(mut db:bsqlite.Database,r:Run,a:Answer,validated_lab
     // Classify with the existing exact scan and retained stable evidence,
     // never with agent-provided counts or a guessed receipt.
     if r.prompt.split(SCAN_MARK).len()!=2 {return "A current complete issue scan is required before requesting actions."}
-    let (_,_,output)=inventory_classify(mut db,r,Reply {status:DONE,output:a.message})?
+    let (_,_,output)=inventory_classify(mut db,r,Reply {status:DONE,output:a.message.clone()})?
     let record=inventory_record(output) ?? return "Cannot verify inventory coverage before requesting actions."
     if !record.scan.complete || !record.report.blocked.trim().is_empty() || record.report.review.trim().is_empty() {return "Finish the current inventory and review evidence before requesting actions."}
     let ids=inventory_ids(record.scan)
