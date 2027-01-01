@@ -328,6 +328,8 @@ struct State {
     memories: Vec<RoleMemory> = []
     notes: Vec<Note> = []
     pulls: Vec<Pull> = []
+    // Presentation only: exact terminal PR observations, never review authority.
+    merged_review_tasks: Vec<u64> = []
     // The open pull requests of every project, for their page.
     opens: Vec<OpenRepo> = []
     merge_rules: Vec<MergeRuleRow> = []
