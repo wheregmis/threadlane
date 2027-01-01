@@ -1,0 +1,315 @@
+namespace threadlane
+
+@derive(std.Json) struct MissionTouch {
+    task:u64
+    paths:Vec<str>
+    at:u64=0
+}
+@derive(std.Json) struct MissionTouchDraft {
+    project:u64
+    revision:u64
+    task:u64
+    text:str=""
+}
+@derive(std.Json) struct MissionPreviewDraft {
+    project:u64
+    revision:u64
+    text:str=""
+}
+struct MissionCandidate {
+    task:u64
+    exact:MissionCheckpoint
+    start:str
+    after:Vec<u64>=[]
+    declared:Vec<str>=[]
+    changed:Vec<str>=[]
+}
+struct MissionPreview {
+    project:u64
+    revision:u64
+    base:str=""
+    sources:Vec<MissionCandidate>=[]
+    problem:str=""
+}
+// Keep the first declaration vocabulary deliberately portable and literal.
+// A directory prefix matches descendants; glob, traversal, .git and
+// ambiguous/case-sensitive special names are not interpreted.
+fn mission_path_ok(path:str)->bool {
+    if path.is_empty() || path.len()>300 || path=="." || path.starts_with("/") || path.ends_with("/") {return false}
+    for part in path.split("/") {if !host_git_name(part) {return false}}
+    true
+}
+fn mission_touches(raw:str)->Option<Vec<str>> {
+    if raw.len()>4000 {return .None}
+    let paths:Vec<str>=[]
+    for word in raw.split(",") {
+        let p=word.trim()
+        if p.is_empty() {continue}
+        if !mission_path_ok(p) || paths.len()>=24 {return .None}
+        if !paths.contains(p) {paths.push(p)}
+    }
+    .Some(paths)
+}
+fn mission_path_covers(prefix:str,path:str)->bool {
+    path==prefix || path.starts_with("$prefix/")
+}
+fn mission_overlap(a:str,b:str)->bool {
+    // Conservative overlap on case-insensitive filesystems.
+    mission_path_covers(a.lower(),b.lower()) || mission_path_covers(b.lower(),a.lower())
+}
+fn mission_touch_save(mut db:bsqlite.Database,project:u64,revision:u64,task:u64,raw:str,now:u64)->str needs {std.sys.Fs} fails {bsqlite.Error} {
+    let paths=mission_touches(raw) ?? return "Use up to 24 literal repository-relative paths (comma separated)."
+    db.transaction_immediate {mut tx=>
+        let m=std.json.decode<Mission>(text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(mission_key(project))])?,0,0)) ?? return "Mission missing."
+        if m.project!=project || m.revision!=revision || (m.phase!="active" && m.phase!="paused") {return "Mission changed or ended."}
+        let ancestry=mission_path_db(mut tx,task)?
+        if !ancestry.valid || !mission_member(m,ancestry) || read_sql(mut tx,"SELECT id FROM tasks WHERE id=? AND project=? AND gone=0",[num(task),num(project)])?.is_empty() {return "Task is outside this mission."}
+        if !read_sql(mut tx,"SELECT id FROM runs WHERE task=? AND live=1",[num(task)])?.is_empty() {return "Wait for this task's live run before changing declared scope."}
+        let saved:Vec<MissionTouch>=[]
+        for x in m.touches {if x.task!=task {saved.push(x.clone())}}
+        if saved.len()>=24 {return "Mission touch-set declarations are full."}
+        saved.push(MissionTouch {task,paths:paths.clone(),at:now})
+        m.touches=move saved
+        m.revision+=1
+        set_option(mut tx,mission_key(project),std.json.encode(m))?
+        ""
+    }?
+}
+fn mission_candidate_order(rows:Vec<MissionCandidate>)->Option<Vec<MissionCandidate>> {
+    let done:Vec<u64>=[]
+    let ordered:Vec<MissionCandidate>=[]
+    for _ in 0..rows.len() {
+        let chosen:Option<u64>=.None
+        for i in 0..rows.len() {
+            let r=rows[i]
+            if done.contains(r.task) || !r.after.all(|id| done.contains(id)) {continue}
+            if chosen.is_none() || r.task<rows[chosen ?? 0].task {chosen=.Some(i)}
+        }
+        let at=chosen ?? return .None
+        ordered.push(rows[at].clone())
+        done.push(rows[at].task)
+    }
+    .Some(ordered)
+}
+fn mission_depends(rows:Vec<MissionCandidate>,later:u64,earlier:u64)->bool {
+    let seen:Vec<u64>=[]
+    let todo:Vec<u64>=[later]
+    for _ in 0..64 {
+        if todo.is_empty() {return false}
+        let id=todo.pop() ?? return false
+        if seen.contains(id) {continue}
+        seen.push(id)
+        for r in rows {if r.task==id {
+            if r.after.contains(earlier) {return true}
+            for parent in r.after {if !seen.contains(parent) && !todo.contains(parent) {todo.push(parent)}}
+        }}
+    }
+    false
+}
+// Fixed read-only Git plumbing: no diff/textconv drivers, hooks, optional
+// locks, network fetch, interpolation or shell. Bound output and require
+// valid UTF-8 and exact NUL framing, so no hidden leading/trailing filenames.
+fn mission_diff_paths(repo:str,start:str,head:str)->Option<Vec<str>> needs {std.sys.Process} {
+    if !valid_merge_oid(start) || !valid_merge_oid(head) {return .None}
+    let cmd=std.sys.argv_command(["/usr/bin/env","GIT_NO_LAZY_FETCH=1","GIT_NO_REPLACE_OBJECTS=1","GIT_OPTIONAL_LOCKS=0","GIT_TERMINAL_PROMPT=0","git","-C",repo.clone(),"-c","protocol.allow=never","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","diff-tree","--no-commit-id","--no-ext-diff","--no-textconv","--no-renames","-r","--name-only","-z",start.clone(),head.clone(),"--"])
+    cmd.stdout=.Capture
+    cmd.stderr=.Capture
+    std.sys.timeout(mut cmd,10000000000)
+    let got=std.sys.run_bytes(cmd,65536) ?? return .None
+    if got.timed_out || got.truncated || !(got.status is .Code {code:0}) || got.stderr.len()>0 {return .None}
+    let raw=std.bytes.to_str(got.stdout.view_of()) ?? return .None
+    if raw.is_empty() {return .Some([])}
+    if !raw.ends_with("\0") {return .None}
+    let names=raw.split("\0")
+    let paths:Vec<str>=[]
+    for i in 0..names.len()-1 {
+        let path=names[i]
+        if !mission_path_ok(path) || paths.len()>=128 || paths.contains(path) {return .None}
+        paths.push(path.clone())
+    }
+    .Some(paths)
+}
+fn mission_source_live(mut db:bsqlite.Database,home:str,repo:str,exact:MissionCheckpoint)->Option<str> needs {std.sys.Fs,std.sys.Process} fails {bsqlite.Error} {
+    if exact.node!="Local" {return .None}
+    if exact.source=="workflow receipt" {
+        let raw=text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(workflow_receipt_key(exact.run))])?,0,0)
+        let receipt=std.json.decode<WorkflowReceipt>(raw) ?? return .None
+        if !workflow_source_matches(home,repo,exact.tree,receipt.start,exact.head,exact.proof) {return .None}
+        return .Some(receipt.start.clone())
+    }
+    if exact.source!="author review source" || !local_source_matches(home,repo,exact.tree,exact.head,exact.proof) {return .None}
+    let owned=git(repo,["config","--get","branch.${branch(exact.tree)}.threadlane-owned"])
+    if owned.status!=DONE || !valid_merge_oid(owned.output) || git(repo,["merge-base","--is-ancestor",owned.output,exact.head.clone()]).status!=DONE {return .None}
+    // Ordinary author proofs pin review base, not the task's inherited
+    // start. Conservatively expose the entire exact review diff.
+    .Some(exact.proof.base.clone())
+}
+fn mission_preview(mut db:bsqlite.Database,home:str,project:u64,revision:u64,input:str)->MissionPreview needs {std.sys.Fs,std.sys.Process} fails {bsqlite.Error} {
+    let result=MissionPreview {project,revision}
+    let m=std.json.decode<Mission>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(mission_key(project))])?,0,0)) ?? {result.problem="Mission missing.";return result}
+    if m.project!=project || m.revision!=revision {result.problem="Mission changed; refresh.";return result}
+    let row=read_sql(mut db,"SELECT directory,others FROM projects WHERE id=? AND gone=0",[num(project)])?
+    let others=std.json.decode<Vec<str>>(text_at(row,0,1)) ?? {result.problem="Cannot verify repository.";return result}
+    if row.len()!=1 || !others.is_empty() {result.problem="Preview requires one owned local repository.";return result}
+    let repo=text_at(row,0,0)
+    let ids:Vec<u64>=[]
+    if input.len()>300 {result.problem="Too many selected task IDs.";return result}
+    for raw in input.split(",") {
+        let word=raw.trim()
+        if !word.starts_with("T-") {result.problem="Select recorded task IDs (T-12, T-15).";return result}
+        let id=std.json.decode<u64>(word[2..word.len()].clone()) ?? 0
+        if id==0 || ids.contains(id) || ids.len()>=8 {result.problem="Select 1–8 distinct tasks.";return result}
+        ids.push(id)
+    }
+    if ids.is_empty() {result.problem="Select recorded tasks.";return result}
+    for task in ids {
+        let path=mission_path_db(mut db,task)?
+        if !path.valid || !mission_member(m,path) {result.problem="A task is outside the mission or its ancestry is invalid.";return result}
+        if m.corrections.any(|c| c.task==task && c.status=="requested") {result.problem="T-$task has an unresolved correction.";return result}
+        let run=num_at(read_sql(mut db,"SELECT COALESCE(MAX(id),0) FROM runs WHERE task=? AND publish=0",[num(task)])?,0,0)
+        let exact=mission_exact_db(mut db,project,task,run)? ?? {result.problem="T-$task has no current exact source.";return result}
+        if !m.checkpoints.any(|c| mission_same(c,exact)) {result.problem="Record the current checkpoint for T-$task.";return result}
+        if result.base.is_empty() {result.base=exact.proof.base.clone()}
+        if exact.proof.base!=result.base || result.sources.any(|x| x.exact.head==exact.head) {result.problem="Sources must share an exact review base and have distinct heads.";return result}
+        let current=read_sql(mut db,"SELECT after FROM tasks WHERE id=? AND project=? AND gone=0",[num(task),num(project)])?
+        let after=std.json.decode<Vec<u64>>(text_at(current,0,0)) ?? {result.problem="Invalid dependency record.";return result}
+        if !after.all(|id| ids.contains(id)) {result.problem="T-$task has a dependency not selected; include its exact checkpoint.";return result}
+        let declarations=m.touches.filter(|d| d.task==task)
+        if declarations.len()!=1 {result.problem="Declare a touch set for T-$task first.";return result}
+        let declared=declarations[0].paths.clone()
+        let start=mission_source_live(mut db,home,repo,exact)? ?? {result.problem="T-$task checkout is missing, remote, changed or not owned.";return result}
+        if start==exact.head {result.problem="T-$task did not produce a writer change; select its writer instead.";return result}
+        let changed=mission_diff_paths(repo,start,exact.head) ?? {result.problem="Cannot read a bounded literal diff for T-$task.";return result}
+        if changed.is_empty() || !changed.all(|path| declared.any(|prefix| mission_path_covers(prefix,path))) {result.problem="T-$task changed files outside its declared touch set, or has no writer diff.";return result}
+        if mission_source_live(mut db,home,repo,exact)?!=.Some(start.clone()) {result.problem="T-$task source changed during preview.";return result}
+        result.sources.push(MissionCandidate {task,exact,start,after,declared,changed})
+    }
+    let ordered=mission_candidate_order(result.sources) ?? {result.problem="Dependencies are cyclic or incomplete.";return result}
+    for i in 0..ordered.len() {for j in 0..i {
+        let a=ordered[j]
+        let b=ordered[i]
+        if b.after.contains(a.task) && git(repo,["merge-base","--is-ancestor",a.exact.head.clone(),b.exact.head.clone()]).status!=DONE {
+            result.problem="T-${b.task} does not contain dependency T-${a.task}'s exact head. Refresh the dependent task."
+            return result
+        }
+        if a.declared.any(|x| b.declared.any(|y| mission_overlap(x,y))) && !mission_depends(ordered,b.task,a.task) {
+            result.problem="T-${a.task} and T-${b.task} have overlapping declared paths without a dependency. Sequence or split them first."
+            return result
+        }
+    }}
+    // Re-read durable source identity after filesystem observations. No
+    // candidate, queue entry or merge approval is stored by this preview.
+    let current= db.transaction_immediate {mut tx=>
+        let saved=std.json.decode<Mission>(text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(mission_key(project))])?,0,0)) ?? return false
+        if saved.revision!=revision {return false}
+        let current_project=read_sql(mut tx,"SELECT directory,others FROM projects WHERE id=? AND gone=0",[num(project)])?
+        if current_project.len()!=1 || text_at(current_project,0,0)!=repo || text_at(current_project,0,1)!=std.json.encode(others) {return false}
+        for r in ordered {
+            let exact=mission_exact_db(mut tx,project,r.task,r.exact.run)? ?? return false
+            let deps=std.json.decode<Vec<u64>>(text_at(read_sql(mut tx,"SELECT after FROM tasks WHERE id=? AND project=? AND gone=0",[num(r.task),num(project)])?,0,0)) ?? return false
+            if !mission_same(exact,r.exact) || deps!=r.after {return false}
+        }
+        true
+    }?
+    if !current {result.problem="Mission, repository, dependencies or source changed during preview.";return result}
+    result.sources=move ordered
+    result
+}
+
+fn mission_preview_panel(s:State,p:Project,m:Mission,mut v:ui.View<Msg>) {
+    if s.view.mission_touch is .Some(d) && d.project==p.id {
+        v.col("mission-touch-draft",ui.Box {w:.Fill,gap:4.0}) {mut v=>
+            v.text("label","T-${d.task} literal paths (comma separated)",meta(mut v))
+            entry(mut v,"value","src/feature, tests/feature.rs",d.text.clone()) {move text=>.MissionTouchText(move text)}
+            para(mut v,"note","A declared touch set is a planning constraint, not a filesystem permission.",meta(mut v))
+            v.row("actions",ui.Box {gap:8.0}) {mut v=>
+                button(mut v,"save","","Save paths",.Primary,.MissionTouchSave)
+                button(mut v,"close","","Close",.Quiet,.MissionPreviewDismiss)
+            }
+        }
+    }
+    if s.view.mission_preview_draft is .Some(d) && d.project==p.id {
+        v.col("mission-preview-draft",ui.Box {w:.Fill,gap:4.0}) {mut v=>
+            v.text("label","Select exact writer checkpoints (T-12, T-15)",meta(mut v))
+            entry(mut v,"value","T-12, T-15",d.text.clone()) {move text=>.MissionPreviewText(move text)}
+            v.row("actions",ui.Box {gap:8.0}) {mut v=>
+                button(mut v,"run","","Read-only preview",.Primary,.MissionPreviewRun)
+                button(mut v,"close","","Close",.Quiet,.MissionPreviewDismiss)
+            }
+        }
+    }
+    if s.mission_preview is .Some(preview) && preview.project==p.id {
+        if preview.revision!=m.revision {para(mut v,"stale-preview","Mission changed. Reopen preview.",meta(mut v))}
+        else if !preview.problem.is_empty() {para(mut v,"preview-problem",preview.problem,meta(mut v))}
+        else {
+            para(mut v,"preview-title","Read-only integration order · Base ${short_label(preview.base,12)}",strong(mut v))
+            for r in preview.sources {para(mut v,"preview-task-${r.task}","T-${r.task} · ${short_label(r.exact.head,12)} · ${r.changed.len()} changed paths: ${short_label(std.text.join(r.changed,", "),300)}",meta(mut v))}
+            para(mut v,"preview-note","No candidate, test run or merge was created. Revalidate every source before integration.",meta(mut v))
+        }
+    }
+}
+
+test "mission preview reads real Git diffs, sequences dependencies and creates no candidate" {
+    provide {std.sys.Host} {
+        let tmp=std.test.TempDir.with_prefix("threadlane-mission-order-")?
+        defer tmp.close_quiet()
+        let home=tmp.path().clone()
+        let repo="$home/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        assert git(repo,["init","--quiet","-b","main"]).status==DONE
+        assert git(repo,["commit","--allow-empty","-m","Base"]).status==DONE
+        let db=open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,repo)?
+        let a=add_task(mut db,1,"First writer",TASK,[])?
+        let b=add_task(mut db,1,"Second writer",TASK,[])?
+        let draft=MissionDraft {project:1,goal:"Build two files",scope:"Repository",stop:"Owner review",links:"T-$a,T-$b"}
+        assert mission_create(mut db,draft,100)?.is_empty()
+        assert mission_touch_save(mut db,1,1,a,"../escape",101)?.contains("literal")
+        assert mission_touch_save(mut db,1,1,a,"src",101)?.is_empty()
+        assert mission_touch_save(mut db,1,2,b,"src",102)?.is_empty()
+        let s=State {projects:[],home:home.clone()}
+        let revision=3u64
+        for task in [a,b] {
+            let tree="mission-writer-$task"
+            let made=prepare(home,repo,tree,[],"current","","","",true)
+            assert made.status==DONE
+            let proof=review_checkout_proof(home,repo,tree)
+            let run=enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"Local",tree})?
+            std.sys.Fs.make_dir_all("${made.output}/src")?
+            let path="src/file-$task.txt"
+            assert save_projects("${made.output}/$path","Changed $task")
+            assert git(made.output,["add",path.clone()]).status==DONE && git(made.output,["commit","-m","Writer result"]).status==DONE
+            let head=git(made.output,["rev-parse","HEAD"]).output
+            assert valid_review_proof(head,proof)
+            let _=sync(mut db,mut s)?
+            let k=spot(s.projects[0],task) ?? fail bsqlite.Error.Corrupt
+            let r=s.projects[0].runs[last_work(s.projects[0],k) ?? fail bsqlite.Error.Corrupt].clone()
+            finish(mut db,r,Reply {status:DONE,output:"Writer result",changes:path.clone(),revision:head.clone(),review_proof:proof.clone()})?
+            save_review_outcome(mut db,s.projects[0],r,head,"Author source",0,true,true,proof)?
+            assert mission_record(mut db,1,revision,task,run,"checkpoint","",103)?.is_empty()
+            revision+=1
+        }
+        let refs=git(repo,["for-each-ref","--format=%(refname):%(objectname)","refs/heads"]).output
+        let input="T-$b,T-$a"
+        let conflict=mission_preview(mut db,home,1,revision,input)?
+        assert conflict.problem.contains("overlapping")
+        assert mission_touch_save(mut db,1,revision,a,"src/file-$a.txt",104)?.is_empty()
+        revision+=1
+        assert mission_touch_save(mut db,1,revision,b,"wrong.txt",105)?.is_empty()
+        revision+=1
+        assert mission_preview(mut db,home,1,revision,input)?.problem.contains("outside")
+        assert mission_touch_save(mut db,1,revision,b,"src/file-$b.txt",106)?.is_empty()
+        revision+=1
+        let valid=mission_preview(mut db,home,1,revision,input)?
+        assert valid.problem.is_empty() && valid.sources.len()==2 && valid.sources[0].task==a && valid.sources[1].task==b
+        assert valid.sources[0].changed==["src/file-$a.txt"].to_vec()
+        let _=run_sql(mut db,"UPDATE tasks SET after=? WHERE id=?",[txt(std.json.encode([a].to_vec())),num(b)])?
+        assert mission_preview(mut db,home,1,revision,input)?.problem.contains("exact head")
+        let _=run_sql(mut db,"UPDATE tasks SET after='[]' WHERE id=?",[num(b)])?
+        let copy=existing_copy(home,repo,"mission-writer-$a")
+        assert copy.status==DONE && save_projects("${copy.output}/src/file-$a.txt","Dirty")
+        assert mission_preview(mut db,home,1,revision,input)?.problem.contains("not owned")
+        assert git(repo,["for-each-ref","--format=%(refname):%(objectname)","refs/heads"]).output==refs
+    }
+}

@@ -124,6 +124,8 @@ fn mission_detail(s:State,p:Project,m:Mission,mut v:ui.View<Msg>) {
                     }
                     button(mut v,"open","","Open task",.Quiet,.Open(s.project,k))
                 }
+                if m.phase=="active" || m.phase=="paused" {button(mut v,"touch","","Declare touch set",.Quiet,.MissionTouchOpen(m.project,m.revision,t.id))}
+                for d in m.touches {if d.task==t.id {para(mut v,"declared","Declared paths: ${std.text.join(d.paths,", ")}",meta(mut v))}}
                 if !t.after.is_empty() {para(mut v,"after","Depends on ${std.json.encode(t.after)}",meta(mut v))}
                 if last_work(p,k) is .Some(j) {
                     let r=p.runs[j]

@@ -15,6 +15,7 @@ namespace threadlane
     workflows:Vec<u64>=[]
     claims:Vec<u64>=[]
     phase:str="active"
+    @std.Json(omit_empty) touches:Vec<MissionTouch>=[]
     @std.Json(omit_empty) checkpoints:Vec<MissionCheckpoint>=[]
     @std.Json(omit_empty) corrections:Vec<MissionCorrection>=[]
 }
@@ -209,7 +210,11 @@ fn mission_panel(s:State,p:Project,mut v:ui.View<Msg>) {
             para(mut v,"goal",m.goal,body(mut v))
             para(mut v,"scope","Scope: ${m.scope} · Stop: ${m.stop}",muted(mut v))
             para(mut v,"budget","${m.claims.len()}/${m.limit} distinct linked runs reserved · Deadline: ${m.deadline_label} · Existing approvals apply.",meta(mut v))
-            if s.view.mission_details {mission_detail(s,p,m,mut v)}
+            if s.view.mission_details {
+                mission_detail(s,p,m,mut v)
+                button(mut v,"preview","","Preview integration order",.Secondary,.MissionPreviewOpen(m.project,m.revision))
+                mission_preview_panel(s,p,m,mut v)
+            }
             if s.view.mission_correction is .Some(d) && d.project==p.id {
                 v.col("correction-draft",ui.Box {w:.Fill,gap:4.0}) {mut v=>
                     v.text("label","Correction for T-${d.task}, run ${d.run}",meta(mut v))
