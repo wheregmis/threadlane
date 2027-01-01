@@ -13,7 +13,7 @@ const VERIFIER_SPOOL_LIMIT: u64 = 128
 @derive(std.Json) priv struct VerifyTombstone {
     nonce: str
     digest: str
-    observation_hash: str
+    terminal_hash: str
     expires: i64
 }
 
@@ -39,6 +39,19 @@ const VERIFIER_SPOOL_LIMIT: u64 = 128
     admin: str
     scope: str
     commands: Vec<VerifyCommandObservation>
+}
+
+@derive(std.Json) struct VerifyTerminal {
+    nonce: str
+    digest: str
+    state: str
+    at: i64
+    observation_hash: str = ""
+}
+
+priv struct VerifyExecution {
+    state: str = "unknown"
+    observation: Option<VerifyObservation> = .None
 }
 
 priv fn verifier_reader_profile(t:HostGitLinuxTools) -> str {
@@ -102,14 +115,19 @@ priv fn verifier_manifest(r:VerifyRequest,cfg:Station,home:str,empty:str,t:HostG
 
 // Read only a durable terminal observation for this exact previously claimed
 // request. Missing or corrupt result is unknown, never re-executable work.
+priv fn verifier_read_request(q:Exchange,root:str) -> bool needs {std.sys.Fs} {
+    let f=q.verifier ?? return false
+    if !verifier_frame_shape(q,f) || !host_git_canonical_dir(root) || (std.sys.Fs.lstat(root) ?? return false).mode & 0o077u16!=0 {return false}
+    let job="$root/${q.id}"
+    if !host_git_canonical_dir(job) {return false}
+    let req=std.sys.Fs.read_regular_bounded_nofollow("$job/request",8192) ?? return false
+    (req.to_str() ?? "")==std.json.encode(f.request)
+}
+
 priv fn verifier_observation_at(q:Exchange,root:str) -> Option<VerifyObservation> needs {std.sys.Fs} {
     let f=q.verifier ?? return .None
-    if !verifier_frame_shape(q,f) || !host_git_canonical_dir(root) || (std.sys.Fs.lstat(root) ?? return .None).mode & 0o077u16!=0 {return .None}
+    if !verifier_read_request(q,root) {return .None}
     let job="$root/${q.id}"
-    if !host_git_canonical_dir(job) {return .None}
-    let req=std.sys.Fs.read_regular_bounded_nofollow("$job/request",8192) ?? return .None
-    let raw=req.to_str() ?? return .None
-    if raw!=std.json.encode(f.request) {return .None}
     let bytes=std.sys.Fs.read_regular_bounded_nofollow("$job/observation",32768) ?? return .None
     let text=bytes.to_str() ?? return .None
     let o=std.json.decode<VerifyObservation>(text) ?? return .None
@@ -117,9 +135,25 @@ priv fn verifier_observation_at(q:Exchange,root:str) -> Option<VerifyObservation
     .Some(o)
 }
 
-priv fn verifier_tombstone(q:Exchange,o:VerifyObservation) -> VerifyTombstone {
-    let f=q.verifier ?? return VerifyTombstone {nonce:"",digest:"",observation_hash:"",expires:0}
-    VerifyTombstone {nonce:f.request.nonce.clone(),digest:f.digest.clone(),observation_hash:workflow_hash(std.json.encode(o)),expires:f.request.expires}
+priv fn verifier_terminal_at(q:Exchange,root:str) -> Option<VerifyTerminal> needs {std.sys.Fs} {
+    let f=q.verifier ?? return .None
+    if !verifier_read_request(q,root) {return .None}
+    let job="$root/${q.id}"
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow("$job/terminal",4096) ?? return .None
+    let text=bytes.to_str() ?? return .None
+    let end=std.json.decode<VerifyTerminal>(text) ?? return .None
+    if std.json.encode(end)!=text || end.nonce!=f.request.nonce || end.digest!=f.digest || end.at<f.request.issued {return .None}
+    if end.state=="observed" {
+        let o=verifier_observation_at(q,root) ?? return .None
+        if end.observation_hash!=workflow_hash(std.json.encode(o)) {return .None}
+    } else if !end.observation_hash.is_empty() ||
+        (end.state!="canceled" && end.state!="timed-out" && end.state!="limited" && end.state!="refused") {return .None}
+    .Some(end)
+}
+
+priv fn verifier_tombstone(q:Exchange,end:VerifyTerminal) -> VerifyTombstone {
+    let f=q.verifier ?? return VerifyTombstone {nonce:"",digest:"",terminal_hash:"",expires:0}
+    VerifyTombstone {nonce:f.request.nonce.clone(),digest:f.digest.clone(),terminal_hash:workflow_hash(std.json.encode(end)),expires:f.request.expires}
 }
 
 priv fn verifier_tombstone_matches(job:str,marker:VerifyTombstone) -> bool needs {std.sys.Fs} {
@@ -180,12 +214,31 @@ priv fn verifier_clean_child(parent:std.os.DirFd,leaf:str,remove:bool) -> bool n
     true
 }
 
-priv fn verifier_write_tombstone(path:str,marker:VerifyTombstone) -> bool needs {std.sys.Fs} {
+priv fn verifier_write_durable(path:str,text:str) -> bool needs {std.sys.Fs} {
     let file=std.sys.AtomicFile.create(path,384u32) ?? return false
-    let bytes=std.bytes.of_str(std.json.encode(marker))
+    let bytes=std.bytes.of_str(text)
     if (try file.write_all(bytes.view_of())) is .Err(_) {file.abort();return false}
     file.commit_durable(.Stable) ?? return false
     true
+}
+
+// The trusted supervisor owns the job lock until this terminal commit.
+// Missing/unknown execution is not terminal. No "passed" state exists.
+priv fn verifier_write_terminal(q:Exchange,root:str,result:VerifyExecution) -> bool needs {std.sys.Fs,std.sys.Clock} {
+    let f=q.verifier ?? return false
+    if !verifier_read_request(q,root) {return false}
+    let job="$root/${q.id}"
+    if !verifier_path_missing("$job/terminal") {return false}
+    let hash=""
+    if result.state=="observed" {
+        let o=result.observation ?? return false
+        if !verifier_observation_shape(o,f) || !verifier_path_missing("$job/observation") {return false}
+        let text=std.json.encode(o)
+        if !verifier_write_durable("$job/observation",text) {return false}
+        hash=workflow_hash(text)
+    } else if result.observation.is_some() || (result.state!="canceled" && result.state!="timed-out" && result.state!="limited" && result.state!="refused") {return false}
+    let end=VerifyTerminal {nonce:f.request.nonce.clone(),digest:f.digest.clone(),state:result.state.clone(),at:unix_now(),observation_hash:hash}
+    verifier_write_durable("$job/terminal",std.json.encode(end))
 }
 
 // Only a quiescent complete terminal observed journal may be acknowledged.
@@ -199,17 +252,21 @@ priv fn verifier_ack_observation(q:Exchange,root:str) -> bool needs {std.sys.Fs,
     let held=std.sys.Fs.try_lock_path("$root/supervisor.lock") ?? return false
     let .Some(lock)=move held else {return false}
     defer lock.release()
-    let o=verifier_observation_at(q,root) ?? return false
+    if !verifier_read_request(q,root) {return false}
     let job="$root/${q.id}"
+    let job_held=std.sys.Fs.try_lock_path("$job/lock") ?? return false
+    let .Some(job_lock)=move job_held else {return false}
+    defer job_lock.release()
+    let end=verifier_terminal_at(q,root) ?? return false
     let dir=std.os.DirFd.open_dir_nofollow(job) ?? return false
     defer dir.close_quiet()
-    for c in o.commands {if !verifier_clean_child(dir,"$VERIFIER_ID${c.token}",false) {return false}}
-    let marker=verifier_tombstone(q,o)
+    for kind in ["check","lint","test"] {if !verifier_clean_child(dir,"$VERIFIER_ID${verifier_command_token(f.digest,kind)}",false) {return false}}
+    let marker=verifier_tombstone(q,end)
     if !verifier_path_missing("$job/tombstone") {
         if !verifier_tombstone_matches(job,marker) {return false}
-    } else if !verifier_write_tombstone("$job/tombstone",marker) {return false}
-    for c in o.commands {
-        if !verifier_clean_child(dir,"$VERIFIER_ID${c.token}",true) {return false}
+    } else if !verifier_write_durable("$job/tombstone",std.json.encode(marker)) {return false}
+    for kind in ["check","lint","test"] {
+        if !verifier_clean_child(dir,"$VERIFIER_ID${verifier_command_token(f.digest,kind)}",true) {return false}
     }
     dir.sync() ?? return false
     true
@@ -238,73 +295,104 @@ priv fn verifier_station_slot(root:str) -> bool needs {std.sys.Fs} {
         let f=VerifyFrame {op:"poll",digest:workflow_hash(text),request:r.clone()}
         let q=Exchange {node:r.node.clone(),id:entry.name.clone(),verifier:.Some(f)}
         if !valid_exchange(q,q.node) {return false}
-        let o=verifier_observation_at(q,root) ?? return false
-        if !verifier_tombstone_matches(job,verifier_tombstone(q,o)) {return false}
-        for c in o.commands {if !verifier_path_missing("$job/$VERIFIER_ID${c.token}") {return false}}
+        let end=verifier_terminal_at(q,root) ?? return false
+        if !verifier_tombstone_matches(job,verifier_tombstone(q,end)) {return false}
+        for kind in ["check","lint","test"] {if !verifier_path_missing("$job/$VERIFIER_ID${verifier_command_token(end.digest,kind)}") {return false}}
     }
     true
 }
 
-// A single fresh supervisor job with one request, three fixed child commands,
-// no mutable source mount, and one terminal observed report. The command
-// token's directory is private inside the one attempt, not another hub job.
-// This function is exercised solely by an explicit disposable native test.
-priv fn verifier_observe_fixture(q:Exchange,cfg:Station,home:str,root:str,empty:str,t:HostGitLinuxTools,toolchain:str,provision:str,build:str) -> Option<VerifyObservation> needs {std.sys.Fs,std.sys.Process,std.os.Libc,std.sys.Clock} {
-    let f=q.verifier ?? return .None
+priv fn verifier_start_ok(q:Exchange,cfg:Station,home:str,root:str,empty:str,t:HostGitLinuxTools,toolchain:str,provision:str,build:str) -> bool needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let f=q.verifier ?? return false
     let r=f.request
     let now=unix_now()
     if !std.os.linux() || !verifier_frame_shape(q,f) || f.op!="start" || now<r.issued || now>=r.expires ||
-        r.build!=build || cfg.node!=r.node || verifier_reader_profile(t)!=r.reader_profile || r.output_bytes!=LINUX_VERIFY_CAPTURE || !host_git_canonical_dir(root) || (std.sys.Fs.lstat(root) ?? return .None).mode & 0o077u16!=0 ||
-        r.clang_hash!=verifier_clang_hash() || r.toolchain_profile!=verifier_toolchain_profile(r.clang_hash,provision) || !linux_verify_toolchain(toolchain) {return .None}
+        r.build!=build || cfg.node!=r.node || verifier_reader_profile(t)!=r.reader_profile || r.output_bytes!=LINUX_VERIFY_CAPTURE || !host_git_canonical_dir(root) || (std.sys.Fs.lstat(root) ?? return false).mode & 0o077u16!=0 ||
+        r.clang_hash!=verifier_clang_hash() || r.toolchain_profile!=verifier_toolchain_profile(r.clang_hash,provision) || !linux_verify_toolchain(toolchain) {return false}
     let count=0u64
     for p in cfg.projects {if p.name==r.place {count+=1}}
-    if count!=1 {return .None}
-    let repo=std.sys.Fs.resolve(place_dir(cfg,r.place)) ?? return .None
+    if count!=1 {return false}
+    let repo=std.sys.Fs.resolve(place_dir(cfg,r.place)) ?? return false
     let source=tree_path(home,r.source_checkout)
-    if root==home || home.starts_with("$root/") {return .None}
-    for path in [repo,source,empty.clone(),toolchain.clone()] {if root==path || root.starts_with("$path/") || path.starts_with("$root/") {return .None}}
+    if root==home || home.starts_with("$root/") {return false}
+    for path in [repo,source,empty.clone(),toolchain.clone()] {if root==path || root.starts_with("$path/") || path.starts_with("$root/") {return false}}
+    true
+}
+
+// Only an exact claimed supervisor (or the disposable in-process fixture)
+// calls this fixed recipe. A root stop check never starts another command;
+// wrapper terminal timeout/cancel/limit follows bounded whole-job teardown.
+priv fn verifier_run_claimed(q:Exchange,cfg:Station,home:str,root:str,empty:str,t:HostGitLinuxTools,toolchain:str,provision:str,build:str) -> VerifyExecution needs {std.sys.Fs,std.sys.Process,std.os.Libc,std.sys.Clock} {
+    let unknown=VerifyExecution {}
+    let f=q.verifier ?? return unknown
+    let r=f.request
+    if !verifier_read_request(q,root) {return unknown}
+    if !verifier_start_ok(q,cfg,home,root,empty,t,toolchain,provision,build) {return VerifyExecution {state:"refused"}}
+    let job="$root/${q.id}"
+    let stop="$job/stop"
+    if !verifier_path_missing(stop) {return VerifyExecution {state:"canceled"}}
+    let until=std.sys.Clock.now()+r.seconds*1000000000
+    let manifest=verifier_manifest(r,cfg,home,empty,t,until) ?? return unknown
+    let commands:Vec<VerifyCommandObservation>=[]
+    for kind in ["check","lint","test"] {
+        if !verifier_path_missing(stop) {return VerifyExecution {state:"canceled"}}
+        let token=verifier_command_token(f.digest,kind)
+        let child="$job/$VERIFIER_ID$token"
+        std.sys.Fs.create_dir_mode(child,448u32) ?? return unknown
+        if !host_git_materialize(child,"input",manifest) {return unknown}
+        let budget=host_git_budget()
+        if budget.until>until {budget.until=until}
+        if !host_git_verify_files("$child/input",manifest,mut budget) {return unknown}
+        let clock=std.sys.Clock.now()
+        if clock>=until {return VerifyExecution {state:"timed-out"}}
+        let left=(until-clock)/1000000
+        let ms=if left<LINUX_VERIFY_MAX_MS {left} else {LINUX_VERIFY_MAX_MS}
+        let package=if r.package_scope=="root" {""} else {"blood"}
+        let got=linux_host_verify(child,toolchain,package,token,kind,ms,stop)
+        if got.report_scope!="observed_command_only" || got.job_token!=token || got.kind!=kind {return unknown}
+        // Core status is returned after the owned PID-namespace wrapper
+        // tears down and drains pipes. Parked/unknown never means quiescent.
+        if got.status=="stopped" {return VerifyExecution {state:"canceled"}}
+        if got.status=="timed_out" {return VerifyExecution {state:"timed-out"}}
+        if got.status=="truncated" {return VerifyExecution {state:"limited"}}
+        if got.status!="observed_pass" && got.status!="failed" && got.status!="refused" {return unknown}
+        let after=host_git_budget()
+        if after.until>until {after.until=until}
+        if !host_git_verify_files("$child/input",manifest,mut after) {return unknown}
+        commands.push(VerifyCommandObservation {kind:kind.clone(),token,state:got.status.clone(),exit:got.exit,
+            stdout_hash:got.stdout_hash.clone(),stderr_hash:got.stderr_hash.clone(),picked:got.picked,executed:got.executed,passed:got.passed,names_hash:got.names_hash.clone()})
+    }
+    if !verifier_path_missing(stop) {return VerifyExecution {state:"canceled"}}
+    if verifier_manifest(r,cfg,home,empty,t,until).is_none() || std.sys.Clock.now()>=until ||
+        r.clang_hash!=verifier_clang_hash() || !linux_verify_toolchain(toolchain) {return unknown}
+    if !verifier_path_missing(stop) {return VerifyExecution {state:"canceled"}}
+    let o=VerifyObservation {nonce:r.nonce.clone(),digest:f.digest.clone(),head:manifest.head.clone(),tree:manifest.tree.clone(),
+        source_snapshot:manifest.source_snapshot.clone(),admin:manifest.admin.clone(),scope:"observed_command_only",commands}
+    if !verifier_observation_shape(o,f) {return unknown}
+    VerifyExecution {state:"observed",observation:.Some(o)}
+}
+
+// Keep the controlled native fixture on the same actual fixed recipe. Its
+// local claim is not a public station grant or an owner-authorized runner.
+priv fn verifier_observe_fixture(q:Exchange,cfg:Station,home:str,root:str,empty:str,t:HostGitLinuxTools,toolchain:str,provision:str,build:str) -> Option<VerifyObservation> needs {std.sys.Fs,std.sys.Process,std.os.Libc,std.sys.Clock} {
+    if !verifier_start_ok(q,cfg,home,root,empty,t,toolchain,provision,build) {return .None}
+    let f=q.verifier ?? return .None
     let held=std.sys.Fs.try_lock_path("$root/supervisor.lock") ?? return .None
     let .Some(lock)=move held else {return .None}
     defer lock.release()
     if !verifier_station_slot(root) {return .None}
     let job="$root/${q.id}"
     std.sys.Fs.create_dir_mode(job,448u32) ?? return .None
-    // Exclusive claim before capture; do not recover a half-created attempt.
-    if !save_projects("$job/request",std.json.encode(r)) {return .None}
-    let until=std.sys.Clock.now()+r.seconds*1000000000
-    let manifest=verifier_manifest(r,cfg,home,empty,t,until) ?? return .None
-    let commands:Vec<VerifyCommandObservation>=[]
-    for kind in ["check","lint","test"] {
-        let token=verifier_command_token(f.digest,kind)
-        let child="$job/$VERIFIER_ID$token"
-        std.sys.Fs.create_dir_mode(child,448u32) ?? return .None
-        if !host_git_materialize(child,"input",manifest) {return .None}
-        let budget=host_git_budget()
-        if budget.until>until {budget.until=until}
-        if !host_git_verify_files("$child/input",manifest,mut budget) {return .None}
-        let clock=std.sys.Clock.now()
-        if clock>=until {return .None}
-        let left=(until-clock)/1000000
-        let ms=if left<LINUX_VERIFY_MAX_MS {left} else {LINUX_VERIFY_MAX_MS}
-        // Fixed package selector, no arbitrary command/argv or package path.
-        let package=if r.package_scope=="root" {""} else {"blood"}
-        let got=linux_host_verify(child,toolchain,package,token,kind,ms)
-        if got.report_scope!="observed_command_only" || got.job_token!=token || got.kind!=kind ||
-            (got.status!="observed_pass" && got.status!="failed" && got.status!="refused") {return .None}
-        let after=host_git_budget()
-        if after.until>until {after.until=until}
-        if !host_git_verify_files("$child/input",manifest,mut after) {return .None}
-        commands.push(VerifyCommandObservation {kind:kind.clone(),token,state:got.status.clone(),exit:got.exit,
-            stdout_hash:got.stdout_hash.clone(),stderr_hash:got.stderr_hash.clone(),picked:got.picked,executed:got.executed,passed:got.passed,names_hash:got.names_hash.clone()})
-    }
-    // Verify the original exact owned checkout again after all commands,
-    // not merely the immutable materialized bytes. Fail closed on change.
-    if verifier_manifest(r,cfg,home,empty,t,until).is_none() || std.sys.Clock.now()>=until ||
-        r.clang_hash!=verifier_clang_hash() || !linux_verify_toolchain(toolchain) {return .None}
-    let o=VerifyObservation {nonce:r.nonce.clone(),digest:f.digest.clone(),head:manifest.head.clone(),tree:manifest.tree.clone(),
-        source_snapshot:manifest.source_snapshot.clone(),admin:manifest.admin.clone(),scope:"observed_command_only",commands}
-    if !verifier_observation_shape(o,f) || !save_projects("$job/observation",std.json.encode(o)) {return .None}
-    .Some(o)
+    if !verifier_write_durable("$job/request",std.json.encode(f.request)) {return .None}
+    let result=verifier_run_claimed(q,cfg,home,root,empty,t,toolchain,provision,build)
+    if !verifier_write_terminal(q,root,result) {return .None}
+    result.observation
+}
+
+priv fn verifier_fixture_ack(worker:str,home:str,q:Exchange,root:str) -> bool needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc} {
+    if worker.is_empty() {return verifier_ack_observation(q,root)}
+    let reply=verifier_native_exchange(worker,home,q) ?? return false
+    reply.state=="acknowledged" && reply.terminal.is_some()
 }
 
 // Explicit native fixture only. The caller provisions compiled private
@@ -314,14 +402,15 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
     provide {std.sys.Host,std.os.Libc} {
         if !std.os.linux() {return}
         let fixture=std.os.env("THREADLANE_WORKFLOW_VERIFY_TEST_ROOT") ?? return
+        let worker=std.os.env("THREADLANE_TEST_VERIFIER_WORKER") ?? ""
         let tools=std.os.env("THREADLANE_HOST_GIT_LINUX_TEST_TOOLS") ?? fail bsqlite.Error.Corrupt
         let toolchain=std.os.env("THREADLANE_TEST_VERIFIER_TOOLCHAIN") ?? fail bsqlite.Error.Corrupt
         let provision=std.os.env("THREADLANE_TEST_VERIFIER_PROVISION") ?? fail bsqlite.Error.Corrupt
         if !fixture.starts_with("/home/") || !host_git_canonical_dir(fixture) || !workflow_digest_ok(provision) {fail bsqlite.Error.Corrupt}
         let repo="$fixture/repo"
         let home="$fixture/station"
-        let empty="$fixture/empty"
-        let root="$fixture/spool"
+        let empty="$home/.threadlane-verifier-empty"
+        let root="$home/.threadlane-verifier-jobs"
         let board="$fixture/board"
         for d in [repo.clone(),home.clone(),empty.clone(),root.clone(),board.clone()] {std.sys.Fs.create_dir_mode(d,448u32)?}
         std.sys.Fs.create_dir_mode("$home/.threadlane-worktrees",448u32)?
@@ -332,7 +421,8 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
             let name="fixture_$member"
             std.sys.Fs.create_dir_mode("$repo/$member",448u32)?
             assert save_projects("$repo/$member/package.blood","Package {name:\"$name\",version:\"0.0.1\",entry:\"$name.main\"}")
-            assert save_projects("$repo/$member/main.blood","namespace $name\npub fn main() -> u8 {0u8}\ntest \"tiny $member\" { provide {std.sys.Host} { assert 1u64+1u64==2u64 } }\n")
+            let pause=if member=="two" {"std.sys.Clock.sleep(std.time.millis(5000))"} else {""}
+            assert save_projects("$repo/$member/main.blood","namespace $name\npub fn main() -> u8 {0u8}\ntest \"tiny $member\" { provide {std.sys.Host} { assert 1u64+1u64==2u64;$pause } }\n")
         }
         assert !(std.sys.Fs.exists("$repo/package.blood") ?? true)
         assert git(repo,["add","."]).status==DONE && git(repo,["commit","-m","Exact private fixture"]).status==DONE
@@ -367,7 +457,17 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
         assert bind_workflow_input(mut db,input)?
         finish(mut db,p.runs[0],Reply {status:DONE,output:workflow_complete("Exact fixture"),workflow_receipt:.Some(WorkflowReceipt {input,start:head.clone(),head:head.clone(),proof:proof.clone()})})?
         let (source,dir)=host_check_source(mut db,w.tasks[0],0)? ?? fail bsqlite.Error.Corrupt
-        let build=workflow_hash("synthetic fixture supervisor build") // not production build discovery
+        let build=workflow_hash("synthetic fixture supervisor build") // fallback only
+        if !worker.is_empty() {
+            let cmd=std.sys.argv_command([worker.clone(),"--worker-build"])
+            cmd.env=.Some(["HOME=$home","PATH=/usr/bin:/bin","LANG=C"])
+            let out=execute(cmd)
+            let stamped=std.json.decode<WorkerBuild>(out.output) ?? fail bsqlite.Error.Corrupt
+            assert out.status==DONE && stamped.relay==RELAY_VERSION && valid_merge_oid(stamped.build)
+            build=stamped.build.clone()
+            let profile=VerifyProvision {version:VERIFIER_PROVISION_VERSION,node:"office",build:build.clone(),reader:t.clone(),toolchain:toolchain.clone(),provision:provision.clone(),clang_hash:clang.clone()}
+            assert verifier_write_durable("$home/.threadlane-verifier.json",std.json.encode(profile))
+        }
         let a=HostCheckProfile {version:HOST_CHECK_VERSION,generation:1,owner_scope:workflow_hash("private fixture trust"),source,directory:dir,repo:"acme/repo",tree_oid:manifest.tree.clone(),source_snapshot:manifest.source_snapshot.clone(),admin:manifest.admin.clone(),reader_profile:verifier_reader_profile(t),package_scope:"root",build:build.clone(),endpoint_hash:workflow_hash("office.local"),blood_hash:LINUX_VERIFY_BLOOD,clang_hash:clang,toolchain_hash:tool_profile}
         let nonce=workflow_hash("private fixture nonce")
         let now=unix_now().to_u64()
@@ -376,34 +476,61 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
         assert owner_claim(mut db,a,nonce,now,.Executor,a.owner_scope)?
         let q=owner_start(mut db,a,nonce,now,.Executor,a.owner_scope)? ?? fail bsqlite.Error.Corrupt
         let cfg=Station {node:"office",workspace:"",projects:[Checkout {name:"source",dir:repo.clone()}]}
+        assert verifier_write_durable("$home/.threadlane-worker.json",std.json.encode(cfg))
         assert verifier_observation_at(q,root).is_none()
         assert owner_frame(mut db,nonce,"ack")?.is_none()
         let early=q.clone()
         let early_f=early.verifier ?? fail bsqlite.Error.Corrupt
         early_f.op="ack"
         early.verifier=.Some(early_f)
-        assert !verifier_ack_observation(early,root)
+        assert !verifier_fixture_ack(worker,home,early,root)
         // Actual generic path remains refusal only.
         let denied=worker_sync(q,cfg,root,[]) ?? fail bsqlite.Error.Corrupt
         let refusal=denied.verifier ?? fail bsqlite.Error.Corrupt
         assert refusal.state=="unauthorized"
         assert !owner_settle_refusal(mut db,a,nonce,refusal,now,.Executor,a.owner_scope)?
-        let o=verifier_observe_fixture(q,cfg,home,root,empty,t,toolchain,provision,build) ?? fail bsqlite.Error.Corrupt
-        assert o.scope=="observed_command_only" && o.commands.len()==3
+        let poll=owner_frame(mut db,nonce,"poll")? ?? fail bsqlite.Error.Corrupt
+        let reply=if worker.is_empty() {
+            let o=verifier_observe_fixture(q,cfg,home,root,empty,t,toolchain,provision,build) ?? fail bsqlite.Error.Corrupt
+            let end=verifier_terminal_at(poll,root) ?? fail bsqlite.Error.Corrupt
+            VerifyDedicatedReply {node:q.node.clone(),id:q.id.clone(),digest:o.digest.clone(),state:end.state.clone(),terminal:.Some(end),observation:.Some(o)}
+        } else {
+            // No guessed nonce or ordinary agent CLI can execute a job.
+            let guessed=std.sys.argv_command([worker.clone(),"--verify-job","office",nonce.clone()])
+            guessed.env=.Some(["HOME=$home","PATH=/usr/bin:/bin","LANG=C","$VERIFIER_CAP_ENV=${workflow_hash("wrong")}"])
+            assert execute(guessed).status!=DONE
+            let started=verifier_native_exchange(worker,home,q) ?? fail bsqlite.Error.Corrupt
+            assert started.state=="starting" || started.state=="running"
+            let grant_path="$root/${q.id}/grant"
+            let grant=std.sys.Fs.read_text(grant_path) ?? fail bsqlite.Error.Corrupt
+            let repeated=verifier_native_exchange(worker,home,q) ?? fail bsqlite.Error.Corrupt
+            assert repeated.state=="starting" || repeated.state=="running" || repeated.state=="observed"
+            let altered=q.clone()
+            let bad=altered.verifier ?? fail bsqlite.Error.Corrupt
+            bad.request.head=workflow_hash("altered head")
+            bad.digest=workflow_hash(std.json.encode(bad.request))
+            altered.verifier=.Some(bad)
+            let rejected=verifier_native_exchange(worker,home,altered) ?? fail bsqlite.Error.Corrupt
+            assert rejected.state=="unknown" && rejected.terminal.is_none()
+            assert std.sys.Fs.read_text(grant_path)?==grant
+            // The initial SSH process exited; poll on a fresh connection.
+            verifier_native_terminal(worker,home,poll) ?? fail bsqlite.Error.Corrupt
+        }
+        let o=reply.observation ?? fail bsqlite.Error.Corrupt
+        assert reply.state=="observed" && o.scope=="observed_command_only" && o.commands.len()==3
         for c in o.commands {assert c.state=="observed_pass" && c.exit==0}
         assert o.commands[2].picked==2 && o.commands[2].executed==2 && o.commands[2].passed==2
-        let poll=owner_frame(mut db,nonce,"poll")? ?? fail bsqlite.Error.Corrupt
         let recovered=verifier_observation_at(poll,root) ?? fail bsqlite.Error.Corrupt
         assert std.json.encode(recovered)==std.json.encode(o)
-        assert verifier_observe_fixture(q,cfg,home,root,empty,t,toolchain,provision,build).is_none()
-        assert !owner_record_observation(mut db,a,nonce,VerifyObservation {tree:"not the original tree",..o.clone()},unix_now().to_u64(),.Executor,a.owner_scope)?
-        assert owner_record_observation(mut db,a,nonce,recovered,unix_now().to_u64(),.Executor,a.owner_scope)?
+        let wrong=VerifyDedicatedReply {observation:.Some(VerifyObservation {tree:"not the original tree",..o.clone()}),..reply.clone()}
+        assert !owner_record_terminal(mut db,a,nonce,wrong,unix_now().to_u64(),.Executor,a.owner_scope)?
+        assert owner_record_terminal(mut db,a,nonce,reply,unix_now().to_u64(),.Executor,a.owner_scope)?
         assert owner_state(mut db,nonce)?=="observed"
         assert !verifier_station_slot(root)
         let ack=owner_frame(mut db,nonce,"ack")? ?? fail bsqlite.Error.Corrupt
         let held=std.sys.Fs.try_lock_path("$root/supervisor.lock")?
         let .Some(lock)=move held else {fail bsqlite.Error.Corrupt}
-        assert !verifier_ack_observation(ack,root)
+        assert !verifier_fixture_ack(worker,home,ack,root)
         lock.release()
         let job="$root/${q.id}"
         let child="$job/$VERIFIER_ID${o.commands[0].token}"
@@ -415,30 +542,101 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
         std.sys.Fs.rename(child,"$child.saved")?
         for target in [outside.clone(),"$fixture/missing"] {
             assert execute(std.sys.argv_command(["/usr/bin/ln","-s",target.clone(),child.clone()])).status==DONE
-            assert !verifier_ack_observation(ack,root) && verifier_path_missing("$job/tombstone")
+            assert !verifier_fixture_ack(worker,home,ack,root) && verifier_path_missing("$job/tombstone")
             assert std.sys.Fs.read_text("$outside/sentinel")?=="untouched"
             std.sys.Fs.remove(child)?
         }
         std.sys.Fs.rename("$child.saved",child)?
         assert execute(std.sys.argv_command(["/usr/bin/ln","-s",outside.clone(),"$child/input/alias"])).status==DONE
-        assert !verifier_ack_observation(ack,root) && verifier_path_missing("$job/tombstone")
+        assert !verifier_fixture_ack(worker,home,ack,root) && verifier_path_missing("$job/tombstone")
         assert std.sys.Fs.read_text("$outside/sentinel")?=="untouched"
         std.sys.Fs.remove("$child/input/alias")?
-        assert verifier_ack_observation(ack,root)
-        assert verifier_ack_observation(ack,root)
+        assert verifier_fixture_ack(worker,home,ack,root)
+        assert verifier_fixture_ack(worker,home,ack,root)
         assert verifier_station_slot(root)
         assert execute(std.sys.argv_command(["/usr/bin/ln","-s","$fixture/missing",child.clone()])).status==DONE
-        assert !verifier_station_slot(root) && !verifier_ack_observation(ack,root)
+        assert !verifier_station_slot(root) && !verifier_fixture_ack(worker,home,ack,root)
         std.sys.Fs.remove(child)?
         assert verifier_station_slot(root)
         let marker="$root/${q.id}/tombstone"
         let exact_marker=std.sys.Fs.read_text(marker) ?? fail bsqlite.Error.Corrupt
         assert save_projects(marker,"corrupt")
-        assert !verifier_ack_observation(ack,root) && !verifier_station_slot(root)
+        assert !verifier_fixture_ack(worker,home,ack,root) && !verifier_station_slot(root)
         assert save_projects(marker,exact_marker) && verifier_station_slot(root)
         for c in o.commands {assert !(std.sys.Fs.exists("$root/${q.id}/$VERIFIER_ID${c.token}") ?? true)}
         assert verifier_observation_at(poll,root).is_some()
-        assert verifier_observe_fixture(q,cfg,home,root,empty,t,toolchain,provision,build).is_none()
+        if worker.is_empty() {assert verifier_observe_fixture(q,cfg,home,root,empty,t,toolchain,provision,build).is_none()}
+        else {
+            let repeated=verifier_native_exchange(worker,home,q) ?? fail bsqlite.Error.Corrupt
+            assert repeated.state=="acknowledged"
+            let n2=workflow_hash("private fixture cancel nonce")
+            let now2=unix_now().to_u64()
+            let preview2=owner_preview(a,n2,now2,.DesktopGesture,a.owner_scope) ?? fail bsqlite.Error.Corrupt
+            assert owner_approve(mut db,preview2,n2,now2,.DesktopGesture,a.owner_scope)?
+            assert owner_claim(mut db,a,n2,now2,.Executor,a.owner_scope)?
+            let q2=owner_start(mut db,a,n2,now2,.Executor,a.owner_scope)? ?? fail bsqlite.Error.Corrupt
+            let f2=q2.verifier ?? fail bsqlite.Error.Corrupt
+            let started2=verifier_native_exchange(worker,home,q2) ?? fail bsqlite.Error.Corrupt
+            assert started2.state=="starting" || started2.state=="running"
+            let poll2=owner_frame(mut db,n2,"poll")? ?? fail bsqlite.Error.Corrupt
+            let used="$root/${q2.id}/$VERIFIER_ID${verifier_command_token(f2.digest,"test")}/used"
+            let until=std.sys.Clock.now()+90000000000
+            while verifier_path_missing(used) && std.sys.Clock.now()<until {
+                let running=verifier_native_exchange(worker,home,poll2) ?? fail bsqlite.Error.Corrupt
+                assert running.terminal.is_none() && (running.state=="starting" || running.state=="running")
+                std.sys.Clock.sleep(std.time.millis(250))
+            }
+            assert !verifier_path_missing(used)
+            std.sys.Clock.sleep(std.time.millis(500))
+            assert owner_revoke(mut db,a,n2,unix_now().to_u64(),.DesktopGesture)?
+            let cancel=owner_frame(mut db,n2,"cancel")? ?? fail bsqlite.Error.Corrupt
+            let stopping=verifier_native_exchange(worker,home,cancel) ?? fail bsqlite.Error.Corrupt
+            assert stopping.state=="cancel-requested" || stopping.state=="canceled"
+            let stopped=verifier_native_terminal(worker,home,poll2) ?? fail bsqlite.Error.Corrupt
+            assert stopped.state=="canceled" && stopped.observation.is_none()
+            assert owner_record_terminal(mut db,a,n2,stopped,unix_now().to_u64(),.Executor,a.owner_scope)?
+            assert owner_state(mut db,n2)?=="canceled"
+            let ack2=owner_frame(mut db,n2,"ack")? ?? fail bsqlite.Error.Corrupt
+            // Terminal commit precedes release of the job lock by a few
+            // instructions; retry ACK only, never the start.
+            let until2=std.sys.Clock.now()+5000000000
+            let acknowledged=false
+            while !acknowledged && std.sys.Clock.now()<until2 {
+                acknowledged=verifier_fixture_ack(worker,home,ack2,root)
+                if !acknowledged {std.sys.Clock.sleep(std.time.millis(50))}
+            }
+            assert acknowledged && verifier_station_slot(root)
+
+            // Simulate the durable start marker before process claim (not a
+            // synthetic success). Wrong capability cannot claim it; exact
+            // cancellation can seal no-start under the worker lock.
+            let n3=workflow_hash("private fixture pending nonce")
+            let now3=unix_now().to_u64()
+            let preview3=owner_preview(a,n3,now3,.DesktopGesture,a.owner_scope) ?? fail bsqlite.Error.Corrupt
+            assert owner_approve(mut db,preview3,n3,now3,.DesktopGesture,a.owner_scope)?
+            assert owner_claim(mut db,a,n3,now3,.Executor,a.owner_scope)?
+            let q3=owner_start(mut db,a,n3,now3,.Executor,a.owner_scope)? ?? fail bsqlite.Error.Corrupt
+            let f3=q3.verifier ?? fail bsqlite.Error.Corrupt
+            let job3="$root/${q3.id}"
+            std.sys.Fs.create_dir_mode(job3,448u32)?
+            assert verifier_write_durable("$job3/request",std.json.encode(f3.request))
+            let cap=workflow_hash("private fixture synthetic launch capability")
+            let grant3=VerifyLaunchGrant {nonce:n3.clone(),digest:f3.digest.clone(),build:build.clone(),profile:f3.request.profile.clone(),capability_hash:workflow_hash(cap)}
+            assert verifier_write_durable("$job3/grant",std.json.encode(grant3))
+            let guessed=std.sys.argv_command([worker.clone(),"--verify-job","office",n3.clone()])
+            guessed.env=.Some(["HOME=$home","PATH=/usr/bin:/bin","LANG=C","$VERIFIER_CAP_ENV=${workflow_hash("wrong")}"])
+            assert execute(guessed).status!=DONE && verifier_path_missing("$job3/claimed")
+            assert owner_revoke(mut db,a,n3,unix_now().to_u64(),.DesktopGesture)?
+            let cancel3=owner_frame(mut db,n3,"cancel")? ?? fail bsqlite.Error.Corrupt
+            let canceled3=verifier_native_exchange(worker,home,cancel3) ?? fail bsqlite.Error.Corrupt
+            assert canceled3.state=="canceled" && canceled3.terminal.is_some()
+            assert owner_record_terminal(mut db,a,n3,canceled3,unix_now().to_u64(),.Executor,a.owner_scope)?
+            let late=std.sys.argv_command([worker.clone(),"--verify-job","office",n3.clone()])
+            late.env=.Some(["HOME=$home","PATH=/usr/bin:/bin","LANG=C","$VERIFIER_CAP_ENV=$cap"])
+            assert execute(late).status!=DONE && verifier_path_missing("$job3/claimed")
+            let ack3=owner_frame(mut db,n3,"ack")? ?? fail bsqlite.Error.Corrupt
+            assert verifier_fixture_ack(worker,home,ack3,root) && verifier_station_slot(root)
+        }
         let orphan="$root/$VERIFIER_ID${workflow_hash("uncertain")}"
         std.sys.Fs.create_dir_mode(orphan,448u32)?
         assert !verifier_station_slot(root)
@@ -448,7 +646,7 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
         assert verifier_spool_room(std.sys.Fs.list(cap)?)
         std.sys.Fs.create_dir_mode("$cap/$VERIFIER_ID${workflow_hash("last")}",448u32)?
         assert !verifier_spool_room(std.sys.Fs.list(cap)?)
-        assert !owner_record_observation(mut db,a,nonce,o,unix_now().to_u64(),.Executor,a.owner_scope)?
+        assert !owner_record_terminal(mut db,a,nonce,reply,unix_now().to_u64(),.Executor,a.owner_scope)?
         assert read_sql(mut db,"SELECT id FROM runs",[])?.len()==1
         assert host_check_db_current(mut db,a)?
         assert git(work,["rev-parse","HEAD"]).output==head

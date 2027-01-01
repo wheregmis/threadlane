@@ -21,7 +21,8 @@ const OWNER_CHECK_TABLE: str = "CREATE TABLE workflow_owner_check_authorization(
  deadline INTEGER NOT NULL DEFAULT 0,
  attempted_at INTEGER NOT NULL DEFAULT 0,
  terminal_at INTEGER NOT NULL DEFAULT 0,
- observation TEXT NOT NULL DEFAULT ''
+ observation TEXT NOT NULL DEFAULT '',
+ terminal TEXT NOT NULL DEFAULT ''
 )"
 
 @derive(std.Json) priv struct OwnerCheckPreview {
@@ -122,7 +123,7 @@ priv fn owner_frame(mut db:bsqlite.Database,nonce:str,op:str) -> Option<Exchange
     let state=text_at(rows,0,2)
     if (op=="poll" && state!="claimed" && state!="cancel-requested") ||
        (op=="cancel" && state!="cancel-requested") ||
-       (op=="ack" && state!="refused" && state!="canceled" && state!="observed" && state!="stale-observation") {return .None}
+       (op=="ack" && state!="refused" && state!="canceled" && state!="observed" && state!="stale-observation" && state!="timed-out" && state!="limited") {return .None}
     let request=std.json.decode<VerifyRequest>(text_at(rows,0,0)) ?? return .None
     let f=VerifyFrame {op:op.clone(),digest:text_at(rows,0,1),request:request.clone()}
     let q=Exchange {node:request.node.clone(),id:"$VERIFIER_ID$nonce",verifier:.Some(f)}
@@ -147,23 +148,25 @@ priv fn owner_settle_refusal(mut db:bsqlite.Database,p:HostCheckProfile,nonce:st
     }?
 }
 
-// Only the held private actual runner fixture may call this reducer with
-// its quiescent, exact station observation. A shape-valid JSON report alone
-// is not authority. In particular this never writes a workflow receipt,
-// review, approval, task outcome, passed gate or automatic transition.
-priv fn owner_record_observation(mut db:bsqlite.Database,p:HostCheckProfile,nonce:str,o:VerifyObservation,now:u64,origin:CheckOrigin,boundary:str) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
+// Only an exact authenticated dedicated response (or the controlled actual
+// binary fixture) may settle. The owner adapter is still separate here; the
+// synthetic executor origin is NOT authentication on its own. No "passed"
+// task outcome, review, approval, action grant or automatic transition.
+priv fn owner_record_terminal(mut db:bsqlite.Database,p:HostCheckProfile,nonce:str,reply:VerifyDedicatedReply,now:u64,origin:CheckOrigin,boundary:str) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
     if !owner_context(p,origin,boundary,true) || !workflow_digest_ok(nonce) || now==0 {return false}
     db.transaction_immediate {mut tx =>
-        let rows=read_sql(mut tx,"SELECT state,request,digest,attempted_at,deadline FROM workflow_owner_check_authorization WHERE nonce=? AND profile=? AND attempted_at>0 AND state IN('claimed','cancel-requested') AND observation=''",[txt(nonce),txt(std.json.encode(p))])?
+        let rows=read_sql(mut tx,"SELECT state,request,digest,attempted_at,deadline FROM workflow_owner_check_authorization WHERE nonce=? AND profile=? AND attempted_at>0 AND state IN('claimed','cancel-requested') AND terminal=''",[txt(nonce),txt(std.json.encode(p))])?
         if rows.len()!=1 || now<num_at(rows,0,3) {return false}
         let request=std.json.decode<VerifyRequest>(text_at(rows,0,1)) ?? return false
         let f=VerifyFrame {op:"poll",digest:text_at(rows,0,2),request:request.clone()}
         let q=Exchange {node:request.node.clone(),id:"$VERIFIER_ID$nonce",verifier:.Some(f.clone())}
-        if !valid_exchange(q,q.node) || !verifier_observation_shape(o,f) {return false}
+        if !verifier_dedicated_shape(q,reply) {return false}
+        let end=reply.terminal ?? return false
         let state=text_at(rows,0,0)
         let current=host_check_db_current(mut tx,p)?
-        let terminal=if state=="cancel-requested" {"canceled"} else if !current || now>=num_at(rows,0,4) {"stale-observation"} else {"observed"}
-        run_sql(mut tx,"UPDATE workflow_owner_check_authorization SET state=?,terminal_at=?,observation=? WHERE nonce=? AND profile=? AND digest=? AND state=? AND observation=''",[txt(terminal),num(now),txt(std.json.encode(o)),txt(nonce),txt(std.json.encode(p)),txt(f.digest),txt(state)])?==1
+        let terminal=if state=="cancel-requested" {"canceled"} else if end.state=="observed" && (!current || now>=num_at(rows,0,4)) {"stale-observation"} else {end.state.clone()}
+        let observation=if reply.observation is .Some(o) {std.json.encode(o)} else {""}
+        run_sql(mut tx,"UPDATE workflow_owner_check_authorization SET state=?,terminal_at=?,observation=?,terminal=? WHERE nonce=? AND profile=? AND digest=? AND state=? AND terminal=''",[txt(terminal),num(now),txt(observation),txt(std.json.encode(end)),txt(nonce),txt(std.json.encode(p)),txt(f.digest),txt(state)])?==1
     }?
 }
 

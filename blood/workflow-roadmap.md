@@ -115,7 +115,12 @@ fixture: a durable tombstone precedes removal of the known command snapshots;
 corrupt, unacknowledged or unknown journals block new station attempts. The
 held spool retains up to 128 attempt tombstones and refuses rather than reuses
 a spent nonce. There is no owner-facing activation or production table
-migration here.
+migration here. The separate enrolled SSH supervisor route requires a
+protected explicit station provision, exact worker build, and durable
+request/hashed single-use random child capability. It does not load agent
+setups. Its async poll/cancel/ack contract keeps an abandoned claim unknown;
+only a quiescent actual supervisor terminal may be reconciled. Native desktop
+owner consent, profile preflight and hub dispatch are still separate work.
 
 The practical initial trust model is a trusted Mac hub and explicitly
 enrolled Linux station with a trusted supervisory UID, protected provisioned
@@ -126,7 +131,10 @@ SSH ingress, actual supervisor admission/interlock, bounded durable claim
 and tombstone retention, cancellation/timeout/whole-job quiescence and
 recovery across restart. No blind process kills or automatic replay after
 lost evidence. Per-process/time/output limits are not adversarial aggregate
-CPU/disk quotas. Preserve existing independent review and scoped action
+CPU/disk quotas. RLIMIT_NPROC is charged against the applicable real UID
+/thread count, not one job; before automatic retry or advance, test actual
+user mapping and normal/busy-worker coexistence on bounded disposable
+fixtures. Distinguish fork/resource pressure from source failure. Preserve existing independent review and scoped action
 permissions; any automatic transition needs separately authenticated
 complete check and review evidence.
 

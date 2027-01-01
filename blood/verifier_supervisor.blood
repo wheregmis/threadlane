@@ -1,0 +1,298 @@
+namespace threadlane
+
+// Dedicated enrolled SSH account path. The normal relay (including Cloud)
+// still refuses all verifier frames. The supervisor UID and its authorized
+// SSH account keys are trusted; this is not a defense against unrestricted
+// malicious same-UID processes. No provider or agent is started on this path.
+const VERIFIER_PROVISION_VERSION: str = "threadlane-verifier-station-v1"
+const VERIFIER_CAP_ENV: str = "THREADLANE_VERIFY_CHILD_CAP"
+const VERIFY_FRAME_BYTES: u64 = 16384
+
+@derive(std.Json) struct VerifyProvision {
+    version: str
+    node: str
+    build: str
+    reader: HostGitLinuxTools
+    toolchain: str
+    provision: str
+    clang_hash: str
+}
+
+@derive(std.Json) struct VerifyDedicatedReply {
+    version: u64 = RELAY_VERSION
+    node: str
+    id: str
+    digest: str
+    state: str
+    terminal: Option<VerifyTerminal> = .None
+    observation: Option<VerifyObservation> = .None
+}
+
+@derive(std.Json) priv struct VerifyLaunchGrant {
+    nonce: str
+    digest: str
+    build: str
+    profile: str
+    capability_hash: str
+}
+
+priv fn verifier_provision_ok(p:VerifyProvision,node:str,build:str) -> bool needs {std.sys.Fs,std.sys.Process} {
+    if !std.os.linux() || p.version!=VERIFIER_PROVISION_VERSION || p.node!=node || p.build!=build ||
+        !valid_merge_oid(build) || !workflow_digest_ok(p.provision) || !workflow_digest_ok(p.clang_hash) ||
+        p.clang_hash!=verifier_clang_hash() || !linux_verify_toolchain(p.toolchain) {return false}
+    let t=p.reader
+    t.version==HOST_GIT_LINUX_VERSION && workflow_digest_ok(t.launcher_hash) && workflow_digest_ok(t.guard_hash) &&
+    workflow_digest_ok(t.git_hash) && workflow_digest_ok(t.loader_hash) && workflow_digest_ok(t.bwrap_hash) &&
+    host_git_linux_hash(t.launcher,true)==t.launcher_hash && host_git_linux_hash(t.guard,true)==t.guard_hash &&
+    host_git_linux_hash(HOST_GIT_LINUX_EXE,false)==t.git_hash &&
+    host_git_linux_hash(HOST_GIT_LINUX_LOADER,false)==t.loader_hash &&
+    host_git_linux_hash(HOST_GIT_LINUX_BWRAP,false)==t.bwrap_hash
+}
+
+priv fn verifier_read_provision(home:str,node:str,build:str) -> Option<VerifyProvision> needs {std.sys.Fs,std.sys.Process} {
+    if !host_git_canonical_dir(home) || !home.starts_with("/home/") || !ssh_label(node) {return .None}
+    let path="$home/.threadlane-verifier.json"
+    let st=std.sys.Fs.lstat(path) ?? return .None
+    if !(st.kind is .File) || st.nlink!=1 || st.mode & 0o077u16!=0 || (std.sys.Fs.resolve(path) ?? "")!=path {return .None}
+    let raw=std.sys.Fs.read_regular_bounded_nofollow(path,16384) ?? return .None
+    let p=std.json.decode<VerifyProvision>(raw.to_str() ?? return .None) ?? return .None
+    if !verifier_provision_ok(p,node,build) {return .None}
+    .Some(p)
+}
+
+priv fn verifier_station_profile(f:VerifyFrame,p:VerifyProvision) -> bool {
+    let r=f.request
+    p.node==r.node && p.build==r.build && r.reader_profile==verifier_reader_profile(p.reader) &&
+    r.clang_hash==p.clang_hash && r.toolchain_profile==verifier_toolchain_profile(p.clang_hash,p.provision)
+}
+
+// These fixed private directories are not taken from a frame or CLI option.
+// Create only on a valid dedicated start; poll/cancel/ack don't allocate.
+priv fn verifier_station_dirs(home:str,create:bool=false) -> bool needs {std.sys.Fs} {
+    for path in ["$home/.threadlane-verifier-jobs","$home/.threadlane-verifier-empty"] {
+        if verifier_path_missing(path) {
+            if !create {return false}
+            std.sys.Fs.create_dir_mode(path,448u32) ?? return false
+        }
+        if !host_git_canonical_dir(path) || (std.sys.Fs.lstat(path) ?? return false).mode & 0o077u16!=0 {return false}
+    }
+    (std.sys.Fs.list("$home/.threadlane-verifier-empty") ?? return false).is_empty()
+}
+
+priv fn verifier_dedicated_reply(q:Exchange,state:str) -> VerifyDedicatedReply {
+    let f=q.verifier ?? return VerifyDedicatedReply {node:q.node.clone(),id:q.id.clone(),digest:"",state:"unknown"}
+    VerifyDedicatedReply {node:q.node.clone(),id:q.id.clone(),digest:f.digest.clone(),state:state.clone()}
+}
+
+priv fn verifier_poll(q:Exchange,root:str) -> VerifyDedicatedReply needs {std.sys.Fs,std.sys.Clock} {
+    let reply=verifier_dedicated_reply(q,"unknown")
+    if !verifier_read_request(q,root) {return move reply}
+    let job="$root/${q.id}"
+    if verifier_terminal_at(q,root) is .Some(end) {
+        reply.state=end.state.clone()
+        if verifier_tombstone_matches(job,verifier_tombstone(q,end)) {
+            let cleaned=true
+            for kind in ["check","lint","test"] {if !verifier_path_missing("$job/$VERIFIER_ID${verifier_command_token(end.digest,kind)}") {cleaned=false}}
+            if cleaned {reply.state="acknowledged"}
+        }
+        if end.state=="observed" {reply.observation=verifier_observation_at(q,root)}
+        reply.terminal=.Some(end)
+        return move reply
+    }
+    // A held lock proves a live claimant only, not what it accomplished.
+    // Lost lock/no terminal is uncertainty, never a successful finish.
+    if !verifier_path_missing("$job/claimed") {
+        let held=std.sys.Fs.try_lock_path("$job/lock") ?? return move reply
+        if move held is .Some(lock) {lock.release();return move reply}
+        reply.state=if verifier_path_missing("$job/stop") {"running"} else {"cancel-requested"}
+    } else if !verifier_path_missing("$job/grant") {
+        let f=q.verifier ?? return move reply
+        if unix_now()>=f.request.expires {return move reply}
+        reply.state=if verifier_path_missing("$job/stop") {"starting"} else {"cancel-requested"}
+    }
+    move reply
+}
+
+priv fn verifier_start_station(q:Exchange,cfg:Station,p:VerifyProvision,home:str) -> VerifyDedicatedReply needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Random} {
+    let f=q.verifier ?? return verifier_dedicated_reply(q,"unknown")
+    let root="$home/.threadlane-verifier-jobs"
+    let empty="$home/.threadlane-verifier-empty"
+    if !verifier_station_profile(f,p) || !verifier_station_dirs(home,true) {return verifier_dedicated_reply(q,"unknown")}
+    let held=std.sys.Fs.try_lock_path("$root/supervisor.lock") ?? return verifier_dedicated_reply(q,"unknown")
+    let .Some(lock)=move held else {return verifier_dedicated_reply(q,"busy")}
+    defer lock.release()
+    let job="$root/${q.id}"
+    if !verifier_path_missing(job) {return verifier_poll(q,root)}
+    if !verifier_start_ok(q,cfg,home,root,empty,p.reader,p.toolchain,p.provision,p.build) {return verifier_dedicated_reply(q,"blocked")}
+    if !verifier_station_slot(root) {return verifier_dedicated_reply(q,"busy")}
+    std.sys.Fs.create_dir_mode(job,448u32) ?? return verifier_dedicated_reply(q,"unknown")
+    if !verifier_write_durable("$job/request",std.json.encode(f.request)) {return verifier_dedicated_reply(q,"unknown")}
+    let random=std.sys.Random.bytes(32) ?? return verifier_dedicated_reply(q,"unknown")
+    let cap=std.enc.hex_str(random.view_of())
+    let grant=VerifyLaunchGrant {nonce:f.request.nonce.clone(),digest:f.digest.clone(),build:p.build.clone(),profile:f.request.profile.clone(),capability_hash:workflow_hash(cap)}
+    if !verifier_write_durable("$job/grant",std.json.encode(grant)) {return verifier_dedicated_reply(q,"unknown")}
+    let exe=own_path()
+    let cmd=std.sys.argv_command([exe,"--verify-job",q.node.clone(),f.request.nonce.clone()])
+    // Never pass launch secret in argv, output, an ordinary Ticket or agent
+    // env. The child consumes it once under its private job lock.
+    cmd.env=.Some(["HOME=$home","PATH=/usr/bin:/bin","LANG=C","$VERIFIER_CAP_ENV=$cap"])
+    std.sys.in_dir(mut cmd,home)
+    if !detached(cmd) {return verifier_dedicated_reply(q,"unknown")}
+    verifier_dedicated_reply(q,"starting")
+}
+
+priv fn verifier_cancel_station(q:Exchange,root:str) -> VerifyDedicatedReply needs {std.sys.Fs,std.sys.Clock} {
+    let f=q.verifier ?? return verifier_dedicated_reply(q,"unknown")
+    if !verifier_read_request(q,root) {return verifier_dedicated_reply(q,"unknown")}
+    let job="$root/${q.id}"
+    if verifier_terminal_at(q,root).is_some() {return verifier_poll(q,root)}
+    if verifier_path_missing("$job/stop") && !verifier_write_durable("$job/stop",f.digest) {return verifier_dedicated_reply(q,"unknown")}
+    let held=std.sys.Fs.try_lock_path("$job/lock") ?? return verifier_dedicated_reply(q,"unknown")
+    if move held is .Some(lock) {
+        defer lock.release()
+        if verifier_terminal_at(q,root).is_some() {return verifier_poll(q,root)}
+        // An unclaimed launch may still arrive later. It must see this
+        // terminal under the same lock before it can claim or run anything.
+        if verifier_path_missing("$job/claimed") && !verifier_write_terminal(q,root,VerifyExecution {state:"canceled"}) {return verifier_dedicated_reply(q,"unknown")}
+        // A vanished claimed supervisor without terminal remains unknown;
+        // do not infer quiescence from its lock alone.
+    }
+    verifier_poll(q,root)
+}
+
+fn verifier_dedicated(q:Exchange,cfg:Station,p:VerifyProvision,home:str) -> Option<VerifyDedicatedReply> needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Random,std.os.Libc} {
+    let f=q.verifier ?? return .None
+    if cfg.node!=q.node || !verifier_frame_shape(q,f) || !verifier_station_profile(f,p) {return .None}
+    let root="$home/.threadlane-verifier-jobs"
+    if f.op=="start" {return .Some(verifier_start_station(q,cfg,p,home))}
+    if !verifier_station_dirs(home) {return .Some(verifier_dedicated_reply(q,"unknown"))}
+    if f.op=="cancel" {return .Some(verifier_cancel_station(q,root))}
+    if f.op=="ack" {
+        if !verifier_ack_observation(q,root) {return .Some(verifier_dedicated_reply(q,"unknown"))}
+    }
+    .Some(verifier_poll(q,root))
+}
+
+// Only the protected exact station request and launch grant can start the
+// runner. A guessed nonce/ordinary agent CLI cannot construct this claim.
+fn verifier_job(node:str,nonce:str) -> u8 needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env,std.os.Libc,Setenv} {
+    if from_agent() || !ssh_label(node) || !workflow_digest_ok(nonce) {return 2u8}
+    let cap=std.os.env(VERIFIER_CAP_ENV) ?? return 2u8
+    set_env(VERIFIER_CAP_ENV,"")
+    if !workflow_digest_ok(cap) {return 2u8}
+    let home=std.os.env("HOME") ?? return 2u8
+    let p=verifier_read_provision(home,node,WORKER_BUILD) ?? return 2u8
+    let cfg=read_station(home,node) ?? return 2u8
+    if !verifier_station_dirs(home) {return 2u8}
+    let root="$home/.threadlane-verifier-jobs"
+    let id="$VERIFIER_ID$nonce"
+    let job="$root/$id"
+    if !host_git_canonical_dir(job) {return 2u8}
+    let raw=std.sys.Fs.read_regular_bounded_nofollow("$job/request",8192) ?? return 2u8
+    let text=raw.to_str() ?? return 2u8
+    let request=std.json.decode<VerifyRequest>(text) ?? return 2u8
+    let f=VerifyFrame {op:"start",digest:workflow_hash(text),request:request.clone()}
+    let q=Exchange {node:node.clone(),id,verifier:.Some(f.clone())}
+    if !verifier_read_request(q,root) || !verifier_station_profile(f,p) {return 2u8}
+    let held=std.sys.Fs.try_lock_path("$job/lock") ?? return 2u8
+    let .Some(lock)=move held else {return 2u8}
+    defer lock.release()
+    if !verifier_path_missing("$job/terminal") || !verifier_path_missing("$job/claimed") {return 2u8}
+    let grant_raw=std.sys.Fs.read_regular_bounded_nofollow("$job/grant",4096) ?? return 2u8
+    let grant=std.json.decode<VerifyLaunchGrant>(grant_raw.to_str() ?? return 2u8) ?? return 2u8
+    if grant.nonce!=nonce || grant.digest!=f.digest || grant.build!=p.build || grant.profile!=request.profile || grant.capability_hash!=workflow_hash(cap) {return 2u8}
+    // Claim once before running. A crash after the claim remains unknown;
+    // no new start/reissue or capability reuse may launch this nonce.
+    std.sys.Fs.create_dir_mode("$job/claimed",448u32) ?? return 2u8
+    let result=verifier_run_claimed(q,cfg,home,root,"$home/.threadlane-verifier-empty",p.reader,p.toolchain,p.provision,p.build)
+    if !verifier_write_terminal(q,root,result) {return 2u8}
+    0u8
+}
+
+// Separate fixed SSH entry point, never reachable through generic worker_sync.
+// The real SSH transport is authenticated by enrolled account/host-key; a
+// local same-UID caller is by definition inside the explicit trustee model.
+fn verifier_stdio(node:str) -> u8 needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Stdio,std.sys.Random,std.os.Libc,std.sys.ProcSys} {
+    if from_agent() || !ssh_label(node) {return 2u8}
+    let home=std.os.env("HOME") ?? return 2u8
+    let p=verifier_read_provision(home,node,WORKER_BUILD) ?? return NOT_SET_UP
+    let exe=std.sys.Fs.resolve(own_path()) ?? return 2u8
+    let built=stamp(exe)
+    loop {
+        let buf=std.bytes.Bytes.new()
+        loop {
+            if (std.sys.Stdio.read_in(mut buf) ?? return 2u8)==0 {return 0u8}
+            if buf.len()>VERIFY_FRAME_BYTES {return 2u8}
+            if buf.byte(buf.len()-1)==10 {break}
+        }
+        if stamp(exe)!=built {return 5u8}
+        reap()
+        let q=std.json.decode<Exchange>(buf.to_str() ?? return 2u8) ?? return 2u8
+        let cfg=read_station(home,node) ?? return NOT_SET_UP
+        let reply=verifier_dedicated(q,cfg,p,home) ?? return 2u8
+        let raw=std.bytes.of_str("${std.json.encode(reply)}\n")
+        if raw.len()>VERIFY_FRAME_BYTES {return 2u8}
+        std.sys.Stdio.write_out_no_sigpipe(raw.view_of()) ?? return 2u8
+    }
+}
+
+// The hub (and stamped binary fixture) must validate the dedicated reply,
+// not treat a generic relay result, unbound state or exit zero as evidence.
+fn verifier_dedicated_shape(q:Exchange,u:VerifyDedicatedReply) -> bool {
+    let f=q.verifier ?? return false
+    if !verifier_frame_shape(q,f) || u.version!=RELAY_VERSION || u.node!=q.node || u.id!=q.id || u.digest!=f.digest {return false}
+    if u.terminal is .Some(end) {
+        if end.nonce!=f.request.nonce || end.digest!=f.digest || end.at<f.request.issued ||
+           (u.state!=end.state && u.state!="acknowledged") {return false}
+        if end.state=="observed" {
+            let o=u.observation ?? return false
+            return verifier_observation_shape(o,f) && end.observation_hash==workflow_hash(std.json.encode(o))
+        }
+        return u.observation.is_none() && end.observation_hash.is_empty() &&
+            one_of(["canceled","timed-out","limited","refused"],end.state)
+    }
+    u.observation.is_none() && one_of(["starting","running","cancel-requested","busy","unknown","blocked"],u.state)
+}
+
+fn verifier_rpc(mut child:std.sys.IoChild,q:Exchange) -> Option<VerifyDedicatedReply> needs {std.sys.Clock} {
+    let f=q.verifier ?? return .None
+    if !verifier_frame_shape(q,f) {return .None}
+    let frame=std.bytes.of_str("${std.json.encode(q)}\n")
+    if frame.len()>VERIFY_FRAME_BYTES {return .None}
+    child.write_all(frame.view_of()) ?? return .None
+    let until=std.sys.Clock.now()+30000000000
+    let buf=std.bytes.Bytes.new()
+    loop {
+        let now=std.sys.Clock.now()
+        if now>=until {return .None}
+        let got=child.read_stdout_within(mut buf,until-now) ?? return .None
+        if got==0 || buf.len()>VERIFY_FRAME_BYTES {return .None}
+        if buf.byte(buf.len()-1)==10 {break}
+    }
+    let reply=std.json.decode<VerifyDedicatedReply>(buf.to_str() ?? return .None) ?? return .None
+    if !verifier_dedicated_shape(q,reply) {return .None}
+    .Some(reply)
+}
+
+priv fn verifier_native_exchange(worker:str,home:str,q:Exchange) -> Option<VerifyDedicatedReply> needs {std.sys.Process,std.sys.Clock} {
+    let cmd=std.sys.argv_command([worker.clone(),"--verify-stdio",q.node.clone()])
+    cmd.env=.Some(["HOME=$home","PATH=/usr/bin:/bin","LANG=C"])
+    let options=std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}
+    let child=std.sys.spawn_io(cmd,options) ?? return .None
+    let reply=verifier_rpc(mut child,q)
+    child.close_stdin()
+    let gone=child.wait_within(5000000000) ?? .None
+    child.abort()
+    if gone is .Some(.Code {code:0}) {reply} else {.None}
+}
+
+priv fn verifier_native_terminal(worker:str,home:str,poll:Exchange) -> Option<VerifyDedicatedReply> needs {std.sys.Process,std.sys.Clock} {
+    let until=std.sys.Clock.now()+180000000000
+    while std.sys.Clock.now()<until {
+        let reply=verifier_native_exchange(worker,home,poll) ?? return .None
+        if reply.terminal.is_some() {return .Some(reply)}
+        if reply.state=="unknown" || reply.state=="blocked" || reply.state=="busy" {return .None}
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    .None
+}

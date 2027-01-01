@@ -8,7 +8,7 @@ const HOST_GIT_LINUX_MARKER: str = "threadlane-linux-git-guard-v1\n"
 const HOST_GIT_LINUX_EXE: str = "/usr/bin/git"
 const HOST_GIT_LINUX_BWRAP: str = "/usr/bin/bwrap"
 const HOST_GIT_LINUX_LOADER: str = "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
-struct HostGitLinuxTools {
+@derive(std.Json) struct HostGitLinuxTools {
     version:str
     launcher:str
     guard:str

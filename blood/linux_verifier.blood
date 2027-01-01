@@ -73,9 +73,13 @@ priv fn linux_verify_argv(input:str,toolchain:str,package:str,token:str,kind:str
 // bwrap's PID namespace init and die-with-parent are the trusted lifetime
 // boundary. We wait for the owned wrapper and both drained pipes. On abort,
 // never enumerate/kill foreign PIDs or assume a process group alone suffices.
-priv fn linux_verify_capture(args:Vec<str>,stop:str,ms:u64) -> LinuxVerifyCapture needs {std.sys.Process,std.sys.Fs,std.sys.Clock} {
+priv fn linux_verify_stopping(stop:str,owner_stop:str) -> bool needs {std.sys.Fs} {
+    (std.sys.Fs.exists(stop)??true) || (!owner_stop.is_empty() && (std.sys.Fs.exists(owner_stop)??true))
+}
+
+priv fn linux_verify_capture(args:Vec<str>,stop:str,ms:u64,owner_stop:str="") -> LinuxVerifyCapture needs {std.sys.Process,std.sys.Fs,std.sys.Clock} {
     if args.is_empty() || ms==0 || ms>LINUX_VERIFY_MAX_MS {return LinuxVerifyCapture {}}
-    if std.sys.Fs.exists(stop)??true {return LinuxVerifyCapture {state:"stopped"}}
+    if linux_verify_stopping(stop,owner_stop) {return LinuxVerifyCapture {state:"stopped"}}
     let cmd=std.sys.argv_command(args)
     cmd.env=.Some(["PATH=/usr/bin:/bin","LANG=C"])
     std.sys.in_dir(mut cmd,"/")
@@ -88,7 +92,7 @@ priv fn linux_verify_capture(args:Vec<str>,stop:str,ms:u64) -> LinuxVerifyCaptur
     let exited:Option<std.sys.Exit>=.None
     let state=""
     while state.is_empty() {
-        if std.sys.Fs.exists(stop)??true {state="stopped";break}
+        if linux_verify_stopping(stop,owner_stop) {state="stopped";break}
         if std.sys.Clock.now()>=until {state="timed_out";break}
         if out.len()+err.len()>LINUX_VERIFY_CAPTURE {state="truncated";break}
         if !out_eof {out_eof=(child.read_stdout_within(mut out,20000000)??1)==0}
@@ -99,7 +103,7 @@ priv fn linux_verify_capture(args:Vec<str>,stop:str,ms:u64) -> LinuxVerifyCaptur
         if out_eof && err_eof {std.sys.Clock.sleep(std.time.millis(10))}
     }
     child.abort()
-    if state=="exited" && (std.sys.Fs.exists(stop)??true) {state="stopped"}
+    if state=="exited" && (linux_verify_stopping(stop,owner_stop)) {state="stopped"}
     let code=if state=="exited" && exited is .Some(x) {match x {.Code {code:n}=>n.to_i64(), _=>-1}} else {-1}
     LinuxVerifyCapture {state,exit:code,stdout:if out.len()<=LINUX_VERIFY_CAPTURE {out.to_str()??""} else {""},stdout_hash:std.enc.hex_str(std.crypto.sha256(out.view_of())),stderr_hash:std.enc.hex_str(std.crypto.sha256(err.view_of()))}
 }
@@ -174,9 +178,10 @@ priv fn linux_verify_manifest_ok(dir:str,package:str) -> bool needs {std.sys.Fs}
 /// materialized input is mounted read-only. A caller may only stop its own
 /// directory, which the command cannot see. No receipt/transport/owner grant
 /// integration is activated here.
-fn linux_host_verify(job:str,toolchain:str,package:str,token:str,kind:str,ms:u64) -> LinuxVerifyResult needs {std.sys.Process,std.sys.Fs,std.sys.Clock} {
+fn linux_host_verify(job:str,toolchain:str,package:str,token:str,kind:str,ms:u64,owner_stop:str="") -> LinuxVerifyResult needs {std.sys.Process,std.sys.Fs,std.sys.Clock} {
     let parked=LinuxVerifyResult {kind:kind.clone(),job_token:token.clone(),problem:"Trusted Linux verifier capability or exact fresh input is unavailable."}
     if std.os.macos() || !workflow_digest_ok(token) || !one_of(["check","lint","test"],kind) || ms==0 || ms>LINUX_VERIFY_MAX_MS || (!package.is_empty() && !safe_path(package)) {return parked}
+    if !owner_stop.is_empty() && owner_stop!="${std.path.parent(job)??""}/stop" {return parked}
     if !job.starts_with("/") || (std.path.file_name(job)??"")!=".verify-$token" || (std.sys.Fs.resolve(job)??"")!=job {return LinuxVerifyResult {problem:"Exact owned verifier job path mismatch.",..parked}}
     let input="$job/input"
     if (std.sys.Fs.resolve(input)??"")!=input || toolchain.starts_with("$job/") || input.starts_with("$toolchain/") {return LinuxVerifyResult {problem:"Exact isolated input path mismatch.",..parked}}
@@ -193,9 +198,9 @@ fn linux_host_verify(job:str,toolchain:str,package:str,token:str,kind:str,ms:u64
     // the mount and never visible or writable by a test.
     std.sys.Fs.create_dir("$job/used")??return LinuxVerifyResult {problem:"Verifier job attempt already claimed or unavailable.",..parked}
     let stop="$job/stop"
-    let probe=linux_verify_capture(linux_verify_argv(input,toolchain,package,token,kind,true),stop,5000)
+    let probe=linux_verify_capture(linux_verify_argv(input,toolchain,package,token,kind,true),stop,5000,owner_stop)
     if probe.state!="exited" || probe.exit!=0 {return LinuxVerifyResult {status:if probe.state=="stopped" {"stopped"} else {"parked"},exit:probe.exit,stdout_hash:probe.stdout_hash.clone(),stderr_hash:probe.stderr_hash.clone(),problem:"Actual isolated verifier capability probe failed (${probe.state}, exit ${probe.exit}). No host fallback.",..parked}}
-    let c=linux_verify_capture(linux_verify_argv(input,toolchain,package,token,kind,false),stop,ms)
+    let c=linux_verify_capture(linux_verify_argv(input,toolchain,package,token,kind,false),stop,ms,owner_stop)
     if !linux_verify_toolchain(toolchain) {return LinuxVerifyResult {problem:"Trusted compiler changed during verification.",..parked}}
     linux_verify_result(kind,token,c)
 }
