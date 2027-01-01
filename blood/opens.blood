@@ -230,10 +230,14 @@ fn workspace_sha(text: str) -> bool {
 
 /// A work request targets exactly the visible repository and revision. Review
 /// and fix are separate tasks, and neither sends a GitHub write by itself.
-fn workspace_work(mut db: bsqlite.Database,mut s: State,project: u64,url: str,head: str,base: str,fix: bool,observed:Option<Reply>=.None) needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { bsqlite.Error } {
+fn workspace_work(mut db: bsqlite.Database,mut s: State,project: u64,url: str,head: str,base: str,fix: bool,observed:Option<Reply>=.None,expected_actor:str="",expected_model:str="",expected_dir:str="",expected_selection:u64=0) needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { bsqlite.Error } {
     let _=sync(mut db,mut s)?
     s.now=unix_now()
     let i=for n in 0..s.projects.len() { if s.projects[n].id==project && s.projects[n].gone_as==0 { break n } } else { s.view.notice="The project is no longer active."; return }
+    // Re-read the clicked scope after sync as well as in the desktop poller.
+    // A background team/project change must not substitute another agent or
+    // another checkout while the asynchronous live pin is being returned.
+    if !expected_actor.is_empty() && (s.project>=s.projects.len() || s.projects[s.project].id!=expected_selection || s.projects[i].directory!=expected_dir || picked(s)!=expected_model || (if fix {able(s,s.projects[i])} else {project_reviewer(s,s.projects[i])})!=expected_actor) {s.view.notice="The project or agent changed while checking GitHub. Request the exact work again.";return}
     let row: Option<OpenPull>=.None
     for x in s.opens {
         if x.project!=project || x.dir!=s.projects[i].directory || workspace_stale(s,x) { continue }
@@ -579,6 +583,8 @@ test "workspace filters duplicate repositories, closed and draft rows and refuse
         }
         let _=sync(mut db,mut s)?
         assert s.projects[0].tasks.is_empty() && s.projects[0].runs.is_empty()
+        workspace_work(mut db,mut s,1,open.url,head,base,true,.Some(got.clone()),"Different actor",picked(s),repo,s.projects[s.project].id)?
+        assert s.view.notice.contains("agent changed") && s.projects[0].tasks.is_empty()
         workspace_work(mut db,mut s,1,open.url,head,base,true,.Some(got.clone()))?
         let _=sync(mut db,mut s)?
         assert s.projects[0].tasks.len()==1 && s.projects[0].tasks[0].base=="pull/1/$head/$base"

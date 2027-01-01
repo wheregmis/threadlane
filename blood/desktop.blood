@@ -883,7 +883,7 @@ fn poll_review(mut db: bsqlite.Database, mut s: State, mut child: Option<std.sys
     s.pending_review = .None
     let got = Reply { status, output: std.text.from_utf8_lossy(out.view_of()) }
     if q.workspace is .Some(pin) {
-        workspace_work(mut db,mut s,q.project,q.url,pin.head,pin.base,pin.fix,.Some(got))?
+        workspace_work(mut db,mut s,q.project,q.url,pin.head,pin.base,pin.fix,.Some(got),q.name,q.model,q.dir,pin.selected)?
         let _=sync(mut db,mut s)?
         return true
     }
