@@ -837,7 +837,8 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
     refresh_repair_notice(mut s)
 }
 
-struct PendingReview { url: str, project: u64, dir: str, name: str, model: str, until: u64, news_task: u64 = 0, news_key: str = "" }
+struct WorkspaceReviewPin {head:str,base:str,fix:bool,selected:u64}
+struct PendingReview { url: str, project: u64, dir: str, name: str, model: str, until: u64, news_task: u64 = 0, news_key: str = "", workspace:Option<WorkspaceReviewPin>=.None }
 
 fn stop_review_lookup(move child: Option<std.sys.IoChild>) needs { std.sys.Process } {
     if move child is .Some(c) { c.abort() }
@@ -849,8 +850,10 @@ fn poll_review(mut db: bsqlite.Database, mut s: State, mut child: Option<std.sys
         stop_review_lookup(std.mem.replace(mut child, .None))
         return false
     }
-    let i = s.project
-    if s.projects[i].id != q.project || s.projects[i].gone_as != 0 || s.projects[i].directory != q.dir || reviewer(s) != q.name || picked(s) != q.model || std.sys.Clock.now() >= q.until {
+    let i=if q.workspace.is_some() {for n in 0..s.projects.len() {if s.projects[n].id==q.project {break n}} else {s.projects.len()}} else {s.project}
+    let same_selection=if q.workspace is .Some(pin) {s.project<s.projects.len() && s.projects[s.project].id==pin.selected} else {true}
+    let name=if i>=s.projects.len() {""} else if q.workspace is .Some(pin) && pin.fix {able(s,s.projects[i])} else {project_reviewer(s,s.projects[i])}
+    if i>=s.projects.len() || !same_selection || s.projects[i].id!=q.project || s.projects[i].gone_as!=0 || s.projects[i].directory!=q.dir || name!=q.name || picked(s)!=q.model || std.sys.Clock.now()>=q.until {
         stop_review_lookup(std.mem.replace(mut child, .None))
         s.pending_review = .None
         s.view.notice = "The review timed out or its project or reviewer changed. Request it again."
@@ -879,6 +882,11 @@ fn poll_review(mut db: bsqlite.Database, mut s: State, mut child: Option<std.sys
     c.abort()
     s.pending_review = .None
     let got = Reply { status, output: std.text.from_utf8_lossy(out.view_of()) }
+    if q.workspace is .Some(pin) {
+        workspace_work(mut db,mut s,q.project,q.url,pin.head,pin.base,pin.fix,.Some(got))?
+        let _=sync(mut db,mut s)?
+        return true
+    }
     let source: Option<Pull>=.None
     if q.news_task>0 {
         let _=sync(mut db,mut s)?
