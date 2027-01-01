@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import zipfile
 
 SPEC = importlib.util.spec_from_file_location("verify", Path(__file__).with_name("local-release-verify.py"))
 V = importlib.util.module_from_spec(SPEC)
@@ -20,20 +22,55 @@ SPEC.loader.exec_module(V)
 def verify_local_archive(path,prefix,sha,version,temp,env):
     # Locally created owner archive only. Validate all exact member names and
     # types first; then use the Mac system unpacker and native deep signature.
-    expected=dict(V.mac_archive(path.read_bytes(),prefix,sha,version))
+    data=path.read_bytes()
+    normalized=V.mac_archive(data,prefix,sha,version)
+    expected=dict(normalized)
+    # ditto restores canonical AppleDouble records as actual xattrs, not
+    # visible files. Bind their exact payload to the corresponding member.
+    provenance={}
+    app_prefix=prefix.replace("-"," ")+".app/"
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        for rel in list(expected):
+            sidecar=Path(rel)
+            if sidecar.name.startswith("._"):
+                real=str(sidecar.parent/sidecar.name[2:])
+                provenance[real]=V.appledouble_provenance(z.read(app_prefix+rel))
+                del expected[rel]
     dest=temp/prefix
     dest.mkdir(mode=0o700)
     subprocess.run(["/usr/bin/ditto","-x","-k",str(path),str(dest)],check=True,env=env)
     app=dest/(prefix.replace("-"," ")+".app")
     V.require(app.is_dir() and not app.is_symlink(),"Unexpected extracted app")
     files={}
-    for item in app.rglob("*"):
+    observed=set()
+    host_provenance=set()
+    for item in [app,*app.rglob("*")]:
         V.require(not item.is_symlink() and (item.is_dir() or item.is_file()),"Unsupported extracted entry")
+        relative=str(item.relative_to(app))
         if item.is_file():
-            files[str(item.relative_to(app))]=V.digest(item.read_bytes())
-    V.require(files==expected,"Native extracted bundle differs from archive")
+            files[relative]=V.digest(item.read_bytes())
+        attrs=subprocess.check_output(["/usr/bin/xattr",str(item)],env=env,text=True).splitlines()
+        if relative in provenance:
+            V.require(attrs==[V.PROVENANCE_NAME],"Extracted provenance xattr missing or extra attributes present")
+            payload=bytes.fromhex(subprocess.check_output(["/usr/bin/xattr","-px",V.PROVENANCE_NAME,str(item)],env=env,text=True))
+            V.require(payload==provenance[relative],"Extracted provenance payload differs")
+            observed.add(relative)
+        elif attrs==[V.PROVENANCE_NAME]:
+            # macOS can assign its own provenance on extraction, even to every
+            # member of an old archive with no sidecars. It is not archive
+            # evidence; accept only the consistent canonical-size single
+            # host-added attribute, never other metadata or extra members.
+            payload=bytes.fromhex(subprocess.check_output(["/usr/bin/xattr","-px",V.PROVENANCE_NAME,str(item)],env=env,text=True))
+            V.require(len(payload)==V.PROVENANCE_SIZE,"Unexpected host provenance size")
+            host_provenance.add(payload)
+            V.require(len(host_provenance)==1,"Inconsistent host-added provenance")
+        else:
+            V.require(not attrs,"Unexpected extracted extended attributes")
+    V.require(files==expected and observed==set(provenance),"Native extracted bundle differs from archive")
     subprocess.run(["/usr/bin/codesign","--verify","--deep","--strict",str(app)],check=True,env=env)
-    return tuple(sorted(files.items()))
+    # Mirror equality includes exact raw AppleDouble metadata.
+    V.require(path.read_bytes()==data,"Local archive changed during native validation")
+    return normalized
 
 
 def local_minisign(selected, path, temporary):

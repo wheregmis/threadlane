@@ -1967,7 +1967,13 @@ Nothing moves those credentials to the Mac.
    first attempt, current main, draft and each asset's uploader/ID/hash/size,
    exact Linux workflow/run/jobs/artifacts, and fixed archive contents and
    embedded source identity and byte equality across both mirrors without executing or unpacking archive files onto
-   the runner. Apple signature validation is owner-local, not a hosted Linux
+   the runner. The fixed Mac member list allows only canonical AppleDouble
+   sidecars for existing members, containing a sole provenance xattr and no
+   resource fork or additional metadata. Their raw bytes must match across
+   mirrors. The local Mac checks the restored xattr payloads and native code
+   signatures without stripping metadata. macOS may assign its own consistent
+   provenance to otherwise unannotated extracted members; this is not archive
+   evidence and no other unexpected attributes are allowed. Apple signature validation is owner-local, not a hosted Linux
    signature attestation. No release key is available to verification. A read-token
    restriction, missing digest, stale main or other discrepancy refuses; do
    not make the draft public or relax repository permissions as a workaround.
