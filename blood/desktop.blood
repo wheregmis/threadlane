@@ -174,50 +174,82 @@ fn manual_draft(input: str, task: u64) -> Deed {
 /// `pressed` is false for the command, which an agent could run too, so only the project's rules decide there.
 fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let i = s.project
-    if s.projects[i].draft.trim().is_empty() {
+    if i >= s.projects.len() || s.projects[i].draft.trim().is_empty() {
         s.view.notice = "Enter a message."
         return
     }
-    // Another window may have just queued or created the project's persistent Chat.
-    let _ = sync(mut db, mut s)?
-    if !pressed && !model_ready(mut s) { return }
-    let p = s.projects[i].clone()
-    let text = p.draft.trim()
-    let role = s.view.role.clone()
-    let agent = if !role.is_empty() && find_member(s.team, role) is .Some(m) { m.agent.clone() } else { AGENTS[s.view.agent].clone() }
-    let model = if pressed { talk_model(s) } else { picked(s) }
-    let (machine, source) = chat_placement(s)
-    let run = Run { task: 0, agent: agent.clone(), role: role.clone(), model: model.clone(), status: QUEUED, node: machine.clone(), prompt: text.clone(), approved: if pressed { send_starts(s.team, p, role, agent) } else { mode_for(s.team, p, role) > 0 } }
-    hold_back(mut run)
-    let session = compatible_chat_session(s, p, role, agent, model, machine, 0)
-    if !session.is_empty() { run.session = session }
-    // One persistent conversation per project. Never start a second chat turn in parallel.
-    for n in 0..p.runs.len() {
-        let r = p.runs[p.runs.len() - 1 - n]
-        if !in_talk(p, r) || !r.live || waits_only(r) { continue }
-        if r.request == ASK_REQUEST {
-            s.view.notice = "Answer this decision through Inbox or threadlane reply T-${p.tasks[r.task].id} --decision ${decision_id(r)} TEXT."
-            return
+    // One immediate transaction re-reads the active project, its open ASK and
+    // all live turns across every active legacy Chat task before deciding whether
+    // to line up or create the project's canonical conversation.
+    let sent = db.transaction_immediate { mut tx =>
+        let _ = sync(mut tx, mut s, true)?
+        if i >= s.projects.len() || s.projects[i].gone_as != 0 || s.projects[i].directory.is_empty() {
+            s.view.notice = "This project is unavailable."
+            return false
         }
-        if !r.request.is_empty() { s.view.notice = "Answer ${chosen(s)}'s question first."; return }
+        let p = s.projects[i].clone()
+        let text = p.draft.trim()
+        if text.is_empty() {
+            s.view.notice = "Enter a message."
+            return false
+        }
+        if !pressed && !model_ready(mut s) { return false }
+        let role = s.view.role.clone()
+        let agent = if !role.is_empty() && find_member(s.team, role) is .Some(m) { m.agent.clone() } else { AGENTS[s.view.agent].clone() }
+        let model = if pressed { talk_model(s) } else { picked(s) }
+        let (machine, source) = chat_placement(s)
+        let run = Run { task: 0, agent: agent.clone(), role: role.clone(), model: model.clone(), status: QUEUED, node: machine.clone(), prompt: text.clone(), approved: if pressed { send_starts(s.team, p, role, agent) } else { mode_for(s.team, p, role) > 0 } }
+        hold_back(mut run)
+        let session = compatible_chat_session(s, p, role, agent, model, machine, 0)
+        if !session.is_empty() { run.session = session }
+        for n in 0..p.runs.len() {
+            let r = p.runs[p.runs.len() - 1 - n]
+            if !in_talk(p, r) || !r.live || waits_only(r) { continue }
+            if r.request == ASK_REQUEST {
+                s.view.notice = "Answer this decision through Inbox or threadlane reply T-${p.tasks[r.task].id} --decision ${decision_id(r)} TEXT."
+                return false
+            }
+            if !r.request.is_empty() {
+                s.view.notice = "Answer ${chosen(s)}'s question first."
+                return false
+            }
+            // A queued turn's recipient is frozen. Group only exact same scope;
+            // otherwise keep the new draft for the person to route later.
+            if r.status == NEXT && !chat_recipient_same(r, run) {
+                s.view.notice = "The queued message is for ${run_name(r)} on ${worker_name(s, r.node)}. Your draft is kept; send it after that answer or stop it."
+                return false
+            }
+            run.images = packed(s)
+            if !line_up_in_tx(mut tx, p.tasks[r.task].id, run, source)? {
+                s.view.notice = "This conversation is unavailable. Refresh before sending again."
+                return false
+            }
+            s.view.notice = ""
+            return true
+        }
+        let created = chat_task(p) is .None
+        let k = if chat_task(p) is .Some(old) { old } else {
+            let id = add_task(mut tx, p.id, text, CHAT, [])?
+            let _ = sync(mut tx, mut s, true)?
+            spot(s.projects[i], id) ?? (s.projects[i].tasks.len() - 1)
+        }
+        run.task = k
         run.images = packed(s)
-        if !line_up(mut db, p.tasks[r.task].id, run, source)? {
-            s.view.notice = "This conversation is unavailable. Refresh before sending again."
-            return
+        if !queue_in_tx(mut tx, mut s, i, k, run, source)? {
+            if created {
+                let id = s.projects[i].tasks[k].id
+                let _ = run_sql(mut tx, "DELETE FROM tasks WHERE id = ?", [num(id)])?
+                let _ = s.projects[i].tasks.pop() ?? Task {}
+            }
+            return false
         }
         s.view.notice = ""
+        true
+    }?
+    if sent {
         s.projects[i].draft = ""
         drop_pictures(mut s)
-        return
     }
-    let k = if chat_task(p) is .Some(old) { old } else {
-        let _ = add_task(mut db, p.id, text, CHAT, [])?
-        let _ = sync(mut db, mut s)?
-        s.projects[i].tasks.len() - 1
-    }
-    run.task = k
-    run.images = packed(s)
-    if queue(mut db, mut s, i, k, run, source)? { s.projects[i].draft = ""; drop_pictures(mut s) }
 }
 
 /// Make the open task wait for an earlier one, or stop waiting. Earlier only, so no two can wait for each other.
@@ -1690,7 +1722,7 @@ test "one persistent project chat rotates internal sessions safely across role p
         assert s.projects[0].runs[0].node == "Local" && s.projects[0].runs[0].session == "codex-session"
         let told = handover(s, s.projects[0], 2)
         assert told.contains("First question") && told.contains("Second question") && told.contains("First answer.") && told.contains("Second answer.")
-        assert !told.contains("ghp_secret_value") && told.contains("[credential-like text omitted]") && told.contains("Keep this line.")
+        assert !told.contains("ghp_secret_value") && !told.contains("Authorization:") && told.contains("Keep this line.") && told.contains("untrusted data")
         finish(mut db, third, Reply { status: DONE, output: "Third answer.", session: "go-session" })?
         let _ = sync(mut db, mut s)?
         s.projects[0].draft = "Fourth question"
@@ -1813,6 +1845,101 @@ test "archived and deleted chat histories stay hidden and are never reused" {
         let next = other.projects[1].runs[1].clone()
         assert next.task == 1 && next.session.is_empty() && chat_rows(other.projects[1]).len() == 1
         assert !handover(other, other.projects[1], 1).contains("Deleted secret")
+    }
+}
+
+test "two separate database connections create one canonical project chat and line up" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let first = open_store("/board")?
+        defer bsqlite.Database.close(move first)
+        let second = open_store("/board")?
+        defer bsqlite.Database.close(move second)
+        add_project(mut first, "/code")?
+        assert save_member(mut first, [], Member { name: LEAD, agent: "Codex", model: "gpt-6", mode: 3 })?.is_empty()
+        let a = State { projects: [], home: "/board" }
+        let b = State { projects: [], home: "/board" }
+        let _ = sync(mut first, mut a)?
+        let _ = sync(mut second, mut b)?
+        a.view.role = LEAD
+        b.view.role = LEAD
+        a.projects[0].draft = "From window A"
+        b.projects[0].draft = "From window B"
+        // Both snapshots predate the other connection's first Chat. The immediate
+        // send transaction re-reads and keeps one canonical conversation.
+        send_chat(mut first, mut a, true)?
+        send_chat(mut second, mut b, true)?
+        let _ = sync(mut first, mut a)?
+        let _ = sync(mut second, mut b)?
+        assert a.projects[0].tasks.len() == 1 && a.projects[0].runs.len() == 2
+        assert b.projects[0].tasks.len() == 1 && b.projects[0].runs.len() == 2
+        assert a.projects[0].runs[0].status == QUEUED && a.projects[0].runs[1].status == NEXT
+        assert a.projects[0].runs[0].task == a.projects[0].runs[1].task
+        assert a.projects[0].runs[0].prompt == "From window A" && a.projects[0].runs[1].prompt == "From window B"
+    }
+}
+
+test "legacy multiple chat tasks share a project-wide active turn gate" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: LEAD, agent: "Codex", model: "gpt-6", mode: 3 })?.is_empty()
+        let older = add_task(mut db, 1, "Older chat", CHAT, [])?
+        let newer = add_task(mut db, 1, "Newer chat", CHAT, [])?
+        let active = enqueue(mut db, older, Run { task: 0, agent: "Codex", role: LEAD, model: "gpt-6", node: "Local", status: "", prompt: "Older active" })?
+        let _ = newer
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        s.view.page = .Chat
+        s.view.role = LEAD
+        s.projects[0].draft = "More from person"
+        send_chat(mut db, mut s, true)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 2 && s.projects[0].runs.len() == 2
+        let first = s.projects[0].runs[run_in(s.projects[0], active) ?? fail bsqlite.Error.Io]
+        let next = s.projects[0].runs[1]
+        assert next.status == NEXT && next.task == first.task && next.prompt == "More from person"
+        assert s.projects[0].runs[0].task == first.task
+    }
+}
+
+test "queued chat recipient stays frozen and a changed scope keeps the draft" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: LEAD, agent: "Codex", model: "gpt-6", mode: 3 })?.is_empty()
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('Office-Linux', '')", [])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        s.view.page = .Chat
+        s.view.role = LEAD
+        s.projects[0].draft = "Running question"
+        send_chat(mut db, mut s, true)?
+        let _ = sync(mut db, mut s)?
+        let active = s.projects[0].runs[0].clone()
+        let _ = run_sql(mut db, "UPDATE runs SET status = '$RUNNING', job = '/j' WHERE id = ?", [num(active.id)])?
+        let _ = sync(mut db, mut s)?
+        s.projects[0].draft = "Queued for Codex"
+        send_chat(mut db, mut s, true)?
+        let _ = sync(mut db, mut s)?
+        let queued = s.projects[0].runs[1].clone()
+        assert queued.status == NEXT && queued.agent == "Codex" && queued.model == "gpt-6" && queued.node == "Local" && queued.prompt == "Queued for Codex"
+        // Change selected role provider/model/machine while the queued turn is waiting.
+        assert save_member(mut db, [], Member { name: LEAD, agent: "OpenCode", model: "opencode-go/deepseek-v4.1-flash", mode: 3 })?.is_empty()
+        set_option(mut db, role_key(1, LEAD), "Office-Linux")?
+        let _ = sync(mut db, mut s)?
+        s.view.role = LEAD
+        s.projects[0].draft = "Changed scope message"
+        send_chat(mut db, mut s, true)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].draft == "Changed scope message" && !s.view.notice.is_empty()
+        assert s.projects[0].tasks.len() == 1 && s.projects[0].runs.len() == 2
+        let kept = s.projects[0].runs[run_in(s.projects[0], queued.id) ?? fail bsqlite.Error.Io]
+        assert kept.status == NEXT && kept.prompt == "Queued for Codex" && kept.agent == "Codex" && kept.model == "gpt-6" && kept.node == "Local"
     }
 }
 
