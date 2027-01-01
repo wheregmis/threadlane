@@ -269,7 +269,8 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
     let inventory=r.routine>0 && r.prompt.contains(INVENTORY_FORM)
     if !night && !r.stop && reply.status.starts_with("Failed") {
         let a = if inventory {match read_inventory_answer(reply.output,s.team) {.Ok(ok)=>move ok,.Err(e)=>Answer {message:reply.output.clone(),plan:Plan {},problem:e}}} else {read_plan(reply.output, s.team)}
-        if a.problem.is_empty() && a.plan.owner && !a.plan.interactive && just_asks(a.plan) && hold(mut db, s, r, dir, reply, a, WAITING)? { return }
+        let attempted=inventory && (a.message.starts_with("{") || a.message.starts_with("```json") || a.message.contains("\n```json") || a.message.contains("\n{"))
+        if (!attempted || inventory_report(a.message).is_some()) && a.problem.is_empty() && a.plan.owner && !a.plan.interactive && just_asks(a.plan) && hold(mut db, s, r, dir, reply, a, WAITING)? { return }
     }
     if reply.status == DONE {
         let a = if inventory {
