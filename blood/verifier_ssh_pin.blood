@@ -243,7 +243,18 @@ test "verifier pins an actual already trusted direct SSH identity and refuses ch
         assert !file.is_empty() && std.sys.Fs.read_text(file)?==key
         let mode=std.sys.Fs.lstat(file)?
         assert mode.mode & 0o077u16==0
-        assert verifier_pinned_cmd(home,p,"office","--verify-stdio").is_some()
+        let pinned=verifier_pinned_cmd(home,p,"office","--verify-stdio") ?? fail bsqlite.Error.Corrupt
+        assert pinned.args.contains("/dev/null") && pinned.args.contains("StrictHostKeyChecking=yes") && pinned.args.contains("GlobalKnownHostsFile=none")
+        assert pinned.args.contains("ForwardAgent=no") && pinned.args.contains("ProxyCommand=none") && pinned.args.contains("ControlMaster=no")
+        // Ask OpenSSH itself to parse the exact verifier command without
+        // establishing any network connection.
+        let argv=["/usr/bin/ssh","-G"].to_vec()
+        for arg in pinned.args {argv.push(arg.clone())}
+        let inspect=std.sys.argv_command(argv)
+        inspect.stdout=.Capture;inspect.stderr=.Capture
+        let resolved=execute(inspect)
+        assert resolved.status==DONE && resolved.output.contains("hostname 127.0.0.1") && resolved.output.contains("user fixture") && resolved.output.contains("port 2222")
+        assert resolved.output.contains("hostkeyalgorithms ssh-ed25519") && resolved.output.contains("userknownhostsfile $file")
         assert execute(std.sys.argv_command(["/usr/bin/ssh-keygen","-H","-f",known.clone()])).status==DONE
         let hashed=verifier_resolve_pin(endpoint) ?? fail bsqlite.Error.Corrupt
         assert std.json.encode(p)==std.json.encode(hashed)

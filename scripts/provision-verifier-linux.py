@@ -93,20 +93,26 @@ def main():
     # Compile only from the matching trusted source, not from a project or
     # workflow input. Install atomically; never replace an existing helper
     # directory that a supervisor might be using.
-    if not folder.exists():
-        with tempfile.TemporaryDirectory(prefix=".build-", dir=reader_root) as temp:
-            dest = Path(temp)
-            reader = SOURCE / "blood" / "host-git-linux"
-            for name, flags, source in [
-                ("threadlane-git-launcher", [], "launcher.c"),
-                ("threadlane-guard.so", ["-shared", "-fPIC"], "guard.c"),
-            ]:
-                run("/usr/bin/cc", "-O2", "-Wall", "-Wextra", "-Werror", *flags,
-                    str(reader / source), "-o", str(dest / name))
-                (dest / name).chmod(0o700)
-                with (dest / name).open("rb") as file:
-                    os.fsync(file.fileno())
-            sync_dir(dest)
+    with tempfile.TemporaryDirectory(prefix=".build-", dir=reader_root) as temp:
+        dest = Path(temp)
+        reader = SOURCE / "blood" / "host-git-linux"
+        names = ["threadlane-git-launcher", "threadlane-guard.so"]
+        for name, flags, source in [
+            (names[0], [], "launcher.c"),
+            (names[1], ["-shared", "-fPIC"], "guard.c"),
+        ]:
+            run("/usr/bin/cc", "-O2", "-Wall", "-Wextra", "-Werror", *flags,
+                str(reader / source), "-o", str(dest / name))
+            (dest / name).chmod(0o700)
+            with (dest / name).open("rb") as file:
+                os.fsync(file.fileno())
+        sync_dir(dest)
+        if os.path.lexists(folder):
+            private_dir(folder)
+            for name in names:
+                if digest(folder / name) != digest(dest / name):
+                    raise ValueError("Existing exact-build helper differs from the trusted source build")
+        else:
             dest.rename(folder)
             sync_dir(reader_root)
     private_dir(folder)

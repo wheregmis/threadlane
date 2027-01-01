@@ -126,7 +126,10 @@ and blocks another attempt until safely reconciled. No automatic retry is
 enabled. Process limits are per applicable real UID, not aggregate per-job
 CPU, memory, or worker-wide availability guarantees.
 
-Stored exact approvals and station tombstones are private and bounded; never
-delete a live or unknown journal to enable another attempt. Version-matched
+Stored exact approvals and station tombstones are private and bounded; the
+initial station caps retained nonce records at 128. At capacity, the station
+refuses another attempt or profile replacement until a separate safe owner-led
+archival/rekey/reset procedure is available. Never delete a live, unknown, or
+spent nonce journal to enable another attempt. Version-matched
 desktop, Linux worker and phone builds are required for this release; the
 owner verification action is native desktop only.
