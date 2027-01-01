@@ -647,10 +647,13 @@ priv fn merged_review_observation(p:Project,k:u64,found:Vec<Pull>,pr:GithubPull,
     // a final no-change retest. The usual unpushed detector also compares
     // the most recent saved work diff with what was published.
     if p.runs.any(|run| run.task==k && !run.publish && run.id>sent && (run.stop || run.status!=DONE || unfinished(run))) {return false}
+    // A current exact source on one copy says nothing about a different
+    // newer copy's unpublished changes. Do not hide that separate work.
+    if p.runs.any(|run| run.task==k && !run.publish && run.id>sent && !run.changes.is_empty() && !advisory(run.delegated) && !same_copy(run,author)) {return false}
     if !exact {
         let published=""
         for run in p.runs {if run.task==k && !run.publish && run.id<sent && same_copy(run,author) && !run.changes.is_empty() && !advisory(run.delegated) {published=run.changes.clone()}}
-        for run in p.runs {if run.task==k && !run.publish && run.id>sent && !run.changes.is_empty() && !advisory(run.delegated) && (!same_copy(run,author) || run.changes!=published) {return false}}
+        for run in p.runs {if run.task==k && !run.publish && run.id>sent && !run.changes.is_empty() && !advisory(run.delegated) && run.changes!=published {return false}}
     }
     true
 }
@@ -726,9 +729,9 @@ test "a terminal owned PR moves the task display to Merged without releasing req
         find_pulls(mut db)?
         let pull=Pull {task,url:url.clone(),state:"MERGED",words:"Merged"}
         store_pull(mut db,pull)?
-        let pr=GithubPull {number:7,url:url.clone(),state:"MERGED",headRefOid:head.clone(),baseRefOid:base.clone(),baseRefName:"main",headRefName:branch(tree),headRepository:repo,isCrossRepository:false,meta_at:unix_now()}
+        let pr=GithubPull {number:7,url:url.clone(),state:"MERGED",headRefOid:head.clone(),baseRefOid:base.clone(),baseRefName:"main",headRefName:branch(tree),headRepository:"acme/repo",isCrossRepository:false,meta_at:unix_now()}
         std.sys.Fs.make_dir_all(cache_dir(home))?
-        assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo,rows:[pr.clone()]}))
+        assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo:"acme/repo",rows:[pr.clone()]}))
         let s=State {home:home.clone(),projects:[]}
         let _=sync(mut db,mut s)?
         let p=s.projects[0]
@@ -749,20 +752,26 @@ test "a terminal owned PR moves the task display to Merged without releasing req
         shown.task=.Some(k)
         scene.invalidate();let _=scene.step_with(shown,mut sh,ui.OutlineText {},draw)
         assert visible_copy(scene,"GitHub confirms the task-owned PR merged.",1600.0,1100.0)
+        let crossed=p.clone()
+        crossed.runs.push(Run {id:published+1,task:k,agent:"Codex",node:"Other worker",tree:"T-$task-other",status:DONE,changes:"Unpublished separate-copy work"})
+        let returned=Run {id:published+2,task:k,agent:"Codex",node:"Worker",tree:tree.clone(),status:DONE,changes:"Original patch"}
+        crossed.tasks[k].review_link=.Some(AutoReviewOutcome {run:returned.id,author_digest:review_author_digest(returned),..link.clone()})
+        crossed.runs.push(returned)
+        assert !merged_review_observation(crossed,k,[pull.clone()],pr,repo)
         // An externally updated exact public head may have an old local
         // review link. This is terminal PR display only, not a new verdict.
-        assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo,rows:[GithubPull {headRefOid:later.clone(),..pr.clone()}]}))
+        assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo:"acme/repo",rows:[GithubPull {headRefOid:later.clone(),..pr.clone()}]}))
         let _=sync(mut db,mut s)?
         assert s.merged_review_tasks==[task] && !finished(s.projects[0],k)
         assert option_of(s,link_key)==saved
         // Unknown/partial metadata, a closed-not-merged or open PR, changed
         // ownership and malformed head cannot establish the observation.
         for bad in [GithubPull {state:"CLOSED",..pr.clone()},GithubPull {state:"OPEN",..pr.clone()},GithubPull {headRefOid:"",..pr.clone()},GithubPull {meta_at:0,..pr.clone()},GithubPull {meta_problem:"stale",..pr.clone()},GithubPull {headRefName:"unrelated",..pr.clone()},GithubPull {headRepository:"other/repo",..pr.clone()},GithubPull {isCrossRepository:true,..pr.clone()}] {
-            assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo,rows:[bad]}))
+            assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo:"acme/repo",rows:[bad.clone()]}))
             let _=sync(mut db,mut s)?
             assert s.merged_review_tasks.is_empty() && task_displays(s.projects[0],unix_now(),s)[k].status=="In review · blocked"
         }
-        assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo,rows:[GithubPull {headRefOid:later.clone(),..pr.clone()}]}))
+        assert save_projects(cache_path(home,repo),std.json.encode(GithubCache {repo:"acme/repo",rows:[GithubPull {headRefOid:later.clone(),..pr.clone()}]}))
         let _=sync(mut db,mut s)?
         let actual=GithubPull {headRefOid:later.clone(),..pr.clone()}
         assert !merged_review_observation(s.projects[0],k,[pull.clone(),Pull {task,url:"https://github.com/acme/repo/pull/8",state:"MERGED"}],actual,repo)
