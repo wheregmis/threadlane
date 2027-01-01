@@ -158,6 +158,34 @@ def regular_zip(z, wanted):
     return out
 
 
+# Canonical AppleDouble records currently emitted by ditto for the sole
+# macOS provenance xattr. Accept no resource fork, Finder flags, additional
+# attributes (including quarantine), trailing bytes, or other format.
+PROVENANCE_NAME = "com.apple.provenance"
+PROVENANCE_SIZE = 11
+APPLEDOUBLE_SIZE = 163
+APPLEDOUBLE_PREFIX = (
+    struct.pack(">II16sH",0x00051607,0x00020000,b"Mac OS X        ",2) +
+    struct.pack(">III",9,50,113) + struct.pack(">III",2,APPLEDOUBLE_SIZE,0) +
+    bytes(34) +
+    struct.pack(">4sIIIIIIIHH",b"ATTR",0,APPLEDOUBLE_SIZE,152,PROVENANCE_SIZE,0,0,0,0,1) +
+    struct.pack(">IIHB",152,PROVENANCE_SIZE,0,len(PROVENANCE_NAME)+1) +
+    PROVENANCE_NAME.encode()+b"\0"
+)
+
+
+def appledouble_provenance(data):
+    require(len(data)==APPLEDOUBLE_SIZE and data.startswith(APPLEDOUBLE_PREFIX),
+            "Unsupported AppleDouble metadata: expected sole canonical provenance")
+    return data[len(APPLEDOUBLE_PREFIX):]
+
+
+def sidecar_name(member):
+    path=member.rstrip("/")
+    parent,leaf=path.rsplit("/",1)
+    return f"{parent}/._{leaf}"
+
+
 def mac_archive(data, prefix, sha, version):
     from io import BytesIO
     app = prefix.replace("-", " ") + ".app/"
@@ -165,7 +193,15 @@ def mac_archive(data, prefix, sha, version):
     files = ["Contents/MacOS/threadlane", "Contents/MacOS/threadlane-phone-relay", "Contents/Resources/Threadlane.icns",
              "Contents/Info.plist", "Contents/_CodeSignature/CodeResources"]
     with zipfile.ZipFile(BytesIO(data)) as z:
-        entries = regular_zip(z, dirs + [app+x for x in files])
+        wanted = dirs + [app+x for x in files]
+        allowed = {sidecar_name(member) for member in wanted if member!=app}
+        extras = [i for i in z.infolist() if i.filename not in wanted]
+        require(len({i.filename for i in extras})==len(extras),"Duplicate Mac archive metadata member")
+        require(all(i.filename in allowed and i.file_size==APPLEDOUBLE_SIZE for i in extras),
+                "Unexpected Mac archive metadata member")
+        entries = regular_zip(z,wanted+[i.filename for i in extras])
+        for i in extras:
+            appledouble_provenance(entries[i.filename])
     info = plistlib.loads(entries[app+"Contents/Info.plist"])
     require(info["CFBundleIdentifier"] == "dev.threadlane.blood" and info["CFBundleExecutable"] == "threadlane"
             and info["CFBundleVersion"] == info["CFBundleShortVersionString"] == version, "Mac bundle identity/version differs")

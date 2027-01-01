@@ -13,6 +13,7 @@ import struct
 import tarfile
 import tempfile
 import unittest
+import warnings
 from unittest.mock import patch
 import zipfile
 
@@ -47,6 +48,16 @@ def mac(prefix,stamp=SHA,relay_suffix=b''):
                       app+"Contents/Resources/Threadlane.icns":b"icon",app+"Contents/_CodeSignature/CodeResources":b"signature",
                       app+"Contents/Info.plist":plistlib.dumps({"CFBundleIdentifier":"dev.threadlane.blood","CFBundleExecutable":"threadlane",
                           "CFBundleVersion":VERSION,"CFBundleShortVersionString":VERSION})},dirs)
+
+
+def mac_sidecars(prefix,metadata):
+    out=io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(mac(prefix))) as original,zipfile.ZipFile(out,"w") as dest:
+        for i in original.infolist():
+            dest.writestr(i,original.read(i))
+        for path,data in metadata:
+            dest.writestr(prefix.replace("-"," ")+".app/"+path,data)
+    return out.getvalue()
 
 
 def linux(prefix,platform,stamp=SHA,icon_suffix=b''):
@@ -185,6 +196,48 @@ class Release(unittest.TestCase):
         receipt["archives"][names[1]]={"sha256":V.digest(changed),"size":len(changed)}
         raw=json.dumps(receipt).encode()
         for i,data,key in [(1,changed,"blood_mac_sha"),(2,raw,"receipt_sha")]:
+            a=self.stage_assets[i];a["digest"]="sha256:"+V.digest(data);a["size"]=len(data)
+            self.downloads["releases/assets/"+str(a["id"])]=data
+            setattr(self.args,key,V.digest(data))
+        with self.assertRaisesRegex(ValueError,"Mac mirror"):
+            V.assemble(self.args)
+        self.assertFalse(self.output.exists())
+
+    def test_appledouble_only_exact_existing_member_and_provenance(self):
+        canonical=V.APPLEDOUBLE_PREFIX+b"01234567890"
+        self.assertEqual(V.appledouble_provenance(canonical),b"01234567890")
+        path="Contents/MacOS/._threadlane"
+        maps={V.mac_archive(mac_sidecars(prefix,[(path,canonical)]),prefix,SHA,VERSION) for prefix in V.PREFIXES}
+        self.assertEqual(len(maps),1)
+        changed=bytearray(canonical);changed[45]=1  # nonempty resource fork descriptor
+        cases=[
+            [("Contents/._unknown",canonical)],
+            [("Contents/../._threadlane",canonical)],
+            [(path,canonical+b"trailing")],
+            [(path,canonical[:-1])],
+            [(path,bytes(changed))],
+            [(path,canonical.replace(b"com.apple.provenance",b"com.apple.quarantine"))],
+            [(path,canonical[:118]+b"\x00\x02"+canonical[120:])],
+            [(path,b"x"*4096)],
+            [(path,canonical),(path,canonical)],
+        ]
+        for metadata in cases:
+            with self.subTest(metadata=[(n,len(d)) for n,d in metadata]),warnings.catch_warnings():
+                warnings.simplefilter("ignore",UserWarning)
+                with self.assertRaises(ValueError):
+                    V.mac_archive(mac_sidecars(V.PREFIXES[0],metadata),V.PREFIXES[0],SHA,VERSION)
+        # Existing official packages omit sidecars and remain compatible.
+        self.assertTrue(V.mac_archive(mac(V.PREFIXES[0]),V.PREFIXES[0],SHA,VERSION))
+
+    def test_appledouble_mirror_payload_mismatch(self):
+        names=V.names(VERSION,"macos-arm64")
+        for prefix,name in zip(V.PREFIXES,names):
+            payload=b"01234567890" if prefix==V.PREFIXES[0] else b"abcdefghijk"
+            self.mac[name]=mac_sidecars(prefix,[("Contents/MacOS/._threadlane",V.APPLEDOUBLE_PREFIX+payload)])
+        receipt=json.loads(self.receipt)
+        receipt["archives"]={name:{"sha256":V.digest(data),"size":len(data)} for name,data in self.mac.items()}
+        raw=json.dumps(receipt).encode()
+        for i,(data,key) in enumerate([(self.mac[names[0]],"mac_sha"),(self.mac[names[1]],"blood_mac_sha"),(raw,"receipt_sha")]):
             a=self.stage_assets[i];a["digest"]="sha256:"+V.digest(data);a["size"]=len(data)
             self.downloads["releases/assets/"+str(a["id"])]=data
             setattr(self.args,key,V.digest(data))
