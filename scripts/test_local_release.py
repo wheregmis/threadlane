@@ -209,5 +209,18 @@ class Release(unittest.TestCase):
         with self.assertRaises(ValueError):V.recheck(self.output,evidence)
         self.assertTrue((self.output/V.VERIFIED).exists())
 
+class LocalTool(unittest.TestCase):
+    def test_explicit_minisign_only_links_literal_executable(self):
+        spec=importlib.util.spec_from_file_location("prepare",Path(__file__).with_name("prepare-local-mac-release.py"))
+        prepare=importlib.util.module_from_spec(spec);spec.loader.exec_module(prepare)
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);selected=root/"verified tool";selected.write_text("fixture");selected.chmod(0o700)
+            temp=root/"private";temp.mkdir()
+            path=prepare.local_minisign(selected,"/usr/bin:/bin",temp)
+            self.assertEqual(path,f"{temp/'minisign-command'}:/usr/bin:/bin")
+            self.assertEqual((temp/"minisign-command/minisign").resolve(),selected.resolve())
+            selected.chmod(0o777)
+            with self.assertRaises(ValueError):prepare.local_minisign(selected,"/usr/bin:/bin",temp)
+
 if __name__=="__main__":
     unittest.main()

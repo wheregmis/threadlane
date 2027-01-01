@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import subprocess
 import tempfile
 
@@ -34,10 +35,27 @@ def verify_local_archive(path,prefix,sha,version,temp,env):
     return tuple(sorted(files.items()))
 
 
+def local_minisign(selected, path, temporary):
+    # The owner may explicitly select an already verified local executable.
+    # Add only that literal command, never the selected directory, to PATH.
+    found=selected or shutil.which("minisign",path=path)
+    V.require(found is not None,"Install minisign or select an already verified local executable with --minisign")
+    tool=Path(found).resolve(strict=True)
+    meta=tool.stat()
+    V.require(stat.S_ISREG(meta.st_mode) and os.access(tool,os.X_OK) and
+              meta.st_uid in (0,os.getuid()) and not meta.st_mode & 0o022,
+              "minisign must resolve to an owner-trusted regular executable")
+    shim=temporary/"minisign-command"
+    shim.mkdir(mode=0o700)
+    (shim/"minisign").symlink_to(tool)
+    return f"{shim}:{path}"
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--blood-archive",type=Path,required=True,help="Official pinned macOS Blood 0.0.28 tar.gz")
     p.add_argument("--output",type=Path,required=True,help="New private directory for logs and successful staged files")
+    p.add_argument("--minisign",type=Path,help="Explicit already verified local minisign executable (no install or PATH change)")
     args=p.parse_args()
     V.require(platform.system()=="Darwin" and platform.machine()=="arm64","Apple silicon Mac required")
     sha,tree,version,relay=V.source()
@@ -64,14 +82,13 @@ def main():
         V.require(len(binaries)==1,"Unexpected official toolchain archive shape")
         blood=binaries[0]
         # No provider credentials, GitHub token or release signer in any local test/build environment.
-        path=f"{blood.parent}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        path=local_minisign(args.minisign,f"{blood.parent}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",tmp)
         env={"PATH":path,"HOME":str(home),"TMPDIR":str(tmp)+"/","LANG":"C","LC_ALL":"C","BLOOD_TOOLCHAIN":"local",
              "BLOOD_CC":"/usr/bin/clang","BLOOD_NO_VERDICT_CACHE":"1","BLOOD_JOBS":"2",
              "BLOOD_CACHE_DIR":str(home/"blood-cache"),"THREADLANE_BLOOD_HOME":str(home/"state"),
              "THREADLANE_SPACES":str(home/"spaces"),"THREADLANE_RELAY_HOME":str(home/"relay"),"GITHUB_SHA":sha}
         for d in (home/"state",home/"spaces",home/"relay",home/".threadlane-worktrees",home/"state/.threadlane-worktrees"):
             d.mkdir(mode=0o700)
-        V.require(shutil.which("minisign",path=path) is not None,"Install minisign before running the isolated fixture gates")
         V.require(subprocess.check_output([str(blood),"--version"],env=env,text=True).startswith("blood 0.0.28 "), "Wrong compiler version")
         package=tmp/"package"
         gates=[

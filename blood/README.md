@@ -1916,6 +1916,11 @@ Nothing moves those credentials to the Mac.
      --output /absolute/private/path/local-mac-package
    ```
 
+   If minisign is not on the standard Mac tool path, add
+   `--minisign /absolute/path/to/already-verified/minisign`. Only that literal
+   owner-trusted executable is linked into the private test PATH; no system
+   installation or global PATH change is made.
+
    A failed check leaves logs, not a successful receipt. The public Mac
    package uses the regular ad-hoc signature. Review the logs and the three
    local SHA-256 values printed by the helper. This is owner-supplied evidence,
