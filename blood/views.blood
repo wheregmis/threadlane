@@ -814,6 +814,22 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+/// The displayed count is for current rows only. A replaced request can retain
+/// exclusions from the preceding plan; never subtract stale or duplicate rows.
+priv fn approval_label(rows: u64, cleared: Vec<u64>) -> str {
+    let excluded = 0u64
+    for n in 0..rows { if cleared.contains(n + 1) { excluded += 1 } }
+    if excluded == 0 { "Approve once" } else { "Approve ${rows-excluded} of $rows" }
+}
+
+test "approval label ignores stale row selections from a replaced request" {
+    assert approval_label(0,[2])=="Approve once"
+    assert approval_label(2,[2,2,9,0])=="Approve 1 of 2"
+    assert approval_label(1,[2,3])=="Approve once"
+    assert approval_label(2,[])=="Approve once"
+    assert approval_label(2,[1,2])=="Approve 0 of 2"
+}
+
 /// An open question with everything that can answer it. Without `many` it stands on its task's page, where the reply box takes words.
 fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
     let job = s.live[at]
@@ -885,7 +901,7 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
             return
         }
         v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
-            if approval(s, job) is .Some(yes) { button(mut v, "Approve once", "checkmark", if cleared.is_empty() { "Approve once" } else { "Approve ${steps.len() - cleared.len()} of ${steps.len()}" }, .Primary, yes.clone()) }
+            if approval(s, job) is .Some(yes) { button(mut v, "Approve once", "checkmark", approval_label(steps.len(), cleared), .Primary, yes.clone()) }
             button(mut v, "Decline", "", "Decline", .Secondary, .Answer(run.id, run.rev, job.request.clone(), false))
             button(mut v, "why", "", if writing { "Cancel" } else { "Say why" }, .Quiet, .Why(name.clone()))
             if !phone(mut v) { more_answers(s, job, mut v) }

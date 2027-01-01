@@ -588,7 +588,7 @@ priv fn host_git_station_matches(r:HostGitReader,mut budget:HostGitBudget,tree:s
     let folder=host_git_file_id(r.root,true)
     let metadata=host_git_file_id(r.common,true)
     let checkout=host_git_file_id(r.work,true)
-    let dotgit=host_git_file_id("${r.work}/.git",false)
+    let dotgit=review_pointer_identity("${r.work}/.git")
     if folder.is_empty() || metadata.is_empty() || checkout.is_empty() || dotgit.is_empty() {return false}
     review_station_digest(r.root,r.common,r.work,folder,metadata,checkout,dotgit,origin,tree)==proof.identity
 }

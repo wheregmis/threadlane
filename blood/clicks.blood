@@ -10,6 +10,17 @@ priv fn look(h: Hand, mut scene: ui.Scene<Msg>, mut sh: ui.Window) needs { ui.Wi
     }
 }
 
+// The desktop calls follow_talk/keep_latest between frames. A test click
+// must see that same scroll position; an accessibility node alone can be
+// outside the actual transcript clip on a compact window or other fonts.
+priv fn look_for_input(mut h:Hand,mut scene:ui.Scene<Msg>,mut sh:ui.Window) needs {ui.WindowHost} {
+    look(h,mut scene,mut sh)
+    if h.s.view.page==.Chat && (h.s.view.jump || h.s.view.back) {
+        keep_latest(mut h.s,mut scene)
+        look(h,mut scene,mut sh)
+    }
+}
+
 /// The middle of the control with this label, the last one in the window if several share it.
 priv fn find_label(scene: ui.Scene<Msg>, label: str, high: f32) -> Option<(f32, f32)> {
     let nodes: Vec<ui.engine.A11yNode> = []
@@ -48,7 +59,7 @@ priv fn send(mut h: Hand, mut scene: ui.Scene<Msg>, ev: ui.Input) {
 
 /// Click a control and let the app act on it, as the window's loop does.
 priv fn tap(mut h: Hand, mut db: bsqlite.Database, mut scene: ui.Scene<Msg>, mut sh: ui.Window, label: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost } {
-    look(h, mut scene, mut sh)
+    look_for_input(mut h,mut scene,mut sh)
     let .Some((x, y)) = find_label(scene, label, h.high) else { return false }
     send(mut h, mut scene, .Move { x, y })
     send(mut h, mut scene, .Down { x, y })
@@ -71,7 +82,7 @@ priv fn handle(mut h: Hand, mut db: bsqlite.Database) needs { std.sys.Fs, std.sy
 }
 
 priv fn write(mut h: Hand, mut db: bsqlite.Database, mut scene: ui.Scene<Msg>, mut sh: ui.Window, label: str, text: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost } {
-    look(h, mut scene, mut sh)
+    look_for_input(mut h,mut scene,mut sh)
     let .Some((x, y)) = find_label(scene, label, h.high) else { return false }
     send(mut h, mut scene, .Down { x, y })
     send(mut h, mut scene, .Up { x, y })
@@ -636,6 +647,19 @@ test "the window's loop scrolls Chat to its end" {
     }
 }
 
+// Use real wheel input to expose a control before clicking it. The same
+// narrow viewport must work with platform-dependent text metrics.
+priv fn reveal_approval(mut h:Hand,mut scene:ui.Scene<Msg>,mut sh:ui.Window,label:str,width:f32,dy:f32) -> bool needs {ui.WindowHost} {
+    for _ in 0..36u64 {
+        look(h,mut scene,mut sh)
+        if visible_copy(scene,label,width,h.high) && find_label(scene,label,h.high).is_some() {return true}
+        send(mut h,mut scene,.Move {x:600.0,y:300.0})
+        send(mut h,mut scene,.Wheel {x:600.0,y:300.0,dy,precise:true})
+    }
+    let _=dbg("Could not reveal approval control $label after wheel input.")
+    false
+}
+
 test "project approval switches persist independently and the space maximum limits Auto" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
@@ -650,6 +674,7 @@ test "project approval switches persist independently and the space maximum limi
         let scene = ui.Scene.open<Msg>(4096, 1000.0, h.high)
         for i in 0..AUTO_FEATURES.len() {
             assert auto_enabled(h.s, 1, AUTO_FEATURES[i])
+            assert reveal_approval(mut h,mut scene,mut sh,AUTO_LABELS[i],1000.0,140.0)
             assert tap(mut h, mut db, mut scene, mut sh, AUTO_LABELS[i])
             let _ = sync(mut db, mut h.s)?
             assert !auto_enabled(h.s, 1, AUTO_FEATURES[i])
@@ -661,6 +686,7 @@ test "project approval switches persist independently and the space maximum limi
         // The project says what limits it, and leads to where that is set.
         h.s.view.page = .Approvals
         h.s.view.settings_tab = 0
+        assert reveal_approval(mut h,mut scene,mut sh,"Change maximum",1000.0,-140.0)
         assert tap(mut h, mut db, mut scene, mut sh, "Change maximum") && h.s.view.page == .Settings && h.s.view.settings_tab == 1
     }
 }

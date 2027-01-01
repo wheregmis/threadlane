@@ -836,7 +836,10 @@ require manual retry. Changed workflow definitions require fresh authorization.
 Normal run approvals, worker placement, capacity and quota gates still apply.
 Final independent review, publication, merge and release remain manual. Turning
 automation off prevents new queue entries, not those already queued. Imported
-or recovered copies cannot inherit an automatic progression grant. Nothing
+or recovered copies cannot inherit an automatic progression grant. Exact local
+worktree evidence now binds the lifecycle of its Git pointer as well as inode
+identity. Older inode-only proofs need fresh stage/review evidence; retained
+work is not discarded or automatically replayed. Nothing
 launches when previewing or creating; linked boards remain read-only on the
 Workflows page; open the board on its owning desktop to opt in.
 

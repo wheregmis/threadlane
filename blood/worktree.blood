@@ -231,16 +231,27 @@ fn review_checkout_proof(home: str,cwd: str,tree: str) -> ReviewProof needs {std
     let folder=mapping_stat(root)
     let metadata=mapping_stat(gitdir)
     let checkout=mapping_stat(work)
-    let dotgit=mapping_stat("$work/.git")
+    let dotgit=review_pointer_identity("$work/.git")
     let origin=mapped_identity(root)
     if folder.is_empty() || metadata.is_empty() || checkout.is_empty() || dotgit.is_empty() || origin.is_empty() { return ReviewProof {} }
     ReviewProof {base:base.output.clone(),identity:review_station_digest(root,gitdir,work,folder,metadata,checkout,dotgit,origin,tree)}
 }
 
-// Preserve the existing station-proof byte encoding. The verifier may obtain
-// these observations through confined plumbing rather than ambient Git.
+// A worktree's .git pointer is a Git-created, stable regular file. Ordinary
+// commits change its referenced administration directory, not the pointer.
+// Include its nanosecond change and modification times: deleting and creating
+// a worktree can immediately reuse its directory and pointer inode on Linux.
+// A changed pointer (including a moved/repaired worktree) invalidates old proof.
+fn review_pointer_identity(path:str) -> str needs {std.sys.Fs} {
+    let meta=std.sys.Fs.lstat(path) ?? return ""
+    if !(meta.kind is .File) || meta.nlink!=1 || meta.dev==0 || meta.inode==0 || meta.changed.ns<=0 || meta.modified.ns<=0 {return ""}
+    "${meta.dev}:${meta.inode}:${meta.modified.ns}:${meta.changed.ns}"
+}
+
+// The verifier obtains the same observations without ambient Git writes.
+// Version 2 rejects old inode-only proofs rather than treating them as exact.
 fn review_station_digest(root:str,gitdir:str,work:str,folder:str,metadata:str,checkout:str,dotgit:str,origin:str,tree:str) -> str {
-    let proof=std.json.encode(["review-station-v1",root.clone(),gitdir.clone(),work.clone(),folder.clone(),metadata.clone(),checkout.clone(),dotgit.clone(),origin.clone(),tree.clone()].to_vec())
+    let proof=std.json.encode(["review-station-v2",root.clone(),gitdir.clone(),work.clone(),folder.clone(),metadata.clone(),checkout.clone(),dotgit.clone(),origin.clone(),tree.clone()].to_vec())
     std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(proof).view_of()))
 }
 fn local_source_matches(home: str,cwd: str,tree: str,head: str,proof: ReviewProof) -> bool needs {std.sys.Fs,std.sys.Process} {
