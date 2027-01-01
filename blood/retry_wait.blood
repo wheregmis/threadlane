@@ -10,12 +10,12 @@ const RETRY_REVIEW_PREDICATE: str = "(status IN ($RETRY_REVIEW_SQL) OR failure='
 const RETRY_REVIEW_WORDS: str = "Review retained work and any prior actions in the original task before starting it explicitly. No automatic retry."
 
 fn retry_review_needed(mut db: bsqlite.Database,task: u64) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
-    !read_sql(mut db,"SELECT 1 FROM runs WHERE id=(SELECT MAX(id) FROM runs WHERE task=? AND publish=0 AND status<>'$NEXT') AND live=0 AND $RETRY_REVIEW_PREDICATE",[num(task)])?.is_empty()
+    !read_sql(mut db,"SELECT 1 FROM runs WHERE id=(SELECT MAX(id) FROM runs WHERE task=? AND (publish=0 OR failure='legacy-reconciled') AND status<>'$NEXT') AND live=0 AND $RETRY_REVIEW_PREDICATE",[num(task)])?.is_empty()
 }
 // A message queued before migration must not silently continue the recovered
 // native session. A later explicit owner run can supersede the held result.
 fn legacy_followup_held(mut db:bsqlite.Database,task:u64)->bool needs {std.sys.Fs} fails {bsqlite.Error} {
-    text_at(read_sql(mut db,"SELECT failure FROM runs WHERE task=? AND publish=0 AND live=0 ORDER BY id DESC LIMIT 1",[num(task)])?,0,0)=="legacy-reconciled"
+    text_at(read_sql(mut db,"SELECT failure FROM runs WHERE task=? AND (publish=0 OR failure='legacy-reconciled') AND live=0 ORDER BY id DESC LIMIT 1",[num(task)])?,0,0)=="legacy-reconciled"
 }
 @derive(std.Json) struct RetrySource {
     head: str
