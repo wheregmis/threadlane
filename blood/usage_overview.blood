@@ -55,7 +55,7 @@ const USAGE_OVERVIEW_WINDOWS: u64 = 8
     machines: Vec<UsageMachine> = []
     // The recorder is not the scope: the scheduler holds new Codex work
     // across this board even when the reporting worker's roster is absent.
-    @std.Json(omit_empty) credits_held: bool = false
+    credits_held: bool = false
     // A recorded Codex credit hold whose worker is unknown or no longer enrolled.
     credits_unknown_node: bool = false
 }
