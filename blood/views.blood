@@ -6,6 +6,13 @@ fn short_label(value: str, limit: u64) -> str {
     "${value[0..end]}…"
 }
 
+// Keep state()/review_phase()/finished() authoritative for workflow gates.
+// Only the task window reconciles the verified terminal GitHub observation.
+fn task_display_status(s:State,p:Project,k:u64,status:str)->str {
+    if one_of(["In review · stale","In review · blocked"],status) && s.merged_review_tasks.contains(p.tasks[k].id) {return "Merged"}
+    status.clone()
+}
+
 /// A task that never ran has no status of its own, so it must not read as waiting for a machine.
 fn state(p: Project, k: u64) -> str {
     // A goal is not done while tasks from its plan are.
@@ -54,7 +61,7 @@ fn column(status: str) -> u64 {
     if status == "In review" || status.starts_with("In review · ") { return 4 }
     match status {
         "Running" | "Declining" => 1u64
-        "Done" | "Checked, no change" => 3
+        "Done" | "Merged" | "Checked, no change" => 3
         "Queued" | "Approved" | "Not started" => 0
         "Waiting on you" => 2
         _ => 0
@@ -65,7 +72,7 @@ fn column(status: str) -> u64 {
 /// neutral lifecycle states are not failures.
 fn failed_status(status: str) -> bool {
     if status.is_empty() || status.starts_with("In review") { return false }
-    !one_of([DONE, QUEUED, NEXT, RUNNING, WAITING, APPROVED, DECLINING, STOPPED, DECLINED, CANCELLED, "Not started", "Checked, no change", CHECK_FACT, NEED_FACT, "Waiting for Lead"], status)
+    !one_of([DONE, QUEUED, NEXT, RUNNING, WAITING, APPROVED, DECLINING, STOPPED, DECLINED, CANCELLED, "Not started", "Merged", "Checked, no change", CHECK_FACT, NEED_FACT, "Waiting for Lead"], status)
 }
 
 /// Whether a task's live run actually waits for the person, not for the Lead or a worker.
@@ -160,6 +167,9 @@ priv fn machine_line(mut v: ui.View<Msg>, machine: str) {
 priv fn start_detail(p: Project, k: u64, status: str) -> str {
     if p.tasks[k].gone > 0 { return "Archived or set aside" }
     if last_run(p,k) is .Some(j) && p.runs[j].stop && p.runs[j].waiting==STOP_UNCONFIRMED {return STOP_UNCONFIRMED.clone()}
+    if status=="Merged" {
+        return "GitHub confirms the task-owned PR merged. The independent review record is stale or unverified; dependent tasks still wait for review."
+    }
     let (review,_) = task_review_delivery(p,k)
     if !review.is_empty() { return review }
     if status=="In review · blocked" && p.tasks[k].review_link is .Some(link) && link.queued==0 && link.reason.contains("Waiting for an exact published pull request") { return "Waiting for an exact published PR on the Reviewer’s worker" }
@@ -222,7 +232,7 @@ priv fn task_displays(p: Project, now: i64, s: State) -> Vec<TaskDisplay> {
         let j = last[k]
         if j == p.runs.len() { out.push(TaskDisplay { status: "Not started", workflow: if workflow.lookup(p.tasks[k].id) is .Some(w) { w.clone() } else { "" }, dependency: start_detail(p, k, "Not started") }); continue }
         let usual = if statuses[k] == p.runs.len() { QUEUED } else { task_outcome(p,p.runs[statuses[k]]) }
-        let status = if p.tasks[k].kind == GOAL && usual == DONE && children.contains(p.tasks[k].id) { RUNNING } else { usual }
+        let status = if p.tasks[k].kind == GOAL && usual == DONE && children.contains(p.tasks[k].id) { RUNNING } else { task_display_status(s,p,k,usual) }
         let r = p.runs[j]
         let info = TaskDisplay { status: status.clone(), lane: task_lane(s, p, k, status), workflow: if workflow.lookup(p.tasks[k].id) is .Some(w) { w.clone() } else { "" }, dependency: start_detail(p, k, status), recovery: short_label(recovery_summary(s,p,k),160), when: if !r.live && column(status) != 1 { ago(now, r.at) } else { "" } }
         // A scheduled follow-up does not own the displayed status or its machine.
@@ -265,7 +275,7 @@ fn ended_ago(p: Project, k: u64, now: i64) -> str {
 }
 
 fn task_row(p: Project, k: u64, now: i64, mut v: ui.View<Msg>, tight: bool, s: State) {
-    let status = state(p, k)
+    let status = task_display_status(s,p,k,state(p,k))
     let workflow = workflow_labels(p, project_workflows(s, p.id))
     let info = TaskDisplay { status: status.clone(), lane: task_lane(s, p, k, status), workflow: if workflow.lookup(p.tasks[k].id) is .Some(w) { w.clone() } else { "" }, dependency: start_detail(p, k, status), recovery: short_label(recovery_summary(s,p,k),160), when: ended_ago(p, k, now) }
     if last_run(p, k) is .Some(j) {
@@ -469,14 +479,25 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
     v.row("task", ui.Box { h: .Fill, gap: if narrow(mut v) { 10.0 } else { 24.0 } }) { mut v =>
         v.col("main", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
             v.row("crumb", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                if narrow(mut v) { icon_button(mut v, "back", "Back to Tasks", "chevron.left", .Secondary, .Go(.Tasks)) }
-                else { button(mut v, "back", "chevron.left", "Tasks", .Secondary, .Go(.Tasks)) }
+                if narrow(mut v) {
+                    // A phone Back target is a full 44pt touch target; compact desktop keeps its 28pt icon.
+                    icon_button(mut v, "back", "Back to Tasks", "chevron.left", .Secondary, .Go(.Tasks), if phone(mut v) { 44.0 } else { 28.0 })
+                } else { button(mut v, "back", "chevron.left", "Tasks", .Secondary, .Go(.Tasks)) }
                 let quiet = muted(mut v)
                 v.text("id", tag(p, k), quiet)
-                chip(mut v, "state", if away(p, k) == LATER { "Later" } else if away(p, k) > 0 { "Archived" } else { state(p, k) })
+                chip(mut v, "state", if away(p, k) == LATER { "Later" } else if away(p, k) > 0 { "Archived" } else { task_display_status(s,p,k,state(p,k)) })
                 if !phone(mut v) { task_tools(s, k, running, mut v) }
             }
-            if phone(mut v) && !running { v.row("tools", ui.Box { align: .Center, gap: 4.0 }) { mut v => task_tools(s, k, running, mut v) } }
+            if phone(mut v) && !running {
+                v.col("tools", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+                    // Give the long continuation action its own full-width row so it never clips
+                    // or pushes the other permitted actions off a 320/390pt phone screen.
+                    if continue_button_available(s, k) {
+                        button_sized(mut v, "continue", "", "Continue remaining objectives", .Secondary, .Fill, .ContinueTask(p.tasks[k].id))
+                    }
+                    v.row("actions", ui.Box { align: .Center, gap: 4.0 }) { mut v => task_tools(s, k, running, mut v) }
+                }
+            }
             let title = face(mut v, 19.0, ui.FACE_SEMIBOLD, INK)
             let name = headline(task, 180)
             if s.view.rewrite.is_empty() {
@@ -484,7 +505,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 v.describe_heading()
             } else { task_editor(s, mut v) }
             if away(p, k) == 0 {
-                let detail = start_detail(p, k, state(p, k))
+                let detail = start_detail(p,k,task_display_status(s,p,k,state(p,k)))
                 if !detail.is_empty() { para(mut v, "start-state", detail, meta(mut v)) }
                 let (_,receipt)=task_review_delivery(p,k)
                 if !receipt.is_empty() { button_sized(mut v,"github-review","","Open posted GitHub review",.Secondary,.Fill,.Link(receipt)) }
@@ -493,7 +514,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 }
                 for w in project_workflows(s, p.id) { if w.tasks.contains(p.tasks[k].id) { button(mut v, "workflow", "", "Inspect workflow W-${w.tasks[0]}", .Secondary, .Go(.Workflows)); break } }
             }
-            if p.tasks[k].review_link is .Some(link) && review_phase(p,k)=="In review · blocked" && !link.reason.is_empty() {
+            if p.tasks[k].review_link is .Some(link) && task_display_status(s,p,k,review_phase(p,k))=="In review · blocked" && !link.reason.is_empty() {
                 para(mut v,"review-blocker",if link.head.is_empty() { "The author commit is unverified. Inspect the exact checkout or request a pinned pull request review; an unrelated verdict will not release work." } else { link.reason.clone() },meta(mut v))
             }
             if p.tasks[k].review_link is .Some(link) && spot(p,link.queued) is .Some(at) && at!=k && away(p,at)!=DELETED {
@@ -1610,5 +1631,143 @@ test "posted review receipt is visible from the author on desktop and phone" {
         let _=w.step_with(s,mut sh,ui.OutlineText {},draw)
         let id=ui.key("window").child("middle").child("project").child("task").child("main").child("github-review").child("action")
         assert w.control(id).is_some()
+    }
+}
+
+priv fn phone_task_fixture(light: bool) -> State {
+    State {
+        now: 1000, space: MAIN, spaces: [Space { name: MAIN, host: "your Mac" }], light
+        view: View { page: .Tasks }, task: .Some(0)
+        projects: [Project {
+            id: 1, directory: "/fictional/shop", title: "Shop"
+            tasks: [
+                Task { id: 1, text: "Finish export", kind: TASK },
+                Task { id: 2, text: "Archived task", kind: TASK, gone: ARCHIVED },
+                Task { id: 3, text: "Running task", kind: TASK }
+            ]
+            runs: [
+                Run { id: 11, task: 0, agent: "OpenCode", role: "Backend Developer", node: "Office-Linux", status: DONE, routine_result: "partial", output: "Partial. Remaining: verify export", changes: "diff", at: 900 },
+                Run { id: 12, task: 1, agent: "OpenCode", status: DONE, changes: "diff", at: 910 },
+                Run { id: 13, task: 2, agent: "OpenCode", status: RUNNING, live: true, job: "/job", at: 920 }
+            ]
+        }]
+        live: [Live { project: 0, index: 2, dir: "/job" }]
+    }
+}
+
+priv fn phone_task_rect(scene: ui.Scene<Msg>, id: ui.Id, width: f32, height: f32) -> ui.Rect {
+    let rect = scene.rect_of(id) ?? { assert false; ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    assert rect.w > 0.0 && rect.h > 0.0 && rect.x >= 0.0 && rect.y >= 0.0 && rect.x + rect.w <= width + 0.5 && rect.y + rect.h <= height + 0.5
+    rect
+}
+
+priv fn phone_task_button(scene: ui.Scene<Msg>, id: ui.Id, width: f32, height: f32) -> ui.Rect {
+    assert scene.control(id) is .Some(_)
+    phone_task_rect(scene, id, width, height)
+}
+
+priv fn phone_task_label(scene: ui.Scene<Msg>, words: str) -> bool {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let gone: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = scene.a11y.pack_full(mut nodes, mut gone, mut bytes)
+    for n in nodes {
+        let text = std.bytes.to_str(bytes.view_of()[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()]) ?? ""
+        if text == words || text.starts_with("$words,") { return true }
+    }
+    false
+}
+
+priv fn phone_task_draw(mut scene: ui.Scene<Msg>, s: State, mut sh: ui.Window) needs { ui.WindowHost } {
+    for _ in 0..3u64 {
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw)
+    }
+}
+
+priv fn phone_task_click(mut scene: ui.Scene<Msg>, s: State, id: ui.Id) -> Vec<Msg> {
+    let out: Vec<Msg> = []
+    let .Some(rect) = scene.rect_of(id) else { return move out }
+    let x = rect.x + rect.w / 2.0
+    let y = rect.y + rect.h / 2.0
+    scene.input_with(mut out, ui.Input.Move { x, y }, |_, mut v| draw(s, mut v), |mut out, move msg, move cmds| { out.push(move msg); move cmds })
+    scene.input_with(mut out, ui.Input.Down { x, y }, |_, mut v| draw(s, mut v), |mut out, move msg, move cmds| { out.push(move msg); move cmds })
+    scene.input_with(mut out, ui.Input.Up { x, y }, |_, mut v| draw(s, mut v), |mut out, move msg, move cmds| { out.push(move msg); move cmds })
+    move out
+}
+
+priv fn check_phone_task_detail(width: f32, light: bool) needs { ui.WindowHost } {
+    let s = phone_task_fixture(light)
+    let sh = ui.Window.open(width, 844.0, "Threadlane", if light { .Light } else { .Dark }, .Headless)
+    defer sh.close()
+    let scene = ui.Scene.open<Msg>(4096, width, 844.0)
+    let base = ui.key("window").child("middle").child("project").child("task").child("main")
+    let back_id = base.child("crumb").child("back").child("action")
+    let state_id = base.child("crumb").child("state")
+    phone_task_draw(mut scene, s, mut sh)
+
+    // Partial completion with changes: Continue gets its own row, and review/edit/archive stay visible and routed.
+    let back = phone_task_button(scene, back_id, width, 844.0)
+    assert back.w >= 44.0 && back.h >= 44.0
+    let _ = phone_task_rect(scene, state_id, width, 844.0)
+    assert phone_task_label(scene, "Back to Tasks") && phone_task_label(scene, "Partial")
+    let cont_id = base.child("tools").child("continue").child("action")
+    let cont = phone_task_button(scene, cont_id, width, 844.0)
+    assert cont.w >= width - 32.5
+    let review_id = base.child("tools").child("actions").child("check").child("action")
+    let edit_id = base.child("tools").child("actions").child("edit").child("action")
+    let archive_id = base.child("tools").child("actions").child("archive").child("action")
+    let review = phone_task_button(scene, review_id, width, 844.0)
+    let edit = phone_task_button(scene, edit_id, width, 844.0)
+    let archive = phone_task_button(scene, archive_id, width, 844.0)
+    assert cont.y + cont.h <= review.y + 0.5
+    assert review.x + review.w <= edit.x + 0.5 && edit.x + edit.w <= archive.x + 0.5
+    assert phone_task_label(scene, "Continue remaining objectives") && phone_task_label(scene, "Get review")
+    assert phone_task_label(scene, "Edit") && phone_task_label(scene, "Archive")
+    let got = phone_task_click(mut scene, s, cont_id)
+    assert got.len() == 1 && match got[0] { .ContinueTask(id) => id == 1, _ => false }
+    let got = phone_task_click(mut scene, s, review_id)
+    assert got.len() == 1 && match got[0] { .ReviewWork(id) => id == 1, _ => false }
+    let got = phone_task_click(mut scene, s, edit_id)
+    assert got.len() == 1 && got[0] is .Rewrite
+    let got = phone_task_click(mut scene, s, archive_id)
+    assert got.len() == 1 && match got[0] { .PutAway(id, state) => id == 1 && state == ARCHIVED, _ => false }
+    let got = phone_task_click(mut scene, s, back_id)
+    assert got.len() == 1 && got[0] is .Go(.Tasks)
+
+    // Archived task: restore/delete remain visible, with no continuation or edit toolbar entry.
+    s.task = .Some(1)
+    phone_task_draw(mut scene, s, mut sh)
+    let back = phone_task_button(scene, back_id, width, 844.0)
+    assert back.w >= 44.0 && back.h >= 44.0
+    let _ = phone_task_rect(scene, state_id, width, 844.0)
+    assert phone_task_label(scene, "Archived")
+    let restore_id = base.child("tools").child("actions").child("restore").child("action")
+    let delete_id = base.child("tools").child("actions").child("delete").child("action")
+    let _ = phone_task_button(scene, restore_id, width, 844.0)
+    let _ = phone_task_button(scene, delete_id, width, 844.0)
+    assert scene.control(cont_id) is .None && scene.control(review_id) is .None && scene.control(edit_id) is .None && scene.control(archive_id) is .None
+    let got = phone_task_click(mut scene, s, restore_id)
+    assert got.len() == 1 && match got[0] { .PutAway(id, state) => id == 2 && state == 0, _ => false }
+    let got = phone_task_click(mut scene, s, delete_id)
+    assert got.len() == 1 && match got[0] { .PutAway(id, state) => id == 2 && state == DELETED, _ => false }
+
+    // Running task: the action toolbar stays away, while Back and its status remain visible.
+    s.task = .Some(2)
+    phone_task_draw(mut scene, s, mut sh)
+    let back = phone_task_button(scene, back_id, width, 844.0)
+    assert back.w >= 44.0 && back.h >= 44.0
+    let _ = phone_task_rect(scene, state_id, width, 844.0)
+    assert phone_task_label(scene, "Running")
+    assert scene.rect_of(base.child("tools")) is .None && scene.control(cont_id) is .None && scene.control(review_id) is .None && scene.control(edit_id) is .None && scene.control(archive_id) is .None
+    let got = phone_task_click(mut scene, s, back_id)
+    assert got.len() == 1 && got[0] is .Go(.Tasks)
+}
+
+test "phone task detail keeps Continue and every permitted action visible at 320 and 390" {
+    provide { ui.WindowHost } {
+        for width in [320.0f32, 390.0] {
+            for light in [false, true] { check_phone_task_detail(width, light) }
+        }
     }
 }

@@ -228,12 +228,38 @@ fn workspace_sha(text: str) -> bool {
     true
 }
 
+// Freeze the actual resolved member, not just its display name. Include the
+// persisted default model, permission mode and role/project routing; changes
+// during a live lookup require a new explicit request.
+fn workspace_actor_scope(s:State,p:Project,fix:bool,requested:str="")->str {
+    let name=if !requested.is_empty() {requested.clone()} else if fix {able(s,p)} else {project_reviewer(s,p)}
+    let by=cast(s.team,name,"") ?? return ""
+    if !switched_off(p,by.agent,by.role).is_empty() {return ""}
+    std.json.encode([by.agent.clone(),by.role.clone(),by.model.clone(),picked(s),option_of(s,"model:${by.agent}"),std.json.encode(find_member(s.team,by.role)),std.json.encode(mode_for(s.team,p,by.role)),home_of(s,p.id),role_home_of(s,p.id,by.role)].to_vec())
+}
+
+// Re-read persisted policy and exact checkout under the task-create lock.
+fn workspace_scope_current(mut db:bsqlite.Database,s:State,project:u64,dir:str,fix:bool,scope:str,requested:str="")->bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    let rows=read_sql(mut db,"SELECT id FROM projects WHERE id=? AND directory=? AND gone=0",[num(project),txt(dir)])?
+    if rows.len()!=1 || scope.is_empty() {return false}
+    let current=State {projects:[Project {id:project,directory:dir.clone()}],team:load_team(mut db)?,view:s.view.clone()}
+    let _=load_options(mut db,mut current)?
+    let _=load_rules(mut db,mut current)?
+    workspace_actor_scope(current,current.projects[0],fix,requested)==scope
+}
+
 /// A work request targets exactly the visible repository and revision. Review
 /// and fix are separate tasks, and neither sends a GitHub write by itself.
-fn workspace_work(mut db: bsqlite.Database,mut s: State,project: u64,url: str,head: str,base: str,fix: bool) needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { bsqlite.Error } {
+fn workspace_work(mut db: bsqlite.Database,mut s: State,project: u64,url: str,head: str,base: str,fix: bool,observed:Option<Reply>=.None,expected_actor:str="",expected_model:str="",expected_dir:str="",expected_selection:u64=0,expected_scope:str="") needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { bsqlite.Error } {
     let _=sync(mut db,mut s)?
     s.now=unix_now()
     let i=for n in 0..s.projects.len() { if s.projects[n].id==project && s.projects[n].gone_as==0 { break n } } else { s.view.notice="The project is no longer active."; return }
+    // Re-read the clicked scope after sync as well as in the desktop poller.
+    // A background team/project change must not substitute another agent or
+    // another checkout while the asynchronous live pin is being returned.
+    if !expected_actor.is_empty() && (s.project>=s.projects.len() || s.projects[s.project].id!=expected_selection || s.projects[i].directory!=expected_dir || picked(s)!=expected_model || (if fix {able(s,s.projects[i])} else {project_reviewer(s,s.projects[i])})!=expected_actor) {s.view.notice="The project or agent changed while checking GitHub. Request the exact work again.";return}
+    let scope=workspace_actor_scope(s,s.projects[i],fix)
+    if scope.is_empty() || (!expected_scope.is_empty() && scope!=expected_scope) {s.view.notice="The project or agent changed while checking GitHub. Request the exact work again.";return}
     let row: Option<OpenPull>=.None
     for x in s.opens {
         if x.project!=project || x.dir!=s.projects[i].directory || workspace_stale(s,x) { continue }
@@ -242,6 +268,18 @@ fn workspace_work(mut db: bsqlite.Database,mut s: State,project: u64,url: str,he
     let o=row ?? { s.view.notice="The PR changed or its reading is stale. Refresh it first."; return }
     let (repo,n)=github_url(url) ?? { s.view.notice="Invalid pull request."; return }
     if github_repo(s.projects[i].directory)!=repo { s.view.notice="Open a project with this repository as its main checkout."; return }
+    // Do not block the desktop while rechecking GitHub. The existing async
+    // lookup preserves the clicked project, reviewer and exact displayed pin.
+    if observed.is_none() && s.desktop {
+        if s.pending_review.is_some() {s.view.notice="Already checking a pull request.";return}
+        let name=if fix {able(s,s.projects[i])} else {project_reviewer(s,s.projects[i])}
+        s.pending_review=.Some(PendingReview {url:url.clone(),project,dir:s.projects[i].directory.clone(),name,model:picked(s),until:std.sys.Clock.now()+120000000000,workspace:.Some(WorkspaceReviewPin {head:head.clone(),base:base.clone(),fix,selected:s.projects[s.project].id,scope:scope.clone()})})
+        s.view.notice="Checking the exact pull request on GitHub…"
+        return
+    }
+    let got=if observed is .Some(value) {value} else {gh(s.projects[i].directory,pin_args(url))}
+    let live=match open_review_live(url,got) {.Ok(value)=>move value,.Err(e)=>{s.view.notice=e;return}}
+    if live.head!=head || live.base!=base {s.view.notice="The PR head or target changed after you looked at it. Refresh the exact revision before creating work.";return}
     let feedback=""
     if cached_pr(github_cached(s.home,repo),n) is .Some(p) && p.headRefOid==head && p.baseRefOid==base && github_detail_fresh(p) {
         without_publication_images(mut db, repo, mut p)?
@@ -256,15 +294,18 @@ fn workspace_work(mut db: bsqlite.Database,mut s: State,project: u64,url: str,he
     by.approved=mode_for(s.team,s.projects[i],by.role)>0
     by.prompt=if fix { "$words\n\nFix the relevant failures, conflicts or review feedback in this separate copy. Run relevant tests and report exactly what changed. Leave the original PR branch untouched.\n\n$feedback" } else { "$words\n\n$REVIEW_FORM\n\n$feedback\n\n$VERDICT_FORM" }
     let title="${if fix { "Fix in copy" } else { "Review" }} $repo#$n: ${o.title}"
-    let pin="pull/$n/$head/$base/$repo"
+    let pin=if fix {"pull/$n/$head/$base"} else {"pull/$n/$head/$base/$repo"}
     let added = db.transaction_immediate { mut tx =>
-        if !fix {
-            let pending=read_sql(mut tx,"SELECT t.id FROM tasks t JOIN runs r ON r.task=t.id WHERE t.project=? AND t.base=? AND t.gone=0 AND r.live=1 AND r.stop=0 ORDER BY r.id LIMIT 1",[num(project),txt(pin)])?
-            if !pending.is_empty() { s.view.notice="A review of these exact commits is already pending."; return false }
-        }
+        if !workspace_scope_current(mut tx,s,project,s.projects[i].directory,fix,scope)? {s.view.notice="The project or agent changed while checking GitHub. Request the exact work again.";return false}
+        let pending=read_sql(mut tx,"SELECT t.id FROM tasks t JOIN runs r ON r.task=t.id WHERE t.project=? AND t.base=? AND t.gone=0 AND r.live=1 AND r.stop=0 ORDER BY r.id LIMIT 1",[num(project),txt(pin)])?
+        if !pending.is_empty() {s.view.notice=if fix {"A fix in copy of these exact commits is already pending."} else {"A review of these exact commits is already pending."};return false}
         let task=add_task(mut tx,project,title,TASK,[])?
-        let _=run_sql(mut tx,"UPDATE tasks SET base=? WHERE id=?",[txt(if fix { "pull/$n/$head/$base" } else { "pull/$n/$head/$base/$repo" }),num(task)])?
-        let _=enqueue(mut tx,task,by)?
+        let _=run_sql(mut tx,"UPDATE tasks SET base=? WHERE id=?",[txt(pin),num(task)])?
+        if enqueue(mut tx,task,by)?==0 {
+            let _=run_sql(mut tx,"DELETE FROM tasks WHERE id=?",[num(task)])?
+            s.view.notice="The exact work could not be queued. Refresh and request it again."
+            return false
+        }
         true
     }?
     if added { navigate(mut s,.Tasks) }
@@ -554,32 +595,55 @@ test "workspace filters duplicate repositories, closed and draft rows and refuse
         s.view.pr_project=2
         assert workspace_rows(s).len()==3 && workspace_rows(s)[0].0==1
         // Read-only repository has review/fix copies but no merge permission.
+        let got=Reply {status:DONE,output:fake_review_refs(head,head,base,base,1)}
         ask_merge(mut s,open.url,"")
         assert s.view.merging.url.is_empty()
-        workspace_work(mut db,mut s,1,open.url,"changed",base,false)?
+        workspace_work(mut db,mut s,1,open.url,"changed",base,false,.Some(got.clone()))?
         assert s.view.notice.contains("changed")
         let _=sync(mut db,mut s)?
         assert s.projects[0].tasks.is_empty()
-        workspace_work(mut db,mut s,1,open.url,head,base,true)?
+        for raw in [fake_review_refs(head,head,base,base,1,"CLOSED"),fake_review_refs(head,head,base,base,1,"MERGED"),fake_review_refs(head,head,base,base,2),fake_review_refs("c".repeat(40),"c".repeat(40),base,base,1),fake_review_refs(head,head,base,"d".repeat(40),1),"{}"] {
+            for fix in [false,true] {
+                workspace_work(mut db,mut s,1,open.url,head,base,fix,.Some(Reply {status:DONE,output:raw.clone()}))?
+                assert !s.view.notice.is_empty()
+            }
+        }
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].tasks.is_empty() && s.projects[0].runs.is_empty()
+        workspace_work(mut db,mut s,1,open.url,head,base,true,.Some(got.clone()),"Different actor",picked(s),repo,s.projects[s.project].id)?
+        assert s.view.notice.contains("agent changed") && s.projects[0].tasks.is_empty()
+        let fix_scope=workspace_actor_scope(s,s.projects[0],true)
+        assert workspace_scope_current(mut db,s,1,repo,true,fix_scope)?
+        let _=run_sql(mut db,"UPDATE projects SET gone=1 WHERE id=1",[])?
+        assert !workspace_scope_current(mut db,s,1,repo,true,fix_scope)?
+        let _=run_sql(mut db,"UPDATE projects SET gone=0 WHERE id=1",[])?
+        let _=db.exec("CREATE TRIGGER refuse_new_run BEFORE INSERT ON runs BEGIN SELECT RAISE(IGNORE); END")?
+        workspace_work(mut db,mut s,1,open.url,head,base,true,.Some(got.clone()))?
+        assert read_sql(mut db,"SELECT id FROM tasks",[])?.is_empty() && s.view.notice.contains("could not be queued")
+        let _=db.exec("DROP TRIGGER refuse_new_run")?
+        workspace_work(mut db,mut s,1,open.url,head,base,true,.Some(got.clone()))?
         let _=sync(mut db,mut s)?
         assert s.projects[0].tasks.len()==1 && s.projects[0].tasks[0].base=="pull/1/$head/$base"
         assert !s.projects[0].runs[0].publish && s.projects[0].runs[0].prompt.contains("Leave the original PR branch untouched")
+        workspace_work(mut db,mut s,1,open.url,head,base,true,.Some(got.clone()))?
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].tasks.len()==1 && s.view.notice.contains("already pending")
         x.problem="offline"
         keep_open(mut db,x)?
         let _=sync(mut db,mut s)?
-        workspace_work(mut db,mut s,1,open.url,head,base,false)?
+        workspace_work(mut db,mut s,1,open.url,head,base,false,.Some(got.clone()))?
         assert s.view.notice.contains("stale") && s.projects[0].tasks.len()==1
         assert s.projects[0].runs[0].node=="Local"
         x.problem=""
         x.seenAt=unix_now()
         keep_open(mut db,x)?
         assert save_member(mut db,[],Member {name:"Reviewer",about:"Check it.",agent:"Codex",mode:0})?.is_empty()
-        workspace_work(mut db,mut s,1,open.url,head,base,false)?
+        workspace_work(mut db,mut s,1,open.url,head,base,false,.Some(got.clone()))?
         let _=sync(mut db,mut s)?
         assert s.projects[0].tasks.len()==2 && s.projects[0].tasks[1].base=="pull/1/$head/$base/acme/repo"
         let review=s.projects[0].runs[1]
         assert review.role=="Reviewer" && review.node.is_empty() && !review.approved && !review.publish
-        workspace_work(mut db,mut s,1,open.url,head,base,false)?
+        workspace_work(mut db,mut s,1,open.url,head,base,false,.Some(got.clone()))?
         let _=sync(mut db,mut s)?
         assert s.projects[0].tasks.len()==2 && s.view.notice.contains("already pending")
 

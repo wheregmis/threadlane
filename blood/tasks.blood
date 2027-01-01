@@ -29,7 +29,22 @@ priv fn unsaid(p: Project, k: u64) -> bool {
 }
 
 /// The branch or commit a task starts from. Empty means the newest main branch on `origin`, and `current` the checkout's commit.
-fn base_of(p: Project, k: u64) -> str { if k < p.tasks.len() && !p.tasks[k].base.is_empty() { p.tasks[k].base.clone() } else { p.base.clone() } }
+fn base_of(p: Project, k: u64) -> str {
+    let chosen = if k < p.tasks.len() && !p.tasks[k].base.is_empty() { p.tasks[k].base.clone() } else { p.base.clone() }
+    // An explicit per-task latest is stored rather than inherited. Workers and
+    // workflow inputs use the existing empty default, not a Git branch named latest.
+    if chosen == "latest" { "" } else { chosen }
+}
+
+// Check only ref syntax here: the selected machine can have branches absent on
+// this computer. The worker still resolves the actual commit before any run.
+fn valid_task_base(name: str) -> bool {
+    if !valid_ref(name) || name.ends_with(".") { return false }
+    for part in name.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.ends_with(".lock") { return false }
+    }
+    true
+}
 
 fn edit_task(mut db: bsqlite.Database, p: Project, k: u64, text: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     if p.tasks[k].kind == RECOVERY_TASK { return "Recovery decisions are read-only." }
@@ -320,6 +335,15 @@ fn sweep_later(mode: str) needs { std.sys.Process } {
     let _ = detached(std.sys.argv_command([exe.clone(), "--copies", mode.clone()]))
 }
 
+/// Whether the latest finished author result still has remaining objectives to continue.
+/// Keeps the button's original eligibility in both the desktop and phone toolbars.
+fn continue_button_available(s: State, k: u64) -> bool {
+    if s.project >= s.projects.len() { return false }
+    let p = s.projects[s.project]
+    if k >= p.tasks.len() || away(p, k) > 0 || !s.view.rewrite.is_empty() { return false }
+    continue_source(p, k, std.json.decode<ContinueState>(option_of(s, continue_key(p.tasks[k].id))) ?? ContinueState {}).is_some()
+}
+
 /// What can be done with the open task itself, at the end of its top line.
 fn task_tools(s: State, k: u64, running: bool, mut v: ui.View<Msg>) {
     if running { return }
@@ -332,7 +356,7 @@ fn task_tools(s: State, k: u64, running: bool, mut v: ui.View<Msg>) {
         button(mut v, "restore", "", if later { "Move to tasks" } else { "Restore" }, .Secondary, .PutAway(id, 0))
         if later { button(mut v, "archive", "archivebox", "Archive", .Quiet, .PutAway(id, ARCHIVED)) } else { button(mut v, "delete", "", "Delete", .Quiet, .PutAway(id, DELETED)) }
     } else if s.view.rewrite.is_empty() {
-        if continue_source(s.projects[s.project],k,std.json.decode<ContinueState>(option_of(s,continue_key(id))) ?? ContinueState {}).is_some() { button(mut v, "continue", "", "Continue remaining objectives", .Secondary, .ContinueTask(id)) }
+        if !phone(mut v) && continue_button_available(s, k) { button(mut v, "continue", "", "Continue remaining objectives", .Secondary, .ContinueTask(id)) }
         review_buttons(s, k, mut v)
         button(mut v, "edit", if small { "" } else { "pencil" }, "Edit", .Quiet, .Rewrite)
         if last_run(s.projects[s.project], k).is_none() { button(mut v, "later", "", "Later", .Quiet, .PutAway(id, LATER)) }

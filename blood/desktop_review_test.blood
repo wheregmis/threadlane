@@ -167,3 +167,72 @@ test "desktop review waits for delayed GitHub pins without blocking input or dup
         assert queue_pinned_review(mut db,mut s,1,url,"Reviewer",changed,.Some(notice.clone()))?>recovered
     }
 }
+
+
+test "desktop workspace PR review and fix wait for live exact admission without blocking" {
+    provide {std.sys.Host,Setenv} {
+        let tmp=std.test.TempDir.with_prefix("threadlane-workspace-live-")?
+        defer tmp.close_quiet()
+        let home=tmp.path()
+        let repo="$home/code"
+        std.sys.Fs.make_dir_all(repo)?
+        assert git(repo,["init","--quiet"]).status==DONE
+        assert git(repo,["remote","add","origin","https://github.com/acme/repo.git"]).status==DONE
+        let head="a".repeat(40)
+        let base="b".repeat(40)
+        let url="https://github.com/acme/repo/pull/7"
+        assert save_projects("$home/gh","#!/bin/sh\ni=0\nwhile [ ! -f release ]; do i=$$((i+1)); [ $$i -lt 300 ] || exit 1; sleep 0.01; done\ncat response\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700","$home/gh"])).status==DONE
+        let old=std.os.env("PATH")??""
+        defer set_env("PATH",old)
+        set_env("PATH","$home:/usr/bin:/bin")
+        let db=open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,repo)?
+        assert save_member(mut db,[],Member {name:"Reviewer",agent:"Codex",mode:0})?.is_empty()
+        let now=unix_now()
+        keep_open(mut db,OpenRepo {project:1,dir:repo.clone(),repo:"acme/repo",seenAt:now,rows:[OpenPull {number:7,url:url.clone(),title:"Feature",state:"OPEN",head:head.clone(),baseOid:base.clone(),base:"main",detailKnown:true,metaAt:now}]})?
+        let s=State {projects:[],home,desktop:true,now}
+        let _=sync(mut db,mut s)?
+        let child:Option<std.sys.IoChild>=.None
+        defer stop_review_lookup(move child)
+        let out=std.bytes.Bytes.new()
+        let began=std.sys.Clock.now()
+        act(mut db,mut s,.PrWork(1,url.clone(),head.clone(),base.clone(),true))?
+        assert s.pending_review.is_some() && s.projects[0].tasks.is_empty()
+        assert !poll_review(mut db,mut s,mut child,mut out)? && child.is_some()
+        act(mut db,mut s,.PrWork(1,url.clone(),head.clone(),base.clone(),true))?
+        assert !poll_review(mut db,mut s,mut child,mut out)? && std.sys.Clock.now()-began<1000000000
+        assert s.projects[0].tasks.is_empty() && s.projects[0].runs.is_empty()
+        assert save_projects("$repo/response",fake_live_pin("acme/repo",7,"MERGED",head,head,base,base,"feature",false))
+        assert save_projects("$repo/release","")
+        while s.pending_review.is_some() && std.sys.Clock.now()-began<5000000000 {let _=poll_review(mut db,mut s,mut child,mut out)?}
+        assert s.pending_review.is_none() && s.projects[0].tasks.is_empty() && s.view.notice.contains("merged")
+        assert save_projects("$repo/response",fake_live_pin("acme/repo",7,"OPEN",head,head,base,base,"feature",false))
+        // The same visible Reviewer name is not proof of the same provider,
+        // model or route. A delayed exact result must not substitute any of them.
+        for change in [0u64,1,2] {
+            let at=std.sys.Clock.now()
+            act(mut db,mut s,.PrWork(1,url.clone(),head.clone(),base.clone(),false))?
+            assert s.pending_review.is_some()
+            if change==0 {let _=run_sql(mut db,"UPDATE team SET agent='Claude' WHERE name='Reviewer'",[])?}
+            if change==1 {let _=run_sql(mut db,"UPDATE team SET model='different-model' WHERE name='Reviewer'",[])?}
+            if change==2 {set_option(mut db,role_key(1,"Reviewer"),"Other-worker")?}
+            while s.pending_review.is_some() && std.sys.Clock.now()-at<5000000000 {let _=poll_review(mut db,mut s,mut child,mut out)?}
+            assert s.pending_review.is_none() && s.projects[0].tasks.is_empty() && s.view.notice.contains("agent changed")
+            let _=run_sql(mut db,"UPDATE team SET agent='Codex',model='' WHERE name='Reviewer'",[])?
+            set_option(mut db,role_key(1,"Reviewer"),"")?
+            let _=sync(mut db,mut s)?
+        }
+        for fix in [true,true,false,false] {
+            let at=std.sys.Clock.now()
+            act(mut db,mut s,.PrWork(1,url.clone(),head.clone(),base.clone(),fix))?
+            assert s.pending_review.is_some()
+            while s.pending_review.is_some() && std.sys.Clock.now()-at<5000000000 {let _=poll_review(mut db,mut s,mut child,mut out)?}
+            assert s.pending_review.is_none()
+        }
+        assert s.projects[0].tasks.len()==2 && s.projects[0].runs.len()==2
+        assert s.projects[0].tasks[0].base=="pull/7/$head/$base" && s.projects[0].tasks[1].base=="pull/7/$head/$base/acme/repo"
+        assert s.projects[0].runs.all(|r| !r.publish && r.job.is_empty())
+    }
+}

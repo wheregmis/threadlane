@@ -129,13 +129,14 @@ fn spinning(s: State) -> bool { s.live.any(|job| job.request.is_empty()) }
 
 /// A small button that is only a symbol. Its words are for a screen reader. The library's own draws letters in place of
 /// symbols on Linux, too small to read.
-fn icon_button(mut v: ui.View<Msg>, key: str, spoken: str, symbol: str, kind: Kind, move msg: Msg) {
+fn icon_button(mut v: ui.View<Msg>, key: str, spoken: str, symbol: str, kind: Kind, move msg: Msg, size: f32 = 28.0) {
     let quiet = !(kind is .Secondary)
     let st = ui.Style {
         bg: .Some(if quiet { ui.Color.clear() } else { rgb(v, RAISED) }), hover_bg: .Some(if quiet { rgb(v, HOVER) } else { rgb(v, PICKED) })
         border_w: 1.0, border: .Some(if quiet { ui.Color.clear() } else { rgb(v, EDGE) }), radius: 7.0
     }
-    press(mut v, key, spoken, 0u8, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }, st, move msg) { mut v => icon(mut v, "icon", symbol, 13.0, MUTED) }
+    let glyph = if size >= 44.0 { 16.0 } else { 13.0 }
+    press(mut v, key, spoken, 0u8, ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }, st, move msg) { mut v => icon(mut v, "icon", symbol, glyph, MUTED) }
 }
 
 fn push(mut v: ui.View<Msg>) { v.spacer("push", .Fill, .Fixed(1.0)) }
