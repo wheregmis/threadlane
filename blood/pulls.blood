@@ -748,7 +748,7 @@ test "a terminal owned PR moves the task display to Merged without releasing req
         let scene=ui.Scene.open<Msg>(4096,1600.0,1100.0)
         let sh=ui.Window.headless(.Dark)
         let _=scene.step_with(shown,mut sh,ui.OutlineText {},draw)
-        assert find_label(scene,"Merged",1100.0).is_some()
+        assert find_label(scene,"T-$task, Author, Merged",1100.0).is_some()
         shown.task=.Some(k)
         scene.invalidate();let _=scene.step_with(shown,mut sh,ui.OutlineText {},draw)
         assert visible_copy(scene,"GitHub confirms the task-owned PR merged.",1600.0,1100.0)
