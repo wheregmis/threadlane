@@ -19,12 +19,26 @@ their current settings. Import/recovery does not recreate executable
 mission settings. Existing workflow and task result receipts remain the
 source of truth.
 
+## Live details and evidence records
+
+The mission card can expand to the latest real run/worker, saved checklist
+count, pending decision, wait reason and dependency IDs for a bounded
+subset of its tasks. Open task links lead to existing activity and controls;
+the dashboard does not invent current tool activity. An owner can record a
+terminal run's current exact workflow receipt or immutable author review
+source. New runs and stale source records do not satisfy that checkpoint.
+A correction note is pinned to the earlier terminal run and does not enqueue
+anything; resolution requires the separately recorded newer exact source.
+Ordinary retry, correction and review still use their own controls and
+approvals. This is not independent proof that a checkout remains unchanged
+on disk; candidate integration must recheck it before use.
+
 ## Planned after foundation validation
 
 Inspired by the community OpenCode Mission Control plugin (not an official
 OpenCode feature), deliver these as separate verifiable slices:
 
-1. Live mission dashboard: show the exact latest run, dependency edges,
+1. Live mission dashboard: extend the first live status view to show exact dependency edges,
    current tool/activity, approval wait, reviewer, branch and pinned
    evidence. Derive status from existing durable run/step records; keep
    bounded pages and expose errors/stale worker state rather than guessing.

@@ -15,6 +15,8 @@ namespace threadlane
     workflows:Vec<u64>=[]
     claims:Vec<u64>=[]
     phase:str="active"
+    @std.Json(omit_empty) checkpoints:Vec<MissionCheckpoint>=[]
+    @std.Json(omit_empty) corrections:Vec<MissionCorrection>=[]
 }
 @derive(std.Json) struct MissionDraft {
     project:u64=0
@@ -194,8 +196,9 @@ fn mission_panel(s:State,p:Project,mut v:ui.View<Msg>) {
     if mission_of(s,p.id) is .Some(m) {
         v.col("mission",ui.Box {w:.Fill,gap:6.0,style:framed(mut v,12.0)}) {mut v=>
             v.row("header",ui.Box {w:.Fill,align:.Center,gap:8.0}) {mut v=>
-                v.text("title","Mission · ${m.phase}",strong(mut v))
+                v.text("title",if m.phase=="completed" {"Mission · owner marked goal met"} else {"Mission · ${m.phase}"},strong(mut v))
                 push(mut v)
+                button(mut v,"details","","Details",.Quiet,.MissionDetails)
                 if m.phase=="active" {button(mut v,"pause","","Pause",.Quiet,.MissionChange(m.project,m.revision,"paused"))}
                 if m.phase=="paused" {button(mut v,"resume","","Resume",.Secondary,.MissionChange(m.project,m.revision,"active"))}
                 if m.phase=="active" || m.phase=="paused" {
@@ -206,12 +209,18 @@ fn mission_panel(s:State,p:Project,mut v:ui.View<Msg>) {
             para(mut v,"goal",m.goal,body(mut v))
             para(mut v,"scope","Scope: ${m.scope} · Stop: ${m.stop}",muted(mut v))
             para(mut v,"budget","${m.claims.len()}/${m.limit} distinct linked runs reserved · Deadline: ${m.deadline_label} · Existing approvals apply.",meta(mut v))
-            let evidence:Vec<str>=[]
-            for id in m.tasks {if spot(p,id) is .Some(k) {evidence.push("T-$id: ${state(p,k)}")} else {evidence.push("T-$id: missing")}}
-            let descendants=0u64
-            for k in 0..p.tasks.len() {let t=p.tasks[k];if !m.tasks.contains(t.id) && mission_member(m,mission_path_state(s,t.id)) {descendants+=1;if evidence.len()<24 {evidence.push("T-${t.id}: ${state(p,k)}")}}}
-            if descendants>0 {para(mut v,"descendants","$descendants linked Lead tasks",meta(mut v))}
-            para(mut v,"evidence",std.text.join(evidence," · "),meta(mut v))
+            if s.view.mission_details {mission_detail(s,p,m,mut v)}
+            if s.view.mission_correction is .Some(d) && d.project==p.id {
+                v.col("correction-draft",ui.Box {w:.Fill,gap:4.0}) {mut v=>
+                    v.text("label","Correction for T-${d.task}, run ${d.run}",meta(mut v))
+                    entry(mut v,"value","What needs correcting?",d.text.clone()) {move text=>.MissionCorrectionText(move text)}
+                    v.row("actions",ui.Box {gap:6.0}) {mut v=>
+                        button(mut v,"save","","Record correction",.Primary,.MissionRecord(d.project,d.revision,d.task,d.run,"correction",d.text.clone()))
+                        button(mut v,"cancel","","Cancel",.Quiet,.MissionCorrectionDismiss)
+                    }
+                }
+            }
+
         }
     } else if s.view.mission_draft is .Some(d) && d.project==p.id {
         v.col("mission-draft",ui.Box {w:.Fill,gap:6.0,style:framed(mut v,12.0)}) {mut v=>

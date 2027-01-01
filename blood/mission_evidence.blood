@@ -1,0 +1,222 @@
+namespace threadlane
+
+// These are references to existing terminal evidence, never new execution
+// receipts. A checkpoint is not a reviewer verdict or a merge authorization.
+@derive(std.Json) struct MissionCheckpoint {
+    task:u64
+    run:u64
+    at:u64=0
+    source:str
+    head:str
+    proof:ReviewProof
+    digest:str
+    node:str
+    tree:str
+}
+@derive(std.Json) struct MissionCorrection {
+    task:u64
+    run:u64
+    at:u64
+    reason:str
+    status:str="requested"
+    resolved_run:u64=0
+}
+@derive(std.Json) struct MissionCorrectionDraft {
+    project:u64
+    revision:u64
+    task:u64
+    run:u64
+    text:str=""
+}
+fn mission_exact_db(mut db:bsqlite.Database,project:u64,task:u64,run:u64)->Option<MissionCheckpoint> needs {std.sys.Fs} fails {bsqlite.Error} {
+    let latest=read_sql(mut db,"SELECT r.id,r.node,r.tree,r.routine_result,r.output FROM runs r JOIN tasks t ON t.id=r.task WHERE t.project=? AND t.id=? AND t.gone=0 AND r.publish=0 AND r.id=(SELECT MAX(id) FROM runs WHERE task=t.id AND publish=0)",[num(project),num(task)])?
+    if latest.len()!=1 || num_at(latest,0,0)!=run {return .None}
+    let digest=stored_review_author_digest(mut db,run)?
+    let node=text_at(latest,0,1)
+    let tree=text_at(latest,0,2)
+    if digest.is_empty() || !valid_label(tree) || node.is_empty() {return .None}
+    let raw=text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(workflow_receipt_key(run))])?,0,0)
+    if !raw.is_empty() {
+        let x=std.json.decode<WorkflowReceipt>(raw) ?? return .None
+        if !workflow_receipt_shape(x) || x.input.project!=project || x.input.task!=task || x.input.run!=run || x.input.node!=node || x.input.tree!=tree || x.digest!=digest || text_at(latest,0,3)!="complete" || stage_paused(text_at(latest,0,4)) || !workflow_input_current(mut db,x.input)? {return .None}
+        return .Some(MissionCheckpoint {task,run,source:"workflow receipt",head:x.head.clone(),proof:x.proof.clone(),digest,node,tree})
+    }
+    // A workflow's absent/stale receipt cannot be substituted with ordinary
+    // author review metadata; its source is subject to the exact handoff.
+    let workflows=read_sql(mut db,"SELECT value FROM options WHERE name LIKE 'workflow:%'",[])?
+    for i in 0..workflows.len() {
+        let w=std.json.decode<WorkflowInstance>(text_at(workflows,i,0)) ?? return .None
+        if w.project==project && w.tasks.contains(task) {return .None}
+    }
+    let link=std.json.decode<AutoReviewOutcome>(text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt("auto-review-outcome:$task")])?,0,0)) ?? return .None
+    if link.run!=run || link.author_digest!=digest || !valid_review_proof(link.head,link.proof) {return .None}
+    .Some(MissionCheckpoint {task,run,source:"author review source",head:link.head.clone(),proof:link.proof.clone(),digest,node,tree})
+}
+fn mission_exact_state(s:State,p:Project,k:u64)->Option<MissionCheckpoint> {
+    let r=p.runs[last_work(p,k) ?? return .None]
+    let task=p.tasks[k].id
+    let digest=review_author_digest(r)
+    if digest.is_empty() || !valid_label(r.tree) || r.node.is_empty() {return .None}
+    if workflow_for(s,p,task) is .Some(w) {
+        for i in 0..w.tasks.len() {
+            if w.tasks[i]!=task {continue}
+            if !workflow_receipt_chain(p,w,i+1) {return .None}
+            let x=current_workflow_receipt(p,w,i) ?? return .None
+            return .Some(MissionCheckpoint {task,run:r.id,source:"workflow receipt",head:x.head.clone(),proof:x.proof.clone(),digest,node:r.node.clone(),tree:r.tree.clone()})
+        }
+        return .None
+    }
+    let link=p.tasks[k].review_link ?? return .None
+    if link.run!=r.id || link.author_digest!=digest || !valid_review_proof(link.head,link.proof) {return .None}
+    .Some(MissionCheckpoint {task,run:r.id,source:"author review source",head:link.head.clone(),proof:link.proof.clone(),digest,node:r.node.clone(),tree:r.tree.clone()})
+}
+fn mission_same(a:MissionCheckpoint,b:MissionCheckpoint)->bool {
+    a.task==b.task && a.run==b.run && a.source==b.source && a.head==b.head && a.digest==b.digest && a.node==b.node && a.tree==b.tree && std.json.encode(a.proof)==std.json.encode(b.proof)
+}
+fn mission_record(mut db:bsqlite.Database,project:u64,revision:u64,task:u64,run:u64,action:str,reason:str,now:u64)->str needs {std.sys.Fs} fails {bsqlite.Error} {
+    db.transaction_immediate {mut tx=>
+        let m=std.json.decode<Mission>(text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(mission_key(project))])?,0,0)) ?? return "Mission missing."
+        if m.project!=project || m.revision!=revision {return "Mission changed; refresh."}
+        if m.phase!="active" && m.phase!="paused" {return "Mission has ended."}
+        let path=mission_path_db(mut tx,task)?
+        if !path.valid || !mission_member(m,path) {return "Task does not belong to this mission."}
+        let rows=read_sql(mut tx,"SELECT r.id,r.live FROM runs r JOIN tasks t ON t.id=r.task WHERE t.id=? AND t.project=? AND t.gone=0 AND r.publish=0 AND r.id=(SELECT MAX(id) FROM runs WHERE task=t.id AND publish=0)",[num(task),num(project)])?
+        if rows.len()!=1 || num_at(rows,0,0)!=run || num_at(rows,0,1)!=0 {return "Attempt changed or is live; inspect the current task."}
+        if action=="checkpoint" {
+            let exact=mission_exact_db(mut tx,project,task,run)? ?? return "This attempt has no current exact source receipt."
+            if m.checkpoints.any(|x| mission_same(x,exact)) {return ""}
+            if m.checkpoints.len()>=32 {return "Mission checkpoint history is full."}
+            exact.at=now
+            m.checkpoints.push(exact)
+        } else if action=="correction" {
+            if reason.trim().is_empty() || reason.len()>1000 {return "Describe the correction in 1–1,000 bytes."}
+            if m.corrections.any(|x| x.task==task && x.status=="requested") {return "Resolve the existing correction first."}
+            if m.corrections.len()>=32 {return "Mission correction history is full."}
+            m.corrections.push(MissionCorrection {task,run,at:now,reason:reason.trim()})
+        } else if action=="resolve" {
+            let exact=mission_exact_db(mut tx,project,task,run)? ?? return "Resolve on a fresh exact source checkpoint."
+            if !m.checkpoints.any(|x| mission_same(x,exact)) {return "Record the fresh checkpoint first."}
+            let found=false
+            for c in mut m.corrections {
+                if c.task==task && c.status=="requested" && c.run<run {c.status="resolved";c.resolved_run=run;found=true}
+            }
+            if !found {return "No earlier pending correction for this task."}
+        } else {return "Unknown mission action."}
+        m.revision+=1
+        set_option(mut tx,mission_key(project),std.json.encode(m))?
+        ""
+    }?
+}
+fn mission_detail(s:State,p:Project,m:Mission,mut v:ui.View<Msg>) {
+    v.scroll("mission-details",ui.Box {w:.Fill,h:.Fixed(252.0),gap:8.0}) {mut v=>
+        let count=0u64
+        for k in 0..p.tasks.len() {
+            let t=p.tasks[k]
+            let path=mission_path_state(s,t.id)
+            if !mission_member(m,path) {continue}
+            if count>=24 {continue}
+            count+=1
+            v.col("mission-task-${t.id}",ui.Box {w:.Fill,gap:4.0,style:framed(mut v,8.0)}) {mut v=>
+                v.row("head",ui.Box {w:.Fill,align:.Center,gap:8.0}) {mut v=>
+                    v.col("words",ui.Box {w:.Fill,gap:2.0}) {mut v=>
+                        para(mut v,"title","T-${t.id} · ${headline(t.text,72)}",strong(mut v))
+                        para(mut v,"status",if path.valid {state(p,k)} else {"Invalid ancestry; launch blocked"},meta(mut v))
+                    }
+                    button(mut v,"open","","Open task",.Quiet,.Open(s.project,k))
+                }
+                if !t.after.is_empty() {para(mut v,"after","Depends on ${std.json.encode(t.after)}",meta(mut v))}
+                if last_work(p,k) is .Some(j) {
+                    let r=p.runs[j]
+                    para(mut v,"attempt","Run ${r.id} · ${run_name(r)} · ${if r.node.is_empty() {"Unassigned"} else {r.node.clone()}}",meta(mut v))
+                    if !r.waiting.is_empty() {para(mut v,"wait",short_label(r.waiting,180),muted(mut v))}
+                    if !r.request.is_empty() {para(mut v,"decision","Pending decision; inspect task before continuing.",muted(mut v))}
+                    if r.live && !r.todo.is_empty() {para(mut v,"activity","${r.todo.len()} reported checklist items; open task for details.",meta(mut v))}
+                    let exact=mission_exact_state(s,p,k)
+                    let recorded=exact.is_some() && m.checkpoints.any(|x| if exact is .Some(e) {mission_same(x,e)} else {false})
+                    let stale=m.checkpoints.any(|x| x.task==t.id) && !recorded
+                    if stale {para(mut v,"stale","Earlier mission checkpoint is no longer the current recorded source.",meta(mut v))}
+                    if exact is .Some(e) {para(mut v,"source","${e.source} · ${short_label(e.head,12)}",meta(mut v))}
+                    if recorded {para(mut v,"checkpoint","Mission checkpoint recorded (not a merge approval).",meta(mut v))}
+                    if !r.live && (m.phase=="active" || m.phase=="paused") {
+                        v.row("actions",ui.Box {gap:6.0}) {mut v=>
+                            if exact.is_some() && !recorded {button(mut v,"capture","","Record checkpoint",.Secondary,.MissionRecord(m.project,m.revision,t.id,r.id,"checkpoint",""))}
+                            let pending=m.corrections.any(|x| x.task==t.id && x.status=="requested")
+                            if !pending {button(mut v,"correct","","Request correction",.Quiet,.MissionCorrectionOpen(m.project,m.revision,t.id,r.id))}
+                            if pending && recorded && m.corrections.any(|x| x.task==t.id && x.status=="requested" && x.run<r.id) {button(mut v,"resolve","","Resolve correction",.Secondary,.MissionRecord(m.project,m.revision,t.id,r.id,"resolve",""))}
+                        }
+                    }
+                }
+                let saved=0u64
+                for n in 0..m.checkpoints.len() {
+                    let c=m.checkpoints[m.checkpoints.len()-1-n]
+                    if c.task!=t.id || saved>=3 {continue}
+                    saved+=1
+                    para(mut v,"checkpoint-${c.run}","Recorded run ${c.run} · ${short_label(c.head,12)}",meta(mut v))
+                }
+                for c in m.corrections {
+                    if c.task!=t.id {continue}
+                    if c.status=="requested" {para(mut v,"correction-${c.run}","Correction for run ${c.run}: ${c.reason}. Open task to use ordinary retry or correction; no new run started.",meta(mut v))}
+                    else {para(mut v,"correction-${c.run}","Correction for run ${c.run} resolved on exact checkpoint ${c.resolved_run}.",meta(mut v))}
+                }
+            }
+        }
+        if count>=24 {para(mut v,"limit","Showing the first 24 linked tasks; other results remain on the board.",meta(mut v))}
+    }
+}
+
+test "mission checkpoint captures actual checkout proof and correction requires a newer recorded source" {
+    provide {std.sys.Host} {
+        let tmp=std.test.TempDir.with_prefix("threadlane-mission-proof-")?
+        defer tmp.close_quiet()
+        let home=tmp.path().clone()
+        let repo="$home/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        assert git(repo,["init","--quiet","-b","main"]).status==DONE
+        assert git(repo,["commit","--allow-empty","-m","Base"]).status==DONE
+        let db=open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,repo)?
+        let task=add_task(mut db,1,"Implement",TASK,[])?
+        assert mission_create(mut db,MissionDraft {project:1,goal:"Build",scope:"Repository",stop:"Owner review",links:"T-$task"},100)?.is_empty()
+        let s=State {projects:[],home}
+        let tree="mission-author"
+        let made=prepare(s.home,repo,tree,[],"current","","","",true)
+        assert made.status==DONE
+        let base=git(made.output,["rev-parse","HEAD"]).output
+        assert git(repo,["config","branch.${branch(tree)}.threadlane-base",base.clone()]).status==DONE
+        let proof=review_checkout_proof(s.home,repo,tree)
+        let first=enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"Local",tree:tree.clone()})?
+        assert !mission_record(mut db,1,1,task,first,"checkpoint","",101)?.is_empty()
+        assert save_projects("${made.output}/file.txt","First version")
+        assert git(made.output,["add","file.txt"]).status==DONE && git(made.output,["commit","-m","First result"]).status==DONE
+        let head=git(made.output,["rev-parse","HEAD"]).output
+        assert valid_review_proof(head,proof)
+        let _=sync(mut db,mut s)?
+        let r=s.projects[0].runs[0].clone()
+        finish(mut db,r,Reply {status:DONE,output:"First result",changes:"file.txt",revision:head.clone(),review_proof:proof.clone()})?
+        save_review_outcome(mut db,s.projects[0],r,head.clone(),"Author source",0,true,true,proof)?
+        assert mission_record(mut db,1,1,task,first,"checkpoint","",102)?.is_empty()
+        assert mission_record(mut db,1,2,task,first,"checkpoint","",103)?.is_empty()
+        assert mission_record(mut db,1,2,task,first,"correction","Fix the file",104)?.is_empty()
+        assert !mission_record(mut db,1,3,task,first,"resolve","",105)?.is_empty()
+        let second=enqueue(mut db,task,Run {task:0,agent:"Codex",status:"",node:"Local",tree})?
+        assert !mission_record(mut db,1,3,task,first,"checkpoint","",106)?.is_empty()
+        assert save_projects("${made.output}/file.txt","Corrected version")
+        assert git(made.output,["add","file.txt"]).status==DONE && git(made.output,["commit","-m","Corrected result"]).status==DONE
+        let corrected=git(made.output,["rev-parse","HEAD"]).output
+        assert corrected!=head
+        let _=sync(mut db,mut s)?
+        let r2=s.projects[0].runs[last_work(s.projects[0],0) ?? fail bsqlite.Error.Corrupt].clone()
+        assert r2.id==second
+        finish(mut db,r2,Reply {status:DONE,output:"Corrected result",changes:"file.txt",revision:corrected.clone(),review_proof:proof.clone()})?
+        save_review_outcome(mut db,s.projects[0],r2,corrected,"Author source",0,true,true,proof)?
+        assert !mission_record(mut db,1,3,task,second,"resolve","",107)?.is_empty()
+        assert mission_record(mut db,1,3,task,second,"checkpoint","",108)?.is_empty()
+        assert mission_record(mut db,1,4,task,second,"resolve","",109)?.is_empty()
+        let _=sync(mut db,mut s)?
+        let m=mission_of(s,1) ?? fail bsqlite.Error.Corrupt
+        assert m.checkpoints.len()==2 && m.corrections.len()==1 && m.corrections[0].resolved_run==second
+        let exact=mission_exact_state(s,s.projects[0],0) ?? fail bsqlite.Error.Corrupt
+        assert mission_same(exact,m.checkpoints[1]) && !mission_same(exact,m.checkpoints[0])
+    }
+}

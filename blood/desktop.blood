@@ -266,6 +266,11 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg, source: s
     tell_time(mut db)
     let i = s.project
     match msg {
+        .MissionRecord(project,revision,task,run,action,reason) => {
+            if !s.desktop || from_agent() || source!="Desktop" || far_of(s.home).is_some() || linked(s).is_some() || i>=s.projects.len() || project!=s.projects[i].id {return}
+            s.view.notice=mission_record(mut db,project,revision,task,run,action,reason,unix_now().to_u64())?
+            if s.view.notice.is_empty() {s.view.mission_correction=.None;let _=load_options(mut db,mut s)?}
+        }
         .MissionSave => {
             if !s.desktop || from_agent() || source!="Desktop" || far_of(s.home).is_some() || linked(s).is_some() {return}
             let d=s.view.mission_draft ?? return
