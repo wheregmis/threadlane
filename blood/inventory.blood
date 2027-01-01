@@ -50,12 +50,17 @@ priv fn inventory_body(raw:str) -> Option<str> {
     .Some(text)
 }
 
+priv fn inventory_has(fields:std.json.Cursor,name:str) -> bool {
+    let _=fields.field(name) ?? return false
+    true
+}
+
 fn inventory_report(raw:str) -> Option<InventoryReport> {
     let text=inventory_body(raw) ?? return .None
     let bytes=std.bytes.of_str(text)
     let fields=std.json.Cursor.new(bytes.view_of())
-    if !["items","review","handoff","issue","evidence","blocked"].any(|name| fields.field(name).is_some()) {return .None}
-    std.json.decode<InventoryReport>(text)
+    if !["items","review","handoff","issue","evidence","blocked"].any(|name| inventory_has(fields,name)) {return .None}
+    .Some(std.json.decode<InventoryReport>(text) ?? return .None)
 }
 
 // Missing fields are useful partial reports, but cannot authorize a separate
@@ -64,7 +69,7 @@ fn inventory_action_shape(raw:str) -> bool {
     let text=inventory_body(raw) ?? return false
     let bytes=std.bytes.of_str(text)
     let fields=std.json.Cursor.new(bytes.view_of())
-    fields.field("items").is_some() && fields.field("review").is_some() && (fields.field("handoff").is_some() || (fields.field("issue").is_some() && fields.field("evidence").is_some()))
+    inventory_has(fields,"items") && inventory_has(fields,"review") && (inventory_has(fields,"handoff") || (inventory_has(fields,"issue") && inventory_has(fields,"evidence")))
 }
 
 fn inventory_action_problem(mut db:bsqlite.Database,r:Run,a:Answer,validated_labels:Vec<LabelProposal>) -> str needs {std.sys.Fs} fails {bsqlite.Error} {

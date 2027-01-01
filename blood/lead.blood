@@ -245,13 +245,15 @@ fn read_inventory_answer(text:str,team:Vec<Member>) -> Result<Answer,str> {
     let prefix=""
     let block=""
     if whole.starts_with(open) {block=whole}
-    else if whole.find(separator) is .Some(at) {prefix=whole[0..at].trim();block=whole[at+1..whole.len()].clone()}
-    else {return .Ok(Answer {message:whole,plan:Plan {}})}
+    else {
+        let at=whole.find(separator) ?? return .Ok(Answer {message:whole,plan:Plan {}})
+        prefix=whole[0..at].trim();block=whole[at+1..whole.len()].clone()
+    }
     let close="\n```"
     if prefix.contains("```threadlane") || !block.ends_with(close) || block.len()<=open.len()+close.len() {return .Err("An inventory action requires one complete trailing threadlane block.")}
     let inner=block[open.len()..block.len()-close.len()].trim()
     if !inner.starts_with("{") || !inner.ends_with("}") || inner.contains("```threadlane") || inner.contains("\n```") {return .Err("An inventory action cannot contain another plan or trailing content.")}
-    if std.json.decode<Plan>(inner).is_none() {return .Err("The inventory action is not one complete JSON plan.")}
+    let _=std.json.decode<Plan>(inner) ?? return .Err("The inventory action is not one complete JSON plan.")
     let a=read_plan(block,team)
     a.message=prefix
     .Ok(move a)
