@@ -68,6 +68,17 @@ def check_release_identity(source, build, stamp):
         raise ValueError("Released worker and source/relay do not match")
 
 
+def station_profile(node, build, toolchain, archive_sha256, clang_hash, reader, candidate=None):
+    profile = {
+        "version": "threadlane-verifier-station-v1", "node": node, "build": build,
+        "reader": reader, "toolchain": str(toolchain), "provision": archive_sha256,
+        "clang_hash": clang_hash,
+    }
+    if candidate is not None:
+        profile["candidate"] = candidate
+    return profile
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--node", required=True, help="Existing enrolled SSH station name")
@@ -76,6 +87,8 @@ def main():
     parser.add_argument("--toolchain", type=Path, required=True, help="Official Blood 0.0.28 installation")
     parser.add_argument("--toolchain-archive", type=Path, required=True, help="Official Blood release archive")
     parser.add_argument("--toolchain-archive-sha256", required=True, help="Independently trusted official archive SHA")
+    parser.add_argument("--include-publication-candidate", action="store_true",
+                        help="Explicit opt-in: also compile and pin the unactivated publication candidate helper")
     args = parser.parse_args()
 
     home = Path.home()
@@ -110,10 +123,14 @@ def main():
         dest = Path(temp)
         reader = SOURCE / "blood" / "host-git-linux"
         names = ["threadlane-git-launcher", "threadlane-guard.so"]
-        for name, flags, source in [
+        builds = [
             (names[0], [], "launcher.c"),
             (names[1], ["-shared", "-fPIC"], "guard.c"),
-        ]:
+        ]
+        if args.include_publication_candidate:
+            names.append("threadlane-candidate-launcher")
+            builds.append(("threadlane-candidate-launcher", [], "candidate.c"))
+        for name, flags, source in builds:
             run("/usr/bin/cc", "-O2", "-Wall", "-Wextra", "-Werror", *flags,
                 str(reader / source), "-o", str(dest / name))
             (dest / name).chmod(0o700)
@@ -129,20 +146,25 @@ def main():
             dest.rename(folder)
             sync_dir(reader_root)
     private_dir(folder)
-    profile = {
-        "version": "threadlane-verifier-station-v1", "node": args.node, "build": build,
-        "reader": {
-            "version": READER, "launcher": str(folder / "threadlane-git-launcher"),
-            "guard": str(folder / "threadlane-guard.so"),
-            "launcher_hash": digest(folder / "threadlane-git-launcher"),
-            "guard_hash": digest(folder / "threadlane-guard.so"),
-            "git_hash": digest(Path("/usr/bin/git")),
-            "loader_hash": digest(Path("/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2")),
-            "bwrap_hash": digest(Path("/usr/bin/bwrap")),
-        },
-        "toolchain": str(toolchain), "provision": args.toolchain_archive_sha256,
-        "clang_hash": digest(clang),
+    reader = {
+        "version": READER, "launcher": str(folder / "threadlane-git-launcher"),
+        "guard": str(folder / "threadlane-guard.so"),
+        "launcher_hash": digest(folder / "threadlane-git-launcher"),
+        "guard_hash": digest(folder / "threadlane-guard.so"),
+        "git_hash": digest(Path("/usr/bin/git")),
+        "loader_hash": digest(Path("/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2")),
+        "bwrap_hash": digest(Path("/usr/bin/bwrap")),
     }
+    candidate = None
+    if args.include_publication_candidate:
+        candidate = {
+            "reader": reader.copy(),
+            "version": "threadlane-publication-candidate-linux-v1",
+            "launcher": str(folder / "threadlane-candidate-launcher"),
+            "launcher_hash": digest(folder / "threadlane-candidate-launcher"),
+        }
+    profile = station_profile(args.node, build, toolchain, args.toolchain_archive_sha256,
+                              digest(clang), reader, candidate)
     # The native worker validates all profile identities and holds the exact
     # same supervisor/terminal lock and replay rules as start/cancel.
     print(run(str(args.worker), "--verify-provision", args.node,

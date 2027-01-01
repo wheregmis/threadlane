@@ -620,6 +620,20 @@ test "private Linux exact workflow attempt observes fixed checks on isolated cap
             let profile=VerifyProvision {version:VERIFIER_PROVISION_VERSION,node:"office",build:build.clone(),reader:t.clone(),toolchain:toolchain.clone(),provision:provision.clone(),clang_hash:clang.clone()}
             assert verifier_fixture_provision(worker,home,profile)
             assert std.sys.Fs.read_text("$home/.threadlane-verifier.json")?==std.json.encode(profile)
+            // Optional candidate helper is not part of normal verifier
+            // provisioning/validation; an invalid optional profile must not
+            // disable the reader verifier.
+            for bad_candidate in [
+                PublicationCandidateTools { reader: t.clone(), version: PUBLICATION_CANDIDATE_VERSION, launcher: "/home/t/threadlane-candidate-launcher", launcher_hash: "0".repeat(64) },
+                PublicationCandidateTools { reader: t.clone(), version: "wrong-candidate-version", launcher: "/home/t/threadlane-candidate-launcher", launcher_hash: "0".repeat(64) },
+            ] {
+                let optional_bad = VerifyProvision { candidate: .Some(bad_candidate.clone()), ..profile.clone() }
+                assert verifier_candidate_profile(optional_bad) is .None
+                assert verifier_fixture_provision(worker, home, optional_bad)
+                assert std.sys.Fs.read_text("$home/.threadlane-verifier.json")? == std.json.encode(optional_bad)
+            }
+            assert verifier_fixture_provision(worker, home, profile)
+            assert std.sys.Fs.read_text("$home/.threadlane-verifier.json")? == std.json.encode(profile)
         }
         let a=HostCheckProfile {version:HOST_CHECK_VERSION,generation:1,owner_scope:workflow_hash("private fixture trust"),source,directory:dir,repo:"acme/repo",tree_oid:manifest.tree.clone(),source_snapshot:manifest.source_snapshot.clone(),admin:manifest.admin.clone(),reader_profile:verifier_reader_profile(t),package_scope:"root",build:build.clone(),endpoint_hash:workflow_hash("fixture@127.0.0.1"),ssh_pin:verifier_fixture_pin(),blood_hash:LINUX_VERIFY_BLOOD,clang_hash:clang,toolchain_hash:tool_profile}
         let nonce=workflow_hash("private fixture nonce")

@@ -16,6 +16,7 @@ const VERIFY_FRAME_BYTES: u64 = 16384
     toolchain: str
     provision: str
     clang_hash: str
+    @std.Json(omit_empty) candidate: Option<PublicationCandidateTools> = .None
 }
 
 @derive(std.Json) struct VerifyDedicatedReply {
@@ -37,16 +38,39 @@ const VERIFY_FRAME_BYTES: u64 = 16384
 }
 
 priv fn verifier_provision_ok(p:VerifyProvision,node:str,build:str) -> bool needs {std.sys.Fs,std.sys.Process} {
+    // Candidate helper availability is opt-in and checked separately; normal
+    // verifier provisioning/validation depends only on the required reader.
     if !std.os.linux() || p.version!=VERIFIER_PROVISION_VERSION || p.node!=node || p.build!=build ||
         !valid_merge_oid(build) || !workflow_digest_ok(p.provision) || !workflow_digest_ok(p.clang_hash) ||
         p.clang_hash!=verifier_clang_hash() || !linux_verify_toolchain(p.toolchain) {return false}
     let t=p.reader
-    t.version==HOST_GIT_LINUX_VERSION && workflow_digest_ok(t.launcher_hash) && workflow_digest_ok(t.guard_hash) &&
-    workflow_digest_ok(t.git_hash) && workflow_digest_ok(t.loader_hash) && workflow_digest_ok(t.bwrap_hash) &&
-    host_git_linux_hash(t.launcher,true)==t.launcher_hash && host_git_linux_hash(t.guard,true)==t.guard_hash &&
-    host_git_linux_hash(HOST_GIT_LINUX_EXE,false)==t.git_hash &&
-    host_git_linux_hash(HOST_GIT_LINUX_LOADER,false)==t.loader_hash &&
-    host_git_linux_hash(HOST_GIT_LINUX_BWRAP,false)==t.bwrap_hash
+    if !(t.version==HOST_GIT_LINUX_VERSION && workflow_digest_ok(t.launcher_hash) && workflow_digest_ok(t.guard_hash) &&
+        workflow_digest_ok(t.git_hash) && workflow_digest_ok(t.loader_hash) && workflow_digest_ok(t.bwrap_hash) &&
+        host_git_linux_hash(t.launcher,true)==t.launcher_hash && host_git_linux_hash(t.guard,true)==t.guard_hash &&
+        host_git_linux_hash(HOST_GIT_LINUX_EXE,false)==t.git_hash &&
+        host_git_linux_hash(HOST_GIT_LINUX_LOADER,false)==t.loader_hash &&
+        host_git_linux_hash(HOST_GIT_LINUX_BWRAP,false)==t.bwrap_hash) { return false }
+    // The optional candidate helper profile is deliberately not part of the
+    // normal verifier provisioning decision. An absent, stale or invalid
+    // candidate profile must never disable reader verification or a check.
+    true
+}
+
+// Optional candidate helper profile validation is separate from the normal
+// verifier provisioning decision. Only an exact, installed, non-fixture
+// profile pinned to this station reader is returned for a future candidate
+// caller; every other shape is absent/unavailable.
+priv fn verifier_candidate_profile(p:VerifyProvision) -> Option<PublicationCandidateTools> needs {std.sys.Fs} {
+    let .Some(c)=p.candidate else {return .None}
+    let t=p.reader
+    if c.fixture_only || c.version!=PUBLICATION_CANDIDATE_VERSION || c.reader.version!=t.version ||
+        c.reader.launcher!=t.launcher || c.reader.guard!=t.guard ||
+        std.json.encode(c.reader)!=std.json.encode(t) ||
+        !publication_candidate_tool_identity_problem(c).is_empty() ||
+        !publication_candidate_invocation_problem(c).is_empty() ||
+        c.launcher==t.launcher || c.launcher==t.guard ||
+        (std.path.parent(c.launcher) ?? "")!=(std.path.parent(t.launcher) ?? "") { return .None }
+    .Some(c.clone())
 }
 
 priv fn verifier_provision_file(home:str,node:str) -> Option<(VerifyProvision,str)> needs {std.sys.Fs} {

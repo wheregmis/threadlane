@@ -24,6 +24,17 @@ class ReleaseIdentity(unittest.TestCase):
             with self.subTest(stamp=stamp), self.assertRaises(ValueError):
                 PROVISION.check_release_identity(SOURCE, BUILD, stamp)
 
+    def test_default_station_profile_is_reader_only_and_candidate_is_opt_in(self):
+        reader = {"version": PROVISION.READER, "launcher": "/home/t/threadlane-git-launcher"}
+        default = PROVISION.station_profile("office", BUILD, "/home/t/blood", "c" * 64, "d" * 64, reader)
+        self.assertNotIn("candidate", default)
+        candidate = {"version": "threadlane-publication-candidate-linux-v1",
+                     "launcher": "/home/t/threadlane-candidate-launcher"}
+        opted = PROVISION.station_profile("office", BUILD, "/home/t/blood", "c" * 64,
+                                          "d" * 64, reader, candidate)
+        self.assertEqual(opted["candidate"], candidate)
+        self.assertEqual(opted["reader"], reader)
+
     def test_source_pin_drift_and_duplicate_fail_even_when_worker_matches(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory)

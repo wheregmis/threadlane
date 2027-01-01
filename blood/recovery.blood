@@ -244,6 +244,7 @@ priv fn pause_restored(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Er
     defer bsqlite.Database.close(move db)
     db.transaction_immediate { mut tx =>
         retire_copied_review_corrections(mut tx)?
+        publication_retire_copied_receipts(mut tx)?
         let _=tx.exec("DELETE FROM options WHERE name LIKE 'mission:%'")?
         // The source and verified snapshot are left untouched. Historical results and
         // decision rows stay, but a crashed/restored board never replays tickets.
@@ -480,6 +481,10 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
         set_option(mut db,auto_key,auto_grant)?
         assert save_projects("$home/phone.json", "never copied")
         std.sys.Fs.make_dir_all("$home/account-pool")?
+        let pub_reserved="{\"request\":\"restored-publication-request\",\"state\":\"reserved\"}"
+        let pub_active="${PUBLICATION_RESERVATION_PREFIX}copied"
+        let pub_retired="${PUBLICATION_RETIRED_PREFIX}copied:${workflow_hash(pub_reserved)}"
+        set_option(mut db,pub_active.clone(),pub_reserved.clone())?
         assert save_projects("$home/account-pool/profiles.json", "never copied")
         // The board remains open and has committed WAL state. An uncommitted
         // concurrent change must not appear in the consistent snapshot.
@@ -510,6 +515,9 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
         assert copy.query("SELECT nonce FROM workflow_owner_check_authorization")?.is_empty() && db.query("SELECT nonce FROM workflow_owner_check_authorization")?.len()==1
         assert text_at(read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt("review-correction-retired:$run")])?,0,0)=="1" && read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt("review-correction-retired:$run")])?.is_empty()
         assert read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(correction_key(run))])?.is_empty() && read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(correction_key(run))])?.len()==1
+        assert read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(pub_active.clone())])?.is_empty()
+        assert text_at(read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(pub_retired.clone())])?,0,0)==pub_reserved
+        assert text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(pub_active.clone())])?,0,0)==pub_reserved
         assert copy.query("SELECT value FROM options WHERE name LIKE 'prefer:%'")?.is_empty()
         assert read_sql(mut copy,"SELECT value FROM options WHERE name=?",[txt(auto_key)])?.is_empty()
         assert text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(auto_key)])?,0,0)==auto_grant

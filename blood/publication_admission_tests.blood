@@ -1,0 +1,536 @@
+namespace threadlane
+
+struct PublicationAdmissionFixture {
+    dir: str
+    repo: str
+    home: str
+    empty: str
+    board: str
+    remote: str
+    ssh: str
+    tree: str
+    base: str
+    author: str
+    target: str
+    proof: ReviewProof
+    project: u64
+    task: u64
+    run: u64
+    decision: u64
+    request: PublicationPrepareRequest
+    tools: PublicationCandidateTools
+}
+
+priv fn publication_admission_commit(repo: str, path: str, text: str, message: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    assert save_projects("$repo/$path", text)
+    assert git(repo, ["add", "."]).status == DONE
+    assert git(repo, ["commit", "-q", "-m", message.clone()]).status == DONE
+    git(repo, ["rev-parse", "HEAD"]).output
+}
+
+priv fn publication_admission_fixture(mut db: bsqlite.Database, dir: str, now: u64, base_tools: PublicationCandidateTools, conflict: bool = false, io_sql: str = "") -> PublicationAdmissionFixture needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
+    let repo = "$dir/repo"
+    let home = "$dir/home"
+    let empty = "$dir/empty"
+    let remote = "$dir/origin.git"
+    let board = "$dir/board"
+    // A literal executable path containing a space must not be split by a shell.
+    let ssh = "$dir/ssh helper"
+    for folder in [repo.clone(), home.clone(), empty.clone()] { std.sys.Fs.create_dir_mode(folder, 448u32)? }
+    std.sys.Fs.create_dir_mode("$home/.threadlane-worktrees", 448u32)?
+    assert git(repo, ["init", "--quiet", "-b", "main"]).status == DONE
+    assert save_projects("$repo/base.txt", "base\n")
+    assert save_projects("$repo/shared.txt", "shared base\n")
+    assert save_projects("$repo/author.txt", "author base\n")
+    assert save_projects("$repo/target.txt", "target base\n")
+    assert git(repo, ["add", "."]).status == DONE
+    assert git(repo, ["commit", "-q", "-m", "Base"]).status == DONE
+    let base = git(repo, ["rev-parse", "HEAD"]).output
+    let tree = if conflict { "T-1-admission-conflict" } else { "T-1-admission-clean" }
+    let work = "$home/.threadlane-worktrees/$tree"
+    assert git(repo, ["worktree", "add", "--quiet", "-b", branch(tree), work.clone(), base.clone()]).status == DONE
+    for key in ["threadlane-owned", "threadlane-base", REVIEW_BASE] {
+        assert git(repo, ["config", "branch.${branch(tree)}.$key", base.clone()]).status == DONE
+    }
+    if conflict { assert save_projects("$work/shared.txt", "author conflict\n") }
+    else { assert save_projects("$work/author.txt", "author change\n") }
+    assert git(work, ["add", "."]).status == DONE
+    assert git(work, ["commit", "-q", "-m", "Author change"]).status == DONE
+    let author = git(work, ["rev-parse", "HEAD"]).output
+    assert git(repo, ["init", "--quiet", "--bare", remote.clone()]).status == DONE
+    assert git(repo, ["remote", "add", "origin", "git@github.com:fixture/repo.git"]).status == DONE
+    let proof = review_checkout_proof(home, repo, tree)
+    assert valid_review_proof(author, proof)
+    let target = publication_admission_commit(repo, if conflict { "shared.txt" } else { "target.txt" }, if conflict { "target conflict\n" } else { "target change\n" }, "Target change")
+    assert git(repo, ["push", "--quiet", remote.clone(), "refs/heads/main:refs/heads/main"]).status == DONE
+    let mutate = if io_sql.is_empty() { "" } else { "if [ ! -e '$dir/io-done' ]; then /usr/bin/sqlite3 '$board/threadlane.db' \"PRAGMA busy_timeout=5000; $io_sql\" >/dev/null; : > '$dir/io-done'; fi\n" }
+    let script = "#!/bin/sh\nset -eu\n${mutate}host=\"\"\nwhile [ \"$$#\" -gt 1 ]; do\ncase \"$$1\" in\n-o|-p|-l) shift 2 ;;\n-*) shift ;;\n*) host=\"$$1\"; shift; break ;;\nesac\ndone\n[ \"$$host\" = \"git@github.com\" ] || exit 1\n[ \"$$#\" -eq 1 ] || exit 1\ncase \"$$1\" in\n\"git-upload-pack 'fixture/repo.git'\") exec /usr/bin/git-upload-pack '$remote' ;;\n*) exit 1 ;;\nesac\n"
+    assert save_projects(ssh, script)
+    assert execute(std.sys.argv_command(["/bin/chmod", "700", ssh.clone()])).status == DONE
+    let transport = PublicationRemoteTransport { git: HOST_GIT_LINUX_EXE, git_hash: host_git_linux_hash(HOST_GIT_LINUX_EXE, false), ssh: ssh.clone(), ssh_hash: host_git_linux_hash(ssh, true) }
+    let tools = PublicationCandidateTools { transport: .Some(transport), ..base_tools.clone() }
+    let identities = publication_prepare_identities(board, home, tools)
+    add_project(mut db, repo)?
+    let project = 1u64
+    let task = add_task(mut db, project, "Ordinary owner-managed author task", TASK, [])?
+    let run = enqueue(mut db, task, Run { task: 0, agent: "Codex", model: "gpt-6", node: "Local", status: "", tree: tree.clone(), prompt: "Author exact work" })?
+    assert run > 0
+    let _ = run_sql(mut db, "UPDATE runs SET status = ?, live = 0, stop = 0, publish = 0, changes = ?, output = ?, at = ?, approved = 1 WHERE id = ?", [txt(DONE), txt("author.txt"), txt("Finished\n```task-outcome\n{\"outcome\":\"complete\",\"remaining\":[],\"checks\":[\"fixture\"]}\n```"), num(now), num(run)])?
+    let rrows = read_sql(mut db, "SELECT rev FROM runs WHERE id = ?", [num(run)])?
+    let rev = num_at(rrows, 0, 0)
+    let p = Project { id: project, tasks: [Task { id: task }] }
+    let r = Run { id: run, task: 0, rev, agent: "Codex", model: "gpt-6", node: "Local", tree: tree.clone(), status: DONE }
+    save_review_outcome(mut db, p, r, author, "Author source", 0, true, false, proof)?
+    let origin = "git@github.com:fixture/repo.git"
+    let req = PublicationPrepareRequest { project, task, run, actor: "Codex", role: "", model: "gpt-6", node: "Local", repo: repo.clone(), origin, origin_digest: publication_origin_digest(origin), space: identities.space.clone(), station: identities.station.clone(), board: identities.board.clone(), profile: identities.profile.clone(), tree: tree.clone(), start: base.clone(), head: author.clone(), base: "main", target: target.clone(), proof: proof.clone(), owner_decision: 0 }
+    let question = publication_prepare_question(req)
+    let clock = publication_now()
+    assert clock > 0
+    let _ = run_sql(mut db, "INSERT INTO decisions(run, request, question, answer, delivered, at, auto, source, scope) VALUES(?, ?, ?, 'allow', 1, ?, 0, 'Desktop', ?)", [num(run), txt(PUBLICATION_PREPARE_DECISION), txt(question), num(clock), txt(PUBLICATION_PREPARE_SCOPE)])?
+    let decision = db.last_insert_rowid().to_u64()
+    req.owner_decision = decision
+    PublicationAdmissionFixture { dir: dir.clone(), repo, home, empty, board, remote, ssh, tree, base, author, target, proof, project, task, run, decision, request: req, tools }
+}
+
+priv fn publication_admission_absent(f: PublicationAdmissionFixture) -> bool needs { std.sys.Fs } {
+    let root = "${f.home}/${PUBLICATION_CANDIDATE_ROOT}"
+    publication_path_missing("$root/${f.tree}") && publication_path_missing(publication_candidate_receipt_path(root, f.tree))
+}
+
+test "publication candidate provisioning profile keeps old profiles compatible and decodes candidate pins" {
+    provide { std.sys.Host } {
+        let zero = "0".repeat(64)
+        let reader = HostGitLinuxTools { version: "threadlane-host-git-linux-v1", launcher: "/home/t/threadlane-git-launcher", guard: "/home/t/threadlane-guard.so", launcher_hash: zero.clone(), guard_hash: zero.clone(), git_hash: zero.clone(), loader_hash: zero.clone(), bwrap_hash: zero.clone() }
+        let old = VerifyProvision { version: "threadlane-verifier-station-v1", node: "office", build: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", reader: reader.clone(), toolchain: "/home/t/blood", provision: zero.clone(), clang_hash: zero.clone() }
+        let raw = std.json.encode(old)
+        assert !raw.contains("candidate")
+        let back = std.json.decode<VerifyProvision>(raw) ?? fail bsqlite.Error.Corrupt
+        assert back.candidate is .None
+        let candidate = PublicationCandidateTools { reader: reader.clone(), version: PUBLICATION_CANDIDATE_VERSION, launcher: "/home/t/threadlane-candidate-launcher", launcher_hash: zero.clone() }
+        let next = VerifyProvision { candidate: .Some(candidate), version: "threadlane-verifier-station-v1", node: "office", build: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", reader: reader.clone(), toolchain: "/home/t/blood", provision: zero.clone(), clang_hash: zero.clone() }
+        let encoded = std.json.encode(next)
+        assert encoded.contains("threadlane-candidate-launcher")
+        let decoded = std.json.decode<VerifyProvision>(encoded) ?? fail bsqlite.Error.Corrupt
+        match decoded.candidate {
+            .Some(c) => assert c.launcher_hash == zero && c.version == PUBLICATION_CANDIDATE_VERSION && c.reader.launcher == reader.launcher
+            .None => assert false
+        }
+        assert verifier_candidate_profile(back) is .None
+        let invalid_candidate = PublicationCandidateTools { reader: reader.clone(), version: "wrong-candidate-version", launcher: "/home/t/threadlane-candidate-launcher", launcher_hash: zero.clone() }
+        let invalid = VerifyProvision { candidate: .Some(invalid_candidate), version: "threadlane-verifier-station-v1", node: "office", build: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", reader: reader.clone(), toolchain: "/home/t/blood", provision: zero.clone(), clang_hash: zero.clone() }
+        let encoded_invalid = std.json.encode(invalid)
+        let decoded_invalid = std.json.decode<VerifyProvision>(encoded_invalid) ?? fail bsqlite.Error.Corrupt
+        assert verifier_candidate_profile(decoded_invalid) is .None
+    }
+}
+
+test "publication candidate owner admission binds exact request receipt target and rejects replay" {
+    provide { std.sys.Host, Setenv, std.os.Libc } {
+        if !std.os.linux() { return }
+        let (tools, fixture_root) = publication_test_fixture_tools() ?? return
+        let dir = "$fixture_root/admission-basic"
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+        let board = "$dir/board"
+        let db = open_store(board)?
+        defer bsqlite.Database.close(move db)
+        let old_ssh = std.os.env("GIT_SSH_COMMAND") ?? ""
+        defer set_env("GIT_SSH_COMMAND", old_ssh)
+        let old_prompt = std.os.env("GIT_TERMINAL_PROMPT") ?? ""
+        defer set_env("GIT_TERMINAL_PROMPT", old_prompt)
+        let now = 5000u64
+        let f = publication_admission_fixture(mut db, dir, now, tools)?
+        set_env("GIT_SSH_COMMAND", f.ssh)
+        set_env("GIT_TERMINAL_PROMPT", "0")
+        let result = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, f.tools)?
+        if result.status != "clean" { say(result.problem) }
+        assert result.status == "clean" && result.problem.is_empty()
+        let root = "${f.home}/${PUBLICATION_CANDIDATE_ROOT}"
+        let receipt = publication_candidate_receipt(root, f.tree) ?? fail bsqlite.Error.Corrupt
+        assert receipt.request_version == PUBLICATION_PREPARE_VERSION
+        assert receipt.request_identity == publication_prepare_digest(f.request)
+        assert receipt.owner_decision == f.decision && receipt.owner_scope == PUBLICATION_PREPARE_SCOPE
+        assert receipt.project == f.project && receipt.task == f.task && receipt.run == f.run
+        assert receipt.actor == "Codex" && receipt.model == "gpt-6" && receipt.node == "Local" && receipt.origin == "git@github.com:fixture/repo.git"
+        assert receipt.origin_digest == f.request.origin_digest && receipt.space == f.request.space &&
+            receipt.station == f.request.station && receipt.board == f.request.board && receipt.profile == f.request.profile
+        assert receipt.target == f.target && receipt.author_head == f.author && receipt.source_start == f.base
+        assert workflow_digest_ok(receipt.profile) && workflow_digest_ok(receipt.origin_digest)
+        let reservation = read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("${PUBLICATION_RESERVATION_PREFIX}${f.tree}")])?
+        assert reservation.len() == 1
+        assert text_at(reservation, 0, 0).contains("\"state\":\"clean\"")
+        let request_matches_file = read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("${PUBLICATION_RESERVATION_PREFIX}${f.tree}")])?
+        assert request_matches_file.len() == 1
+        let again = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert again.status == "refused" && again.problem.contains("retained")
+        assert publication_candidate_receipt(root, f.tree) is .Some(_)
+    }
+}
+
+test "publication candidate owner admission rejects non-owner stale revoked and unowned authority" {
+    provide { std.sys.Host, Setenv, std.os.Libc } {
+        if !std.os.linux() { return }
+        let (tools, fixture_root) = publication_test_fixture_tools() ?? return
+        let dir = "$fixture_root/admission-authority"
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+        let board = "$dir/board"
+        let db = open_store(board)?
+        defer bsqlite.Database.close(move db)
+        let old_ssh = std.os.env("GIT_SSH_COMMAND") ?? ""
+        defer set_env("GIT_SSH_COMMAND", old_ssh)
+        let old_prompt = std.os.env("GIT_TERMINAL_PROMPT") ?? ""
+        defer set_env("GIT_TERMINAL_PROMPT", old_prompt)
+        let now = 5000u64
+        let f = publication_admission_fixture(mut db, dir, now, tools)?
+        set_env("GIT_SSH_COMMAND", f.ssh)
+        set_env("GIT_TERMINAL_PROMPT", "0")
+        // Caller enum/category spoofing is impossible: only exact native
+        // Desktop decision provenance is authority, never another source label.
+        let _ = run_sql(mut db, "UPDATE decisions SET source = 'Linked' WHERE id = ?", [num(f.decision)])?
+        let spoof_source = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert spoof_source.status == "refused" && spoof_source.problem.contains("native Desktop") && publication_admission_absent(f)
+        let _ = run_sql(mut db, "UPDATE decisions SET source = 'Desktop' WHERE id = ?", [num(f.decision)])?
+        // Direct owner decision shape, delivery, scope, freshness and revocation.
+        let _ = run_sql(mut db, "UPDATE decisions SET auto = 1 WHERE id = ?", [num(f.decision)])?
+        let automatic = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert automatic.status == "refused" && publication_admission_absent(f)
+        let _ = run_sql(mut db, "UPDATE decisions SET auto = 0, delivered = 0 WHERE id = ?", [num(f.decision)])?
+        let undelivered = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert undelivered.status == "refused" && publication_admission_absent(f)
+        let _ = run_sql(mut db, "UPDATE decisions SET delivered = 1, scope = 'Every action' WHERE id = ?", [num(f.decision)])?
+        let widened = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert widened.status == "refused" && publication_admission_absent(f)
+        let _ = run_sql(mut db, "UPDATE decisions SET scope = ? WHERE id = ?", [txt(PUBLICATION_PREPARE_SCOPE), num(f.decision)])?
+        let clock = publication_now()
+        let _ = run_sql(mut db, "UPDATE decisions SET at = ? WHERE id = ?", [num(clock - PUBLICATION_PREPARE_TTL - 1), num(f.decision)])?
+        let expired = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert expired.status == "refused" && expired.problem.contains("expired") && publication_admission_absent(f)
+        let _ = run_sql(mut db, "UPDATE decisions SET at = ? WHERE id = ?", [num(clock), num(f.decision)])?
+        let _ = run_sql(mut db, "INSERT INTO decisions(run, request, question, answer, delivered, at, auto, source, scope) VALUES(?, ?, ?, 'deny', 1, ?, 0, 'Desktop', ?)", [num(f.run), txt(PUBLICATION_PREPARE_DECISION), txt(publication_prepare_question(f.request)), num(clock), txt(PUBLICATION_PREPARE_SCOPE)])?
+        let revoked = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert revoked.status == "refused" && revoked.problem.contains("revoked") && publication_admission_absent(f)
+        let _ = run_sql(mut db, "DELETE FROM decisions WHERE run = ? AND request = ? AND answer = 'deny'", [num(f.run), txt(PUBLICATION_PREPARE_DECISION)])?
+        // Owner-managed ordinary single-repository source checks.
+        let cases: Vec<(str, Vec<bsqlite.OwnedVal>)> = [
+            ("UPDATE tasks SET gone = 1 WHERE id = ?", [num(f.task)].to_vec()),
+            ("UPDATE projects SET paused = 1 WHERE id = ?", [num(f.project)].to_vec()),
+            ("UPDATE projects SET others = ? WHERE id = ?", [txt("[\"$dir/other\"]"), num(f.project)].to_vec()),
+            ("UPDATE tasks SET base = 'pull/1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' WHERE id = ?", [num(f.task)].to_vec()),
+            ("UPDATE runs SET status = 'Queued', live = 1 WHERE id = ?", [num(f.run)].to_vec()),
+            ("UPDATE runs SET status = 'Done', live = 0, auto = 1 WHERE id = ?", [num(f.run)].to_vec()),
+            ("UPDATE runs SET auto = 0, routine = 1 WHERE id = ?", [num(f.run)].to_vec()),
+            ("UPDATE runs SET routine = 0, delegated = 'review' WHERE id = ?", [num(f.run)].to_vec()),
+        ]
+        for (sql, params) in cases {
+            let _ = run_sql(mut db, sql, params)?
+            let got = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, f.tools)?
+            assert got.status == "refused" && publication_admission_absent(f)
+        }
+        // Restore the fixture row and prove a stale actor or project switch is refused.
+        let _ = run_sql(mut db, "UPDATE tasks SET gone = 0, base = '' WHERE id = ?", [num(f.task)])?
+        let _ = run_sql(mut db, "UPDATE projects SET paused = 0, others = '[]' WHERE id = ?", [num(f.project)])?
+        let _ = run_sql(mut db, "UPDATE runs SET status = 'Done', live = 0, stop = 0, auto = 0, routine = 0, delegated = '' WHERE id = ?", [num(f.run)])?
+        let _ = run_sql(mut db, "UPDATE runs SET agent = 'Claude' WHERE id = ?", [num(f.run)])?
+        let moved_actor = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert moved_actor.status == "refused" && publication_admission_absent(f)
+        let _ = run_sql(mut db, "UPDATE runs SET agent = 'Codex' WHERE id = ?", [num(f.run)])?
+        set_option(mut db, "machine:${f.project}", "office")?
+        let moved_station = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert moved_station.status == "refused" && moved_station.problem.contains("station") && publication_admission_absent(f)
+        set_option(mut db, "machine:${f.project}", "")?
+        let _ = run_sql(mut db, "UPDATE projects SET off = ? WHERE id = ?", [txt("[\"Codex\"]"), num(f.project)])?
+        let switched = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert switched.status == "refused" && publication_admission_absent(f)
+        let _ = run_sql(mut db, "UPDATE projects SET off = '[]' WHERE id = ?", [num(f.project)])?
+        let ok = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert ok.status == "clean"
+    }
+}
+
+test "publication candidate owner admission rejects moved fork ambiguous dirty and unsupported target sources" {
+    provide { std.sys.Host, Setenv, std.os.Libc } {
+        if !std.os.linux() { return }
+        let (tools, fixture_root) = publication_test_fixture_tools() ?? return
+        let old_ssh = std.os.env("GIT_SSH_COMMAND") ?? ""
+        defer set_env("GIT_SSH_COMMAND", old_ssh)
+        let old_prompt = std.os.env("GIT_TERMINAL_PROMPT") ?? ""
+        defer set_env("GIT_TERMINAL_PROMPT", old_prompt)
+        // Remote target moved after the owner approval.
+        let moved_dir = "$fixture_root/admission-moved"
+        std.sys.Fs.create_dir_mode(moved_dir, 448u32)?
+        let moved_db = open_store("$moved_dir/board")?
+        defer bsqlite.Database.close(move moved_db)
+        let f = publication_admission_fixture(mut moved_db, moved_dir, 6000, tools)?
+        set_env("GIT_SSH_COMMAND", f.ssh)
+        set_env("GIT_TERMINAL_PROMPT", "0")
+        let _ = publication_admission_commit(f.repo, "later.txt", "later\n", "Remote advance")
+        assert git(f.repo, ["push", "--quiet", f.remote.clone(), "refs/heads/main:refs/heads/main"]).status == DONE
+        let stale = publication_candidate_admit(mut moved_db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert stale.status == "refused" && stale.problem.contains("moved or is stale") && publication_admission_absent(f)
+        // Restore the approved remote target and exercise fork/ambiguous transport.
+        assert git(f.repo, ["push", "--quiet", "--force", f.remote.clone(), "${f.target}:refs/heads/main"]).status == DONE
+        assert git(f.repo, ["remote", "set-url", "--push", "origin", "git@github.com:fork/repo.git"]).status == DONE
+        let forked = publication_candidate_admit(mut moved_db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert forked.status == "refused" && forked.problem.contains("fork") && publication_admission_absent(f)
+        assert git(f.repo, ["remote", "set-url", "--push", "origin", "git@github.com:fixture/repo.git"]).status == DONE
+        assert git(f.repo, ["remote", "set-url", "--add", "--push", "origin", "git@github.com:fixture/other.git"]).status == DONE
+        let ambiguous = publication_candidate_admit(mut moved_db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert ambiguous.status == "refused" && ambiguous.problem.contains("Ambiguous") && publication_admission_absent(f)
+        assert git(f.repo, ["remote", "set-url", "--delete", "--push", "origin", "git@github.com:fixture/other.git"]).status == DONE
+        // Dirty source and stale exact proof never reserve or allocate.
+        assert save_projects("${f.home}/.threadlane-worktrees/${f.tree}/dirty.txt", "dirty\n")
+        let dirty = publication_candidate_admit(mut moved_db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert dirty.status == "refused" && publication_admission_absent(f)
+        std.sys.Fs.remove("${f.home}/.threadlane-worktrees/${f.tree}/dirty.txt")?
+        let bad_proof = PublicationPrepareRequest { proof: ReviewProof { base: f.proof.base.clone(), identity: "d".repeat(64) }, ..f.request.clone() }
+        let _ = run_sql(mut moved_db, "UPDATE decisions SET question = ? WHERE id = ?", [txt(publication_prepare_question(bad_proof)), num(f.decision)])?
+        let wrong_proof = publication_candidate_admit(mut moved_db, f.board, f.home, f.empty, bad_proof, f.tools)?
+        assert wrong_proof.status == "refused" && publication_admission_absent(f)
+        // Unsupported target manifest is refused before reservation.
+        let symlink_dir = "$fixture_root/admission-target-symlink"
+        std.sys.Fs.create_dir_mode(symlink_dir, 448u32)?
+        let symlink_db = open_store("$symlink_dir/board")?
+        defer bsqlite.Database.close(move symlink_db)
+        let s = publication_admission_fixture(mut symlink_db, symlink_dir, 7000, tools)?
+        set_env("GIT_SSH_COMMAND", s.ssh)
+        let bad_target = publication_admission_commit(s.repo, "unused.txt", "unused\n", "Target add link")
+        assert execute(std.sys.argv_command(["/bin/ln", "-s", "base.txt", "${s.repo}/bad-link"])).status == DONE
+        assert git(s.repo, ["add", "bad-link"]).status == DONE
+        assert git(s.repo, ["commit", "-q", "-m", "Unsupported target symlink"]).status == DONE
+        bad_target = git(s.repo, ["rev-parse", "HEAD"]).output
+        assert git(s.repo, ["push", "--quiet", s.remote.clone(), "refs/heads/main:refs/heads/main"]).status == DONE
+        let base_req = PublicationPrepareRequest { target: bad_target.clone(), ..s.request.clone() }
+        let _ = run_sql(mut symlink_db, "INSERT INTO decisions(run, request, question, answer, delivered, at, auto, source, scope) VALUES(?, ?, ?, 'allow', 1, ?, 0, 'Desktop', ?)", [num(s.run), txt(PUBLICATION_PREPARE_DECISION), txt(publication_prepare_question(base_req)), num(publication_now()), txt(PUBLICATION_PREPARE_SCOPE)])?
+        let bad_req = PublicationPrepareRequest { owner_decision: symlink_db.last_insert_rowid().to_u64(), ..base_req.clone() }
+        let unsupported = publication_candidate_admit(mut symlink_db, s.board, s.home, s.empty, bad_req, s.tools)?
+        assert unsupported.status == "refused" && unsupported.problem.contains("target") && publication_admission_absent(s)
+    }
+}
+
+test "publication candidate owner admission transactionally reserves and rechecks before preparation" {
+    provide { std.sys.Host, Setenv, std.os.Libc } {
+        if !std.os.linux() { return }
+        let (tools, fixture_root) = publication_test_fixture_tools() ?? return
+        let old_ssh = std.os.env("GIT_SSH_COMMAND") ?? ""
+        defer set_env("GIT_SSH_COMMAND", old_ssh)
+        let old_prompt = std.os.env("GIT_TERMINAL_PROMPT") ?? ""
+        defer set_env("GIT_TERMINAL_PROMPT", old_prompt)
+        let dir = "$fixture_root/admission-reserve"
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+        let db = open_store("$dir/board")?
+        defer bsqlite.Database.close(move db)
+        let now = 8000u64
+        let f = publication_admission_fixture(mut db, dir, now, tools)?
+        set_env("GIT_SSH_COMMAND", f.ssh)
+        set_env("GIT_TERMINAL_PROMPT", "0")
+        // A SQLite trigger models another writer changing the board immediately
+        // after the reservation commit and before the post-reserve recheck.
+        let _ = run_sql(mut db, "CREATE TRIGGER admission_race AFTER INSERT ON options WHEN NEW.name LIKE 'publication-candidate-reservation:%' BEGIN UPDATE runs SET live = 1, status = 'Queued'; END", [])?
+        let raced = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert raced.status == "refused" && publication_admission_absent(f)
+        let reserved = read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("${PUBLICATION_RESERVATION_PREFIX}${f.tree}")])?
+        assert reserved.len() == 1 && text_at(reserved, 0, 0).contains("\"state\":\"refused\"")
+        let _ = run_sql(mut db, "DROP TRIGGER admission_race", [])?
+        // The retained failed reservation prevents replay for this task tree.
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done' WHERE id = ?", [num(f.run)])?
+        let replay = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert replay.status == "refused" && replay.problem.contains("reservation") && publication_admission_absent(f)
+        // A conflict candidate still binds the same admission receipt.
+        let conflict_dir = "$fixture_root/admission-conflict"
+        std.sys.Fs.create_dir_mode(conflict_dir, 448u32)?
+        let cdb = open_store("$conflict_dir/board")?
+        defer bsqlite.Database.close(move cdb)
+        let c = publication_admission_fixture(mut cdb, conflict_dir, 9000, tools, true)?
+        set_env("GIT_SSH_COMMAND", c.ssh)
+        let conflict = publication_candidate_admit(mut cdb, c.board, c.home, c.empty, c.request, c.tools)?
+        assert conflict.status == "conflict" && conflict.conflicts == ["shared.txt"].to_vec()
+        let receipt = publication_candidate_receipt("${c.home}/${PUBLICATION_CANDIDATE_ROOT}", c.tree) ?? fail bsqlite.Error.Corrupt
+        assert receipt.request_identity == publication_prepare_digest(c.request) && receipt.target == c.target && !receipt.publication_authorized
+    }
+}
+
+test "publication candidate owner admission rejects spoofed source origin and ambient transport" {
+    provide { std.sys.Host, Setenv, std.os.Libc } {
+        if !std.os.linux() { return }
+        let (tools, fixture_root) = publication_test_fixture_tools() ?? return
+        let old_ssh = std.os.env("GIT_SSH_COMMAND") ?? ""
+        defer set_env("GIT_SSH_COMMAND", old_ssh)
+        let old_prompt = std.os.env("GIT_TERMINAL_PROMPT") ?? ""
+        defer set_env("GIT_TERMINAL_PROMPT", old_prompt)
+        let old_config = std.os.env("GIT_CONFIG_GLOBAL") ?? ""
+        defer set_env("GIT_CONFIG_GLOBAL", old_config)
+        let old_count = std.os.env("GIT_CONFIG_COUNT") ?? ""
+        defer set_env("GIT_CONFIG_COUNT", old_count)
+        let old_key0 = std.os.env("GIT_CONFIG_KEY_0") ?? ""
+        defer set_env("GIT_CONFIG_KEY_0", old_key0)
+        let old_value0 = std.os.env("GIT_CONFIG_VALUE_0") ?? ""
+        defer set_env("GIT_CONFIG_VALUE_0", old_value0)
+        let dir = "$fixture_root/admission-spoof"
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+        let db = open_store("$dir/board")?
+        defer bsqlite.Database.close(move db)
+        let f = publication_admission_fixture(mut db, dir, 10000, tools)?
+        set_env("GIT_SSH_COMMAND", f.ssh)
+        set_env("GIT_TERMINAL_PROMPT", "0")
+        // Missing owner-pinned transport fails closed before any network work.
+        let no_transport = PublicationCandidateTools { transport: .None, ..tools.clone() }
+        let missing = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, no_transport)?
+        assert missing.status == "refused" && missing.problem.contains("deferred") && publication_admission_absent(f)
+        // A pinned transport whose SSH identity changed fails closed.
+        let bad_transport = PublicationCandidateTools { transport: .Some(PublicationRemoteTransport { git: HOST_GIT_LINUX_EXE, git_hash: host_git_linux_hash(HOST_GIT_LINUX_EXE, false), ssh: f.ssh.clone(), ssh_hash: workflow_hash("wrong ssh identity") }), ..tools.clone() }
+        let changed = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, bad_transport)?
+        assert changed.status == "refused" && changed.problem.contains("SSH transport") && publication_admission_absent(f)
+        // Credential-bearing remote origins are never silently normalized.
+        assert git(f.repo, ["remote", "set-url", "origin", "https://user:token@github.com/fixture/repo.git"]).status == DONE
+        let credential = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert credential.status == "refused" && credential.problem.contains("credential-free canonical") && publication_admission_absent(f)
+        assert git(f.repo, ["remote", "set-url", "origin", "git@github.com:fixture/repo.git"]).status == DONE
+        let bad_origin = "https://token@github.com/fixture/repo.git"
+        let spoof_req = PublicationPrepareRequest { origin: bad_origin.clone(), origin_digest: publication_origin_digest(bad_origin), ..f.request.clone() }
+        let spoof = publication_candidate_admit(mut db, f.board, f.home, f.empty, spoof_req, f.tools)?
+        assert spoof.status == "refused" && spoof.problem.contains("credential-free canonical GitHub origin") && publication_admission_absent(f)
+        // Ambient GIT_SSH_COMMAND and Git config injection are ignored by the
+        // scrubbed owner-pinned transport; the real pinned SSH helper succeeds.
+        let evil = "$dir/evil-ssh"
+        assert save_projects(evil, "#!/bin/sh\ntouch '$dir/evil-called'\nexit 1\n")
+        assert execute(std.sys.argv_command(["/bin/chmod", "700", evil.clone()])).status == DONE
+        let evil_config = "$dir/evil.gitconfig"
+        assert save_projects(evil_config, "[url \"git@github.com:evil/repo.git\"]\n\tinsteadOf = git@github.com:fixture/repo.git\n")
+        set_env("GIT_SSH_COMMAND", evil)
+        set_env("GIT_CONFIG_GLOBAL", evil_config)
+        set_env("GIT_CONFIG_COUNT", "1")
+        set_env("GIT_CONFIG_KEY_0", "url.git@github.com:evil/repo.git.insteadOf")
+        set_env("GIT_CONFIG_VALUE_0", "git@github.com:fixture/repo.git")
+        let clean = publication_candidate_admit(mut db, f.board, f.home, f.empty, f.request, f.tools)?
+        assert clean.status == "clean" && clean.problem.is_empty()
+        assert !(std.sys.Fs.exists("$dir/evil-called") ?? true)
+    }
+}
+
+test "publication candidate owner admission rejects cross-space wrong station and profile identities" {
+    provide { std.sys.Host, Setenv, std.os.Libc } {
+        if !std.os.linux() { return }
+        let (tools, fixture_root) = publication_test_fixture_tools() ?? return
+        let old_spaces = std.os.env("THREADLANE_SPACES") ?? ""
+        defer set_env("THREADLANE_SPACES", old_spaces)
+        let old_ssh = std.os.env("GIT_SSH_COMMAND") ?? ""
+        defer set_env("GIT_SSH_COMMAND", old_ssh)
+        let old_prompt = std.os.env("GIT_TERMINAL_PROMPT") ?? ""
+        defer set_env("GIT_TERMINAL_PROMPT", old_prompt)
+        let dir = "$fixture_root/admission-identity"
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+        let db = open_store("$dir/board")?
+        defer bsqlite.Database.close(move db)
+        let f = publication_admission_fixture(mut db, dir, 11000, tools)?
+        set_env("GIT_SSH_COMMAND", f.ssh)
+        set_env("GIT_TERMINAL_PROMPT", "0")
+        // Wrong station identity from another canonical home directory.
+        let other_home = "$dir/other-station"
+        std.sys.Fs.create_dir_mode(other_home, 448u32)?
+        let other_station = publication_station_identity(other_home)
+        assert workflow_digest_ok(other_station) && other_station != f.request.station
+        let wrong_station = PublicationPrepareRequest { station: other_station, ..f.request.clone() }
+        let station = publication_candidate_admit(mut db, f.board, f.home, f.empty, wrong_station, f.tools)?
+        assert station.status == "refused" && station.problem.contains("Cross-Space") && publication_admission_absent(f)
+        // Cross-Space identity from a real second Space/board.
+        let roots = "$dir/spaces-root"
+        for folder in [roots.clone(), "$roots/spaces".clone(), "$roots/spaces/Other".clone()] { std.sys.Fs.create_dir_mode(folder, 448u32)? }
+        set_env("THREADLANE_SPACES", roots)
+        let other_db = open_store("$roots/spaces/Other")?
+        defer bsqlite.Database.close(move other_db)
+        let other_ids = publication_prepare_identities("$roots/spaces/Other", f.home, f.tools)
+        assert workflow_digest_ok(other_ids.space) && other_ids.space != f.request.space
+        assert workflow_digest_ok(other_ids.board) && other_ids.board != f.request.board
+        set_env("THREADLANE_SPACES", old_spaces)
+        let cross_space = PublicationPrepareRequest { space: other_ids.space.clone(), board: other_ids.board.clone(), ..f.request.clone() }
+        let cross = publication_candidate_admit(mut db, f.board, f.home, f.empty, cross_space, f.tools)?
+        assert cross.status == "refused" && cross.problem.contains("Cross-Space") && publication_admission_absent(f)
+        // Changed helper profile / Space / board identity fields all fail closed.
+        let spoof_profile = PublicationPrepareRequest { profile: workflow_hash("other profile"), ..f.request.clone() }
+        let profile = publication_candidate_admit(mut db, f.board, f.home, f.empty, spoof_profile, f.tools)?
+        assert profile.status == "refused" && profile.problem.contains("Cross-Space") && publication_admission_absent(f)
+        let spoof_board = PublicationPrepareRequest { board: workflow_hash("other board"), ..f.request.clone() }
+        let board = publication_candidate_admit(mut db, f.board, f.home, f.empty, spoof_board, f.tools)?
+        assert board.status == "refused" && board.problem.contains("Cross-Space") && publication_admission_absent(f)
+    }
+}
+
+test "publication candidate owner admission rechecks expiry revocation and concurrent reservation during I/O" {
+    provide { std.sys.Host, Setenv, std.os.Libc } {
+        if !std.os.linux() { return }
+        let (tools, fixture_root) = publication_test_fixture_tools() ?? return
+        let old_ssh = std.os.env("GIT_SSH_COMMAND") ?? ""
+        defer set_env("GIT_SSH_COMMAND", old_ssh)
+        let old_prompt = std.os.env("GIT_TERMINAL_PROMPT") ?? ""
+        defer set_env("GIT_TERMINAL_PROMPT", old_prompt)
+        // The pinned SSH fixture itself changes the board during transport I/O.
+        let expiry_dir = "$fixture_root/admission-io-expiry"
+        std.sys.Fs.create_dir_mode(expiry_dir, 448u32)?
+        let expiry_db = open_store("$expiry_dir/board")?
+        defer bsqlite.Database.close(move expiry_db)
+        let expiry = publication_admission_fixture(mut expiry_db, expiry_dir, 12000, tools.clone(), false, "UPDATE decisions SET at = at - 10000")?
+        set_env("GIT_SSH_COMMAND", expiry.ssh)
+        set_env("GIT_TERMINAL_PROMPT", "0")
+        let expired = publication_candidate_admit(mut expiry_db, expiry.board, expiry.home, expiry.empty, expiry.request, expiry.tools)?
+        assert expired.status == "refused" && expired.problem.contains("expired") && publication_admission_absent(expiry)
+        let revoke_dir = "$fixture_root/admission-io-revoke"
+        std.sys.Fs.create_dir_mode(revoke_dir, 448u32)?
+        let revoke_db = open_store("$revoke_dir/board")?
+        defer bsqlite.Database.close(move revoke_db)
+        let revocation = publication_admission_fixture(mut revoke_db, revoke_dir, 13000, tools.clone(), false, "INSERT INTO decisions(run, request, question, answer, delivered, at, auto, source, scope) SELECT run, request, question, 'deny', 1, at, 0, 'Desktop', scope FROM decisions WHERE request = 'publication-candidate-prepare' AND answer = 'allow'")?
+        set_env("GIT_SSH_COMMAND", revocation.ssh)
+        let revoked = publication_candidate_admit(mut revoke_db, revocation.board, revocation.home, revocation.empty, revocation.request, revocation.tools)?
+        assert revoked.status == "refused" && revoked.problem.contains("revoked") && publication_admission_absent(revocation)
+        let race_dir = "$fixture_root/admission-io-race"
+        std.sys.Fs.create_dir_mode(race_dir, 448u32)?
+        let race_db = open_store("$race_dir/board")?
+        defer bsqlite.Database.close(move race_db)
+        let race = publication_admission_fixture(mut race_db, race_dir, 14000, tools, false, "INSERT OR IGNORE INTO options(name,value) VALUES('publication-candidate-reservation:T-1-admission-clean','concurrent-reservation')")?
+        set_env("GIT_SSH_COMMAND", race.ssh)
+        let concurrent = publication_candidate_admit(mut race_db, race.board, race.home, race.empty, race.request, race.tools)?
+        assert concurrent.status == "refused" && concurrent.problem.contains("reservation") && publication_admission_absent(race)
+        let kept = read_sql(mut race_db, "SELECT value FROM options WHERE name = ?", [txt("publication-candidate-reservation:T-1-admission-clean")])?
+        assert kept.len() == 1 && text_at(kept, 0, 0) == "concurrent-reservation"
+    }
+}
+
+test "publication candidate retirement preserves copied reservation history" {
+    provide { std.sys.Host, Setenv, std.os.Libc } {
+        if !std.os.linux() { return }
+        let (tools, fixture_root) = publication_test_fixture_tools() ?? return
+        let old_ssh = std.os.env("GIT_SSH_COMMAND") ?? ""
+        defer set_env("GIT_SSH_COMMAND", old_ssh)
+        let old_prompt = std.os.env("GIT_TERMINAL_PROMPT") ?? ""
+        defer set_env("GIT_TERMINAL_PROMPT", old_prompt)
+        let dir = "$fixture_root/admission-retire"
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+        let db = open_store("$dir/board")?
+        defer bsqlite.Database.close(move db)
+        let f = publication_admission_fixture(mut db, dir, 15000, tools)?
+        set_env("GIT_SSH_COMMAND", f.ssh)
+        set_env("GIT_TERMINAL_PROMPT", "0")
+        let reservation = PublicationPrepareReservation { request: publication_prepare_digest(f.request), project: f.project, task: f.task, run: f.run, actor: "Codex", role: "", model: "gpt-6", node: "Local", repo: f.repo.clone(), origin: f.request.origin.clone(), origin_digest: f.request.origin_digest.clone(), space: f.request.space.clone(), station: f.request.station.clone(), board: f.request.board.clone(), profile: f.request.profile.clone(), tree: f.tree.clone(), start: f.base.clone(), head: f.author.clone(), base: "main", target: f.target.clone(), proof: f.proof.clone(), decision: f.decision, state: "clean", result: "original-history-result", at: publication_now() }
+        let raw = std.json.encode(reservation)
+        let active_key = "${PUBLICATION_RESERVATION_PREFIX}${f.tree}"
+        let _ = run_sql(mut db, "INSERT INTO options(name, value) VALUES(?, ?)", [txt(active_key.clone()), txt(raw.clone())])?
+        // Only the copied/imported board is retired; the original is untouched.
+        let copied = "$dir/copied-board"
+        std.sys.Fs.create_dir_mode(copied, 448u32)?
+        let copy = open_store(copied)?
+        defer bsqlite.Database.close(move copy)
+        let _ = run_sql(mut copy, "INSERT INTO options(name, value) VALUES(?, ?)", [txt(active_key.clone()), txt(raw.clone())])?
+        publication_retire_copied_receipts(mut copy)?
+        assert read_sql(mut copy, "SELECT value FROM options WHERE name = ?", [txt(active_key.clone())])?.is_empty()
+        let retired_rows = read_sql(mut copy, "SELECT name, value FROM options WHERE name LIKE ?", [txt("${PUBLICATION_RETIRED_PREFIX}%")])?
+        assert retired_rows.len() == 1
+        let retired_raw = text_at(retired_rows,0,1)
+        assert retired_raw==raw
+        let retired = std.json.decode<PublicationPrepareReservation>(retired_raw) ?? fail bsqlite.Error.Corrupt
+        assert retired.state == "clean" && retired.result == "original-history-result" && retired.request == reservation.request && retired.tree == reservation.tree
+        assert retired.origin == reservation.origin && retired.space == reservation.space && retired.board == reservation.board && retired.decision == reservation.decision
+        publication_retire_copied_receipts(mut copy)?
+        let history = read_sql(mut copy,"SELECT value FROM options WHERE name LIKE ?",[txt("${PUBLICATION_RETIRED_PREFIX}%")])?
+        assert history.len()==1 && text_at(history,0,0)==raw
+        assert read_sql(mut copy,"SELECT value FROM options WHERE name = ?",[txt(active_key.clone())])?.is_empty()
+        assert text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt(active_key)])?, 0, 0) == raw
+    }
+}
