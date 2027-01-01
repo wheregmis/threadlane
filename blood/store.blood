@@ -422,6 +422,13 @@ priv fn line_up(mut db: bsqlite.Database, task: u64, r: Run, source: str = "") -
     db.transaction_immediate { mut tx => line_up_in_tx(mut tx, task, r, source)? }?
 }
 
+/// Under the dispatch write transaction, allow only one claimed project Chat
+/// turn. Older queued active tasks and any active decision have priority;
+/// already claimed jobs keep their supervision even if their task is archived.
+fn chat_claim_admission(mut db: bsqlite.Database, project: u64, task: u64, run: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    read_sql(mut db,"SELECT 1 FROM tasks t WHERE t.id=? AND t.project=? AND (t.chat<>$CHAT OR NOT EXISTS(SELECT 1 FROM runs o JOIN tasks ot ON ot.id=o.task WHERE ot.project=t.project AND ot.chat=$CHAT AND o.id<>? AND o.live=1 AND (o.job<>'' OR (ot.gone=0 AND o.status<>'$NEXT' AND (o.status<>'$QUEUED' OR o.id<?)))))",[num(task),num(project),num(run),num(run)])?.len()==1
+}
+
 /// Let messages that were lined up go in, once nothing else happens in their conversation.
 fn take_turns(mut db: bsqlite.Database, s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let any = false

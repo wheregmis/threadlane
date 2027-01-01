@@ -477,6 +477,13 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 let mission_now=unix_now().to_u64()
                 if !r.publish && !mission_claim(mut tx,p.id,p.tasks[r.task].id,r.id,mission_now,false)? {return false}
                 let original = p.runs[j]
+                // All Chat ingress paths share this claim gate. The immediate
+                // transaction serializes the oldest eligible turn even across
+                // legacy task rows; an existing claimed job is supervised.
+                if !chat_claim_admission(mut tx,p.id,p.tasks[r.task].id,r.id)? {
+                    let _=run_sql(mut tx,"UPDATE runs SET waiting='Waiting for the earlier project Chat turn.' WHERE id=? AND live=1 AND job='' AND status='$QUEUED'",[num(r.id)])?
+                    return false
+                }
                 if original.tries>0 {
                     if retry_wait_value(mut tx,original)?!=option_of(s,retry_wait_key(original.id)) {return false}
                     let current=State {home:s.home.clone(),links:s.links.clone(),projects:[]}
@@ -1577,6 +1584,37 @@ test "portable dispatch sees occupied Local slots from another Space" {
         assert !local_slots_full(1) && choose(s, 0, 0).node == "Local"
         let .Some(free) = (fixture_admit(turns, b_jobs) ?? .None) else { assert false; return }
         free.release()
+    }
+}
+
+test "hub claim serializes preexisting queued Chat tasks across workers" {
+    provide {std.sys.MemFs,std.sys.Process.Test,std.sys.Clock.Test,std.sys.Env.Test} {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        for name in ["mac","office"] {
+            let pool="/$name"
+            std.sys.Fs.make_dir_all(pool) ?? fail bsqlite.Error.Io
+            assert save_projects(stamp_path(pool,name),std.json.encode(["Codex"].to_vec()))
+            let _=run_sql(mut db,"INSERT INTO machines(node,pool) VALUES(?,?)",[txt(name),txt(pool)])?
+        }
+        let a=add_task(mut db,1,"Older Chat",CHAT,[])?
+        let b=add_task(mut db,1,"Newer Chat",CHAT,[])?
+        let one=enqueue(mut db,a,Run {task:0,agent:"Codex",model:"gpt-6",node:"mac",status:QUEUED,prompt:"First",approved:true})?
+        let two=enqueue(mut db,b,Run {task:0,agent:"Codex",model:"gpt-6",node:"office",status:QUEUED,prompt:"Second",approved:true})?
+        let s=State {projects:[],home:"/board"}
+        hub_step(mut db,mut s)?
+        let i=run_in(s.projects[0],one) ?? fail bsqlite.Error.Io
+        let j=run_in(s.projects[0],two) ?? fail bsqlite.Error.Io
+        let first=s.projects[0].runs[i]
+        assert !first.job.is_empty() && read_ticket(first.job).is_some()
+        assert s.projects[0].runs[j].job.is_empty() && s.projects[0].runs[j].waiting.contains("earlier project Chat")
+        hub_step(mut db,mut s)?
+        assert s.projects[0].runs[j].job.is_empty()
+        assert save_projects("${first.job}/result",std.json.encode(Reply {status:DONE,output:"First answer",session:"first-session"}))
+        hub_step(mut db,mut s)?
+        assert !s.projects[0].runs[i].live && !s.projects[0].runs[j].job.is_empty() && read_ticket(s.projects[0].runs[j].job).is_some()
     }
 }
 

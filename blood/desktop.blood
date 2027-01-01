@@ -202,9 +202,10 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
         hold_back(mut run)
         let session = compatible_chat_session(s, p, role, agent, model, machine, 0)
         if !session.is_empty() { run.session = session }
+        // An older active question takes precedence over any newer lined-up turn.
         for n in 0..p.runs.len() {
             let r = p.runs[p.runs.len() - 1 - n]
-            if !in_talk(p, r) || !r.live || waits_only(r) { continue }
+            if !in_talk(p, r) || !r.live { continue }
             if r.request == ASK_REQUEST {
                 s.view.notice = "Answer this decision through Inbox or threadlane reply T-${p.tasks[r.task].id} --decision ${decision_id(r)} TEXT."
                 return false
@@ -213,6 +214,10 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
                 s.view.notice = "Answer ${chosen(s)}'s question first."
                 return false
             }
+        }
+        for n in 0..p.runs.len() {
+            let r = p.runs[p.runs.len() - 1 - n]
+            if !in_talk(p, r) || !r.live || waits_only(r) { continue }
             // A queued turn's recipient is frozen. Group only exact same scope;
             // otherwise keep the new draft for the person to route later.
             if r.status == NEXT && !chat_recipient_same(r, run) {
@@ -1625,6 +1630,8 @@ test "the window queues work, keeps one chat session and orders tasks" {
         assert planned.len() == 1 && planned[0].act == "pull_request" && planned[0].title.contains("x")
         assert planned[0].text.contains("1 added, 0 removed") && !planned[0].text.contains("Keep chat")
         // Chat: the second message waits for the first answer, then resumes that session.
+        set_option(mut db, "model:Codex", "gpt-6")?
+        let _ = sync(mut db, mut s)?
         on(mut s, .Go(.Chat), mut cmds)
         on(mut s, .Edit("Explain"), mut cmds)
         on(mut s, .ChatBreak, mut cmds)
@@ -1879,6 +1886,55 @@ test "two separate database connections create one canonical project chat and li
     }
 }
 
+test "concurrent first chat send waits for another connection's uncommitted creation" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Process.Test, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.new_in("/tmp", "threadlane-chat-race-") ?? fail bsqlite.Error.Io
+        defer temp.close_quiet()
+        let home = temp.path()
+        let first = open_store(home)?
+        defer bsqlite.Database.close(move first)
+        add_project(mut first,"/code")?
+        assert save_member(mut first, [], Member {name:LEAD,agent:"Codex",model:"gpt-6",mode:3})?.is_empty()
+        scope {
+            let contender = fork {
+                let second = open_store(home) ?? {assert false; return false}
+                defer bsqlite.Database.close(move second)
+                let b = State {projects:[],home:home.clone()}
+                let _ = sync(mut second,mut b) ?? {assert false; return false}
+                b.view.role=LEAD
+                b.projects[0].draft="From window B"
+                assert save_projects("$home/reader-ready", "")
+                let deadline=std.sys.Clock.now()+5000000000
+                while !(std.sys.Fs.exists("$home/writer-held") ?? false) && std.sys.Clock.now()<deadline {std.sys.Clock.sleep(std.time.millis(10))}
+                assert std.sys.Fs.exists("$home/writer-held") ?? false
+                assert save_projects("$home/reader-sending", "")
+                send_chat(mut second,mut b,true) ?? {assert false; return false}
+                assert save_projects("$home/reader-finished", "")
+                assert b.projects[0].draft.is_empty()
+                true
+            }
+            let deadline=std.sys.Clock.now()+5000000000
+            while !(std.sys.Fs.exists("$home/reader-ready") ?? false) && std.sys.Clock.now()<deadline {std.sys.Clock.sleep(std.time.millis(10))}
+            assert std.sys.Fs.exists("$home/reader-ready") ?? false
+            first.transaction_immediate {mut tx =>
+                let task=add_task(mut tx,1,"From window A",CHAT,[])?
+                assert enqueue(mut tx,task,Run {task:0,agent:"Codex",model:"gpt-6",role:LEAD,node:"Local",status:QUEUED,prompt:"From window A"})?>0
+                assert save_projects("$home/writer-held", "")
+                let deadline=std.sys.Clock.now()+5000000000
+                while !(std.sys.Fs.exists("$home/reader-sending") ?? false) && std.sys.Clock.now()<deadline {std.sys.Clock.sleep(std.time.millis(10))}
+                assert std.sys.Fs.exists("$home/reader-sending") ?? false
+                std.sys.Clock.sleep(std.time.millis(100))
+                assert !(std.sys.Fs.exists("$home/reader-finished") ?? true)
+            }?
+            assert std.tasks.Task.join_ok(move contender)
+        }
+        let s=State {projects:[],home:home.clone()}
+        let _=sync(mut first,mut s)?
+        assert s.projects[0].tasks.len()==1 && s.projects[0].runs.len()==2
+        assert s.projects[0].runs[0].status==QUEUED && s.projects[0].runs[1].status==NEXT && s.projects[0].runs[1].prompt=="From window B"
+    }
+}
+
 test "legacy multiple chat tasks share a project-wide active turn gate" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
@@ -1902,6 +1958,29 @@ test "legacy multiple chat tasks share a project-wide active turn gate" {
         let next = s.projects[0].runs[1]
         assert next.status == NEXT && next.task == first.task && next.prompt == "More from person"
         assert s.projects[0].runs[0].task == first.task
+    }
+}
+
+test "older active chat decision blocks a later queued turn from consuming the draft" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        assert save_member(mut db,[],Member {name:LEAD,agent:"Codex",model:"gpt-6",mode:3})?.is_empty()
+        let a=add_task(mut db,1,"Older",CHAT,[])?
+        let b=add_task(mut db,1,"Newer",CHAT,[])?
+        let active=enqueue(mut db,a,Run {task:0,agent:"Codex",model:"gpt-6",role:LEAD,node:"Local",status:QUEUED,prompt:"Question"})?
+        let _=run_sql(mut db,"UPDATE runs SET status='$WAITING',request='$ASK_REQUEST',question='Choose' WHERE id=?",[num(active)])?
+        let next=enqueue(mut db,b,Run {task:0,agent:"Codex",model:"gpt-6",role:LEAD,node:"Local",status:NEXT,prompt:"Already queued"},.Next)?
+        let s=State {projects:[],home:"/board"}
+        let _=sync(mut db,mut s)?
+        s.view.role=LEAD
+        s.projects[0].draft="Keep this draft"
+        send_chat(mut db,mut s,true)?
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].draft=="Keep this draft" && s.view.notice.contains("Answer this decision")
+        assert s.projects[0].runs.len()==2 && s.projects[0].runs[run_in(s.projects[0],next) ?? fail bsqlite.Error.Io].prompt=="Already queued"
     }
 }
 

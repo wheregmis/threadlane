@@ -126,7 +126,7 @@ fn chat_role_model(s: State, role: str, agent: str) -> str {
 fn chat_model_matches(old_model: str, model: str) -> bool {
     // A legacy run with no recorded model has an unknown effective model. Never
     // assume the current CLI default was the old one; rotate to a fresh session.
-    old_model == model
+    !old_model.trim().is_empty() && old_model == model
 }
 
 /// The places of a conversation's finished turns, in the order in which they were answered. A message that waited its
@@ -208,7 +208,7 @@ fn seat(mut db: bsqlite.Database, s: State, i: u64, j: u64) -> bool needs { std.
     let r = p.runs[j]
     if !r.live || !r.job.is_empty() || r.stop || r.publish || r.status == NEXT || !r.delegated.is_empty() || p.tasks[r.task].kind != CHAT { return false }
     let next = r.clone()
-    let used_backup = false
+    let accepted_backup = false
     if r.tries > 0 { return false } else {
         // What the agent asked to read, or has to correct, belongs to the session it is in.
         if r.due > unix_now().to_u64() || r.prompt.starts_with(READ_BACK) || r.prompt.starts_with(SENT_BACK) { return false }
@@ -224,7 +224,11 @@ fn seat(mut db: bsqlite.Database, s: State, i: u64, j: u64) -> bool needs { std.
                 next.agent = move other
                 next.model = chat_role_model(s, r.role, next.agent)
                 next.session = compatible_chat_session(s, p, r.role, next.agent, next.model, next.node, r.id)
-                used_backup = true
+                // Approval follows only an eligible configured backup of the
+                // unchanged, already accepted primary recipient.
+                accepted_backup = target.agent == r.agent && target.model == r.model && target.node == r.node &&
+                    !target.model.is_empty() && find_member(s.team,r.role) is .Some(m) && m.agent == r.agent && m.backup == next.agent &&
+                    send_starts(s.team,p,r.role,next.agent)
             }
         }
     }
@@ -234,7 +238,7 @@ fn seat(mut db: bsqlite.Database, s: State, i: u64, j: u64) -> bool needs { std.
     // must be reconfirmed unless it is the member's explicitly eligible backup.
     if changed_scope {
         if next.agent == AGENTS[ANTIGRAVITY] { next.approved = false }
-        else if used_backup { next.approved = r.approved }
+        else if accepted_backup { next.approved = r.approved }
         else { next.approved = false }
     }
     run_sql(mut db, "UPDATE runs SET agent = ?, model = ?, node = ?, session = ?, approved = ?, due = 0, waiting = '' WHERE id = ? AND live = 1 AND job = '' AND stop = 0 AND agent=? AND model=? AND node=? AND session=? AND tries=?",
@@ -568,7 +572,7 @@ test "no-session chat turn checks quota and backup on the final role machine" {
         set_option(mut db, role_key(1, LEAD), "Office-Linux")?
         set_option(mut db, "limit:OpenCode@Office-Linux", "9999999999")?
         let task = add_task(mut db, 1, "Lead conversation", CHAT, [])?
-        let turn = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", role: LEAD, model: "opencode-go/deepseek-v4.1-flash", status: "", node: "Local", session: "", prompt: "Start" })?
+        let turn = enqueue(mut db, task, Run { task: 0, agent: "OpenCode", role: LEAD, model: "opencode-go/deepseek-v4.1-flash", status: "", node: "Local", session: "", prompt: "Start", approved: true })?
         let s = State { projects: [], home: "/board" }
         let _ = sync(mut db, mut s)?
         s.links = "/board"
@@ -576,7 +580,7 @@ test "no-session chat turn checks quota and backup on the final role machine" {
         assert seat(mut db, s, 0, j)?
         let _ = sync(mut db, mut s)?
         let moved = s.projects[0].runs[j]
-        assert moved.agent == "Codex" && moved.node == "Office-Linux" && moved.session.is_empty()
+        assert moved.agent == "Codex" && moved.node == "Office-Linux" && moved.session.is_empty() && !moved.approved
     }
 }
 
@@ -745,6 +749,7 @@ test "handover filters older asks and multiline credential blocks and marks hist
 }
 
 test "unknown legacy effective model rotates to a fresh session without reexecuting old turn" {
+    assert !chat_model_matches("", "") && !chat_model_matches("", "gpt-6") && chat_model_matches("gpt-6","gpt-6")
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
         let db = open_store("/board")?
