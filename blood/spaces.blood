@@ -122,12 +122,12 @@ fn start_hub(root: str, name: str) -> bool needs { std.sys.Fs, std.sys.Process }
 priv fn at_ease(home: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let db = open_store(home)?
     defer bsqlite.Database.close(move db)
-    if num_at(db.query("SELECT COUNT(*) FROM runs WHERE live = 1")?, 0, 0) != 0 { return false }
+    if num_at(db.query("SELECT COUNT(*) FROM runs WHERE live = 1")?, 0, 0) != 0 || verifier_sync_due(mut db)? { return false }
     for q in merge_records(mut db)? { if merge_active(q) { return false } }
     true
 }
 
-const BUSY_SPACE: str = "Agents still run or wait there, or a merge is queued. Answer, stop or cancel them first."
+const BUSY_SPACE: str = "Agents or verifications still run or wait there, or a merge is queued. Answer, stop or cancel them first."
 
 priv fn tar(args: Vec<str>) -> Reply needs { std.sys.Process } {
     // Only this account can read what it writes.
@@ -196,7 +196,7 @@ priv fn settle_import(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fail
     db.transaction_immediate { mut tx =>
         // Imported spaces keep history and ordinary exported rules, but
         // a new space must not inherit another board's live merge or handoff authority.
-        for sql in ["DELETE FROM machines", "DELETE FROM merge_queue", "DELETE FROM followups",
+        for sql in ["DELETE FROM machines", "DELETE FROM merge_queue", "DELETE FROM followups", "DELETE FROM workflow_owner_check_authorization",
             "DELETE FROM merge_rules", "DELETE FROM merge_trust", "DELETE FROM merge_evidence_policy", "DELETE FROM merge_local_evidence", "DELETE FROM merge_local_verdicts", "DELETE FROM limitation_grants", "UPDATE routines SET paused = 1",
             "UPDATE runs SET live = 0, status = '$STOPPED', request = '', question = '', waiting = '', job = '' WHERE live = 1"] { let _ = tx.exec(sql)? }
         // A role-only rule was confirmed for the original board, not a copy.
@@ -368,6 +368,14 @@ test "spaces keep boards apart, and one can move to another computer" {
         let run = enqueue(mut db, id, Run { task: 0, agent: "Codex", status: "", prompt: "Go" })?
         assert run > 0 && export_space(root, "Work", "$root/a.tlspace") == BUSY_SPACE
         let _ = run_sql(mut db, "UPDATE runs SET live = 0", [])?
+        // A verifier journal is board-local authority, even when its
+        // frozen endpoint remains reachable after machine removal.
+        let _=db.exec("INSERT INTO workflow_owner_check_authorization(nonce,profile,source_run,request,digest,approved_at,expires_at,state,attempted_at) VALUES('fixture','{}',1,'{}','digest',1,2,'claimed',1)")?
+        assert !at_ease(space_home(root,"Work"))? && export_space(root,"Work","$root/a.tlspace")==BUSY_SPACE
+        let _=db.exec("UPDATE workflow_owner_check_authorization SET state='observed',terminal='{}'")?
+        assert !at_ease(space_home(root,"Work"))? && export_space(root,"Work","$root/a.tlspace")==BUSY_SPACE
+        let _=db.exec("UPDATE workflow_owner_check_authorization SET acknowledged_at=3")?
+        assert at_ease(space_home(root,"Work"))?
         // An archive preserves ordinary rules and audit records, not new
         // board-specific merge/reviewer authority or unconsumed handoff grants.
         assert save_merge_rule(mut db,0,REVIEWED_MERGE)?.is_empty()
@@ -390,6 +398,7 @@ test "spaces keep boards apart, and one can move to another computer" {
         let copy = open_store(space_home(root, "Client"))?
         defer bsqlite.Database.close(move copy)
         assert text_at(copy.query("SELECT title FROM tasks")?, 0, 0) == "Secret plan" && copy.query("SELECT node FROM machines")?.is_empty()
+        assert copy.query("SELECT nonce FROM workflow_owner_check_authorization")?.is_empty() && db.query("SELECT nonce FROM workflow_owner_check_authorization")?.len()==1
         assert copy.query("SELECT project FROM merge_rules")?.is_empty() && copy.query("SELECT reviewer FROM merge_trust")?.is_empty()
         assert copy.query("SELECT project FROM merge_evidence_policy")?.is_empty() && copy.query("SELECT id FROM merge_local_evidence")?.is_empty() && copy.query("SELECT id FROM merge_local_verdicts")?.is_empty()
         assert !reviewed_enabled(mut copy,1)? && effective_merge_rule(stored_rules(mut copy)?,1)==APPROVED_QUEUE

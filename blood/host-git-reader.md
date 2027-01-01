@@ -133,3 +133,8 @@ archival/rekey/reset procedure is available. Never delete a live, unknown, or
 spent nonce journal to enable another attempt. Version-matched
 desktop, Linux worker and phone builds are required for this release; the
 owner verification action is native desktop only.
+
+Verifier approvals and unresolved attempts belong only to their original board.
+Exporting or deleting that Space waits until its verification is settled and
+acknowledged. Imported and recovered copies receive no verifier authorization;
+the original board remains responsible for any outstanding station attempt.

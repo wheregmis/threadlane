@@ -233,7 +233,7 @@ priv fn pause_restored(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Er
         // ordinary unpause can make their source configuration match again.
         retire_restored_handoffs(mut tx)?
         // A copy inherits audit history, never merge policy authority or reviewer trust.
-        for table in ["merge_rules","merge_trust","limitation_grants","merge_evidence_policy","merge_local_evidence","merge_local_verdicts"] {
+        for table in ["merge_rules","merge_trust","limitation_grants","merge_evidence_policy","merge_local_evidence","merge_local_verdicts","workflow_owner_check_authorization"] {
             if num_at(read_sql(mut tx,"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",[txt(table)])?,0,0)==1 { let _ = tx.exec("DELETE FROM $table")? }
         }
         // Keep the approved targets and completed outcomes. A send may have
@@ -366,6 +366,7 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
         assert add_note(mut db, 1, task, "Private note")?
         let _ = db.exec("INSERT INTO routines(project, task, rule, agent, node, due, next) VALUES(1, $task, 'every 1h', 'Codex', 'Local', 1, '')")?
         let _ = db.exec("INSERT INTO machines(node, pool) VALUES('remote', '/old')")?
+        let _=db.exec("INSERT INTO workflow_owner_check_authorization(nonce,profile,source_run,request,digest,approved_at,expires_at,state,attempted_at) VALUES('fixture','{}',1,'{}','digest',1,2,'claimed',1)")?
         set_option(mut db, "ssh-endpoint:remote", "host")?
         set_option(mut db, "machine:1", "remote")?
         set_option(mut db, "prefer:$task", "remote")?
@@ -402,6 +403,7 @@ test "verified recovery snapshots preserve WAL history and never replay work" {
         assert text_at(copy.query("SELECT job FROM runs")?, 0, 0).is_empty() && text_at(copy.query("SELECT session FROM runs")?, 0, 0).is_empty() && text_at(copy.query("SELECT tree FROM runs")?, 0, 0).is_empty()
         assert num_at(copy.query("SELECT paused FROM routines")?, 0, 0) == 1 && num_at(copy.query("SELECT paused FROM projects")?, 0, 0) == 1
         assert copy.query("SELECT node FROM machines")?.is_empty() && copy.query("SELECT value FROM options WHERE name = 'ssh-endpoint:remote'")?.is_empty()
+        assert copy.query("SELECT nonce FROM workflow_owner_check_authorization")?.is_empty() && db.query("SELECT nonce FROM workflow_owner_check_authorization")?.len()==1
         assert copy.query("SELECT value FROM options WHERE name LIKE 'prefer:%'")?.is_empty()
         assert copy.query("SELECT value FROM options WHERE name LIKE 'fallback:%' OR name LIKE 'codex-check:%' OR name LIKE 'reviewed-copy:%' OR name IN ('credit-review', 'credit-run')")?.is_empty()
         assert text_at(copy.query("SELECT value FROM options WHERE name = 'codex-credits'")?, 0, 0) == "remote"
