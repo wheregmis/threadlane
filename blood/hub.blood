@@ -687,7 +687,7 @@ fn finish(mut db: bsqlite.Database, r: Run, incoming: Reply, pending_action: boo
         let author=stamped_author(r,.Some(stamp.clone()))
         set_option(mut db,attribution_key(r.id),std.json.encode(AgentAttribution {agent:author.agent.clone(),model:author.model.clone(),login:stamped_login(.Some(stamp.clone()))}))?
     }
-    if finished == 1 && r.delegated == "review" { record_task_verdict(mut db,r,reply,verified_pr)? }
+    if finished == 1 && (r.delegated == "review" || (r.delegated.is_empty() && !r.publish && r.role == "Reviewer")) { record_task_verdict(mut db,r,reply,verified_pr)? }
     if finished == 1 && r.role == "Reviewer" { let _ = record_local_merge_verdict(mut db, r.id, reply.clone())? }
     if finished == 1 && !r.role.is_empty() { finish_delivery(mut db,r,reply)? }
     if finished == 1 { settle_news_fix(mut db, r, reply)? }

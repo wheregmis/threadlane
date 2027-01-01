@@ -31,7 +31,7 @@ test "assisted Linux author enters review and Mac reviewer fetches exact publish
         assert git(checkout,["remote","set-url","origin","https://github.com/acme/repo.git"]).status==DONE
         assert save_projects("$home/git","#!/bin/sh\ncase \" $$* \" in\n *' fetch '*) exec /usr/bin/git -c 'url.$source.insteadOf=https://github.com/acme/repo.git' \"$$@\" ;;\n *) exec /usr/bin/git \"$$@\" ;;\nesac\n")
         assert save_projects("$home/gh","#!/bin/sh\nif test \"$$1\" = api; then cat '$home/pin'; else printf 'main\\n'; fi\n")
-        let fake_output="{\"type\":\"thread.started\",\"thread_id\":\"fixture-review\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Ready\\nChecks: fixture passed\\nLooks good.\"}}"
+        let fake_output="{\"type\":\"thread.started\",\"thread_id\":\"fixture-review\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"phase\":\"commentary\",\"text\":\"Checking the exact pinned head.\"}}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"phase\":\"final_answer\",\"text\":\"Ready\\nChecks: fixture passed\\nLooks good.\"}}"
         assert save_projects("$home/codex","#!/bin/sh\ncase \" $$* \" in *' --sandbox read-only '*) ;; *) exit 99;; esac\ncat <<'FIXTURE'\n$fake_output\nFIXTURE\n")
         assert execute(std.sys.argv_command(["/bin/chmod","700","$home/git","$home/gh","$home/codex"])).status==DONE
         set_env("PATH","$home:/usr/bin:/bin")
