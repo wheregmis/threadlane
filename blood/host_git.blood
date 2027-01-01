@@ -11,7 +11,7 @@ const HOST_GIT_COMMANDS: u64 = 1024
 const HOST_GIT_CAPTURE_BYTES: u64 = 83886080
 const HOST_GIT_DEADLINE: u64 = 120000000000
 const HOST_GIT_STORE_ENTRIES: u64 = 16384
-const HOST_GIT_POLICY: str = "(version 1)\n(deny default)\n(allow process-exec (literal \"/Applications/Xcode.app/Contents/Developer/usr/bin/git\"))\n(allow file-read-metadata)\n(allow sysctl-read)\n(allow file-read* (literal \"/\") (subpath \"/System/Library\") (subpath \"/usr/lib\") (subpath \"/Applications/Xcode.app/Contents/Developer\") (subpath \"/private/var/db/dyld\") (subpath (param \"ROOT\")) (subpath (param \"COMMON\")) (subpath (param \"WORK\")) (subpath (param \"EMPTY\")) (literal \"/dev/null\"))\n(allow file-write* (literal \"/dev/null\"))\n(deny network*)"
+const HOST_GIT_POLICY: str = "(version 1)\n(deny default)\n(allow process-exec (literal (param \"GIT\")))\n(allow file-read-metadata)\n(allow sysctl-read)\n(allow file-read* (literal \"/\") (subpath \"/System/Library\") (subpath \"/usr/lib\") (subpath (param \"XCODE\")) (subpath \"/private/var/db/dyld\") (subpath (param \"ROOT\")) (subpath (param \"COMMON\")) (subpath (param \"WORK\")) (subpath (param \"EMPTY\")) (literal \"/dev/null\"))\n(allow file-write* (literal \"/dev/null\"))\n(deny network*)"
 
 struct HostGitReader { root:str, common:str, work:str, empty:str, linux_tools:Option<HostGitLinuxTools>=.None }
 struct HostGitEntry { path:str, oid:str, executable:bool, bytes:Vec<u8> }
@@ -42,10 +42,40 @@ priv fn host_git_canonical_dir(path:str) -> bool needs {std.sys.Fs} {
     path.starts_with("/") && (std.sys.Fs.resolve(path) ?? "")==path && (std.sys.Fs.lstat(path) ?? return false).kind is .Dir
 }
 
+// Hosted Mac images may expose Xcode.app as a symlink to a versioned
+// installation. Resolve this one fixed alias only; accept the canonical
+// Developer Git in Xcode.app or a numeric Xcode_<version>.app, never PATH,
+// xcode-select, a user-supplied tool or an unrelated symlink destination.
+priv fn host_git_mac_developer(path:str) -> str {
+    let prefix="/Applications/"
+    let suffix="/Contents/Developer/usr/bin/git"
+    if !path.starts_with(prefix) || !path.ends_with(suffix) || path.len()<=prefix.len()+suffix.len() {return ""}
+    let app=path[prefix.len()..path.len()-suffix.len()].clone()
+    if app!="Xcode.app" {
+        if !app.starts_with("Xcode_") || !app.ends_with(".app") || app.len()<=10 {return ""}
+        let version=app[6..app.len()-4].clone()
+        if version.starts_with(".") || version.ends_with(".") || version.contains("..") {return ""}
+        for c in version.chars() {if !(c>='0' && c<='9' || c=='.') {return ""}}
+    }
+    "$prefix$app/Contents/Developer"
+}
+
+priv fn host_git_mac_exe() -> str needs {std.sys.Fs} {
+    if !std.os.macos() {return ""}
+    let app=std.sys.Fs.resolve("/Applications/Xcode.app") ?? return ""
+    if !host_git_canonical_dir(app) {return ""}
+    let exe="$app/Contents/Developer/usr/bin/git"
+    let developer=host_git_mac_developer(exe)
+    if developer.is_empty() || !host_git_canonical_dir(developer) || (std.sys.Fs.resolve(HOST_GIT_EXE)??"")!=exe || (std.sys.Fs.resolve(exe)??"")!=exe {return ""}
+    let meta=std.sys.Fs.lstat(exe) ?? return ""
+    if !(meta.kind is .File) || meta.mode & 0o111u16==0 || meta.mode & 0o022u16!=0 {return ""}
+    exe
+}
+
 priv fn host_git_reader_ok(r:HostGitReader) -> bool needs {std.sys.Fs} {
     if r.root=="/" || r.common!="${r.root}/.git" || !host_git_canonical_dir(r.root) || !host_git_canonical_dir(r.common) || !host_git_canonical_dir("${r.common}/objects") || !host_git_canonical_dir("${r.common}/objects/pack") || !host_git_canonical_dir("${r.common}/objects/info") || !host_git_canonical_dir(r.work) || !host_git_canonical_dir(r.empty) {return false}
     if r.empty==r.root || r.empty==r.common || r.empty==r.work || r.root.starts_with("${r.empty}/") || r.work.starts_with("${r.empty}/") || r.empty.starts_with("${r.root}/") || r.empty.starts_with("${r.work}/") || (std.sys.Fs.lstat(r.empty) ?? return false).mode & 0o077u16!=0 || !(std.sys.Fs.list(r.empty) ?? return false).is_empty() {return false}
-    if std.os.macos() {return r.linux_tools.is_none() && (std.sys.Fs.resolve(HOST_GIT_EXE) ?? "")==HOST_GIT_EXE && (std.sys.Fs.lstat(HOST_GIT_EXE) ?? return false).kind is .File}
+    if std.os.macos() {return r.linux_tools.is_none() && !host_git_mac_exe().is_empty()}
     if std.os.linux() {let t=r.linux_tools ?? return false;return host_git_linux_tools_ok(r,t)}
     false
 }
@@ -67,8 +97,11 @@ priv fn host_git_args(kind:str,oid:str) -> Vec<str> {
     []
 }
 
-priv fn host_git_sandbox(r:HostGitReader,argv:Vec<str>) -> std.sys.Command needs {std.sys.Process} {
-    let args:Vec<str>=["/usr/bin/env","-i","HOME=${r.empty}","PATH=/usr/bin:/bin","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null","GIT_OPTIONAL_LOCKS=0","GIT_NO_REPLACE_OBJECTS=1","GIT_TERMINAL_PROMPT=0","/usr/bin/sandbox-exec","-D","ROOT=${r.root}","-D","COMMON=${r.common}","-D","WORK=${r.work}","-D","EMPTY=${r.empty}","-p",HOST_GIT_POLICY]
+priv fn host_git_sandbox(r:HostGitReader,argv:Vec<str>) -> std.sys.Command needs {std.sys.Process,std.sys.Fs} {
+    let exe=host_git_mac_exe()
+    if exe.is_empty() {return std.sys.argv_command(["/usr/bin/false"])}
+    let developer=host_git_mac_developer(exe)
+    let args:Vec<str>=["/usr/bin/env","-i","HOME=${r.empty}","PATH=/usr/bin:/bin","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null","GIT_OPTIONAL_LOCKS=0","GIT_NO_REPLACE_OBJECTS=1","GIT_TERMINAL_PROMPT=0","/usr/bin/sandbox-exec","-D","GIT=$exe","-D","XCODE=$developer","-D","ROOT=${r.root}","-D","COMMON=${r.common}","-D","WORK=${r.work}","-D","EMPTY=${r.empty}","-p",HOST_GIT_POLICY]
     for a in argv {args.push(a.clone())}
     let cmd=std.sys.argv_command(args)
     cmd.stdout=.Capture
@@ -81,7 +114,9 @@ priv fn host_git_read(r:HostGitReader,mut budget:HostGitBudget,kind:str,oid:str=
     if !host_git_budget_open(mut budget,std.sys.Clock.now()) || !host_git_reader_ok(r) {return .None}
     let args=host_git_args(kind,oid)
     if args.is_empty() {return .None}
-    let argv:Vec<str>=[HOST_GIT_EXE,"-C",r.work.clone(),"-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-c","submodule.recurse=false","-c","core.commitGraph=false","-c","core.multiPackIndex=false"]
+    let exe=if std.os.macos() {host_git_mac_exe()} else {HOST_GIT_LINUX_EXE}
+    if exe.is_empty() {return .None}
+    let argv:Vec<str>=[exe,"-C",r.work.clone(),"-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-c","submodule.recurse=false","-c","core.commitGraph=false","-c","core.multiPackIndex=false"]
     for a in args {argv.push(a.clone())}
     let now=std.sys.Clock.now()
     if !host_git_budget_open(mut budget,now) {return .None}
@@ -600,6 +635,12 @@ priv fn host_git_test_verify(path:str,manifest:HostGitTree) -> bool needs {std.s
     host_git_verify_files(path,manifest,mut budget)
 }
 
+test "confined Mac Git accepts only fixed canonical Xcode developer executable shapes" {
+    assert host_git_mac_developer("/Applications/Xcode.app/Contents/Developer/usr/bin/git")=="/Applications/Xcode.app/Contents/Developer"
+    assert host_git_mac_developer("/Applications/Xcode_26.1.1.app/Contents/Developer/usr/bin/git")=="/Applications/Xcode_26.1.1.app/Contents/Developer"
+    for path in ["/usr/bin/git","/tmp/Xcode.app/Contents/Developer/usr/bin/git","/Applications/Xcode_foo.app/Contents/Developer/usr/bin/git","/Applications/Xcode_26..1.app/Contents/Developer/usr/bin/git","/Applications/Xcode_26.1.app/Contents/Developer/usr/bin/git/extra","/Applications/Other.app/Contents/Developer/usr/bin/git","/Applications/Xcode_26.1.app/Contents/Developer/usr/bin/other","/Applications/Xcode_26.1.app/../Xcode.app/Contents/Developer/usr/bin/git"] {assert host_git_mac_developer(path).is_empty()}
+}
+
 test "confined Git raw objects materialize independent exact files and refuse hostile config" {
     provide {std.sys.Host,std.os.Libc} {
         if !std.os.macos() || !(std.sys.Fs.exists(HOST_GIT_EXE) ?? false) {return}
@@ -619,23 +660,28 @@ test "confined Git raw objects materialize independent exact files and refuse ho
         assert git(repo,["add","."]).status==DONE && git(repo,["commit","-m","Fixture"]).status==DONE
         let head=git(repo,["rev-parse","HEAD"]).output
         let reader=HostGitReader {root:repo.clone(),common:"$repo/.git",work:repo.clone(),empty}
+        if !host_git_reader_ok(reader) {
+            say("Mac confined Git profile: canonical Xcode executable=${!host_git_mac_exe().is_empty()}, root=${host_git_canonical_dir(reader.root)}, common=${host_git_canonical_dir(reader.common)}, objects=${host_git_canonical_dir("${reader.common}/objects")}, pack=${host_git_canonical_dir("${reader.common}/objects/pack")}, info=${host_git_canonical_dir("${reader.common}/objects/info")}, empty=${host_git_canonical_dir(reader.empty)}")
+        }
         assert host_git_reader_ok(reader)
+        let exe=host_git_mac_exe()
+        assert !exe.is_empty() && host_git_mac_developer(exe)!=""
         let denied=std.sys.run_bytes(host_git_sandbox(reader,["/bin/sh","-c","touch '$folder/shell-marker'"]),1024)?
         assert !(denied.status is .Code {code:0}) && !(std.sys.Fs.exists("$folder/shell-marker") ?? true)
         assert host_git_args("status","").is_empty() && host_git_args("blob","--filter").is_empty()
         let original_config=std.sys.Fs.read_text("$repo/.git/config")?
         // Git itself may not write the source, even if a command somehow
         // escaped the fixed builtin selector. The test invokes the profile directly.
-        let mutation=std.sys.run_bytes(host_git_sandbox(reader,[HOST_GIT_EXE,"-C",repo.clone(),"config","core.testMarker","forbidden"]),1024)?
+        let mutation=std.sys.run_bytes(host_git_sandbox(reader,[exe.clone(),"-C",repo.clone(),"config","core.testMarker","forbidden"]),1024)?
         assert !(mutation.status is .Code {code:0}) && std.sys.Fs.read_text("$repo/.git/config")?==original_config
         let outside="$folder/outside-marker"
         assert save_projects(outside,"synthetic sentinel")
         let alias="/System/Volumes/Data$outside"
         assert std.sys.Fs.read_text(alias)?=="synthetic sentinel"
-        let allowed=std.sys.run_bytes(host_git_sandbox(reader,[HOST_GIT_EXE,"-C",repo.clone(),"hash-object","--no-filters","$repo/a.txt"]),1024)?
+        let allowed=std.sys.run_bytes(host_git_sandbox(reader,[exe.clone(),"-C",repo.clone(),"hash-object","--no-filters","$repo/a.txt"]),1024)?
         assert allowed.status is .Code {code:0}
         for name in [outside.clone(),alias] {
-            let blocked=std.sys.run_bytes(host_git_sandbox(reader,[HOST_GIT_EXE,"-C",repo.clone(),"hash-object","--no-filters",name.clone()]),1024)?
+            let blocked=std.sys.run_bytes(host_git_sandbox(reader,[exe.clone(),"-C",repo.clone(),"hash-object","--no-filters",name.clone()]),1024)?
             assert !(blocked.status is .Code {code:0})
         }
         let manifest=host_git_test_capture(reader,head) ?? fail bsqlite.Error.Corrupt

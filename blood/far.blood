@@ -678,7 +678,7 @@ test "a change to what linked computers exchange comes with a new version" {
             ("workflow_view", "WorkflowDraft"), ("workflows", "WorkflowStage WorkflowTemplate"), ("opens", "OpenPull OpenRepo Merging"), ("mergequeue", "MergeIntent")
             ("lead", "Plan"), ("management", "Management"), ("pulls", "Pull News")
             ("clis", "Renewal"), ("usage", "Window Limits"), ("health", "Figure"), ("weekly_digest", "DigestBounds DigestCause DigestRef DigestWeek WeeklyDigest"), ("tasks", "Copies"), ("rules", "Decided")] {
-            let source = std.sys.Fs.read_text("$file.blood")?
+            let source = std.sys.Fs.read_text(if std.sys.Fs.exists("blood/package.blood") ?? false {"blood/$file.blood"} else {"$file.blood"})?
             for name in names.split(" ") {
                 let shape = shape_of(source, name)
                 assert !shape.is_empty()
