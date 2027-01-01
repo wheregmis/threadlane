@@ -217,3 +217,18 @@ test "RPC subprocess does not end at acceptance or agent yield" {
         assert reply.status==DONE && reply.output=="answer" && reply.session=="abc"
     }
 }
+
+test "RPC subprocess refuses unsupported callback before dispatching a prompt" {
+    provide {std.sys.Host} {
+        let script="IFS= read -r state; printf '%s\\n' '{\"id\":\"state\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"abc\",\"isStreaming\":false,\"model\":{\"provider\":\"p\",\"id\":\"m\"}}}'; IFS= read -r before; printf '%s\\n' '{\"type\":\"host_tool_request\",\"id\":\"callback\"}' '{\"id\":\"before\",\"type\":\"response\",\"command\":\"get_session_stats\",\"success\":false}'; IFS= read -r unexpected"
+        let reply=supervise_rpc(std.sys.argv_command(["/bin/sh","-c",script]),"/nonexistent",.Pi,"Question","abc","p/m",5000000000)
+        assert reply.status==NO_START && reply.session.is_empty()
+    }
+}
+test "RPC usage delta refuses stale or cumulative resumed counters" {
+    let before=rpc_stats("{\"type\":\"response\",\"command\":\"get_session_stats\",\"success\":true,\"data\":{\"sessionId\":\"abc\",\"tokens\":{\"input\":100,\"output\":20,\"cacheRead\":30,\"cacheWrite\":5},\"cost\":0.01}}","abc")
+    let after=rpc_stats("{\"type\":\"response\",\"command\":\"get_session_stats\",\"success\":true,\"data\":{\"sessionId\":\"abc\",\"tokens\":{\"input\":110,\"output\":25,\"cacheRead\":40,\"cacheWrite\":8},\"cost\":0.02}}","abc")
+    let used=rpc_usage(before,after)
+    assert used.input==23 && used.output==5 && used.cached==10 && used.cost==10000
+    assert rpc_usage(after,before).input==0 && rpc_usage(.None,after).input==0
+}
