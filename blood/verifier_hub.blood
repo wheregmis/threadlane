@@ -36,21 +36,93 @@ fn verifier_hub_endpoint(mut db:bsqlite.Database,node:str) -> str needs {std.sys
     if endpoint_valid(endpoint) {endpoint} else {""}
 }
 
-priv fn verifier_hub_cmd(endpoint:str,node:str,verb:str) -> Option<std.sys.Command> needs {std.sys.Env} {
-    if !endpoint_valid(endpoint) || !ssh_label(node) || (verb!="--verify-preflight" && verb!="--verify-stdio") {return .None}
-    let config=std.os.env("THREADLANE_SSH_CONFIG") ?? ""
-    if !config.is_empty() && !config.starts_with("/") {return .None}
-    .Some(ssh_command(endpoint,config,[verb.clone(),node.clone()]))
+@derive(std.Json) struct HubPreflightCall {
+    request: VerifyPrepare
+    endpoint_hash: str
 }
 
-priv fn verifier_hub_send(endpoint:str,q:Exchange) -> Option<VerifyDedicatedReply> needs {std.sys.Env,std.sys.Process,std.sys.Clock} {
-    let cmd=verifier_hub_cmd(endpoint,q.node,"--verify-stdio") ?? return .None
+@derive(std.Json) struct HubPreflightReply {
+    prepared: VerifyPrepared
+    pin: VerifySshPin
+    endpoint_hash: str
+}
+
+priv fn verifier_hub_send(home:str,pin:VerifySshPin,q:Exchange) -> Option<VerifyDedicatedReply> needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let cmd=verifier_pinned_cmd(home,pin,q.node,"--verify-stdio") ?? return .None
     let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}) ?? return .None
     let reply=verifier_rpc(mut child,q)
     child.close_stdin()
     let exited=child.wait_within(5000000000) ?? .None
     child.abort()
     if exited is .Some(.Code {code:0}) {reply} else {.None}
+}
+
+priv fn verifier_prepare_request(source:WorkflowReceipt,nonce:str,scope:str,build:str,issued:i64,expires:i64) -> VerifyPrepare {
+    VerifyPrepare {node:source.input.node.clone(),place:source.input.place.clone(),nonce:nonce.clone(),project:source.input.project,workflow:source.input.workflow,stage:source.input.stage,task:source.input.task,run:source.input.run,definition:source.input.definition.clone(),receipt:workflow_hash(std.json.encode(source)),identity:source.proof.identity.clone(),source_start:source.start.clone(),source_checkout:source.input.tree.clone(),base:source.proof.base.clone(),head:source.head.clone(),package_scope:scope.clone(),build:build.clone(),issued,expires}
+}
+
+// Bound SSH preflight on a frozen already-trusted direct key. This runs in
+// a detached native reader process, never inside the window's click pipeline.
+fn verifier_ssh_preflight(home:str,pin:VerifySshPin,q:VerifyPrepare) -> Option<VerifyPrepared> needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let cmd=verifier_pinned_cmd(home,pin,q.node,"--verify-preflight") ?? return .None
+    verifier_prepare_io(cmd,q)
+}
+
+fn verifier_prepare_io(cmd:std.sys.Command,q:VerifyPrepare) -> Option<VerifyPrepared> needs {std.sys.Process,std.sys.Clock} {
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}) ?? return .None
+    defer child.abort()
+    let frame=std.bytes.of_str("${std.json.encode(q)}\n")
+    child.write_all(frame.view_of()) ?? return .None
+    child.close_stdin()
+    let until=std.sys.Clock.now()+130000000000
+    let buf=std.bytes.Bytes.new()
+    loop {
+        let now=std.sys.Clock.now()
+        if now>=until {return .None}
+        let got=child.read_stdout_within(mut buf,until-now) ?? return .None
+        if buf.len()>VERIFY_FRAME_BYTES {return .None}
+        if got==0 {break}
+    }
+    let exited=child.wait_within(5000000000) ?? .None
+    if !(exited is .Some(.Code {code:0})) {return .None}
+    let prepared=std.json.decode<VerifyPrepared>(buf.to_str() ?? return .None) ?? return .None
+    if !verifier_prepared_shape(q,prepared) {return .None}
+    .Some(prepared)
+}
+
+priv fn verifier_hub_preflight_request(mut db:bsqlite.Database,home:str,call:HubPreflightCall) -> Option<HubPreflightReply> needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock} fails {bsqlite.Error} {
+    let q=call.request
+    if !verifier_prepare_shape(q) || q.build!=WORKER_BUILD || unix_now()<q.issued || unix_now()>=q.expires {return .None}
+    let (source,_)=host_check_source(mut db,q.workflow,q.stage)? ?? return .None
+    if std.json.encode(verifier_prepare_request(source,q.nonce,q.package_scope,WORKER_BUILD,q.issued,q.expires))!=std.json.encode(q) {return .None}
+    let endpoint=verifier_hub_endpoint(mut db,q.node)?
+    if workflow_hash(endpoint)!=call.endpoint_hash {return .None}
+    let pin=verifier_resolve_pin(endpoint) ?? return .None
+    let prepared=verifier_ssh_preflight(home,pin,q) ?? return .None
+    // Recheck source route and trusted key after the read-only request.
+    let current=verifier_hub_endpoint(mut db,q.node)?
+    let check=verifier_resolve_pin(current) ?? return .None
+    if current!=endpoint || std.json.encode(check)!=std.json.encode(pin) {return .None}
+    .Some(HubPreflightReply {prepared,pin,endpoint_hash:call.endpoint_hash.clone()})
+}
+
+fn verifier_hub_preflight() -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    if from_agent() {return 2u8}
+    let home=base_dir()
+    if home.is_empty() {return 2u8}
+    let buf=std.bytes.Bytes.new()
+    loop {
+        if (std.sys.Stdio.read_in(mut buf) ?? return 2u8)==0 {return 2u8}
+        if buf.len()>VERIFY_FRAME_BYTES {return 2u8}
+        if buf.byte(buf.len()-1)==10 {break}
+    }
+    let call=std.json.decode<HubPreflightCall>(buf.to_str() ?? return 2u8) ?? return 2u8
+    let db=open_store(home) ?? return 2u8
+    defer bsqlite.Database.close(move db)
+    let reply=verifier_hub_preflight_request(mut db,home,call) ?? return 2u8
+    let prepared=reply ?? return 2u8
+    std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("${std.json.encode(prepared)}\n").view_of()) ?? return 2u8
+    0u8
 }
 
 // No background preview starts a job. The native window owns the IoChild
@@ -66,11 +138,12 @@ fn verifier_preview_open(mut db:bsqlite.Database,mut s:State,workflow:u64,stage:
     let random=std.sys.Random.bytes(32) ?? {s.view.notice="Cannot allocate an exact preview.";return}
     let nonce=std.enc.hex_str(random.view_of())
     let now=unix_now()
-    let r=VerifyPrepare {node:source.input.node.clone(),place:source.input.place.clone(),nonce,project:source.input.project,workflow:source.input.workflow,stage:source.input.stage,task:source.input.task,run:source.input.run,definition:source.input.definition.clone(),receipt:workflow_hash(std.json.encode(source)),identity:source.proof.identity.clone(),source_start:source.start.clone(),source_checkout:source.input.tree.clone(),base:source.proof.base.clone(),head:source.head.clone(),package_scope:scope.clone(),build:WORKER_BUILD,issued:now,expires:now+300}
+    let r=verifier_prepare_request(source,nonce,scope,WORKER_BUILD,now,now+300)
     if !verifier_prepare_shape(r) {s.view.notice="The exact verification source is unavailable.";return}
-    let cmd=verifier_hub_cmd(endpoint,r.node,"--verify-preflight") ?? {s.view.notice="The enrolled SSH endpoint is unavailable.";return}
+    if verifier_direct(endpoint).is_none() {s.view.notice="Verification requires a direct enrolled SSH account and trusted host key.";return}
+    let cmd=std.sys.argv_command([own_path(),"--verify-hub-preflight"])
     let launched=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}) ?? {s.view.notice="Cannot connect to the verifier station.";return}
-    let frame=std.bytes.of_str("${std.json.encode(r)}\n")
+    let frame=std.bytes.of_str("${std.json.encode(HubPreflightCall {request:r.clone(),endpoint_hash:workflow_hash(endpoint)})}\n")
     if (try launched.write_all(frame.view_of())) is .Err(_) {launched.abort();s.view.notice="Verifier preflight could not be sent.";return}
     launched.close_stdin()
     stop_review_lookup(std.mem.replace(mut child,.Some(move launched)))
@@ -99,13 +172,14 @@ fn verifier_preview_tick(mut db:bsqlite.Database,mut s:State,mut child:Option<st
     if exit.is_empty() && buf.len()<=VERIFY_FRAME_BYTES {stop_review_lookup(std.mem.replace(mut child,.Some(move c)));return}
     c.abort()
     s.verification_pending=.None
-    let reply=std.json.decode<VerifyPrepared>(buf.to_str() ?? "") ?? {s.view.notice="The verifier station is unavailable or not provisioned.";return}
-    if exit!=DONE || !verifier_prepared_shape(p.request,reply) || reply.state!="ready" {s.view.notice=if reply.state=="busy" {"The verifier is busy or has an unreconciled attempt."} else {"The exact source or station profile is unavailable."};return}
+    let got=std.json.decode<HubPreflightReply>(buf.to_str() ?? "") ?? {s.view.notice="The verifier station or trusted SSH key is unavailable. Review the direct enrollment and provision.";return}
+    let reply=got.prepared
+    if exit!=DONE || got.endpoint_hash!=p.endpoint_hash || !verifier_pin_shape(got.pin) || !verifier_prepared_shape(p.request,reply) || reply.state!="ready" {s.view.notice=if reply.state=="busy" {"The verifier is busy or has an unreconciled attempt."} else {"The exact source or station profile is unavailable."};return}
     let (source,dir)=host_check_source(mut db,p.request.workflow,p.request.stage)? ?? {s.view.notice="Source changed; request another preview.";return}
     let endpoint=verifier_hub_endpoint(mut db,p.request.node)?
     if std.json.encode(source)!=std.json.encode(p.source) || dir!=p.directory || workflow_hash(endpoint)!=p.endpoint_hash {s.view.notice="Source or SSH endpoint changed; request another preview.";return}
     let boundary=workflow_hash(std.json.encode([p.request.nonce.clone(),p.request.receipt.clone(),p.endpoint_hash.clone(),reply.reader_profile.clone(),reply.toolchain_profile.clone()].to_vec()))
-    let profile=HostCheckProfile {version:HOST_CHECK_VERSION,generation:p.request.issued.to_u64(),owner_scope:boundary.clone(),source,directory:dir,repo:reply.repo.clone(),tree_oid:reply.tree.clone(),source_snapshot:reply.source_snapshot.clone(),admin:reply.admin.clone(),reader_profile:reply.reader_profile.clone(),package_scope:p.request.package_scope.clone(),build:reply.build.clone(),endpoint_hash:p.endpoint_hash.clone(),blood_hash:LINUX_VERIFY_BLOOD,clang_hash:reply.clang_hash.clone(),toolchain_hash:reply.toolchain_profile.clone()}
+    let profile=HostCheckProfile {version:HOST_CHECK_VERSION,generation:p.request.issued.to_u64(),owner_scope:boundary.clone(),source,directory:dir,repo:reply.repo.clone(),tree_oid:reply.tree.clone(),source_snapshot:reply.source_snapshot.clone(),admin:reply.admin.clone(),reader_profile:reply.reader_profile.clone(),package_scope:p.request.package_scope.clone(),build:reply.build.clone(),endpoint_hash:p.endpoint_hash.clone(),ssh_pin:got.pin.clone(),blood_hash:LINUX_VERIFY_BLOOD,clang_hash:reply.clang_hash.clone(),toolchain_hash:reply.toolchain_profile.clone()}
     s.verification_preview=owner_preview(profile,p.request.nonce,unix_now().to_u64(),.DesktopGesture,boundary)
     s.view.notice=if s.verification_preview.is_some() {"Review the exact check scope before starting."} else {"The verification preview expired."}
     buf.clear()
@@ -152,7 +226,7 @@ fn verifier_sync_due(mut db:bsqlite.Database) -> bool needs {std.sys.Fs} fails {
 // generic management command may allocate/claim a new one. Pending terminal
 // ACK is reconciled before any new board-wide claim. Unknown start never
 // reissues the request, even after restart.
-fn verifier_hub_sync_once(mut db:bsqlite.Database) needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock} fails {bsqlite.Error} {
+fn verifier_hub_sync_once(mut db:bsqlite.Database,home:str) needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock} fails {bsqlite.Error} {
     let found=read_sql(mut db,"SELECT nonce,profile,state,attempted_at,expires_at,terminal FROM workflow_owner_check_authorization WHERE state IN('approved','claimed','cancel-requested') OR (terminal<>'' AND acknowledged_at=0) ORDER BY CASE WHEN terminal<>'' THEN 0 WHEN state IN('claimed','cancel-requested') THEN 1 ELSE 2 END,approved_at LIMIT 1",[])?
     if found.is_empty() {return}
     let nonce=text_at(found,0,0)
@@ -165,12 +239,13 @@ fn verifier_hub_sync_once(mut db:bsqlite.Database) needs {std.sys.Fs,std.sys.Env
         if attempted==0 {owner_abandon_unsent(mut db,nonce,now,"stale")?} else {owner_mark_remote(mut db,nonce,"unknown",now)?}
         return
     }
-    let endpoint=verifier_hub_endpoint(mut db,p.source.input.node)?
     if attempted==0 && (state=="approved" || state=="claimed") {
         if now>=num_at(found,0,4) {owner_abandon_unsent(mut db,nonce,now,"expired")?;return}
+        let endpoint=verifier_hub_endpoint(mut db,p.source.input.node)?
         if endpoint.is_empty() || workflow_hash(endpoint)!=p.endpoint_hash || !host_check_db_current(mut db,p)? {owner_abandon_unsent(mut db,nonce,now,"stale")?;return}
+        let current=verifier_resolve_pin(endpoint) ?? {owner_abandon_unsent(mut db,nonce,now,"stale")?;return}
+        if std.json.encode(current)!=std.json.encode(p.ssh_pin) {owner_abandon_unsent(mut db,nonce,now,"stale")?;return}
     }
-    if endpoint.is_empty() || workflow_hash(endpoint)!=p.endpoint_hash {owner_mark_remote(mut db,nonce,"unknown",now)?;return}
     let msg:Option<Exchange>=.None
     if !text_at(found,0,5).is_empty() {msg=owner_frame(mut db,nonce,"ack")?}
     else {
@@ -182,11 +257,10 @@ fn verifier_hub_sync_once(mut db:bsqlite.Database) needs {std.sys.Fs,std.sys.Env
     }
     let q=msg ?? return
     let f=q.verifier ?? return
-    // Revalidate the enrolled pinned endpoint immediately before transfer.
-    let exact=verifier_hub_endpoint(mut db,p.source.input.node)?
-    if exact!=endpoint || workflow_hash(exact)!=p.endpoint_hash {owner_mark_remote(mut db,nonce,"unknown",unix_now().to_u64())?;return}
+    // After attempted-before-send, only the frozen exact direct host/key
+    // can reconcile this attempt. Never remap to a different enrolled alias.
     let send=if f.op=="start" {owner_frame(mut db,nonce,"cancel")? ?? q.clone()} else {q.clone()}
-    let reply=verifier_hub_send(exact,send) ?? {owner_mark_remote(mut db,nonce,"unknown",unix_now().to_u64())?;return}
+    let reply=verifier_hub_send(home,p.ssh_pin,send) ?? {owner_mark_remote(mut db,nonce,"unknown",unix_now().to_u64())?;return}
     if f.op=="ack" {let _=owner_mark_ack(mut db,p,nonce,reply,unix_now().to_u64())?;return}
     if reply.terminal.is_some() {let _=owner_record_terminal(mut db,p,nonce,reply,unix_now().to_u64(),.Executor,p.owner_scope)?}
     else {owner_mark_remote(mut db,nonce,reply.state,unix_now().to_u64())?}
@@ -201,7 +275,7 @@ fn verifier_hub_sync() -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.s
     defer lock.release()
     let db=open_store(home) ?? return 2u8
     defer bsqlite.Database.close(move db)
-    verifier_hub_sync_once(mut db) catch { _ => return 2u8 }
+    verifier_hub_sync_once(mut db,home) catch { _ => return 2u8 }
     0u8
 }
 
@@ -310,13 +384,10 @@ test "archived source keeps exact native active cancellation visible across the 
     }
 }
 
-test "native verifier uses only the enrolled strict SSH endpoint and dedicated verb" {
-    provide {std.sys.Env.Test} {
-        assert verifier_hub_cmd("office.local","office","--verify-stdio").is_some()
-        assert verifier_hub_cmd("office/path","office","--verify-stdio").is_none()
-        let c=verifier_hub_cmd("office","office","--verify-stdio") ?? fail bsqlite.Error.Corrupt
-        assert c.program=="/usr/bin/ssh" && c.args.contains("StrictHostKeyChecking=yes") && c.args.contains("ForwardAgent=no") && c.args.contains("ClearAllForwardings=yes") && c.args.contains("--verify-stdio")
-        assert verifier_hub_cmd("office","office","--relay-stdio").is_none()
-        assert verifier_hub_cmd("office","office","--verify-job").is_none()
-    }
+test "initial verifier route requires a direct enrolled account, not an alias" {
+    assert verifier_direct("office").is_none()
+    assert verifier_direct("office.local").is_none()
+    assert verifier_direct("fixture@127.0.0.1:2222").is_some()
+    assert verifier_direct("fixture@office/path").is_none()
+    assert verifier_pin_shape(verifier_fixture_pin())
 }

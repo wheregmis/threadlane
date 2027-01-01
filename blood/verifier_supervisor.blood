@@ -137,6 +137,10 @@ priv fn verifier_start_station(q:Exchange,cfg:Station,p:VerifyProvision,home:str
     let held=std.sys.Fs.try_lock_path("$root/supervisor.lock") ?? return verifier_dedicated_reply(q,"unknown")
     let .Some(lock)=move held else {return verifier_dedicated_reply(q,"busy")}
     defer lock.release()
+    // A station provision replacement uses this same lock. A connection
+    // that read the previous profile cannot allocate after it is replaced.
+    let (current,_)=verifier_provision_file(home,q.node) ?? return verifier_dedicated_reply(q,"unknown")
+    if std.json.encode(current)!=std.json.encode(p) {return verifier_dedicated_reply(q,"unknown")}
     let job="$root/${q.id}"
     if !verifier_path_missing(job) {return verifier_poll(q,root)}
     if !verifier_start_ok(q,cfg,home,root,empty,p.reader,p.toolchain,p.provision,p.build) {return verifier_dedicated_reply(q,"blocked")}
@@ -158,7 +162,7 @@ priv fn verifier_start_station(q:Exchange,cfg:Station,p:VerifyProvision,home:str
     verifier_dedicated_reply(q,"starting")
 }
 
-priv fn verifier_cancel_station(q:Exchange,root:str) -> VerifyDedicatedReply needs {std.sys.Fs,std.sys.Clock,std.os.Libc} {
+priv fn verifier_cancel_station(q:Exchange,root:str,p:VerifyProvision,home:str) -> VerifyDedicatedReply needs {std.sys.Fs,std.sys.Clock,std.os.Libc} {
     let f=q.verifier ?? return verifier_dedicated_reply(q,"unknown")
     let job="$root/${q.id}"
     // The owner may cancel after sending start but before the station ever
@@ -169,6 +173,8 @@ priv fn verifier_cancel_station(q:Exchange,root:str) -> VerifyDedicatedReply nee
         let station_held=std.sys.Fs.try_lock_path("$root/supervisor.lock") ?? return verifier_dedicated_reply(q,"unknown")
         let .Some(station_lock)=move station_held else {return verifier_dedicated_reply(q,"busy")}
         defer station_lock.release()
+        let (current,_)=verifier_provision_file(home,q.node) ?? return verifier_dedicated_reply(q,"unknown")
+        if std.json.encode(current)!=std.json.encode(p) {return verifier_dedicated_reply(q,"unknown")}
         if verifier_path_missing(job) {
             let now=unix_now()
             if now<f.request.issued || now>=f.request.expires {return verifier_dedicated_reply(q,"unknown")}
@@ -208,7 +214,7 @@ fn verifier_dedicated(q:Exchange,cfg:Station,p:VerifyProvision,home:str) -> Opti
     if f.op=="cancel" {
         let now=unix_now()
         if !verifier_station_dirs(home,now>=f.request.issued && now<f.request.expires) {return .Some(verifier_dedicated_reply(q,"unknown"))}
-        return .Some(verifier_cancel_station(q,root))
+        return .Some(verifier_cancel_station(q,root,p,home))
     }
     if !verifier_station_dirs(home) {return .Some(verifier_dedicated_reply(q,"unknown"))}
     if f.op=="ack" {
@@ -346,4 +352,34 @@ priv fn verifier_native_terminal(worker:str,home:str,poll:Exchange) -> Option<Ve
         std.sys.Clock.sleep(std.time.millis(250))
     }
     .None
+}
+
+// Explicit local trusted station operator only. Same lock and existing exact
+// tombstone validator as start; never replace a profile with unresolved
+// execution. This does not start a check, enroll a worker or alter its map.
+fn verifier_provision_stdio(node:str) -> u8 needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Stdio,std.os.Libc} {
+    if from_agent() || !ssh_label(node) {return 2u8}
+    let home=std.os.env("HOME") ?? return 2u8
+    let cfg=read_station(home,node) ?? return NOT_SET_UP
+    if cfg.node!=node || !host_git_canonical_dir(home) || !home.starts_with("/home/") {return NOT_SET_UP}
+    let buf=std.bytes.Bytes.new()
+    loop {
+        if (std.sys.Stdio.read_in(mut buf) ?? return 2u8)==0 {return 2u8}
+        if buf.len()>VERIFY_FRAME_BYTES {return 2u8}
+        if buf.byte(buf.len()-1)==10 {break}
+    }
+    let p=std.json.decode<VerifyProvision>(buf.to_str() ?? return 2u8) ?? return 2u8
+    if !verifier_provision_ok(p,node,WORKER_BUILD) || !verifier_station_dirs(home,true) {return NOT_SET_UP}
+    let root="$home/.threadlane-verifier-jobs"
+    let held=std.sys.Fs.try_lock_path("$root/supervisor.lock") ?? return NOT_SET_UP
+    let .Some(lock)=move held else {return NOT_SET_UP}
+    defer lock.release()
+    if !verifier_station_slot(root) {return NOT_SET_UP}
+    let path="$home/.threadlane-verifier.json"
+    if !verifier_path_missing(path) {
+        let _=verifier_provision_file(home,node) ?? return NOT_SET_UP
+    }
+    if !verifier_write_durable(path,std.json.encode(p)) {return NOT_SET_UP}
+    std.sys.Stdio.write_out("Verifier provisioned; no check started.\n") ?? return 2u8
+    0u8
 }

@@ -207,7 +207,7 @@ priv fn owner_fixture_profile(mut db:bsqlite.Database,project:u64,dir:str) -> Ho
     set_option(mut db,"managed:office","1")?
     set_option(mut db,"machine:$project","office")?
     set_option(mut db,"place:office:$project","proj-$project")?
-    set_option(mut db,"ssh-endpoint:office","office.local")?
+    set_option(mut db,"ssh-endpoint:office","fixture@127.0.0.1")?
     let w=insert_workflow(mut db,project,software_workflow(),"Build")?
     let id=enqueue(mut db,w.tasks[0],Run {task:0,agent:"Codex",status:"",node:"office",tree:"fixture-$project"})?
     let _=run_sql(mut db,"UPDATE runs SET job=? WHERE id=?",[txt("/board/.job-$project"),num(id)])?
@@ -224,7 +224,7 @@ priv fn owner_fixture_profile(mut db:bsqlite.Database,project:u64,dir:str) -> Ho
     let r=p.runs[0]
     finish(mut db,r,Reply {status:DONE,output:"Fixture\n```task-outcome\n{\"outcome\":\"complete\",\"remaining\":[],\"checks\":[\"fixture\"]}\n```",workflow_receipt:.Some(receipt)})?
     let (source,exact_dir)=host_check_source(mut db,w.tasks[0],0)? ?? fail bsqlite.Error.Corrupt
-    HostCheckProfile {version:HOST_CHECK_VERSION,generation:1,owner_scope:workflow_hash("synthetic trusted adapter"),source,directory:exact_dir,repo:"acme/repo-$project",tree_oid:sha.clone(),source_snapshot:workflow_hash("fixture source"),admin:workflow_hash("fixture admin"),reader_profile:workflow_hash("fixture reader"),package_scope:"root",build:sha,endpoint_hash:workflow_hash("office.local"),blood_hash:LINUX_VERIFY_BLOOD,clang_hash:workflow_hash("fixture-clang"),toolchain_hash:workflow_hash("fixture-toolchain")}
+    HostCheckProfile {version:HOST_CHECK_VERSION,generation:1,owner_scope:workflow_hash("synthetic trusted adapter"),source,directory:exact_dir,repo:"acme/repo-$project",tree_oid:sha.clone(),source_snapshot:workflow_hash("fixture source"),admin:workflow_hash("fixture admin"),reader_profile:workflow_hash("fixture reader"),package_scope:"root",build:sha,endpoint_hash:workflow_hash("fixture@127.0.0.1"),ssh_pin:verifier_fixture_pin(),blood_hash:LINUX_VERIFY_BLOOD,clang_hash:workflow_hash("fixture-clang"),toolchain_hash:workflow_hash("fixture-toolchain")}
 }
 
 test "one inert owner attempt carries an immutable request through refusal reconnect and cancellation" {
@@ -242,9 +242,9 @@ test "one inert owner attempt carries an immutable request through refusal recon
         set_option(mut db,"cloud:office","1")?
         assert !host_check_db_current(mut db,a)?
         set_option(mut db,"cloud:office","0")?
-        set_option(mut db,"ssh-endpoint:office","changed.local")?
+        set_option(mut db,"ssh-endpoint:office","fixture@127.0.0.2")?
         assert !host_check_db_current(mut db,a)?
-        set_option(mut db,"ssh-endpoint:office","office.local")?
+        set_option(mut db,"ssh-endpoint:office","fixture@127.0.0.1")?
         let nonce=workflow_hash("owner-1")
         let other=workflow_hash("owner-2")
         let p=owner_preview(a,nonce,100,.DesktopGesture,a.owner_scope) ?? fail bsqlite.Error.Corrupt

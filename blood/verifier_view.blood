@@ -86,7 +86,11 @@ fn verifier_workflow_stage(mut v:ui.View<Msg>,s:State,p:Project,w:WorkflowInstan
         } else if s.verification_preview is .Some(preview) && preview.profile.source.input.workflow==id && preview.profile.source.input.stage==stage {
             let source=preview.profile.source
             para(mut v,"confirm","Verify ${preview.profile.repo} at ${verifier_short_commit(source.head)} on ${worker_name(s,source.input.node)}?",strong(mut v))
+            para(mut v,"source","Commit ${source.head}",meta(mut v))
+            let pin=preview.profile.ssh_pin
+            para(mut v,"station","${pin.user}@${pin.host}:${pin.port} · ${pin.fingerprint[0..if pin.fingerprint.len()<22 {pin.fingerprint.len()} else {22}]}",meta(mut v))
             para(mut v,"recipe","${verifier_scope_words(preview.profile.package_scope)} · fixed check, lint and native tests · up to 15 minutes.",body(mut v))
+            para(mut v,"trust","Uses your trusted enrolled station and hub account; does not isolate another unrestricted agent on the same account.",meta(mut v))
             para(mut v,"review","Review still required; this cannot approve or merge changes.",meta(mut v))
             v.row("buttons",ui.Box {gap:8.0}) {mut v =>
                 button(mut v,"approve","","Start verification",.Accent,.VerifyConfirm(preview.nonce.clone()))

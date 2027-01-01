@@ -79,3 +79,54 @@ launcher/guard/Git/loader artifacts in read-only mounts. Even in a no-handshake
 failure only fixed read-only Git builtins with scrubbed config are permitted;
 no candidate command or publication authority is present. The private reader
 rejects all output without the exact supervisor proof.
+
+### Owner-operated Linux verification
+
+Install the matching released Threadlane desktop and Linux worker first. The
+station must already be enrolled as an owned SSH worker, with the exact project
+mapping; the initial verifier supports a direct `user@host[:port]` account
+and one already trusted host key and one selected local SSH identity. It does
+not trust a new host, use Cloud, or use an ordinary agent ticket.
+
+On the trusted station, obtain the official Blood 0.0.28 release archive and
+its verified checksum independently, install that exact trusted toolchain, and
+keep the exact released worker binary, its trusted release checksum, and the
+clean matching Threadlane source checkout. Run the operator-only helper there:
+
+```sh
+python3 scripts/provision-verifier-linux.py \
+  --node YOUR_ENROLLED_STATION \
+  --worker /absolute/path/to/released/threadlane \
+  --worker-sha256 VERIFIED_RELEASE_WORKER_SHA256 \
+  --toolchain /absolute/path/to/official/blood-0.0.28 \
+  --toolchain-archive /absolute/path/to/official/blood-0.0.28.tar.gz \
+  --toolchain-archive-sha256 VERIFIED_OFFICIAL_ARCHIVE_SHA256
+```
+
+This verifies the release/source stamp, fixed Blood compiler digest and
+operator-supplied official archive digest, compiles the protected Linux
+reader, and asks the exact worker to bind the fixed profile under its
+supervisor lock. It never starts a verifier or agent, changes the worker's
+project map, or replaces a profile when a previous attempt is unresolved.
+The account remains responsible for trusting the installed toolchain and
+native dependencies; the archive checksum is not an attestation of every
+installed file. No protection is claimed against another unrestricted
+process running as this same station or hub UID.
+
+From desktop Workflows, select a completed exact stage and the fixed Root
+workspace or Blood package scope. Preview shows the full commit, resolved
+station address and pinned host-key fingerprint. Confirming allows just one
+attempt. The three bounded check/lint/native-test command observations are
+shown separately from the normal independent reviewer verdict. Reported test
+counts are observations rather than authenticated coverage; they do not
+approve, merge, advance the workflow, or grant permissions. Cancel requests
+do not claim quiescence until a terminal station response; the fixed Git
+capture may take up to 120 seconds to return. Lost execution remains Unknown
+and blocks another attempt until safely reconciled. No automatic retry is
+enabled. Process limits are per applicable real UID, not aggregate per-job
+CPU, memory, or worker-wide availability guarantees.
+
+Stored exact approvals and station tombstones are private and bounded; never
+delete a live or unknown journal to enable another attempt. Version-matched
+desktop, Linux worker and phone builds are required for this release; the
+owner verification action is native desktop only.
