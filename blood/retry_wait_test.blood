@@ -458,8 +458,12 @@ test "legacy SSH reservations survive hub restart and synthetic local stop until
         let s=State {projects:[],home:"/board",links:"/links"}
         hub_step(mut db,mut s)?
         assert s.projects[0].runs[0].live && s.projects[0].runs[0].job==dir && s.projects[0].runs[0].waiting==LEGACY_SPOOL_HOLD
-        // An earlier local reject is not a verified remote terminal.
-        assert save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"Legacy local synthetic refusal"}))
+        // Even a historical claimed marker plus a synthetic local result is
+        // not verified remote terminal evidence.
+        assert claim(dir) && save_projects("$dir/result",std.json.encode(Reply {status:NO_START,output:"Legacy local synthetic refusal"}))
+        hub_step(mut db,mut s)?
+        assert s.projects[0].runs[0].live && s.projects[0].runs[0].waiting==LEGACY_SPOOL_HOLD
+        assert !legacy_receipt_valid(dir,"office",std.sys.Fs.read_text("$dir/result")?)
         assert stop_run(mut db,id)?
         let restart=State {projects:[],home:"/board",links:"/links"}
         hub_step(mut db,mut restart)?
@@ -468,12 +472,44 @@ test "legacy SSH reservations survive hub restart and synthetic local stop until
         assert restart.projects[0].runs[0].live && restart.projects[0].runs[0].job==dir && restart.projects[0].runs[0].waiting==STOP_UNCONFIRMED
         assert std.sys.Fs.exists("$dir/stop")??false
         assert std.sys.Fs.read_text("$dir/ticket")?==raw
-        assert taken(restart,"office","")==1 && !(std.sys.Fs.exists("$dir/claimed")??true)
+        assert taken(restart,"office","")==1 && (std.sys.Fs.exists("$dir/claimed")??false)
         // Positive worker receipt, as persisted by the exact probe callback.
         let q=request_for(dir,"office",".job-legacy") ?? fail bsqlite.Error.Corrupt
         let actual=Update {node:"office",id:q.id.clone(),legacy_digest:q.legacy_digest.clone(),legacy_state:"result",result:std.json.encode(Reply {status:STOPPED,output:"Original worker confirmed stop."})}
         assert receive_legacy_update(dir,q,actual)
+        assert legacy_receipt_valid(dir,"office",actual.result)
+        assert !legacy_receipt_valid(dir,"office",std.json.encode(Reply {status:STOPPED,output:"tampered"}))
         hub_step(mut db,mut restart)?
         assert !restart.projects[0].runs[0].live && restart.projects[0].runs[0].status==STOPPED && taken(restart,"office","")==0
+    }
+}
+
+test "missing or unreadable SSH tickets preserve reservations and refuse unbound terminal results" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,std.sys.Env.Test,std.sys.Process.Test} {
+        let db_path="/board"
+        std.sys.Fs.make_dir_all(db_path)?
+        let db=open_store(db_path)?
+        defer bsqlite.Database.close(move db)
+        let _=run_sql(mut db,"INSERT INTO machines(node,pool) VALUES('office','')",[])?
+        add_project(mut db,"/code")?
+        for (name,corrupt) in [("missing",false),("corrupt",true)] {
+            let dir="/links/office/.job-$name"
+            std.sys.Fs.make_dir_all(dir)?
+            if corrupt {assert save_projects("$dir/ticket","not-json")}
+            let task=add_task(mut db,1,name,TASK,[])?;
+            let id=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"office",status:"",prompt:"Go",tree:"T-1-$name"})?
+            let _=run_sql(mut db,"UPDATE runs SET job=?,status='$APPROVED' WHERE id=?",[txt(dir),num(id)])?
+            assert claim(dir) && save_projects("$dir/result",std.json.encode(Reply {status:STOPPED,output:"Unverified local result"}))
+        }
+        let s=State {projects:[],home:db_path.clone(),links:"/links"}
+        hub_step(mut db,mut s)?
+        assert s.projects[0].runs.len()==2
+        for r in s.projects[0].runs {assert r.live && r.waiting==MISSING_SPOOL_HOLD;assert stop_run(mut db,r.id)?}
+        let restart=State {projects:[],home:db_path,links:"/links"}
+        hub_step(mut db,mut restart)?
+        std.sys.Clock.sleep(std.time.seconds(31))
+        hub_step(mut db,mut restart)?
+        for r in restart.projects[0].runs {assert r.live && r.waiting==STOP_UNCONFIRMED && (std.sys.Fs.exists("${r.job}/stop")??false)}
+        assert taken(restart,"office","")==2
     }
 }

@@ -337,10 +337,30 @@ fn rpc(mut child: std.sys.IoChild, msg: Exchange) -> Option<Update> needs { std.
 // A response refers to the current request token. Never transfer a decision
 // from a previous question, even when the hub restarts between tool calls.
 const LEGACY_SPOOL_HOLD:str="Legacy delivery unverified. Exact reservation retained; only the original worker can confirm it."
+const MISSING_SPOOL_HOLD:str="Original SSH ticket is missing or unreadable. Reservation retained; restore exact ticket or reconcile with original worker."
 fn legacy_spool(dir:str,node:str)->bool needs {std.sys.Fs} {
-    let raw=std.sys.Fs.read_text("$dir/ticket") ?? return false
+    let raw=std.sys.Fs.read_text("$dir/ticket") ?? return true
     let t=std.json.decode<Ticket>(raw) ?? return true
     t.node!=node || !t.review || t.retry_mode.is_none() || decode_ticket(raw).is_none()
+}
+fn legacy_spool_words(dir:str)->str needs {std.sys.Fs} {
+    let raw=std.sys.Fs.read_text("$dir/ticket") ?? return MISSING_SPOOL_HOLD.clone()
+    let t=std.json.decode<Ticket>(raw) ?? return MISSING_SPOOL_HOLD.clone()
+    if t.node.is_empty() {return MISSING_SPOOL_HOLD.clone()}
+    LEGACY_SPOOL_HOLD.clone()
+}
+@derive(std.Json) struct LegacyReceipt {
+    node:str
+    job:str
+    ticket_digest:str
+    result_digest:str
+}
+fn legacy_receipt_valid(dir:str,node:str,result:str)->bool needs {std.sys.Fs} {
+    if !legacy_result_valid(result) {return false}
+    let job=std.path.file_name(dir) ?? return false
+    let raw=std.sys.Fs.read_text("$dir/ticket") ?? return false
+    let saved=std.json.decode<LegacyReceipt>(std.sys.Fs.read_text("$dir/legacy-receipt")??"") ?? return false
+    safe_component(job,".job-") && saved.node==node && saved.job==job && saved.ticket_digest==local_text_digest(raw) && saved.result_digest==local_text_digest(result)
 }
 fn request_for(dir: str, node: str, id: str) -> Option<Exchange> needs { std.sys.Fs } {
     let raw=std.sys.Fs.read_text("$dir/ticket") ?? return .None
@@ -375,11 +395,16 @@ fn receive_legacy_update(dir:str,q:Exchange,u:Update)->bool needs {std.sys.Fs} {
     if u.legacy_state!="claimed" && u.legacy_state!="result" {return false}
     if u.legacy_state=="result" {
         if !legacy_result_valid(u.result) {return false}
-        // Save actual remote evidence before publishing the claim marker. A
-        // previous unclaimed synthetic result must never become trusted in
-        // between those writes. After a crash, repeat the exact probe.
+        // An old claimed directory alone is not a receipt: old ordinary
+        // updates could claim even when remote execution had not begun.
+        // Publish the exact result first, then the new digest-bound receipt.
+        // A crash between writes leaves it unverified and the next probe
+        // must obtain the actual result again, never infer it locally.
         if !save_projects("$dir/result",u.result) {return false}
-        return (std.sys.Fs.exists("$dir/claimed")??false) || claim(dir)
+        let proof=LegacyReceipt {node:q.node.clone(),job:q.id.clone(),ticket_digest:q.legacy_digest.clone(),result_digest:local_text_digest(u.result)}
+        if !save_projects("$dir/legacy-receipt",std.json.encode(proof)) {return false}
+        let _=(std.sys.Fs.exists("$dir/claimed")??false) || claim(dir)
+        return true
     }
     if !(std.sys.Fs.exists("$dir/claimed")??true) {
         if std.sys.Fs.exists("$dir/result")??true {return false}
@@ -458,7 +483,7 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64, cloud
             if !safe_component(entry.name, ".job-") { continue }
             let dir = "$pool/${entry.name}"
             if std.sys.Fs.exists("$dir/result") ?? true {
-                if !legacy_spool(dir,node) || ((std.sys.Fs.exists("$dir/claimed")??false) && legacy_result_valid(std.sys.Fs.read_text("$dir/result")??"")) {continue}
+                if !legacy_spool(dir,node) || legacy_receipt_valid(dir,node,std.sys.Fs.read_text("$dir/result")??"") {continue}
             }
             let .Some(msg) = request_for(dir, node, entry.name) else { continue }
             if !msg.legacy_digest.is_empty() {
