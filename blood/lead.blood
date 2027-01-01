@@ -390,6 +390,10 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
                 hand_over(mut db,current,r,dir,move reply,a)?
                 return
             }
+            // cover_labels validates every proposal/exception and consumes
+            // them when constructing the real bounded deeds. Keep the checked
+            // rows for report coverage only; never restore them for execution.
+            let labels=a.proposals.clone()
             if !just_asks(a.plan) { check_label_answer(current, r, mut a, mut reply) }
             if !a.problem.is_empty() {
                 a.message = if r.prompt.contains(INVENTORY_FORM) { interrupted_inventory(a.message,a.problem) } else { "Partial inventory. No changes applied. ${a.problem}" }
@@ -402,7 +406,7 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
             }
             if reply.status != DONE { settle(mut db, r, dir, reply)?; return }
             if inventory && !just_asks(a.plan) && (std.json.encode(a.plan)!=std.json.encode(Plan {}) || !a.proposals.is_empty()) {
-                let problem=if !report_shape {"The inventory action needs the actual items, review and handoff fields."} else {inventory_action_problem(mut db,r,a)?}
+                let problem=if !report_shape {"The inventory action needs the actual items, review and handoff fields."} else {inventory_action_problem(mut db,r,a,labels)?}
                 if !problem.is_empty() {
                     reply.output=interrupted_inventory(a.message,"$problem No actions were queued.")
                     settle(mut db,r,dir,reply)?

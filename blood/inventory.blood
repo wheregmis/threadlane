@@ -67,7 +67,7 @@ fn inventory_action_shape(raw:str) -> bool {
     fields.field("items").is_some() && fields.field("review").is_some() && (fields.field("handoff").is_some() || (fields.field("issue").is_some() && fields.field("evidence").is_some()))
 }
 
-fn inventory_action_problem(mut db:bsqlite.Database,r:Run,a:Answer) -> str needs {std.sys.Fs} fails {bsqlite.Error} {
+fn inventory_action_problem(mut db:bsqlite.Database,r:Run,a:Answer,validated_labels:Vec<LabelProposal>) -> str needs {std.sys.Fs} fails {bsqlite.Error} {
     // Classify with the existing exact scan and retained stable evidence,
     // never with agent-provided counts or a guessed receipt.
     if r.prompt.split(SCAN_MARK).len()!=2 {return "A current complete issue scan is required before requesting actions."}
@@ -79,7 +79,7 @@ fn inventory_action_problem(mut db:bsqlite.Database,r:Run,a:Answer) -> str needs
     for item in record.report.items {
         if !ids.contains(item.issue) || seen.contains(item.issue) || item.checked.trim().is_empty() || !item.skipped.trim().is_empty() {return "Each current issue requires one checked disposition before requesting actions."}
         if record.scan.unlabelled.contains(item.issue) {
-            let requested=a.proposals.any(|proposal| proposal.number==item.issue && !proposal.reason.trim().is_empty()) || a.plan.github.any(|deed| (deed.act=="label" || deed.act=="label_unlabelled") && deed.number==item.issue)
+            let requested=validated_labels.any(|proposal| proposal.number==item.issue && !proposal.reason.trim().is_empty()) || a.plan.github.any(|deed| (deed.act=="label" || deed.act=="label_unlabelled") && deed.number==item.issue)
             if item.labels!="pending" || (item.proposal==0 && !requested) {return "Unlabelled issues need their actual pending approval or reasoned triage evidence before requesting actions."}
         } else if item.labels!="verified" {return "Verify labels on each checked issue before requesting actions."}
         let _=seen.insert(item.issue)
