@@ -4,7 +4,7 @@ namespace threadlane
 // each kind of machine.
 
 /// Must match package.blood, which scripts/bundle-blood.sh checks.
-const VERSION: str = "0.3.1"
+const VERSION: str = "0.3.2"
 const RELEASES: str = "https://github.com/wheregmis/threadlane/releases"
 // The Rust app has threadlane-update.json. Version 0.2.0 and earlier read threadlane-blood-update.json, see scripts/pack-blood.sh.
 const MANIFEST: str = "threadlane-release.json"
