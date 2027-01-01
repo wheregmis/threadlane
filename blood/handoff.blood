@@ -1047,7 +1047,7 @@ test "only an explicitly linked unused routine template is projected out of acti
         // source and target revision. Stale for execution, valid for display.
         let legacy=valid.clone()
         let r=s.routines[0]
-        legacy.source=std.json.encode(["${r.task}","Inventory",r.rule,r.agent,r.role,r.model,r.node].to_vec())
+        legacy.source=std.json.encode(["${r.task}","Inventory",r.rule.clone(),r.agent.clone(),r.role.clone(),r.model.clone(),r.node.clone()].to_vec())
         legacy.target=workflow_revision(mut db,1,w.tasks[0])?
         legacy.evidence=.None
         let _=run_sql(mut db,"UPDATE routine_links SET config=? WHERE routine=?",[txt(std.json.encode(legacy)),num(id)])?
