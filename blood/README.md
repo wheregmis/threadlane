@@ -1889,3 +1889,96 @@ a board copy retires it.
 ### Native agent GitHub attribution
 
 Threadlane adds a visible attribution footer to new native agent-authored draft descriptions, comments and review feedback before the approval preview. It uses the completed worker's recorded launcher and model (including supported OpenCode provider/model names) and the verified github.com publisher when known. If that account was not verified, the footer says so; an approved verified publisher must still match when the worker writes. The same author evidence is used if you subsequently approve an agent's generated draft wording from Inbox. Bot commands, owner-only missing-field repairs, outside-project privacy-preserving reports, and existing/manual or third-party posts are not re-signed. A direct GitHub CLI action outside Threadlane is not a native Threadlane publication. Hub and worker relay 48 carry the trusted execution evidence.
+
+### Owner-local Mac release, when the hosted Mac runner is unavailable
+
+The normal all-platform Blood release remains unchanged. The alternative path
+trusts a **local build performed by the repository owner** as local Mac evidence;
+it does not claim GitHub hosted Mac attestation. Both Linux builds still have
+to pass on GitHub for the exact same, current, reviewed main commit. Only the
+normal GitHub signing secrets publish the stable release and Blood mirror.
+Nothing moves those credentials to the Mac.
+
+1. Clone the canonical repository into a fresh disposable checkout on Apple
+   silicon, check out the reviewed current main SHA, and have Xcode, Python 3,
+   GitHub CLI authenticated as the repository owner, and minisign available.
+   Obtain the official Blood 0.0.28 macos-arm64 tar.gz from the pinned release
+   URL in the Blood workflow. The helper checks its exact SHA-256, extracts
+   into a private temporary directory, uses a private non-temp HOME, and runs
+   all existing Mac package/installer/worker gates including the full native
+   suite with cached verdicts disabled. It also safely unpacks both locally built
+   archives and runs native deep strict Apple signature validation. It never uses the default Blood on
+   PATH or the actual board. Use an output directory outside the checkout:
+
+   ```sh
+   python3 -B scripts/prepare-local-mac-release.py \
+     --blood-archive /absolute/path/blood-0.0.28-macos-arm64.tar.gz \
+     --output /absolute/private/path/local-mac-package
+   ```
+
+   A failed check leaves logs, not a successful receipt. The public Mac
+   package uses the regular ad-hoc signature. Review the logs and the three
+   local SHA-256 values printed by the helper. This is owner-supplied evidence,
+   not hardware or hosted CI attestation.
+
+2. In parallel, manually dispatch the normal Blood workflow on main with
+   `publish=false`, `local_mac_stage=true`:
+
+   ```sh
+   gh workflow run blood.yml --repo wheregmis/threadlane --ref main \
+     -f publish=false -f local_mac_stage=true
+   ```
+
+   Wait for both Linux jobs and the workflow to succeed. Record that **new**
+   first-attempt run ID. Do not use an old run or rerun; the exact commit must
+   still be current main. No Mac job waits in this mode and nothing publishes.
+
+3. Stage the three local files in a uniquely named private **draft prerelease**,
+   explicitly as the owner. Do not publish this staging draft, modify its
+   assets in place, or use the stable version tag. The helper does not upload
+   anything. Example, substituting the actual package directory:
+
+   ```sh
+   pkg=/absolute/private/path/local-mac-package
+   sha=$(git rev-parse HEAD)
+   version=$(sed -n 's/^    version: "\(.*\)"$/\1/p' blood/package.blood)
+   stage="local-mac-stage-$sha"
+   gh release create "$stage" --repo wheregmis/threadlane --draft --prerelease \
+     --target "$sha" --title "Owner-local Mac staging $sha" \
+     "$pkg/Threadlane-$version-macos-arm64.zip" \
+     "$pkg/Threadlane-Blood-$version-macos-arm64.zip" \
+     "$pkg/local-mac-receipt.json"
+   gh api --paginate repos/wheregmis/threadlane/releases --jq \
+     ".[] | select(.tag_name == \"$stage\") | {id,tag_name,draft,prerelease}"
+   # Use the exact numeric ID of that draft, not a guessed or latest release:
+   gh api repos/wheregmis/threadlane/releases/RELEASE_ID/assets --jq \
+     '.[] | {id,name,size,digest,uploader:.uploader.login}'
+   ```
+
+4. Dispatch **Owner local Mac release** on main with the exact source SHA,
+   successful Linux run ID, numeric draft ID and all three numeric asset IDs
+   and independently recorded local SHA-256 values. First use `publish=false`
+   for a verification-only run. This checks repository, owner/triggering actor,
+   first attempt, current main, draft and each asset's uploader/ID/hash/size,
+   exact Linux workflow/run/jobs/artifacts, and fixed archive contents and
+   embedded source identity and byte equality across both mirrors without executing or unpacking archive files onto
+   the runner. Apple signature validation is owner-local, not a hosted Linux
+   signature attestation. No release key is available to verification. A read-token
+   restriction, missing digest, stale main or other discrepancy refuses; do
+   not make the draft public or relax repository permissions as a workaround.
+
+   If verification succeeds and the same SHA is still current main, dispatch
+   a new first-attempt run with **publish=true** and the same exact inputs.
+   The workflow re-verifies everything, hands the hash-bound package to the
+   separate signer job, rechecks bytes and current main, and uses the existing
+   freshness/anti-clobber publication mechanism. Do not run it concurrently
+   with a normal publishing dispatch. The release tag always identifies the
+   exact tested main commit, never the prior commit whose hosted Mac failed.
+
+The draft is retained for inspection; delete it manually only after the stable
+release and Blood mirror are verified. A failed verification or publishing run
+does not authorize changing source tags, bypassing tests, moving signing keys,
+or replacing existing releases. The private staging transport and owner-local
+receipt establish provenance and exact bytes, not independent security
+attestation of the owner's Mac. This workflow has no install or device-update
+side effects.

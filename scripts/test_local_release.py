@@ -1,0 +1,213 @@
+"""Exercise the exact local release entry points with synthetic API metadata and archives."""
+import argparse
+import copy
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import plistlib
+import stat
+import struct
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+SPEC=importlib.util.spec_from_file_location("local_release_verify",Path(__file__).with_name("local-release-verify.py"))
+V=importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(V)
+SHA="a"*40
+TREE="b"*40
+VERSION="0.3.2"
+RELAY=53
+OWNER={"login":V.OWNER,"id":17}
+REPO_ID=18
+RUN=19
+STAGE=20
+
+
+def zip_bytes(files,dirs=()):
+    out=io.BytesIO()
+    with zipfile.ZipFile(out,"w") as z:
+        for name in dirs:
+            i=zipfile.ZipInfo(name); i.external_attr=(stat.S_IFDIR|0o755)<<16; z.writestr(i,b"")
+        for name,data in files.items():
+            z.writestr(name,data)
+    return out.getvalue()
+
+
+def mac(prefix,stamp=SHA,relay_suffix=b''):
+    app=prefix.replace("-"," ")+".app/"
+    dirs=[app,app+"Contents/",app+"Contents/MacOS/",app+"Contents/Resources/",app+"Contents/_CodeSignature/"]
+    binary=bytes.fromhex("cffaedfe0c000001")+stamp.encode()
+    return zip_bytes({app+"Contents/MacOS/threadlane":binary,app+"Contents/MacOS/threadlane-phone-relay":binary+relay_suffix,
+                      app+"Contents/Resources/Threadlane.icns":b"icon",app+"Contents/_CodeSignature/CodeResources":b"signature",
+                      app+"Contents/Info.plist":plistlib.dumps({"CFBundleIdentifier":"dev.threadlane.blood","CFBundleExecutable":"threadlane",
+                          "CFBundleVersion":VERSION,"CFBundleShortVersionString":VERSION})},dirs)
+
+
+def linux(prefix,platform,stamp=SHA,icon_suffix=b''):
+    out=io.BytesIO(); b=bytearray(64);b[:6]=b"\x7fELF\x02\x01";struct.pack_into("<H",b,18,62 if platform=="linux-x86_64" else 183)
+    with tarfile.open(fileobj=out,mode="w:gz") as tar:
+        for name,data in [(prefix.lower(),bytes(b)+stamp.encode()),(prefix.lower()+".png",b"\x89PNG\r\n\x1a\n"+icon_suffix)]:
+            i=tarfile.TarInfo(name);i.size=len(data);tar.addfile(i,io.BytesIO(data))
+    return out.getvalue()
+
+
+class Release(unittest.TestCase):
+    def setUp(self):
+        self.env={"GITHUB_REPOSITORY":V.REPO,"GITHUB_REF":"refs/heads/main",
+                  "GITHUB_WORKFLOW_REF":f"{V.REPO}/.github/workflows/local-release.yml@refs/heads/main",
+                  "GITHUB_SHA":SHA,"GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_ACTOR":V.OWNER,
+                  "GITHUB_TRIGGERING_ACTOR":V.OWNER,"GITHUB_RUN_ATTEMPT":"1"}
+        self.run={"id":RUN,"workflow_id":21,"path":".github/workflows/blood.yml","head_sha":SHA,"head_branch":"main",
+                  "head_repository":{"id":REPO_ID,"full_name":V.REPO},"event":"workflow_dispatch","status":"completed",
+                  "conclusion":"success","run_attempt":1,"actor":OWNER.copy(),"triggering_actor":OWNER.copy()}
+        self.jobs=[{"name":"Build, test and lint on "+p,"status":"completed","conclusion":"success","head_sha":SHA,"run_id":RUN,"run_attempt":1} for p in V.PLATFORMS]
+        self.mac={name:mac(prefix) for name,prefix in zip(V.names(VERSION,"macos-arm64"),V.PREFIXES)}
+        self.receipt=json.dumps({"schema":1,"provenance":"owner-local-macos-arm64","commit":SHA,"tree":TREE,"version":VERSION,
+                        "blood_archive_sha256":V.BLOOD_SHA,"worker_build":{"build":SHA,"relay":RELAY,"version":VERSION},
+                        "gates":V.GATES,"archives":{name:{"sha256":V.digest(data),"size":len(data)} for name,data in self.mac.items()}}).encode()
+        self.stage={"id":STAGE,"draft":True,"prerelease":True,"published_at":None,"tag_name":"local-mac-stage-"+SHA,
+                    "target_commitish":SHA,"author":OWNER.copy()}
+        self.stage_assets=[];self.downloads={}
+        for i,(name,data) in enumerate({**self.mac,V.RECEIPT:self.receipt}.items(),100):
+            self.stage_assets.append({"id":i,"name":name,"state":"uploaded","uploader":OWNER.copy(),"digest":"sha256:"+V.digest(data),"size":len(data)})
+            self.downloads[f"releases/assets/{i}"]=data
+        self.artifacts=[]
+        for i,platform in enumerate(V.PLATFORMS,200):
+            contents={name:linux(prefix,platform) for name,prefix in zip(V.names(VERSION,platform),V.PREFIXES)}
+            data=zip_bytes(contents);self.downloads[f"actions/artifacts/{i}/zip"]=data
+            self.artifacts.append({"id":i,"name":"blood-"+platform,"expired":False,"digest":"sha256:"+V.digest(data),"size_in_bytes":len(data),
+                        "workflow_run":{"id":RUN,"head_sha":SHA,"head_branch":"main","repository_id":REPO_ID,"head_repository_id":REPO_ID}})
+        self.main_sha=SHA
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.output=Path(self.tmp.name,"package")
+        args={"sha":SHA,"linux_run_id":str(RUN),"stage_id":str(STAGE),"output":str(self.output)}
+        for prefix,a in zip(("mac","blood_mac","receipt"),self.stage_assets):
+            args[prefix+"_id"]=str(a["id"]);args[prefix+"_sha"]=a["digest"][7:]
+        self.args=argparse.Namespace(**args)
+        for m in [patch.dict(os.environ,self.env,clear=True),patch.object(V,"source",return_value=(SHA,TREE,VERSION,RELAY)),
+                  patch.object(V,"api",side_effect=self.api),patch.object(V,"pages",side_effect=self.pages),patch.object(V,"download",side_effect=self.download)]:
+            m.start();self.addCleanup(m.stop)
+
+    def api(self,path):
+        return {"":{"id":REPO_ID,"full_name":V.REPO,"owner":OWNER},"git/ref/heads/main":{"object":{"sha":self.main_sha}},
+                f"actions/runs/{RUN}":self.run,"actions/workflows/blood.yml":{"id":21},f"releases/{STAGE}":self.stage}[path]
+
+    def pages(self,path,key=None):
+        return {f"actions/runs/{RUN}/attempts/1/jobs?per_page=100":self.jobs,
+                f"actions/runs/{RUN}/artifacts?per_page=100":self.artifacts,
+                f"releases/{STAGE}/assets?per_page=100":self.stage_assets}[path]
+
+    def download(self,path,size,sha):
+        data=self.downloads[path]
+        V.require(len(data)==size and V.digest(data)==sha,"Downloaded bytes mismatch")
+        return data
+
+    def refuses(self,change,undo):
+        change()
+        try:
+            with self.assertRaises((ValueError,KeyError,zipfile.BadZipFile,tarfile.TarError)):
+                V.assemble(self.args)
+            self.assertFalse(self.output.exists())
+        finally:
+            undo()
+
+    def test_entrypoint_and_signer_recheck(self):
+        evidence=V.assemble(self.args)
+        self.assertEqual(len(list(self.output.iterdir())),7)
+        V.recheck(self.output,evidence)
+        self.assertEqual(len(list(self.output.iterdir())),6)
+
+    def test_stale_main_or_source(self):
+        self.refuses(lambda:setattr(self,"main_sha","c"*40),lambda:setattr(self,"main_sha",SHA))
+        self.refuses(lambda:setattr(self.args,"sha","c"*40),lambda:setattr(self.args,"sha",SHA))
+
+    def test_owner_and_rerun_context(self):
+        for key,value in [("GITHUB_ACTOR","other"),("GITHUB_TRIGGERING_ACTOR","other"),("GITHUB_RUN_ATTEMPT","2"),
+                          ("GITHUB_REF","refs/heads/feature"),("GITHUB_WORKFLOW_REF","wrong"),("GITHUB_SHA","c"*40)]:
+            with self.subTest(key=key),patch.dict(os.environ,{key:value}):
+                with self.assertRaises(ValueError):V.assemble(self.args)
+                self.assertFalse(self.output.exists())
+
+    def test_stage_owner_ids_and_digest(self):
+        for key,value in [("draft",False),("prerelease",False),("target_commitish","c"*40),
+                          ("tag_name","v0.3.2"),("author",{"id":1,"login":"other"})]:
+            before=self.stage[key]
+            self.refuses(lambda:self.stage.__setitem__(key,value),lambda:self.stage.__setitem__(key,before))
+        a=self.stage_assets[0]
+        for key,value in [("id",333),("uploader",{"id":1,"login":"other"}),("digest","sha256:"+"c"*64),("state","new")]:
+            before=a[key]
+            self.refuses(lambda:a.__setitem__(key,value),lambda:a.__setitem__(key,before))
+        key="releases/assets/100";before=self.downloads[key]
+        self.refuses(lambda:self.downloads.__setitem__(key,b"attacker"),lambda:self.downloads.__setitem__(key,before))
+
+    def test_linux_run_and_job_provenance(self):
+        for key,value in [("head_sha","c"*40),("run_attempt",2),("conclusion","failure"),
+                          ("event","pull_request"),("workflow_id",22),("actor",{"login":"other","id":1})]:
+            before=self.run[key]
+            self.refuses(lambda:self.run.__setitem__(key,value),lambda:self.run.__setitem__(key,before))
+        job=self.jobs[0]
+        self.refuses(lambda:job.__setitem__("conclusion","cancelled"),lambda:job.__setitem__("conclusion","success"))
+        old=self.jobs.pop()
+        try:
+            with self.assertRaises(ValueError):V.assemble(self.args)
+        finally:self.jobs.append(old)
+        a=self.artifacts[0]
+        self.refuses(lambda:a.__setitem__("expired",True),lambda:a.__setitem__("expired",False))
+        before=a["digest"]
+        self.refuses(lambda:a.__setitem__("digest","sha256:"+"c"*64),lambda:a.__setitem__("digest",before))
+        self.refuses(lambda:self.artifacts.append(copy.deepcopy(a)),lambda:self.artifacts.pop())
+        old=self.artifacts.pop()
+        try:
+            with self.assertRaises(ValueError):V.assemble(self.args)
+        finally:self.artifacts.append(old)
+
+    def test_archive_shape_and_stamp(self):
+        for prefix in V.PREFIXES:
+            with self.assertRaises(ValueError):V.mac_archive(mac(prefix,"c"*40),prefix,SHA,VERSION)
+            with self.assertRaises(ValueError):V.linux_archive(linux(prefix,V.PLATFORMS[0],stamp="c"*40),prefix,V.PLATFORMS[0],SHA)
+        with self.assertRaises(ValueError):V.mac_archive(zip_bytes({"../outside":b"bad"}),V.PREFIXES[0],SHA,VERSION)
+        with self.assertRaises(ValueError):V.linux_archive(linux(V.PREFIXES[0],V.PLATFORMS[1]),V.PREFIXES[0],V.PLATFORMS[0],SHA)
+
+    def test_mirror_relay_and_icon_are_bound(self):
+        # Even the explicit owner digest and receipt cannot cover up a mirror
+        # whose relay differs while its main executable remains identical.
+        names=V.names(VERSION,"macos-arm64")
+        changed=mac(V.PREFIXES[1],relay_suffix=b"other relay")
+        self.mac[names[1]]=changed
+        receipt=json.loads(self.receipt)
+        receipt["archives"][names[1]]={"sha256":V.digest(changed),"size":len(changed)}
+        raw=json.dumps(receipt).encode()
+        for i,data,key in [(1,changed,"blood_mac_sha"),(2,raw,"receipt_sha")]:
+            a=self.stage_assets[i];a["digest"]="sha256:"+V.digest(data);a["size"]=len(data)
+            self.downloads["releases/assets/"+str(a["id"])]=data
+            setattr(self.args,key,V.digest(data))
+        with self.assertRaisesRegex(ValueError,"Mac mirror"):
+            V.assemble(self.args)
+        self.assertFalse(self.output.exists())
+
+    def test_linux_mirror_icon_is_bound(self):
+        p=V.PLATFORMS[0]
+        names=V.names(VERSION,p)
+        raw=zip_bytes({names[0]:linux(V.PREFIXES[0],p),names[1]:linux(V.PREFIXES[1],p,icon_suffix=b"other icon")})
+        a=self.artifacts[0];a["digest"]="sha256:"+V.digest(raw);a["size_in_bytes"]=len(raw)
+        self.downloads["actions/artifacts/"+str(a["id"])+"/zip"]=raw
+        with self.assertRaisesRegex(ValueError,"Linux mirror"):
+            V.assemble(self.args)
+        self.assertFalse(self.output.exists())
+
+    def test_verified_bytes_and_receipt_cannot_change(self):
+        with self.assertRaises(ValueError):V.verify_receipt(self.receipt,SHA,"c"*40,VERSION,RELAY,self.mac)
+        evidence=V.assemble(self.args)
+        archive=self.output/next(iter(self.mac))
+        archive.write_bytes(b"changed")
+        with self.assertRaises(ValueError):V.recheck(self.output,evidence)
+        self.assertTrue((self.output/V.VERIFIED).exists())
+
+if __name__=="__main__":
+    unittest.main()
