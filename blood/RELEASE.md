@@ -1,21 +1,14 @@
-# Threadlane 0.2.5
+# Threadlane 0.2.6
 
-For Apple silicon Macs and Linux. [Installation instructions](https://github.com/wheregmis/threadlane#install). The Rust app stays on v0.1.84; Blood remains pinned to v0.0.28.
+For Apple silicon Macs and Linux. [Installation instructions](https://github.com/wheregmis/threadlane#install). Blood remains pinned to v0.0.28. The retired Rust app stays on v0.1.84.
 
-- Approvals now offer separate repository-scoped Ask/Allow controls for local comments, title-only edits and ordinary labels. All default to Ask; enabling a grant does not approve earlier pending decisions. Each permitted action is checked again before execution, is pinned to github.com, and can be revoked even after detaching the repository. Remote writes, commands, sensitive operations, and issue creation, PR opening or branch updates still require approval. (#1269, #1298)
-- iPhone scrolling uses touch timestamps and decaying momentum, with refresh-rate-independent handling of fast direction reversals. Simulator/native fixtures cover the correction; physical-device feel has not yet been confirmed. (#1258, #1263)
-- Home keeps actionable GitHub feedback visible after marking news read. Inbox fixes can wait behind a busy owning worker rather than requiring another click solely because capacity is full. Pull-request refresh honors repository selection and pinned reviewer placement. (#1260, #1283, #1297)
-- Workflows route factual questions to Lead and retain workflow context. Routine issue-label validation preserves paginated inventory evidence across same-session correction and keeps label changes approval-gated. Nightly suggestions validate their evidence and retry outcomes. (#1259, #1266, #1268, #1289, #1294)
-- Live Lead chat is distinguished from delegated tasks. Rust import previews explain standing rules and paired-machine recovery while scoped project memory preserves revision history. CodeRabbit review requests respect cooldowns. (#1284, #1285, #1287, #1291, #1293)
-- Scoped PR validation skips unnecessary work on documentation and website changes, with conservative full-check fallback. Main, integration and release gates still run the full suite. Bounded verification checks supplement rather than replace required tests. (#1256, #1257, #1264, #1265)
+- Reworked the repository as a pinned Blood workspace with reusable packages, native screenshots and improved README. Retired Rust source remains available in Git history. (#1360, #1362, #1363, #1365)
+- Review stages and workflow handoffs now bind the exact author commit, worker and predecessor receipts; stale or partial evidence cannot silently satisfy downstream review. (#1359, #1367, #1368)
+- The desktop can explicitly request check, lint and test observations from a trusted enrolled Linux verification station, with exact source snapshots, a pinned SSH identity, isolated workspaces, durable cancellation/reconnect handling and bounded retry evidence. Results are observations, not automatic approval or permission to merge. Station provisioning and owner opt-in are required; see [the station setup guide](host-git-reader.md). (#1369)
+- Includes the earlier operational, approval, task handoff and cache lifecycle fixes merged since 0.2.5. The remaining workflow roadmap is tracked in [#1364](https://github.com/wheregmis/threadlane/issues/1364).
 
-**Upgrade together:** board schema 39, linked-board protocol 42, worker relay protocol 42. Use matching desktop and worker builds; finish outstanding decisions, reconnect and refresh before approving or retrying work. The linked iPhone app is built and installed separately. The disposable compatibility fixtures cover 41/42 requests and reconnect behavior, not every historical binary. Older incompatible builds must be updated through the supported workflow. If a coordinated upgrade is not available, stay with your existing matching builds.
+**Upgrade together:** board schema 44, linked-board protocol 46, worker relay protocol 51. Back up your board and finish or safely checkpoint active work before updating. Older desktop/schema and worker builds are not supported for the verifier. The linked iPhone client must be built and signed separately from the exact release tag for the paired device. An existing group-writable or otherwise untrusted verifier toolchain is refused; do not weaken its checks or enable verification automatically. The isolated tests do not establish live enrollment or trusted test-report provenance against an unrestricted same-account agent.
 
 ### Validation before release
 
-Follow the [local checks and independent review process](README.md#ci-and-releases)
-for ordinary PRs. Use `scripts/ci_scope.py` to plan additional local checks.
-Daily validation on main cannot publish. For a development worker artifact between
-runs, dispatch validation with `publish=false` on the matching ref and verify the
-run SHA and platform. Only manual dispatch on main with `publish=true` can publish
-after all three platform checks pass.
+Follow [CI and releases](README.md#ci-and-releases) for local checks and independent review. Only manual dispatch on main with `publish=true` publishes a release after all three platform checks pass; daily validation does not publish. The iPhone app is not a public GitHub release asset.
