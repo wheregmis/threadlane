@@ -58,7 +58,9 @@ fn start_wait(mut db: bsqlite.Database, s: State, r: Run) -> str needs { std.sys
 
 // Ticket states belong to this Space. Physical leases span Spaces and overlap
 // these tickets, so never add the two counts or infer leases from run status.
-fn ticket_words(s: State, node: str, extra: u64 = 0) -> str {
+@derive(std.Json, Copy) struct Tickets { running: u64 = 0, reserved: u64 = 0, waiting: u64 = 0 }
+
+fn ticket_counts(s: State, node: str, extra: u64 = 0) -> Tickets {
     let running = 0u64
     let waiting = 0u64
     let reserved = extra
@@ -69,18 +71,29 @@ fn ticket_words(s: State, node: str, extra: u64 = 0) -> str {
         else if awaits_slot(r) && !r.waiting.is_empty() || run_wait(r,0) is .LaunchConsent { waiting += 1 }
         else { reserved += 1 }
     }
-    "Space tickets: $running running, $reserved reserved, $waiting waiting"
+    Tickets { running, reserved, waiting }
+}
+
+fn ticket_words(s: State, node: str, extra: u64 = 0) -> str {
+    let t = ticket_counts(s, node, extra)
+    "Space tickets: ${t.running} running, ${t.reserved} reserved, ${t.waiting} waiting"
+}
+
+fn lease_running(node: str) -> Option<u64> needs { std.sys.Fs, std.sys.Env } {
+    if node != "Local" { return .None }
+    let turns = physical_slots()
+    if turns.is_empty() || !(std.sys.Fs.exists(turns) ?? false) { return .None }
+    let .Some(gate) = (std.sys.Fs.try_lock_path("$turns/admission") ?? return .None) else { return .None }
+    defer gate.release()
+    let n = occupied_slots(turns) ?? return .None
+    .Some(n)
 }
 
 fn lease_words(node: str) -> (str, u64) needs { std.sys.Fs, std.sys.Env } {
-    let unknown = ("running leases unknown", 0u64)
-    if node != "Local" { return unknown }
-    let turns = physical_slots()
-    if turns.is_empty() || !(std.sys.Fs.exists(turns) ?? false) { return unknown }
-    let .Some(gate) = (std.sys.Fs.try_lock_path("$turns/admission") ?? return unknown) else { return unknown }
-    defer gate.release()
-    let n = occupied_slots(turns) ?? return unknown
-    ("$n running leases across Spaces", n)
+    match lease_running(node) {
+        .Some(n) => ("$n running leases across Spaces", n)
+        .None => ("running leases unknown", 0u64)
+    }
 }
 
 fn slot_words(s: State, node: str, cap: u64, leases: str, extra: u64 = 0) -> str {

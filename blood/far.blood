@@ -47,7 +47,10 @@ const FAR_WAIT: u64 = 15
 @derive(std.Json) struct Wish { msg: Msg, view: View, at: Aim = Aim {}, draft: str = "", task_draft: str = "", text: str = "", images: Vec<Paper> = [] }
 
 // What the window reads next to the database, apart from its own settings.
-const FAR_FILES: [str; 16] = [JOIN_FILE, "models-0.json", "models-1.json", "models-2.json", "models-3.json", "waiting", "copies.json", "clis.json", "cli-setup.json", "cli-update.json", "models.json", "skill-offer.json", "machines.json", "plan-0.json", "plan-1.json", "plan-2.json"]
+// usage-overview.json is an additive, versioned read-only summary: older hosts omit it
+// (new clients show it unavailable), and older clients ignore files outside their own
+// FAR_FILES without changing the FAR envelope or its version.
+const FAR_FILES: [str; 17] = [JOIN_FILE, "models-0.json", "models-1.json", "models-2.json", "models-3.json", "waiting", "copies.json", "clis.json", "cli-setup.json", "cli-update.json", "models.json", "skill-offer.json", "machines.json", USAGE_OVERVIEW_FILE, "plan-0.json", "plan-1.json", "plan-2.json"]
 
 fn far_of(home: str) -> Option<Far> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text("$home/far") ?? return .None
@@ -287,6 +290,7 @@ fn answer_call(mut db: bsqlite.Database, mut s: State, mut last: str, line: str)
     let _ = sync(mut db, mut s) ?? return (7u8, "")
     if c.version<GRAPH_FAR_VERSION && (far_graph_board(mut db)??return (7u8,"")) {return (8u8,"")}
     update_machines(mut s)
+    save_usage_overview(mut s)
     let both: Vec<Vec<str>> = [s.machines.clone(), s.updates.clone()]
     let machines = std.json.encode(both)
     if machines != last && save_projects("${s.home}/machines.json", machines) { last = move machines }
