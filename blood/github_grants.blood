@@ -1,6 +1,7 @@
 namespace threadlane
 
 const GRANT_SOURCE: str = "Automatic · GitHub owner grant"
+const MANUAL_BATCH_SCOPE: str = "This GitHub batch only"
 const RECEIPT_SOURCE: str = "github-receipt:"
 const RECEIPT_TTL: u64 = 900
 const RECHECK_PREFIX: str = "Recheck GitHub owner grant "
@@ -133,19 +134,45 @@ fn receipt_batch_question(r:Run,question:str)->bool {
 
 fn receipt_scope_words(r:Run,rc:GithubReceipt)->str { "${rc.repo} · ${std.text.join(rc.scopes, ", ")} · ${r.prompt}" }
 
+fn receipt_manual_question(r:Run,rc:GithubReceipt,question:str)->bool {
+    if !receipt_batch_question(r,question) {return false}
+    if question.contains("Automatic review: read-only") || question.contains("Automatic review: this search may read outside") {return false}
+    for line in question.lines() {
+        let parts=line.trim().split(" ")
+        if parts.len()>=3 && parts[1]=="Run:" && parts[2]=="gh" {return false}
+    }
+    let first=(question.split("\n").get(0)??"").lower().replace(","," ").replace("?"," ")
+    let words=first.split(" ")
+    for repo in rc.repos {if !words.contains(repo.lower()) {return false}}
+    true
+}
+
 // Earlier versions already journaled the initial grant with this exact scope
 // and worker request. Bind that delivered, non-recheck decision to the same
 // live job and batch, not merely any allow on the run. The decision id gives
 // a durable prior-order proof even when both requests share a wall second.
+// An exact delivered manual owner approval of that same batch is also durable
+// proof; its generic batch scope, ask path, question/repo/node and ordering
+// must match while the receipt and current grant are rechecked below.
 priv fn receipt_initial_delivered(mut db:bsqlite.Database,r:Run,rc:GithubReceipt,before:u64)->bool needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
-    if r.approved || r.job.is_empty() {return false}
-    let rows=read_sql(mut db,"SELECT id, request, question FROM decisions WHERE run=? AND answer='allow' AND delivered=1 AND auto=1 AND source=? AND scope=? AND at>0 AND at<=?",[num(r.id),txt(GRANT_SOURCE.clone()),txt(receipt_scope_words(r,rc)),num(unix_now().to_u64())])?
+    if r.job.is_empty() {return false}
+    let now=unix_now().to_u64()
     let matches=0u64
-    for i in 0..rows.len() {
-        let id=num_at(rows,i,0)
-        let path=text_at(rows,i,1)
-        let question=text_at(rows,i,2)
-        if (before==0 || id<before) && (std.path.parent(path)??"")==r.job && (std.path.file_name(path)??"").starts_with(".ask-") && receipt_batch_question(r,question) {matches+=1}
+    if !r.approved {
+        let rows=read_sql(mut db,"SELECT id, request, question FROM decisions WHERE run=? AND answer='allow' AND delivered=1 AND auto=1 AND source=? AND scope=? AND at>0 AND at<=?",[num(r.id),txt(GRANT_SOURCE.clone()),txt(receipt_scope_words(r,rc)),num(now)])?
+        for i in 0..rows.len() {
+            let id=num_at(rows,i,0)
+            let path=text_at(rows,i,1)
+            let question=text_at(rows,i,2)
+            if (before==0 || id<before) && (std.path.parent(path)??"")==r.job && (std.path.file_name(path)??"").starts_with(".ask-") && receipt_batch_question(r,question) {matches+=1}
+        }
+    }
+    let manual=read_sql(mut db,"SELECT id, request, question FROM decisions WHERE run=? AND answer='allow' AND delivered=1 AND auto=0 AND source<>? AND scope=? AND at>0 AND at<=?",[num(r.id),txt(PERMISSION_SOURCE.clone()),txt(MANUAL_BATCH_SCOPE.clone()),num(now)])?
+    for i in 0..manual.len() {
+        let id=num_at(manual,i,0)
+        let path=text_at(manual,i,1)
+        let question=text_at(manual,i,2)
+        if (before==0 || id<before) && (std.path.parent(path)??"")==r.job && (std.path.file_name(path)??"").starts_with(".ask-") && receipt_manual_question(r,rc,question) {matches+=1}
     }
     matches==1
 }

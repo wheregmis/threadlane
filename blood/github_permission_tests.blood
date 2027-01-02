@@ -775,6 +775,138 @@ test "remote receipt initial delivery cannot create proof from stale or revoked 
     }
 }
 
+test "remote receipt manual CLI update approval is exact and durable" {
+    provide {std.sys.Host} {
+        let tmp=std.test.TempDir.with_prefix("threadlane-receipt-manual-")?
+        defer tmp.close_quiet()
+        let home=tmp.path().clone()
+        let dir="$home/code"
+        let job="$home/jobs/developer"
+        std.sys.Fs.make_dir_all(job)?
+        assert execute(std.sys.argv_command(["git","init","-q",dir.clone()])).status==DONE
+        assert git(dir,["remote","add","origin","https://github.com/acme/repo.git"]).status==DONE
+        let db=open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,dir)?
+        set_mode(mut db,1,2)?
+        let s=State {projects:[],home:home.clone()}
+        let _=sync(mut db,mut s)?
+        assert change_github(mut db,s,s.projects[0],"acme/repo","update",true)?
+        let _=load_rules(mut db,mut s)?
+        let task=add_task(mut db,1,"Update draft",TASK,[])?
+        let old=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Local",status:"",tree:"T-1-old",publish:true})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0,status=?,output=?,plan=? WHERE id=?",[txt(DONE),txt("${PULL_LINE}https://github.com/acme/repo/pull/3"),txt(std.json.encode(Plan {github:[Deed {act:"pull_request",title:"Fix old export",text:"Existing work summary."}]})),num(old)])?
+        let author_id=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"developer",status:"",tree:"T-1-copy",prompt:"Update the existing draft."})?
+        let _=sync(mut db,mut s)?
+        let author=s.projects[0].runs[run_in(s.projects[0],author_id)??fail bsqlite.Error.Corrupt]
+        hand_over(mut db,s,author,"$home/old",Reply {status:DONE,output:""},Answer {message:"",plan:Plan {github:[Deed {act:"pull_request",title:"Fix export",text:"Updated public summary."}]}})?
+        let publish_id=num_at(read_sql(mut db,"SELECT id FROM runs WHERE task=? AND publish=1 AND live=1",[num(task)])?,0,0)
+        let _=run_sql(mut db,"UPDATE runs SET job=?,approved=0 WHERE id=?",[txt(job),num(publish_id)])?
+        let _=sync(mut db,mut s)?
+        let batch="$job/.ask-initial"
+        std.sys.Fs.make_dir_all(batch)?
+        let question="Do this on GitHub in acme/repo from developer?\n1. Publish the task branch: Fix export\n   Updated public summary.\n\nAutomatic review: changes GitHub. Check the audience and contents for private data."
+        assert save_projects("$job/ticket","test")
+        assert save_projects("$batch/question",question)
+        let initial=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
+        watch(mut db,s,initial,false)?
+        let _=sync(mut db,mut s)?
+        let waiting=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
+        assert waiting.request==batch && waiting.question==question
+        assert answer(mut db,publish_id,waiting.rev,batch,true,"","CLI","",s.home)?
+        deliver(mut db,s)?
+        let _=sync(mut db,mut s)?
+        let ledger=read_sql(mut db,"SELECT id,answer,auto,source,scope,delivered,at FROM decisions WHERE run=? AND request=?",[num(publish_id),txt(batch)])?
+        assert ledger.len()==1 && text_at(ledger,0,1)=="allow" && num_at(ledger,0,2)==0 && text_at(ledger,0,3)=="CLI" && text_at(ledger,0,4)=="This GitHub batch only" && num_at(ledger,0,5)==1
+        let manual_id=num_at(ledger,0,0)
+        let manual_at=num_at(ledger,0,6)
+        let live=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
+        let .Some(rc)=bound_receipt(live) else {assert false; return}
+        assert rc.scopes==["update"] && rc.node=="developer"
+        let recheck=receipt_recheck_question(0,rc)
+        // The exact delivered CLI batch approval authorizes each current effect recheck.
+        assert publish_question_allowed(mut db,s,live,recheck)?
+        assert publish_question_allowed(mut db,s,live,recheck,manual_id+1)?
+        let _=run_sql(mut db,"UPDATE runs SET approved=1 WHERE id=?",[num(publish_id)])?
+        let _=sync(mut db,mut s)?
+        let live_approved=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
+        assert publish_question_allowed(mut db,s,live_approved,recheck)?
+        let _=run_sql(mut db,"UPDATE runs SET approved=0 WHERE id=?",[num(publish_id)])?
+        let _=sync(mut db,mut s)?
+        let live=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
+        let effect="$job/.ask-effect"
+        std.sys.Fs.make_dir_all(effect)?
+        assert save_projects("$effect/question",recheck)
+        watch(mut db,s,live,false)?
+        deliver(mut db,s)?
+        let _=sync(mut db,mut s)?
+        assert (std.sys.Fs.read_text("$effect/answer")??"")=="allow"
+        let live=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
+        let replay="$job/.ask-replay"
+        std.sys.Fs.make_dir_all(replay)?
+        assert save_projects("$replay/question",recheck)
+        watch(mut db,s,live,false)?
+        deliver(mut db,s)?
+        assert (std.sys.Fs.read_text("$replay/answer")??"").starts_with("deny\nGitHub permission")
+        let _=sync(mut db,mut s)?
+        let live=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
+        // Rejected, undelivered, changed, unrelated or read-only proof never works.
+        let _=run_sql(mut db,"UPDATE decisions SET answer='deny' WHERE id=?",[num(manual_id)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        let _=run_sql(mut db,"UPDATE decisions SET answer='allow',delivered=0 WHERE id=?",[num(manual_id)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        let _=run_sql(mut db,"UPDATE decisions SET delivered=2 WHERE id=?",[num(manual_id)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        let _=run_sql(mut db,"UPDATE decisions SET delivered=1,auto=1 WHERE id=?",[num(manual_id)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        let _=run_sql(mut db,"UPDATE decisions SET auto=0,source=? WHERE id=?",[txt(PERMISSION_SOURCE.clone()),num(manual_id)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        let _=run_sql(mut db,"UPDATE decisions SET source='CLI',scope='This request only' WHERE id=?",[num(manual_id)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        let _=run_sql(mut db,"UPDATE decisions SET scope='This GitHub batch only',request='$home/jobs/other/.ask-initial' WHERE id=?",[num(manual_id)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        let _=run_sql(mut db,"UPDATE decisions SET request='$job/not-an-ask' WHERE id=?",[num(manual_id)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        let _=run_sql(mut db,"UPDATE decisions SET request=?,question='Read something else' WHERE id=?",[txt(batch),num(manual_id)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        let wrong_node="Do this on GitHub in acme/repo from Local?\n1. Publish the task branch: Fix export"
+        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(wrong_node),num(manual_id)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        let wrong_repo="Do this on GitHub in other/repo from developer?\n1. Publish the task branch: Fix export"
+        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(wrong_repo),num(manual_id)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        let read_only="Do this on GitHub in acme/repo from developer?\n1. Run: gh pr view 7\n\nAutomatic review: read-only in this repository."
+        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(read_only),num(manual_id)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        let _=run_sql(mut db,"UPDATE decisions SET question=?,run=? WHERE id=?",[txt(question),num(old),num(manual_id)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        let _=run_sql(mut db,"UPDATE decisions SET run=?,at=0 WHERE id=?",[num(publish_id),num(manual_id)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        let _=run_sql(mut db,"UPDATE decisions SET at=? WHERE id=?",[num(unix_now().to_u64()+10000),num(manual_id)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        // Ordering and live grant revocation still bind the proof.
+        let _=run_sql(mut db,"UPDATE decisions SET at=? WHERE id=?",[num(manual_at),num(manual_id)])?
+        assert publish_question_allowed(mut db,s,live,recheck)?
+        assert !publish_question_allowed(mut db,s,live,recheck,manual_id)?
+        let plan=std.json.decode<Plan>(live.plan)??fail bsqlite.Error.Corrupt
+        let expired=GithubReceipt {expires:1,..rc.clone()}
+        save_receipt(mut db,expired)?
+        let _=run_sql(mut db,"UPDATE runs SET plan=? WHERE id=?",[txt(std.json.encode(Plan {github_receipt:.Some(expired.clone()),..plan.clone()})),num(publish_id)])?
+        let _=sync(mut db,mut s)?
+        let live_exp=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
+        assert !publish_question_allowed(mut db,s,live_exp,receipt_recheck_question(0,expired))?
+        save_receipt(mut db,rc)?
+        let _=run_sql(mut db,"UPDATE runs SET plan=? WHERE id=?",[txt(std.json.encode(plan)),num(publish_id)])?
+        let _=sync(mut db,mut s)?
+        let live_exp=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
+        assert publish_question_allowed(mut db,s,live_exp,recheck)?
+        assert change_github(mut db,s,s.projects[0],"acme/repo","update",false)?
+        let _=sync(mut db,mut s)?
+        let live_revoked=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
+        assert !publish_question_allowed(mut db,s,live_revoked,recheck)?
+    }
+}
+
 test "old boards keep narrow legacy grants and never activate new scopes" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("threadlane-legacy-grant-")?
