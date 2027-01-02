@@ -618,32 +618,29 @@ fn pr_update_attribution_ok(d: Deed, login: str) -> bool {
 // only after real creation evidence exists; callers still require the exact
 // target repository and PR number in its completed native result.
 fn trusted_creation_plan(plan: Plan) -> bool {
-    let login = plan.github_login.clone()
-    let pulls = 0u64
-    for d in plan.github {
-        if d.act != "pull_request" { continue }
-        pulls += 1
-        if d.title.trim().is_empty() || !frozen_attribution_ok(d.text, login) { return false }
-    }
-    pulls == 1
+    if plan.github.len() != 1 { return false }
+    let d = plan.github[0]
+    d.act == "pull_request" && !d.title.trim().is_empty() && frozen_attribution_ok(d.text, plan.github_login)
 }
 
-// Pull only exact PULL_LINE results from the native publication row. This is
-// not inferred from adopted/followed pulls links, task branches, existing PR
-// footers, or arbitrary read output.
+// Pull only the exact two-line result of one native creation: the displayed
+// PULL_LINE and its matching creation marker for the same canonical URL. This
+// rejects update-only output, mixed/read rows, multi-target output, and legacy
+// ambiguous receipts. Replacement result rows fail closed.
 fn created_pull_result(run: Run, repo: str, number: u64) -> bool {
     if !run.publish || run.live || run.stop || run.status != DONE { return false }
     let plan = std.json.decode<Plan>(run.plan) ?? return false
     if !trusted_creation_plan(plan) { return false }
-    for line in std.text.lines(run.output) {
-        let text = line.trim()
-        if !text.starts_with(NATIVE_CREATED_LINE) { continue }
-        let url = text[NATIVE_CREATED_LINE.len()..text.len()].trim()
-        if "${NATIVE_CREATED_LINE}${url}" != text { continue }
-        let .Some((u_repo, n)) = github_url(url) else { continue }
-        if u_repo == repo && n == number { return true }
-    }
-    false
+    let ls = std.text.lines(run.output.trim())
+    if ls.len() != 2 { return false }
+    let first = ls[0].trim()
+    let second = ls[1].trim()
+    if !first.starts_with(PULL_LINE) || !second.starts_with(NATIVE_CREATED_LINE) { return false }
+    let url = first[PULL_LINE.len()..first.len()].trim()
+    let marked = second[NATIVE_CREATED_LINE.len()..second.len()].trim()
+    if "${PULL_LINE}${url}" != first || "${NATIVE_CREATED_LINE}${marked}" != second || url != marked { return false }
+    let .Some((u_repo, n)) = github_url(url) else { return false }
+    u_repo == repo && n == number
 }
 
 // Only a pull request with durable, task-scoped native agent creation evidence
@@ -941,7 +938,7 @@ test "agent pull request description edits freeze one verified footer without wi
         let login="wheregmis"
         assert save_projects("$dir/login",login)
         assert save_projects("$dir/issue","{\"title\":\"Fixture PR\",\"pull_request\":{}}")
-        assert save_projects(fake,"#!/bin/sh\nset -eu\ncase \"$$*\" in\n'api --hostname github.com user --jq '*) cat \"$dir/login\";;\n*'pr create '*) echo https://github.com/acme/repo/pull/7;;\n*PATCH*) printf '%s\\n' \"$$*\" >> \"$dir/writes\"; echo https://github.com/acme/repo/pull/7;;\n*repos/acme/repo/issues/7*) cat \"$dir/issue\";;\n'repo view '*) echo acme/repo;;\n*) exit 9;;\nesac\n")
+        assert save_projects(fake,"#!/bin/sh\nset -eu\ncase \"$$*\" in\n'api --hostname github.com user --jq '*) cat \"$dir/login\";;\n*'pr create '*) if test -f \"$dir/create-wrong\"; then echo https://github.com/acme/other/pull/7; elif test -f \"$dir/create-multi\"; then echo https://github.com/acme/repo/pull/7; echo https://github.com/acme/repo/pull/8; else echo https://github.com/acme/repo/pull/7; fi;;\n*PATCH*) printf '%s\\n' \"$$*\" >> \"$dir/writes\"; echo https://github.com/acme/repo/pull/7;;\n*repos/acme/repo/issues/7*) cat \"$dir/issue\";;\n'repo view '*) echo acme/repo;;\n*) exit 9;;\nesac\n")
         assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status==DONE
         let old=std.os.env("PATH")??""
         defer set_env("PATH",old)
@@ -970,8 +967,20 @@ test "agent pull request description edits freeze one verified footer without wi
         let create_target=DraftTarget {path:dir.clone(),repo:"acme/repo",push_url:bare.clone(),name:"fixture-create",head:head.clone(),base:"main"}
         let made=publish_one(create_target,frozen_creation[0].title,frozen_creation[0].text,login)
         assert made.status==DONE && made.output.contains("https://github.com/acme/repo/pull/7") && made.output.contains(NATIVE_CREATED_LINE)
-        let _=run_sql(mut db,"UPDATE runs SET live=0, status=?, output=? WHERE id=?",[txt(DONE),txt(made.output),num(created.id)])?
+        let made_url=std.text.lines(made.output.trim())[0].trim()
+        let _=run_sql(mut db,"UPDATE runs SET live=0, status=?, output=? WHERE id=?",[txt(DONE),txt("${PULL_LINE}${made_url}\n${NATIVE_CREATED_LINE}${made_url}"),num(created.id)])?
         let _=sync(mut db,mut s)?
+        // Wrong-repository or multi-line gh pr create output never emits a creation marker.
+        let wrong_target=DraftTarget {path:dir.clone(),repo:"acme/repo",push_url:bare.clone(),name:"fixture-wrong",head:head.clone(),base:"main"}
+        assert save_projects("$dir/create-wrong","1")
+        let wrong_made=publish_one(wrong_target,frozen_creation[0].title,frozen_creation[0].text,login)
+        assert wrong_made.status==PUBLISH_FAILED && !wrong_made.output.contains(NATIVE_CREATED_LINE)
+        std.sys.Fs.remove("$dir/create-wrong")?
+        let multi_target=DraftTarget {path:dir.clone(),repo:"acme/repo",push_url:bare.clone(),name:"fixture-multi",head:head.clone(),base:"main"}
+        assert save_projects("$dir/create-multi","1")
+        let multi_made=publish_one(multi_target,frozen_creation[0].title,frozen_creation[0].text,login)
+        assert multi_made.status==PUBLISH_FAILED && !multi_made.output.contains(NATIVE_CREATED_LINE)
+        std.sys.Fs.remove("$dir/create-multi")?
         // A later body-only edit by the current author must freshly freeze one footer.
         let second=enqueue(mut db,task,Run {task:0,agent:"OpenCode",role:"Fullstack Developer",node:"Local",model:"opencode-go/deepseek-v4.1-flash",status:"",tree:"T-1-copy",prompt:"Correct description"})?
         let _=sync(mut db,mut s)?
@@ -1144,6 +1153,14 @@ test "agent pull request description edits freeze one verified footer without wi
         assert !created_pull_result(read_creation,"acme/repo",12)
         let double_creation=Run {plan:std.json.encode(Plan {github:[Deed {act:"pull_request",title:"One",text:"Body one.\n\n$footer2"},Deed {act:"pull_request",title:"Two",text:"Body two.\n\n$footer2"}],github_login:login.clone()}),..creation_run.clone()}
         assert !created_pull_result(double_creation,"acme/repo",7)
+        let mixed_plan=Run {plan:std.json.encode(Plan {github:[Deed {act:"pull_request",title:"Fixture title",text:"Fixture PR description.\n\n$footer2"},Deed {act:"gh",args:["pr","view","7"]}],github_login:login.clone()}),output:"${PULL_LINE}${creation_url}\nRan gh pr view 7\n${NATIVE_CREATED_LINE}${creation_url}",..creation_run.clone()}
+        assert !created_pull_result(mixed_plan,"acme/repo",7)
+        let extra_rows=Run {output:"${PULL_LINE}${creation_url}\n${NATIVE_CREATED_LINE}${creation_url}\n${PULL_LINE}https://github.com/acme/repo/pull/8",..creation_run.clone()}
+        assert !created_pull_result(extra_rows,"acme/repo",7)
+        let marker_only=Run {output:"${NATIVE_CREATED_LINE}${creation_url}",..creation_run.clone()}
+        assert !created_pull_result(marker_only,"acme/repo",7)
+        let replacement_rows=Run {output:"${PULL_LINE}${creation_url}\n${SUPERSEDES_LINE}https://github.com/acme/repo/pull/6\n${NATIVE_CREATED_LINE}${creation_url}",..creation_run.clone()}
+        assert !created_pull_result(replacement_rows,"acme/repo",7)
         // The frozen edit never becomes a grantable write.
         let marked=Deed {act:"edit",number:7,method:AGENT_PR_BODY,to:"acme/repo",text:"Corrected PR description.\n\n$footer2"}
         assert attributed_write(marked) && github_action(marked,"") is .Ask && github_scope(marked,"")==""

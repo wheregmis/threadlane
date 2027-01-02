@@ -274,6 +274,14 @@ test "manual public wording is explicit" {
     assert !fresh_deeds_problem([Deed {act:"pull_request",title:"Clean title",text:"ghp_example"}]).is_empty()
 }
 
+fn canonical_created_url(raw: str, repo: str) -> str {
+    let url = raw.trim()
+    if url.is_empty() || url.contains("\n") || url.contains("\r") { return "" }
+    let .Some((u_repo, number)) = github_url(url) else { return "" }
+    if number == 0 || u_repo != repo.lower() || url.lower() != "https://github.com/${u_repo}/pull/${number}" { return "" }
+    url
+}
+
 fn publish(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, requested: str, approved: DraftPlan, wip: bool = false) -> Reply needs { std.sys.Process, std.sys.Fs } {
     if !draft_wording(title, body) { return Reply { status: PUBLISH_FAILED, output: "Supply a descriptive title and summary in a pull_request request." } }
     let plan = prepare_draft(home, t, parts, requested, wip)
@@ -288,6 +296,7 @@ fn publish(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, reques
         // Only a target that was empty when approved and is still empty at
         // execution may produce creation evidence; otherwise it is an update.
         let creation = target.pull.is_empty() && n < approved.targets.len() && approved.targets[n].pull.is_empty()
+        let expected_pull = target.pull.clone()
         let made = publish_one(target, title, "$body${if urls.is_empty() { "" } else { "\n\nGoes with ${std.text.join(urls, " and ")}" }}",t.github_login)
         if made.status != DONE {
             let open = ""
@@ -297,11 +306,15 @@ fn publish(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, reques
         let lines = std.text.lines(made.output.trim())
         if lines.is_empty() { return Reply { status: PUBLISH_FAILED, output: "GitHub returned no created draft result." } }
         let url = lines[0].trim()
-        let marked = false
-        for line in lines { if line.trim() == "${NATIVE_CREATED_LINE}${url}" { marked = true } }
-        if creation && !marked { return Reply { status: PUBLISH_FAILED, output: "Cannot confirm native creation of the approved draft. Review GitHub before retrying." } }
-        urls.push(url.clone())
-        if creation && marked { created.push(url.clone()) }
+        if creation {
+            if lines.len() != 2 || lines[1].trim() != "${NATIVE_CREATED_LINE}${url}" || canonical_created_url(url, target.repo) != url {
+                return Reply { status: PUBLISH_FAILED, output: "GitHub returned an ambiguous created draft result. Review GitHub before retrying." }
+            }
+            created.push(url.clone())
+        } else if lines.len() != 1 || url != expected_pull {
+            return Reply { status: PUBLISH_FAILED, output: "GitHub returned an ambiguous draft update result. Review GitHub before retrying." }
+        }
+        urls.push(url)
     }
     let rows: Vec<str> = urls.clone()
     for url in created { rows.push("${NATIVE_CREATED_LINE}${url}") }
@@ -319,7 +332,8 @@ priv fn publish_one(target: DraftTarget, title: str, body: str, login: str) -> R
     if !login.is_empty() && verified_publisher(target.path,"gh")!=login {return Reply {status:PUBLISH_FAILED,output:"Cannot confirm the approved GitHub publisher after pushing the branch. No draft was opened."}}
     let made = gh(target.path, ["pr", "create", "--repo", "github.com/${target.repo}", "--draft", "--head", target.name.clone(), "--base", target.base.clone(), "--title", title.trim(), "--body", body.clone()])
     if made.status == DONE {
-        let url = made.output.trim()
+        let url = canonical_created_url(made.output, target.repo)
+        if url.is_empty() { return Reply { status: PUBLISH_FAILED, output: "GitHub returned an invalid or ambiguous created draft result. Review GitHub before retrying." } }
         return Reply { status: DONE, output: "$url\n${NATIVE_CREATED_LINE}$url" }
     }
     Reply { status: PUBLISH_FAILED, output: "Pushed ${target.name}, but could not confirm a draft into ${target.base}. Request publication again to check for an existing draft before creating one. ${gh_reason(made.output)}" }

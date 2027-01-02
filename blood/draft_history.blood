@@ -279,14 +279,13 @@ fn send_update(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, ap
     if !now.replacement_base.is_empty() {
         if !t.github_login.is_empty() && verified_publisher(parts[0].path,"gh")!=t.github_login { return Reply {status:PUBLISH_FAILED,output:"Cannot confirm the approved GitHub publisher. No replacement draft was opened."} }
         let made = gh(parts[0].path, ["pr", "create", "--repo", "github.com/${now.repo}", "--draft", "--head", now.name.clone(), "--base", now.replacement_base.clone(), "--title", title.trim(), "--body", body.clone()])
-        let (repo, _) = github_url(made.output) ?? ("", 0u64)
-        if made.status != DONE || repo != now.repo || made.output == now.url {
+        let url = if made.status == DONE { canonical_created_url(made.output, now.repo) } else { "" }
+        if made.status != DONE || url.is_empty() || url == now.url {
             let what = if now.fresh { "new draft" } else { "replacement" }
             let ended = if now.fresh { "${now.url} was merged and stays unchanged." } else { "${now.url} remains open." }
             return Reply { status: "Publish failed", output: "Check ${now.name} on GitHub before retrying. The $what could not be confirmed. $ended" }
         }
-        if now.fresh { return Reply { status: DONE, output: "${made.output}\n$SUPERSEDES_LINE${now.url}\n${NATIVE_CREATED_LINE}${made.output}" } }
-        let url = made.output.trim()
+        if now.fresh { return Reply { status: DONE, output: "${url}\n$SUPERSEDES_LINE${now.url}\n${NATIVE_CREATED_LINE}${url}" } }
         return Reply { status: DONE, output: "$url\n${NATIVE_CREATED_LINE}$url" }
     }
     Reply { status: DONE, output: now.url.clone() }
