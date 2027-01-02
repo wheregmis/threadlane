@@ -640,7 +640,7 @@ priv fn merged_review_observation(p:Project,k:u64,found:Vec<Pull>,pr:GithubPull,
     // display the terminal owned PR, provided no newer unpublished change
     // or unfinished work remains. A current exact review-source digest/head
     // independently resolves ambiguity about a newer author turn.
-    let exact=link.run==author.id && link.author_digest==review_author_digest(author) && link.head==pr.headRefOid
+    let exact=review_link_author(p,k,link) is .Some(_) && link.head==pr.headRefOid
     let sent=0u64
     for run in p.runs {if run.task==k && wants_draft(run) && !run.live && !run.stop && run.status==DONE && same_copy(run,author) && opened_pulls(run.output).contains(pr.url) && run.id>sent {sent=run.id}}
     if sent==0 {return false}

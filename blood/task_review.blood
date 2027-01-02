@@ -14,6 +14,105 @@ fn stored_review_author_digest(mut db: bsqlite.Database, id: u64) -> str needs {
     review_author_digest(Run {id,task:0,agent:text_at(rows,0,0),role:text_at(rows,0,1),node:text_at(rows,0,2),tree:text_at(rows,0,3),session:text_at(rows,0,4),changes:text_at(rows,0,5),routine_result:text_at(rows,0,6),status:text_at(rows,0,7),live:num_at(rows,0,8)!=0,stop:num_at(rows,0,9)!=0})
 }
 
+priv fn stored_review_run(mut db:bsqlite.Database,id:u64)->Option<Run> needs {std.sys.Fs} fails {bsqlite.Error} {
+    let rows=read_sql(mut db,"SELECT id,task,agent,role,node,tree,session,changes,routine_result,status,live,stop,publish,delegated,model,rev,plan FROM runs WHERE id=?",[num(id)])?
+    if rows.len()!=1 {return .None}
+    .Some(Run {id:num_at(rows,0,0),task:num_at(rows,0,1),agent:text_at(rows,0,2),role:text_at(rows,0,3),node:text_at(rows,0,4),tree:text_at(rows,0,5),changes:text_at(rows,0,7),routine_result:text_at(rows,0,8),status:text_at(rows,0,9),live:num_at(rows,0,10)!=0,stop:num_at(rows,0,11)!=0,publish:num_at(rows,0,12)!=0,delegated:text_at(rows,0,13),model:text_at(rows,0,14),rev:num_at(rows,0,15),plan:text_at(rows,0,16),session:text_at(rows,0,6)})
+}
+priv fn project_review_run(p:Project,id:u64)->Option<Run> {
+    for r in p.runs {if r.id==id {return .Some(r.clone())}}
+    .None
+}
+// The exact immutable source identity of a continuation: same author task,
+// provider/role/model/station/worktree/session, cumulative diff, commit, base
+// and checkout proof. Only the hub-generated read-only publish action may link
+// the two runs. Output, presentation and the row revision are deliberately
+// excluded so an unchanged retest remains equivalent.
+fn review_continuation_binding_ok(link:AutoReviewOutcome,source:Run,latest:Run,publish:Run)->bool {
+    let c=link.continuation
+    if c.run==0 || c.source==0 || c.publish==0 || c.head.is_empty() || c.tree.is_empty() || !valid_label(c.tree) || c.digest.is_empty() || c.changes_digest.is_empty() {return false}
+    if c.source!=link.run || c.run!=latest.id || c.publish!=publish.id {return false}
+    if link.author_digest.is_empty() || source.id!=link.run || source.publish || source.live || source.stop || source.status!=DONE || unfinished(source) || review_author_digest(source)!=link.author_digest {return false}
+    if latest.publish || latest.live || latest.stop || latest.status!=DONE || unfinished(latest) || !latest.delegated.is_empty() || latest.role=="Reviewer" || latest.role!=source.role {return false}
+    if !publish.publish || publish.live || publish.stop || publish.status!=DONE || publish.agent!=source.agent || publish.role!=source.role || publish.node!=source.node || publish.tree!=source.tree {return false}
+    if latest.id<=publish.id || publish.id<=source.id {return false}
+    if latest.agent!=source.agent || latest.role!=source.role || latest.model!=source.model || latest.node!=source.node || latest.tree!=source.tree || latest.session!=source.session || latest.changes!=source.changes {return false}
+    if source.changes.trim().is_empty() || latest.changes.trim().is_empty() {return false}
+    if c.tree!=source.tree || c.tree!=latest.tree || c.changes_digest!=local_text_digest(source.changes) || c.changes_digest!=local_text_digest(latest.changes) {return false}
+    if c.head!=link.head || !valid_review_proof(c.head,c.proof) || std.json.encode(c.proof)!=std.json.encode(link.proof) {return false}
+    if c.digest!=review_author_digest(latest) {return false}
+    let plan=std.json.decode<Plan>(publish.plan) ?? return false
+    if !plan.resume {return false}
+    let deeds=deeds_of(publish)
+    if deeds.is_empty() || is_verdict(deeds) || !reads_github(deeds) || !stays_here(deeds) {return false}
+    true
+}
+fn review_continuation_author(p:Project,link:AutoReviewOutcome,r:Run)->bool {
+    let c=link.continuation
+    if c.run==0 || c.run!=r.id {return false}
+    let source=project_review_run(p,link.run) ?? return false
+    let publish=project_review_run(p,c.publish) ?? return false
+    if source.task!=r.task || publish.task!=r.task {return false}
+    review_continuation_binding_ok(link,source,r,publish)
+}
+fn review_link_author(p:Project,k:u64,link:AutoReviewOutcome)->Option<u64> {
+    let j=last_work(p,k) ?? return .None
+    let r=p.runs[j]
+    if r.publish {return .None}
+    if r.id==link.run && !link.author_digest.is_empty() && review_author_digest(r)==link.author_digest {return .Some(j)}
+    if review_continuation_author(p,link,r) {return .Some(j)}
+    .None
+}
+fn review_source_run(p:Project,link:AutoReviewOutcome)->Option<Run> {
+    for r in p.runs {if r.id==link.run && !r.publish {return .Some(r.clone())}}
+    .None
+}
+fn stored_review_continuation_ok(mut db:bsqlite.Database,task_id:u64,link:AutoReviewOutcome,latest_id:u64)->bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    let .Some(source)=stored_review_run(mut db,link.run)? else {return false}
+    let .Some(latest)=stored_review_run(mut db,latest_id)? else {return false}
+    let .Some(publish)=stored_review_run(mut db,link.continuation.publish)? else {return false}
+    if source.task!=task_id || latest.task!=task_id || publish.task!=task_id {return false}
+    review_continuation_binding_ok(link,source,latest,publish)
+}
+fn read_only_continuation_present(mut db:bsqlite.Database,run_id:u64)->bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    !text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(read_only_continuation_key(run_id))])?,0,0).is_empty()
+}
+fn match_read_only_continuation(mut db:bsqlite.Database,task_id:u64,run_id:u64,changes:str,revision:str,proof:ReviewProof)->Option<(AutoReviewOutcome,ReviewContinuation)> needs {std.sys.Fs} fails {bsqlite.Error} {
+    let raw=text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(read_only_continuation_key(run_id))])?,0,0)
+    if raw.is_empty() {return .None}
+    let candidate=std.json.decode<ReadOnlyContinuation>(raw) ?? return .None
+    if candidate.task!=task_id || candidate.source==0 || candidate.publish==0 || candidate.previous==0 {return .None}
+    if !valid_label(candidate.tree) || !valid_review_proof(revision,proof) || !valid_review_proof(candidate.head,candidate.proof) || std.json.encode(proof)!=std.json.encode(candidate.proof) {return .None}
+    if changes.trim().is_empty() || candidate.changes_digest.is_empty() || candidate.changes_digest!=local_text_digest(changes) {return .None}
+    let old_raw=text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt("auto-review-outcome:$task_id")])?,0,0)
+    if old_raw.is_empty() {return .None}
+    let old=std.json.decode<AutoReviewOutcome>(old_raw) ?? return .None
+    if old.run==0 || old.run!=candidate.source || old.author_digest.is_empty() || old.author_digest!=candidate.source_digest || old.head.is_empty() || old.head!=candidate.head || old.head!=revision || !valid_review_proof(old.head,old.proof) || std.json.encode(old.proof)!=std.json.encode(candidate.proof) {return .None}
+    let .Some(source)=stored_review_run(mut db,candidate.source)? else {return .None}
+    let .Some(latest)=stored_review_run(mut db,run_id)? else {return .None}
+    let .Some(publish)=stored_review_run(mut db,candidate.publish)? else {return .None}
+    if source.task!=task_id || latest.task!=task_id || publish.task!=task_id {return .None}
+    if latest.id!=run_id || latest.publish || latest.changes!=changes || latest.tree!=candidate.tree {return .None}
+    if candidate.tree!=source.tree || candidate.changes_digest!=local_text_digest(source.changes) {return .None}
+    let c=ReviewContinuation {source:candidate.source,publish:candidate.publish,run:latest.id,rev:latest.rev,digest:review_author_digest(latest),head:old.head.clone(),tree:candidate.tree.clone(),changes_digest:candidate.changes_digest.clone(),proof:old.proof.clone()}
+    if c.digest.is_empty() {return .None}
+    let link=AutoReviewOutcome {continuation:c.clone(),..old.clone()}
+    if !review_continuation_binding_ok(link,source,latest,publish) {return .None}
+    .Some((old,c))
+}
+fn preserve_equivalent_read_only_continuation(mut db:bsqlite.Database,task_id:u64,run_id:u64,changes:str,revision:str,proof:ReviewProof)->bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    if !read_only_continuation_present(mut db,run_id)? {return false}
+    let found=match match_read_only_continuation(mut db,task_id,run_id,changes,revision,proof)? {
+        .Some(value)=>value,
+        .None=>return false
+    }
+    let (old,c)=found
+    let updated=AutoReviewOutcome {continuation:c,..old.clone()}
+    set_option(mut db,"auto-review-outcome:$task_id",std.json.encode(updated))?
+    let _=run_sql(mut db,"UPDATE runs SET output=output || ? WHERE id=?",[txt("\n\nAuto review: unchanged read-only GitHub continuation of author commit ${old.head}; the earlier review outcome is preserved."),num(run_id)])?
+    true
+}
+
 // The linked reviewer is either a distinct delegated Reviewer or an exact
 // published-PR Reviewer task attached to this author attempt. Manual PR review
 // runs keep their read-only delegation marker empty; their exact pin/head and
@@ -52,7 +151,10 @@ fn record_task_verdict(mut db: bsqlite.Database, r: Run, reply: Reply, verified_
     for i in 0..owners.len() {
         let found=std.json.decode<AutoReviewOutcome>(text_at(owners,i,1)) ?? continue
         if found.queued!=child { continue }
-        if !key.is_empty() || found.run!=num_at(owners,i,2) || r.id<=found.run || text_at(owners,i,3)==r.role || found.reviewer_run!=0 || found.author_digest.is_empty() || found.author_digest!=stored_review_author_digest(mut db,found.run)? { return }
+        let latest_author=num_at(owners,i,2)
+        let direct=found.run==latest_author && !found.author_digest.is_empty() && found.author_digest==stored_review_author_digest(mut db,found.run)?
+        let continued=found.run!=latest_author && found.continuation.run==latest_author && stored_review_continuation_ok(mut db,num_at(owners,i,4),found,latest_author)?
+        if !key.is_empty() || !(direct || continued) || r.id<=found.run || text_at(owners,i,3)==r.role || found.reviewer_run!=0 || found.author_digest.is_empty() { return }
         if review_pin(pin) is .Some((repo,number,_,_)) {
             if found.public_pin!=pin || found.public_run!=r.id {return}
             let linked=read_sql(mut db,"SELECT p.task,p.state FROM pulls p JOIN tasks t ON t.id=p.task JOIN projects q ON q.id=t.project WHERE lower(p.url)=? AND p.follow=0 AND t.gone=0 AND q.gone=0",[txt("https://github.com/$repo/pull/$number")])?
@@ -97,14 +199,14 @@ fn local_correction(s:State,r:Run) -> Option<ReviewCorrection> {
 }
 priv fn correction_receipt(p:Project,k:u64,link:AutoReviewOutcome) -> Option<ReviewCorrection> {
     if !link.required || link.verdict!="Not ready" || link.reviewer_run==0 || link.reviewed_head!=link.head || !valid_review_proof(link.head,link.proof) || away(p,k)!=0 || p.gone_as!=0 || !p.others.is_empty() {return .None}
-    let author=p.runs[last_work(p,k) ?? return .None]
-    if author.id!=link.run || author.role=="Reviewer" || author.session.is_empty() || author.node.is_empty() || !valid_label(author.tree) || review_author_digest(author)!=link.author_digest {return .None}
+    let author=p.runs[review_link_author(p,k,link) ?? return .None]
+    if author.role=="Reviewer" || author.session.is_empty() || author.node.is_empty() || !valid_label(author.tree) {return .None}
     let child=spot(p,link.queued) ?? return .None
     if away(p,child)!=0 {return .None}
     let by=p.runs[last_work(p,child) ?? return .None]
     let (head,tree,proof)=local_review_pin(p.tasks[child].base) ?? return .None
-    if by.id!=link.reviewer_run || by.live || by.stop || by.status!=DONE || by.role!="Reviewer" || by.delegated!="review" || !by.changes.is_empty() || by.node!=author.node || !by.prompt.starts_with(review_source_line(p.tasks[k].id,author.id)) || head!=link.head || tree!=author.tree || std.json.encode(proof)!=std.json.encode(link.proof) || review_result(by.output)!="Changes requested" {return .None}
-    .Some(ReviewCorrection {task:p.tasks[k].id,author:author.id,reviewer:by.id,child:p.tasks[child].id,head:head.clone(),proof,digest:link.author_digest.clone(),node:author.node.clone(),tree:author.tree.clone(),session:author.session.clone(),agent:author.agent.clone(),role:author.role.clone(),feedback:by.output.clone()})
+    if by.id!=link.reviewer_run || by.live || by.stop || by.status!=DONE || by.role!="Reviewer" || by.delegated!="review" || !by.changes.is_empty() || by.node!=author.node || !by.prompt.starts_with(review_source_line(p.tasks[k].id,link.run)) || head!=link.head || tree!=author.tree || std.json.encode(proof)!=std.json.encode(link.proof) || review_result(by.output)!="Changes requested" {return .None}
+    .Some(ReviewCorrection {task:p.tasks[k].id,author:link.run,reviewer:by.id,child:p.tasks[child].id,head:head.clone(),proof,digest:link.author_digest.clone(),node:author.node.clone(),tree:author.tree.clone(),session:author.session.clone(),agent:author.agent.clone(),role:author.role.clone(),feedback:by.output.clone()})
 }
 priv fn correction_policy(s:State,p:Project,k:u64,c:ReviewCorrection) -> str {
     if p.paused || p.gone_as!=0 || away(p,k)!=0 || !auto_enabled(s,p.id,"reviews") || is_paused(s,c.node) || guest_of(s,c.node)>0 || !s.nodes.contains(c.node) || !has_project(s,c.node,p.id) || !switched_off(p,c.agent,c.role).is_empty() {return "The original author or owned checkout is paused, disabled or unavailable."}
@@ -236,17 +338,18 @@ fn retry_invalid_reviews(mut db:bsqlite.Database,s:State) -> u64 needs {std.sys.
             for project in current.projects {
                 let at=spot(project,task) ?? continue
                 let saved=project.tasks[at].review_link ?? return 0u64
-                let author=project.runs[last_work(project,at) ?? return 0u64]
+                if review_link_author(project,at,saved) is .None { return 0u64 }
+                let source=review_source_run(project,saved) ?? return 0u64
                 let child=spot(project,saved.queued) ?? return 0u64
                 let failed=project.runs[last_work(project,child) ?? return 0u64]
-                if saved.queued!=link.queued || saved.run!=author.id || saved.reviewer_run!=0 || !saved.verdict.is_empty() || saved.author_digest!=review_author_digest(author) || failed.id!=old.id || failed.live || failed.stop || failed.status==STOPPED || failed.status==DECLINED || away(project,at)!=0 || away(project,child)!=0 || project.runs.any(|r| r.task==at && r.live) || project.runs.any(|r| r.task==child && r.live) {return 0u64}
-                if project.tasks[child].base!=local_review_pin_text(saved.head,author.tree,saved.proof) || !failed.prompt.starts_with(review_source_line(task,author.id)) || failed.node!=author.node {return 0u64}
-                let key="review-invalid-retries:$task:${author.id}"
+                if saved.queued!=link.queued || saved.run!=source.id || saved.reviewer_run!=0 || !saved.verdict.is_empty() || saved.head!=link.head || saved.author_digest!=review_author_digest(source) || failed.id!=old.id || failed.live || failed.stop || failed.status==STOPPED || failed.status==DECLINED || away(project,at)!=0 || away(project,child)!=0 || project.runs.any(|r| r.task==at && r.live) || project.runs.any(|r| r.task==child && r.live) {return 0u64}
+                if project.tasks[child].base!=local_review_pin_text(saved.head,source.tree,saved.proof) || !failed.prompt.starts_with(review_source_line(task,saved.run)) || failed.node!=source.node {return 0u64}
+                let key="review-invalid-retries:$task:${saved.run}"
                 let tries=std.json.decode<u64>(option_of(current,key)) ?? 0
                 if tries>=3 {let reason="Independent reviewer failed three times without a valid verdict. Check the Reviewer and retry manually.";if saved.reason!=reason {saved.reason=reason;set_option(mut tx,"auto-review-outcome:$task",std.json.encode(saved))?};return 0u64}
-                let changes=if author.changes.trim().is_empty() && local_correction(current,author).is_some() {"Verify the unchanged correction independently."} else {author.changes.clone()}
-                let by=change_reviewer(current,author,changes) ?? return 0u64
-                let next=queue_change_review(mut tx,current,author,by,saved.head,saved.proof)?
+                let changes=if source.changes.trim().is_empty() && local_correction(current,source).is_some() {"Verify the unchanged correction independently."} else {source.changes.clone()}
+                let by=change_reviewer(current,source,changes) ?? return 0u64
+                let next=queue_change_review(mut tx,current,source,by,saved.head,saved.proof)?
                 if next==0 {return 0u64}
                 saved.queued=next
                 saved.reason="Previous reviewer gave no valid verdict. Fresh independent review T-$next queued; no author correction or approval."
@@ -275,12 +378,13 @@ fn retry_unqueued_reviews(mut db: bsqlite.Database, s: State) -> u64 needs { std
             let _=sync(mut tx,mut current,true)?
             for project in current.projects {
                 let k=spot(project,task) ?? continue
-                let author=project.runs[last_work(project,k) ?? return 0u64]
                 let saved=project.tasks[k].review_link ?? return 0u64
-                if !saved.required || saved.queued!=0 || saved.reviewer_run!=0 || saved.run!=author.id || saved.author_digest!=link.author_digest || saved.head!=link.head || saved.author_digest!=review_author_digest(author) || away(project,k)!=0 { return 0u64 }
-                let changes=if author.changes.trim().is_empty() && local_correction(current,author).is_some() {"Original rejected revision remains unchanged; verify independently."} else {author.changes.clone()}
-                let by=change_reviewer(current,author,changes) ?? return 0u64
-                let review=queue_change_review(mut tx,current,author,by,saved.head,saved.proof)?
+                if review_link_author(project,k,saved) is .None { return 0u64 }
+                let source=review_source_run(project,saved) ?? return 0u64
+                if !saved.required || saved.queued!=0 || saved.reviewer_run!=0 || saved.run!=source.id || saved.author_digest!=link.author_digest || saved.head!=link.head || saved.author_digest!=review_author_digest(source) || away(project,k)!=0 { return 0u64 }
+                let changes=if source.changes.trim().is_empty() && local_correction(current,source).is_some() {"Original rejected revision remains unchanged; verify independently."} else {source.changes.clone()}
+                let by=change_reviewer(current,source,changes) ?? return 0u64
+                let review=queue_change_review(mut tx,current,source,by,saved.head,saved.proof)?
                 if review==0 { return 0u64 }
                 saved.queued=review
                 saved.reason="Queued after reviewer settings became eligible. Normal worker capacity limits apply."
@@ -332,7 +436,7 @@ fn review_phase(p: Project, k: u64) -> str {
     let .Some(j) = last_work(p,k) else { return "" }
     let author = p.runs[j]
     if author.live || author.status != DONE || unfinished(author) { return "" }
-    if author.id != link.run || link.author_digest!=review_author_digest(author) { return "In review · stale" }
+    if review_link_author(p,k,link) is .None { return "In review · stale" }
     if link.queued == 0 { return "In review · blocked" }
     let .Some(child) = spot(p,link.queued) else { return "In review · blocked" }
     let .Some(at) = last_work(p,child) else { return "In review · queued" }
@@ -364,8 +468,7 @@ fn task_review_delivery(p: Project,k: u64) -> (str,str) {
     if !link.required || link.reviewer_run==0 || link.head.is_empty() || link.reviewed_head!=link.head { return ("","") }
     let phase=review_phase(p,k)
     if !phase.is_empty() && phase!="In review · changes requested" { return ("","") }
-    let author=p.runs[last_work(p,k) ?? return ("","")]
-    if link.run!=author.id || link.author_digest!=review_author_digest(author) { return ("","") }
+    if review_link_author(p,k,link) is .None { return ("","") }
     let child=spot(p,link.queued) ?? return ("","")
     let by=p.runs[last_work(p,child) ?? return ("","")]
     if by.id!=link.reviewer_run || by.status!=DONE || by.live || by.stop || !exact_linked_reviewer(p,link,child,by) || !by.changes.is_empty() { return ("","") }
@@ -613,5 +716,370 @@ test "same-head rejection cap and invalid reviewer recovery retain owner gate" {
         let _=sync(mut db,mut s)?
         let blocked=s.projects[0].tasks[0].review_link ?? fail bsqlite.Error.Corrupt
         assert blocked.reason.contains("Three independent reviews") && !finished(s.projects[0],0) && s.live.is_empty()
+    }
+}
+
+// Test helper: enqueue an actual read-only publish turn and let the release
+// settlement create its continuation. Returns the continuation run id.
+priv fn test_read_only_continuation(mut db:bsqlite.Database,s:State,k:u64,deeds:Vec<Deed>)->u64 needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
+    let local=s.clone()
+    let _=sync(mut db,mut local)?
+    let p=local.projects[0]
+    let j=last_work(p,k) ?? return 0
+    let src=p.runs[j]
+    let pub=enqueue(mut db,p.tasks[k].id,Run {task:0,agent:src.agent.clone(),role:src.role.clone(),model:src.model.clone(),status:"",node:src.node.clone(),tree:src.tree.clone(),publish:true,approved:true})?
+    let _=run_sql(mut db,"UPDATE runs SET plan=? WHERE id=?",[txt(std.json.encode(Plan {github:deeds.clone(),resume:true})),num(pub)])?
+    let _=sync(mut db,mut local)?
+    let at=run_in(local.projects[0],pub) ?? return 0
+    settle_publish(mut db,local,local.projects[0].runs[at],"",Reply {status:DONE,output:"read result"})?
+    let _=sync(mut db,mut local)?
+    for r in local.projects[0].runs {if r.id>pub && !r.publish {return r.id}}
+    0
+}
+
+test "read-only GitHub continuation preserves unchanged pending and completed review evidence" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("/board")?
+        let db=open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        set_mode(mut db,1,3)?
+        assert save_member(mut db,[],Member {name:"Reviewer",agent:"Codex",mode:3})?.is_empty()
+        let task=add_task(mut db,1,"Fix report",TASK,[])?
+        let dependent=add_task(mut db,1,"Ship next",TASK,[task])?
+        let a=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Local",session:"s-1",tree:"T-1-author",status:"",prompt:"Fix report"})?
+        let head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let proof=fixture_review_proof()
+        let changes="diff --git a/file b/file\n+fixed"
+        let s=State {home:"/board",projects:[]}
+        let _=sync(mut db,mut s)?
+        let ar=s.projects[0].runs[run_in(s.projects[0],a) ?? fail bsqlite.Error.Corrupt].clone()
+        finish(mut db,ar,Reply {status:DONE,output:"Done.",changes:changes.clone(),revision:head.clone(),review_proof:proof.clone()})?
+        let _=sync(mut db,mut s)?
+        record_change_review(mut db,s,s.projects[0].runs[last_work(s.projects[0],0) ?? fail bsqlite.Error.Corrupt],changes.clone(),head.clone(),proof.clone())?
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].tasks.len()==3
+        let outcome=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        let first_child=outcome.queued
+        let original_digest=outcome.author_digest
+        assert first_child>0 && original_digest==review_author_digest(s.projects[0].runs[last_work(s.projects[0],0) ?? fail bsqlite.Error.Corrupt])
+        assert unmet(s.projects[0],spot(s.projects[0],dependent) ?? fail bsqlite.Error.Corrupt)=="T-$task"
+        let read=Deed {act:"gh",args:["pr","view","7","--json","body"]}
+        let cont=test_read_only_continuation(mut db,s,0,[read.clone()])?
+        let _=sync(mut db,mut s)?
+        assert cont>0
+        let cr=s.projects[0].runs[run_in(s.projects[0],cont) ?? fail bsqlite.Error.Corrupt].clone()
+        assert review_changes(mut db,s,cr,Reply {status:DONE,output:"Checked the PR.",changes:changes.clone(),revision:head.clone(),review_proof:proof.clone()})?
+        let _=sync(mut db,mut s)?
+        let preserved=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert s.projects[0].tasks.len()==3
+        assert preserved.run==a && preserved.queued==first_child && preserved.author_digest==original_digest && preserved.head==head
+        assert preserved.continuation.run==cont && preserved.continuation.source==a && preserved.continuation.publish>a
+        assert !finished(s.projects[0],0) && state(s.projects[0],0).starts_with("In review") && unmet(s.projects[0],spot(s.projects[0],dependent) ?? fail bsqlite.Error.Corrupt)=="T-$task"
+        // A second read-only continuation in the same chain remains equivalent.
+        let cont2=test_read_only_continuation(mut db,s,0,[read.clone()])?
+        let _=sync(mut db,mut s)?
+        let cr2=s.projects[0].runs[run_in(s.projects[0],cont2) ?? fail bsqlite.Error.Corrupt].clone()
+        assert review_changes(mut db,s,cr2,Reply {status:DONE,output:"Checked checks.",changes:changes.clone(),revision:head.clone(),review_proof:proof.clone()})?
+        let _=sync(mut db,mut s)?
+        let preserved2=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert s.projects[0].tasks.len()==3 && preserved2.run==a && preserved2.queued==first_child && preserved2.author_digest==original_digest && preserved2.continuation.run==cont2
+        // The original reviewer can still record a verdict after the continuations.
+        let child_idx=spot(s.projects[0],first_child) ?? fail bsqlite.Error.Corrupt
+        let reviewer=s.projects[0].runs[last_work(s.projects[0],child_idx) ?? fail bsqlite.Error.Corrupt].clone()
+        let good="Ready\nChecks: focused tests passed\nNo findings."
+        finish(mut db,reviewer,Reply {status:DONE,output:good,revision:head.clone()})?
+        let _=sync(mut db,mut s)?
+        let approved=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert approved.verdict=="Ready" && approved.reviewer_run==reviewer.id && approved.author_digest==original_digest && approved.continuation.run==cont2
+        assert finished(s.projects[0],0) && unmet(s.projects[0],spot(s.projects[0],dependent) ?? fail bsqlite.Error.Corrupt).is_empty()
+        // Restart sees the same persisted verdict and a later unchanged continuation keeps it.
+        let reopened=open_store("/board")?
+        defer bsqlite.Database.close(move reopened)
+        let restarted=State {home:"/board",projects:[]}
+        let _=sync(mut reopened,mut restarted)?
+        let loaded=restarted.projects[0].tasks[0].review_link ?? fail bsqlite.Error.Corrupt
+        assert loaded.verdict=="Ready" && loaded.author_digest==original_digest && loaded.continuation.run==cont2 && finished(restarted.projects[0],0)
+        let cont3=test_read_only_continuation(mut db,s,0,[read])?
+        let _=sync(mut db,mut s)?
+        let cr3=s.projects[0].runs[run_in(s.projects[0],cont3) ?? fail bsqlite.Error.Corrupt].clone()
+        assert review_changes(mut db,s,cr3,Reply {status:DONE,output:"Checked body.",changes:changes.clone(),revision:head.clone(),review_proof:proof.clone()})?
+        let _=sync(mut db,mut s)?
+        let kept=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert s.projects[0].tasks.len()==3 && kept.verdict=="Ready" && kept.queued==first_child && kept.author_digest==original_digest && kept.continuation.run==cont3 && finished(s.projects[0],0)
+    }
+}
+
+priv fn test_review_setup(mut db:bsqlite.Database,head:str,proof:ReviewProof,changes:str)->u64 needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
+    add_project(mut db,"/code")?
+    set_mode(mut db,1,3)?
+    assert save_member(mut db,[],Member {name:"Reviewer",agent:"Codex",mode:3})?.is_empty()
+    let task=add_task(mut db,1,"Fix report",TASK,[])?
+    let a=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Local",session:"s-1",tree:"T-1-author",status:"",prompt:"Fix report"})?
+    let s=State {home:"/board",projects:[]}
+    let _=sync(mut db,mut s)?
+    let ar=s.projects[0].runs[run_in(s.projects[0],a) ?? fail bsqlite.Error.Corrupt].clone()
+    finish(mut db,ar,Reply {status:DONE,output:"Done.",changes:changes.clone(),revision:head.clone(),review_proof:proof.clone()})?
+    let _=sync(mut db,mut s)?
+    record_change_review(mut db,s,s.projects[0].runs[last_work(s.projects[0],0) ?? fail bsqlite.Error.Corrupt],changes.clone(),head.clone(),proof.clone())?
+    task
+}
+
+test "read-only continuation changed commit or proof queues one fresh review and never transfers approval" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("/board2")?
+        let db=open_store("/board2")?
+        defer bsqlite.Database.close(move db)
+        let head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let proof=fixture_review_proof()
+        let changes="diff --git a/file b/file\n+fixed"
+        let task=test_review_setup(mut db,head.clone(),proof.clone(),changes.clone())?
+        let s=State {home:"/board2",projects:[]}
+        let _=sync(mut db,mut s)?
+        let outcome=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        let child_idx=spot(s.projects[0],outcome.queued) ?? fail bsqlite.Error.Corrupt
+        let reviewer=s.projects[0].runs[last_work(s.projects[0],child_idx) ?? fail bsqlite.Error.Corrupt].clone()
+        let good="Ready\nChecks: focused tests passed\nNo findings."
+        finish(mut db,reviewer,Reply {status:DONE,output:good,revision:head.clone()})?
+        let _=sync(mut db,mut s)?
+        assert finished(s.projects[0],0)
+        let approved=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        let first_child=approved.queued
+        let original_digest=approved.author_digest
+        // A new author commit in continuation is not equivalent.
+        let cont=test_read_only_continuation(mut db,s,0,[Deed {act:"gh",args:["pr","view","7","--json","body"]}])?
+        let _=sync(mut db,mut s)?
+        let cr=s.projects[0].runs[run_in(s.projects[0],cont) ?? fail bsqlite.Error.Corrupt].clone()
+        let head2="dddddddddddddddddddddddddddddddddddddddd"
+        assert review_changes(mut db,s,cr,Reply {status:DONE,output:"New commit.",changes:changes.clone(),revision:head2.clone(),review_proof:proof.clone()})?
+        let _=sync(mut db,mut s)?
+        let changed=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert s.projects[0].tasks.len()==3 && changed.head==head2 && changed.run==cont && changed.queued!=first_child && changed.queued>0
+        assert changed.verdict.is_empty() && changed.reviewer_run==0 && changed.author_digest!=original_digest && !finished(s.projects[0],0) && state(s.projects[0],0).starts_with("In review")
+    }
+}
+
+test "read-only continuation proof mismatch and invalid proof fail closed without approval" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("/board3")?
+        let db=open_store("/board3")?
+        defer bsqlite.Database.close(move db)
+        let head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let proof=fixture_review_proof()
+        let changes="diff --git a/file b/file\n+fixed"
+        let task=test_review_setup(mut db,head.clone(),proof.clone(),changes.clone())?
+        let s=State {home:"/board3",projects:[]}
+        let _=sync(mut db,mut s)?
+        let outcome=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        let child_idx=spot(s.projects[0],outcome.queued) ?? fail bsqlite.Error.Corrupt
+        let reviewer=s.projects[0].runs[last_work(s.projects[0],child_idx) ?? fail bsqlite.Error.Corrupt].clone()
+        finish(mut db,reviewer,Reply {status:DONE,output:"Ready\nChecks: passed\nFine.",revision:head.clone()})?
+        let _=sync(mut db,mut s)?
+        let approved=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        let first_child=approved.queued
+        let original_digest=approved.author_digest
+        // Same commit/diff but a different verified checkout proof is a changed source identity.
+        let cont=test_read_only_continuation(mut db,s,0,[Deed {act:"gh",args:["pr","view","7","--json","body"]}])?
+        let _=sync(mut db,mut s)?
+        let cr=s.projects[0].runs[run_in(s.projects[0],cont) ?? fail bsqlite.Error.Corrupt].clone()
+        let other=ReviewProof {base:proof.base.clone(),identity:"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}
+        assert review_changes(mut db,s,cr,Reply {status:DONE,output:"Other proof.",changes:changes.clone(),revision:head.clone(),review_proof:other.clone()})?
+        let _=sync(mut db,mut s)?
+        let changed=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert s.projects[0].tasks.len()==3 && changed.proof.identity==other.identity && changed.queued!=first_child && changed.verdict.is_empty()
+        assert changed.author_digest!=original_digest && !finished(s.projects[0],0)
+        // A continuation with missing proof cannot preserve or approve anything.
+        let cont2=test_read_only_continuation(mut db,s,0,[Deed {act:"gh",args:["pr","view","7","--json","body"]}])?
+        let _=sync(mut db,mut s)?
+        let cr2=s.projects[0].runs[run_in(s.projects[0],cont2) ?? fail bsqlite.Error.Corrupt].clone()
+        assert !review_changes(mut db,s,cr2,Reply {status:DONE,output:"No proof.",changes:changes.clone(),revision:head.clone()})?
+        let _=sync(mut db,mut s)?
+        let bad=s.projects[0].runs[run_in(s.projects[0],cont2) ?? fail bsqlite.Error.Corrupt].clone()
+        assert bad.live
+        finish(mut db,bad,Reply {status:DONE,output:"No proof.",changes:changes.clone(),revision:head.clone()})?
+        let _=sync(mut db,mut s)?
+        record_change_review(mut db,s,s.projects[0].runs[last_work(s.projects[0],0) ?? fail bsqlite.Error.Corrupt],changes.clone(),head.clone(),ReviewProof {})?
+        let _=sync(mut db,mut s)?
+        let blocked=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert blocked.queued==0 && blocked.verdict.is_empty() && blocked.reason.contains("Read-only continuation source could not be verified") && blocked.reason.contains("skipped review is not approval")
+        assert !finished(s.projects[0],0) && state(s.projects[0],0).starts_with("In review")
+    }
+}
+
+test "read-only continuation from unauthorized GitHub action does not preserve approval" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("/board4")?
+        let db=open_store("/board4")?
+        defer bsqlite.Database.close(move db)
+        let head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let proof=fixture_review_proof()
+        let changes="diff --git a/file b/file\n+fixed"
+        let task=test_review_setup(mut db,head.clone(),proof.clone(),changes.clone())?
+        let s=State {home:"/board4",projects:[]}
+        let _=sync(mut db,mut s)?
+        let outcome=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        let child_idx=spot(s.projects[0],outcome.queued) ?? fail bsqlite.Error.Corrupt
+        let reviewer=s.projects[0].runs[last_work(s.projects[0],child_idx) ?? fail bsqlite.Error.Corrupt].clone()
+        finish(mut db,reviewer,Reply {status:DONE,output:"Ready\nChecks: passed\nFine.",revision:head.clone()})?
+        let _=sync(mut db,mut s)?
+        let approved=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        let first_child=approved.queued
+        let original_digest=approved.author_digest
+        // Outside-repository read is not eligible as an automatic read-only continuation.
+        let cont=test_read_only_continuation(mut db,s,0,[Deed {act:"gh",args:["pr","view","7","--repo","outside/repo"]}])?
+        let _=sync(mut db,mut s)?
+        let cr=s.projects[0].runs[run_in(s.projects[0],cont) ?? fail bsqlite.Error.Corrupt].clone()
+        assert review_changes(mut db,s,cr,Reply {status:DONE,output:"Read outside.",changes:changes.clone(),revision:head.clone(),review_proof:proof.clone()})?
+        let _=sync(mut db,mut s)?
+        let changed=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert s.projects[0].tasks.len()==3 && changed.queued!=first_child && changed.verdict.is_empty() && changed.author_digest!=original_digest && !finished(s.projects[0],0)
+    }
+}
+
+test "read-only continuation preserves skipped review as not approval and keeps invalid retry bounded" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("/board5")?
+        let db=open_store("/board5")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        set_mode(mut db,1,3)?
+        let task=add_task(mut db,1,"Fix report",TASK,[])?
+        let a=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Local",session:"s-1",tree:"T-1-author",status:"",prompt:"Fix report"})?
+        let head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let proof=fixture_review_proof()
+        let changes="diff --git a/file b/file\n+fixed"
+        let s=State {home:"/board5",projects:[]}
+        let _=sync(mut db,mut s)?
+        let ar=s.projects[0].runs[run_in(s.projects[0],a) ?? fail bsqlite.Error.Corrupt].clone()
+        finish(mut db,ar,Reply {status:DONE,output:"Done.",changes:changes.clone(),revision:head.clone(),review_proof:proof.clone()})?
+        let _=sync(mut db,mut s)?
+        record_change_review(mut db,s,s.projects[0].runs[last_work(s.projects[0],0) ?? fail bsqlite.Error.Corrupt],changes.clone(),head.clone(),proof.clone())?
+        let _=sync(mut db,mut s)?
+        let skipped=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert skipped.queued==0 && skipped.reason.contains("Skipped") && !finished(s.projects[0],0)
+        assert save_member(mut db,[],Member {name:"Reviewer",agent:"Codex",mode:3})?.is_empty()
+        let cont=test_read_only_continuation(mut db,s,0,[Deed {act:"gh",args:["pr","view","7","--json","body"]}])?
+        let _=sync(mut db,mut s)?
+        let cr=s.projects[0].runs[run_in(s.projects[0],cont) ?? fail bsqlite.Error.Corrupt].clone()
+        assert review_changes(mut db,s,cr,Reply {status:DONE,output:"Checked.",changes:changes.clone(),revision:head.clone(),review_proof:proof.clone()})?
+        let _=sync(mut db,mut s)?
+        let still=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert s.projects[0].tasks.len()==1 && still.queued==0 && still.reason==skipped.reason && still.author_digest==skipped.author_digest && !finished(s.projects[0],0)
+        assert retry_unqueued_reviews(mut db,s)?==1 && retry_unqueued_reviews(mut db,s)?==0
+        let _=sync(mut db,mut s)?
+        let queued=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert s.projects[0].tasks.len()==2 && queued.queued>0 && queued.author_digest==skipped.author_digest
+        let child_idx=spot(s.projects[0],queued.queued) ?? fail bsqlite.Error.Corrupt
+        let rev=s.projects[0].runs[last_work(s.projects[0],child_idx) ?? fail bsqlite.Error.Corrupt].clone()
+        assert rev.prompt.starts_with(review_source_line(task,a))
+        // Invalid reviewer recovery is keyed to the original author source across continuations.
+        finish(mut db,rev,Reply {status:DONE,output:"Vague complaint",changes:""})?
+        let _=sync(mut db,mut s)?
+        set_option(mut db,"review-invalid-retries:$task:$a","2")?
+        let _=sync(mut db,mut s)?
+        let cont2=test_read_only_continuation(mut db,s,0,[Deed {act:"gh",args:["pr","view","7","--json","body"]}])?
+        let _=sync(mut db,mut s)?
+        let cr2=s.projects[0].runs[run_in(s.projects[0],cont2) ?? fail bsqlite.Error.Corrupt].clone()
+        assert review_changes(mut db,s,cr2,Reply {status:DONE,output:"Checked again.",changes:changes.clone(),revision:head.clone(),review_proof:proof.clone()})?
+        let _=sync(mut db,mut s)?
+        let kept=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert kept.continuation.run==cont2 && kept.queued==queued.queued && kept.author_digest==skipped.author_digest
+        assert retry_invalid_reviews(mut db,s)?==1
+        let _=sync(mut db,mut s)?
+        let retried=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert retried.queued!=queued.queued && retried.continuation.run==cont2 && retried.author_digest==skipped.author_digest
+        let second_idx=spot(s.projects[0],retried.queued) ?? fail bsqlite.Error.Corrupt
+        let second_rev=s.projects[0].runs[last_work(s.projects[0],second_idx) ?? fail bsqlite.Error.Corrupt].clone()
+        assert second_rev.prompt.starts_with(review_source_line(task,a))
+        finish(mut db,second_rev,Reply {status:DONE,output:"Vague complaint",changes:""})?
+        let _=sync(mut db,mut s)?
+        let cont3=test_read_only_continuation(mut db,s,0,[Deed {act:"gh",args:["pr","view","7","--json","body"]}])?
+        let _=sync(mut db,mut s)?
+        let cr3=s.projects[0].runs[run_in(s.projects[0],cont3) ?? fail bsqlite.Error.Corrupt].clone()
+        assert review_changes(mut db,s,cr3,Reply {status:DONE,output:"Checked once more.",changes:changes.clone(),revision:head.clone(),review_proof:proof.clone()})?
+        let _=sync(mut db,mut s)?
+        let capped_tasks=s.projects[0].tasks.len()
+        assert retry_invalid_reviews(mut db,s)?==0
+        let _=sync(mut db,mut s)?
+        let capped=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert s.projects[0].tasks.len()==capped_tasks && capped.reason.contains("failed three times") && capped.queued==retried.queued
+    }
+}
+
+test "read-only continuation preserves rejection and correction still requires fresh same-head recertification" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("/board6")?
+        let db=open_store("/board6")?
+        defer bsqlite.Database.close(move db)
+        let head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let proof=fixture_review_proof()
+        let changes="diff --git a/file b/file\n+fixed"
+        let task=test_review_setup(mut db,head.clone(),proof.clone(),changes.clone())?
+        let s=State {home:"/board6",projects:[]}
+        let _=sync(mut db,mut s)?
+        let outcome=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        let first_child=outcome.queued
+        let original_digest=outcome.author_digest
+        let child_idx=spot(s.projects[0],first_child) ?? fail bsqlite.Error.Corrupt
+        let reviewer=s.projects[0].runs[last_work(s.projects[0],child_idx) ?? fail bsqlite.Error.Corrupt].clone()
+        let feedback="Not ready\nChecks: fixture failed\nfile.blood:1 Fix the report."
+        finish(mut db,reviewer,Reply {status:DONE,output:feedback,revision:head.clone()})?
+        let _=sync(mut db,mut s)?
+        let rejected=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert rejected.verdict=="Not ready" && rejected.reviewer_run==reviewer.id && state(s.projects[0],0)=="In review · changes requested"
+        let cont=test_read_only_continuation(mut db,s,0,[Deed {act:"gh",args:["pr","view","7","--json","body"]}])?
+        let _=sync(mut db,mut s)?
+        let cr=s.projects[0].runs[run_in(s.projects[0],cont) ?? fail bsqlite.Error.Corrupt].clone()
+        assert review_changes(mut db,s,cr,Reply {status:DONE,output:"Checked.",changes:changes.clone(),revision:head.clone(),review_proof:proof.clone()})?
+        let _=sync(mut db,mut s)?
+        let kept=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert s.projects[0].tasks.len()==2 && kept.verdict=="Not ready" && kept.reviewer_run==reviewer.id && kept.queued==first_child && kept.author_digest==original_digest && kept.continuation.run==cont
+        assert state(s.projects[0],0)=="In review · changes requested" && !finished(s.projects[0],0)
+        assert retry_rejected_reviews(mut db,s)?==1 && retry_rejected_reviews(mut db,s)?==0
+        let _=sync(mut db,mut s)?
+        let c=s.projects[0].runs[last_work(s.projects[0],0) ?? fail bsqlite.Error.Corrupt].clone()
+        assert c.id>cont && c.prompt.starts_with(LOCAL_CORRECTION_PREFIX) && c.session=="s-1" && c.tree=="T-1-author"
+        assert settle_review_correction(mut db,s,c,"/board/job-fixture",Reply {status:DONE,revision:head.clone(),review_proof:proof.clone(),changes:changes.clone(),output:"Checks passed."})?
+        let _=sync(mut db,mut s)?
+        let fresh=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert s.projects[0].tasks.len()==3 && fresh.verdict.is_empty() && fresh.reviewer_run==0 && fresh.run==c.id && fresh.head==head && fresh.queued!=first_child && fresh.queued>0 && fresh.continuation.run==0
+        assert !finished(s.projects[0],0) && state(s.projects[0],0).starts_with("In review")
+    }
+}
+
+test "read-only GitHub request path queues one review and unchanged continuation preserves it" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("/board7")?
+        let db=open_store("/board7")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        set_mode(mut db,1,3)?
+        assert save_member(mut db,[],Member {name:"Reviewer",agent:"Codex",mode:3})?.is_empty()
+        let task=add_task(mut db,1,"Fix report",TASK,[])?
+        let a=enqueue(mut db,task,Run {task:0,agent:"Codex",node:"Local",session:"s-1",tree:"T-1-author",status:"",prompt:"Fix report"})?
+        let head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let proof=fixture_review_proof()
+        let changes="diff --git a/file b/file\n+fixed"
+        let s=State {home:"/board7",projects:[]}
+        let _=sync(mut db,mut s)?
+        let author=s.projects[0].runs[run_in(s.projects[0],a) ?? fail bsqlite.Error.Corrupt].clone()
+        let deed=Deed {act:"gh",args:["pr","view","7","--json","body"]}
+        hand_over(mut db,s,author,"/none",Reply {status:DONE,output:"Checked first.",changes:changes.clone(),revision:head.clone(),review_proof:proof.clone()},Answer {message:"",plan:Plan {github:[deed],resume:true}})?
+        let _=sync(mut db,mut s)?
+        assert s.projects[0].tasks.len()==2
+        let first=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert first.queued>0 && first.head==head && first.author_digest==review_author_digest(s.projects[0].runs[0])
+        let pub_idx=0u64
+        for n in 0..s.projects[0].runs.len() {let r=s.projects[0].runs[n]; if r.publish {pub_idx=n}}
+        let pub=s.projects[0].runs[pub_idx].clone()
+        assert pub.publish && pub.approved && pub.plan.contains("\"resume\":true")
+        settle_publish(mut db,s,pub,"",Reply {status:DONE,output:"[]"})?
+        let _=sync(mut db,mut s)?
+        let cont=s.projects[0].runs[last_work(s.projects[0],0) ?? fail bsqlite.Error.Corrupt].clone()
+        assert cont.id>pub.id && cont.prompt.contains("Your GitHub request is done. Continue.")
+        assert review_changes(mut db,s,cont,Reply {status:DONE,output:"Checked second.",changes:changes.clone(),revision:head.clone(),review_proof:proof.clone()})?
+        let _=sync(mut db,mut s)?
+        let kept=std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? fail bsqlite.Error.Corrupt
+        assert s.projects[0].tasks.len()==2 && kept.queued==first.queued && kept.run==a && kept.author_digest==first.author_digest && kept.continuation.run==cont.id && kept.verdict.is_empty()
     }
 }

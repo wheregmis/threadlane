@@ -230,9 +230,25 @@ fn queue_change_review(mut db: bsqlite.Database,s: State,r: Run,by: Run,revision
     id
 }
 
+// A read-only GitHub continuation is described by the hub when it queues the
+// next turn. It records the exact publish action and the previously reviewed
+// author source, so equivalent unchanged continuations never create another
+// independent review. Older boards simply have no such record.
+@derive(std.Json) struct ReadOnlyContinuation {
+    task: u64 = 0, source: u64 = 0, previous: u64 = 0, publish: u64 = 0,
+    head: str = "", tree: str = "", proof: ReviewProof = ReviewProof {},
+    source_digest: str = "", changes_digest: str = ""
+}
+@derive(std.Json) struct ReviewContinuation {
+    source: u64 = 0, publish: u64 = 0, run: u64 = 0, rev: u64 = 0,
+    digest: str = "", head: str = "", tree: str = "", changes_digest: str = "",
+    proof: ReviewProof = ReviewProof {}
+}
+fn read_only_continuation_key(run: u64) -> str { "read-only-continuation:$run" }
+
 // Latest changed work's evidence is separately stored, not parsed from the
 // agent's prose. The historical reason remains in its own run transcript.
-@derive(std.Json) struct AutoReviewOutcome { run: u64 = 0, rev: u64 = 0, head: str = "", reason: str = "", queued: u64 = 0, reviewer_run: u64 = 0, reviewed_head: str = "", verdict: str = "", author_digest: str = "", required: bool = false, proof: ReviewProof = ReviewProof {}, publication_review: u64 = 0, public_pin:str="", public_run:u64=0, publication_pin:str="", publication_run:u64=0 }
+@derive(std.Json) struct AutoReviewOutcome { run: u64 = 0, rev: u64 = 0, head: str = "", reason: str = "", queued: u64 = 0, reviewer_run: u64 = 0, reviewed_head: str = "", verdict: str = "", author_digest: str = "", required: bool = false, proof: ReviewProof = ReviewProof {}, publication_review: u64 = 0, public_pin:str="", public_run:u64=0, publication_pin:str="", publication_run:u64=0, continuation: ReviewContinuation = ReviewContinuation {} }
 
 fn save_review_outcome(mut db: bsqlite.Database,p: Project,r: Run,revision: str,reason: str,queued: u64,changed: bool,required: bool,proof: ReviewProof = ReviewProof {}) needs { std.sys.Fs } fails { bsqlite.Error } {
     let sha = if valid_merge_oid(revision) { revision.clone() } else { "" }
@@ -257,18 +273,40 @@ fn review_outcome_words(s: State,task: u64,head: str) -> str {
     "$origin · Run ${o.run} / revision ${o.rev}: ${o.reason}$current"
 }
 
+fn mark_read_only_continuation(mut db:bsqlite.Database,p:Project,publish:Run,previous:Run,next_id:u64) needs {std.sys.Fs} fails {bsqlite.Error} {
+    if next_id==0 || publish.task>=p.tasks.len() || publish.id==0 || previous.id==0 {return}
+    let task_id=p.tasks[publish.task].id
+    let old_raw=text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt("auto-review-outcome:$task_id")])?,0,0)
+    let old=std.json.decode<AutoReviewOutcome>(old_raw) ?? AutoReviewOutcome {}
+    let source_id=previous.id
+    let source_digest=""
+    let head=""
+    let proof=ReviewProof {}
+    if old.run>0 && old.run==previous.id && !old.author_digest.is_empty() && old.author_digest==stored_review_author_digest(mut db,old.run)? && !old.head.is_empty() && valid_review_proof(old.head,old.proof) {
+        source_digest=old.author_digest.clone(); head=old.head.clone(); proof=old.proof.clone()
+    } else if old.run>0 && old.continuation.run==previous.id && old.continuation.source==old.run && !old.author_digest.is_empty() && old.author_digest==stored_review_author_digest(mut db,old.run)? && !old.head.is_empty() && valid_review_proof(old.head,old.proof) {
+        source_id=old.run; source_digest=old.author_digest.clone(); head=old.head.clone(); proof=old.proof.clone()
+    }
+    let candidate=ReadOnlyContinuation {task:task_id,source:source_id,previous:previous.id,publish:publish.id,head,tree:previous.tree.clone(),proof,source_digest,changes_digest:local_text_digest(previous.changes.clone())}
+    set_option(mut db,read_only_continuation_key(next_id),std.json.encode(candidate))?
+}
+
 fn record_change_review(mut db: bsqlite.Database, s: State, r: Run, changes: str,revision: str = "",proof: ReviewProof = ReviewProof {}) needs { std.sys.Fs } fails { bsqlite.Error } {
     if advisory(r.delegated) || r.publish { return }
     let i = project_of(s, r.id) ?? return
     let p = s.projects[i]
     if r.task >= p.tasks.len() || p.tasks[r.task].kind != TASK { return }
+    if !changes.trim().is_empty() && preserve_equivalent_read_only_continuation(mut db,p.tasks[r.task].id,r.id,changes,revision,proof)? { return }
+    let continuation = if !changes.trim().is_empty() { read_only_continuation_present(mut db,r.id)? } else { false }
     let blocker = change_review_blocker(s, r, changes)
     if blocker.is_empty() && (!valid_review_proof(revision,proof) || !valid_label(r.tree) || !p.others.is_empty()) { blocker="The author has no verified single-worktree commit. Waiting for an exact published pull request." }
+    if continuation && !blocker.is_empty() { blocker="Read-only continuation source could not be verified against the previous exact author evidence. $blocker" }
     let id=0u64
-    let reason = if !blocker.is_empty() { "Skipped: $blocker After publication, use Review on the current pull request to request a fresh pinned review. A skipped review is not approval." }
+    let recovery = if continuation { ", or verify the worktree and request one fresh review" } else { "" }
+    let reason = if !blocker.is_empty() { "Skipped: $blocker After publication, use Review on the current pull request to request a fresh pinned review$recovery. A skipped review is not approval." }
         else if change_reviewer(s, r, changes) is .Some(by) {
             id=queue_change_review(mut db,s,r,by,revision,proof)?
-            if id > 0 { "Queued task $id. Normal worker capacity limits apply." } else { "Skipped because the task was removed." }
+            if id > 0 { if continuation { "Read-only continuation source could not be matched to the previous exact author evidence. Fresh independent review task $id queued once." } else { "Queued task $id. Normal worker capacity limits apply." } } else { "Skipped because the task was removed." }
         } else { "Skipped: reviewer eligibility changed." }
     save_review_outcome(mut db,p,r,revision,reason,id,!changes.trim().is_empty(),auto_enabled(s,p.id,"reviews"),proof)?
 }
@@ -282,6 +320,7 @@ fn review_changes(mut db: bsqlite.Database, s: State, r: Run, reply: Reply) -> b
         if read_sql(mut tx, "SELECT id FROM runs WHERE id = ? AND live = 1 AND stop = 0", [num(r.id)])?.is_empty() { return false }
         if !claim_current(mut tx, r)? { return false }
         finish(mut tx, r, reply)?
+        if !reply.changes.trim().is_empty() && project_of(s,r.id) is .Some(i) && r.task < s.projects[i].tasks.len() && preserve_equivalent_read_only_continuation(mut tx,s.projects[i].tasks[r.task].id,r.id,reply.changes,reply.revision,reply.review_proof)? { return true }
         let id = queue_change_review(mut tx,s,r,by,reply.revision,reply.review_proof)?
         let i = project_of(s,r.id) ?? return true
         save_review_outcome(mut tx,s.projects[i],r,reply.revision,if id>0 { "Queued task $id. Normal worker capacity limits apply." } else { "Skipped because the task was removed." },id,true,true,reply.review_proof)?

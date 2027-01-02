@@ -113,10 +113,15 @@ fn review_dependency(p: Project, k: u64, other: u64) -> bool {
     if task.kind != TASK || task.after.len() != 1 || task.after[0] != p.tasks[other].id { return false }
     let author = p.runs[last_work(p,other) ?? return false]
     let review = p.runs[last_work(p,k) ?? return false]
-    if author.live || author.status != DONE || review.id <= author.id || review.delegated != "review" { return false }
-    if review.role != "Reviewer" || author.role == review.role || review.stop || review.agent.is_empty() || review.node.is_empty() || !review.prompt.starts_with(review_source_line(p.tasks[other].id,author.id)) { return false }
-    if p.tasks[other].review_link is .Some(link) {
-        if link.queued != task.id || link.run != author.id || link.author_digest != review_author_digest(author) { return false }
+    if author.live || author.status != DONE || review.delegated != "review" { return false }
+    let link_opt = p.tasks[other].review_link
+    let source_id = if link_opt is .Some(link) {
+        if review_link_author(p,other,link) is .None { return false }
+        link.run
+    } else { author.id }
+    if review.id <= source_id || review.role != "Reviewer" || author.role == review.role || review.stop || review.agent.is_empty() || review.node.is_empty() || !review.prompt.starts_with(review_source_line(p.tasks[other].id,source_id)) { return false }
+    if link_opt is .Some(link) {
+        if link.queued != task.id { return false }
         if review.live { return link.reviewer_run == 0 }
         return review.status == DONE && review.changes.is_empty() && link.reviewer_run == review.id && valid_merge_oid(link.head) && link.reviewed_head == link.head && (link.verdict == "Ready" || link.verdict == "Not ready")
     }
