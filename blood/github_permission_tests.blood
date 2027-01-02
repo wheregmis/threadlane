@@ -775,16 +775,37 @@ test "remote receipt initial delivery cannot create proof from stale or revoked 
     }
 }
 
-test "remote receipt manual CLI update approval is exact and durable" {
+test "remote receipt manual CLI update approval binds production update question" {
     provide {std.sys.Host} {
         let tmp=std.test.TempDir.with_prefix("threadlane-receipt-manual-")?
         defer tmp.close_quiet()
         let home=tmp.path().clone()
         let dir="$home/code"
         let job="$home/jobs/developer"
+        let work="$home/.threadlane-worktrees/T-1-copy"
         std.sys.Fs.make_dir_all(job)?
+        std.sys.Fs.make_dir_all("$home/.threadlane-worktrees")?
         assert execute(std.sys.argv_command(["git","init","-q",dir.clone()])).status==DONE
         assert git(dir,["remote","add","origin","https://github.com/acme/repo.git"]).status==DONE
+        // Synthetic local repository only: gives update_question a real push note.
+        assert execute(std.sys.argv_command(["git","init","-q","-b","main",work.clone()])).status==DONE
+        assert git(work,["config","user.name","Fixture"]).status==DONE
+        assert git(work,["config","user.email","fixture@example.test"]).status==DONE
+        assert save_projects("$work/base.txt","base")
+        assert git(work,["add","."]).status==DONE
+        assert git(work,["commit","-q","-m","base"]).status==DONE
+        let base_head=git(work,["rev-parse","HEAD"]).output.clone()
+        assert git(work,["switch","-q","-c","threadlane-blood/T-1-copy"]).status==DONE
+        assert save_projects("$work/old.txt","old")
+        assert git(work,["add","."]).status==DONE
+        assert git(work,["commit","-q","-m","old"]).status==DONE
+        let old_head=git(work,["rev-parse","HEAD"]).output.clone()
+        assert save_projects("$work/new.txt","new")
+        assert git(work,["add","."]).status==DONE
+        assert git(work,["commit","-q","-m","new"]).status==DONE
+        let new_head=git(work,["rev-parse","HEAD"]).output.clone()
+        assert git(work,["config","branch.threadlane-blood/T-1-copy.threadlane-base",base_head.clone()]).status==DONE
+        assert git(work,["remote","add","origin","https://github.com/acme/repo.git"]).status==DONE
         let db=open_store(home)?
         defer bsqlite.Database.close(move db)
         add_project(mut db,dir)?
@@ -801,18 +822,28 @@ test "remote receipt manual CLI update approval is exact and durable" {
         let author=s.projects[0].runs[run_in(s.projects[0],author_id)??fail bsqlite.Error.Corrupt]
         hand_over(mut db,s,author,"$home/old",Reply {status:DONE,output:""},Answer {message:"",plan:Plan {github:[Deed {act:"pull_request",title:"Fix export",text:"Updated public summary."}]}})?
         let publish_id=num_at(read_sql(mut db,"SELECT id FROM runs WHERE task=? AND publish=1 AND live=1",[num(task)])?,0,0)
-        let _=run_sql(mut db,"UPDATE runs SET job=?,approved=0 WHERE id=?",[txt(job),num(publish_id)])?
+        let _=run_sql(mut db,"UPDATE runs SET job=? WHERE id=?",[txt(job),num(publish_id)])?
         let _=sync(mut db,mut s)?
+        let live=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
+        let .Some(rc)=bound_receipt(live) else {assert false; return}
+        let deeds=deeds_of(live)
+        assert live.approved && rc.scopes==["update"] && rc.node=="developer" && rc.repo=="acme/repo"
+        let ticket=Ticket {node:"developer",agent:agent_index(live.agent),prompt:live.prompt.clone(),tree:live.tree.clone(),publish:true,github_receipt:.Some(rc.clone()),deeds:deeds.clone(),drafts:[PriorDraft {url:"https://github.com/acme/repo/pull/3",tree:"T-1-old",node:"Local"}]}
+        let copies: Vec<Part>=[Part {cwd:work.clone(),path:work.clone()}]
+        let wanted=prepare_deeds(ticket,copies,home)
+        assert wanted.problem.is_empty() && !wanted.question.is_empty()
+        let update=DraftUpdate {note:"Update https://github.com/acme/repo/pull/3 on acme/repo:${branch("T-1-old")} from ${old_head} to ${new_head} from ${branch("T-1-copy")} on developer, targeting main at ${base_head}. No replacement will be opened. Existing draft.",remote:"https://github.com/acme/repo.git",old:old_head.clone(),head:new_head.clone(),name:branch("T-1-old"),url:"https://github.com/acme/repo/pull/3",repo:"acme/repo"}
+        let question=update_question(update,ticket,wanted.question,copies)
+        assert question.starts_with("Update https://github.com/acme/repo/pull/3 on acme/repo:${branch("T-1-old")} from ") && question.contains("Pushes everything up to commit")
         let batch="$job/.ask-initial"
         std.sys.Fs.make_dir_all(batch)?
-        let question="Do this on GitHub in acme/repo from developer?\n1. Publish the task branch: Fix export\n   Updated public summary.\n\nAutomatic review: changes GitHub. Check the audience and contents for private data."
         assert save_projects("$job/ticket","test")
         assert save_projects("$batch/question",question)
-        let initial=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
-        watch(mut db,s,initial,false)?
+        watch(mut db,s,live,false)?
         let _=sync(mut db,mut s)?
         let waiting=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
-        assert waiting.request==batch && waiting.question==question
+        assert waiting.request==batch && waiting.question==question && waiting.approved
+        assert read_sql(mut db,"SELECT id FROM decisions WHERE run=?",[num(publish_id)])?.is_empty()
         assert answer(mut db,publish_id,waiting.rev,batch,true,"","CLI","",s.home)?
         deliver(mut db,s)?
         let _=sync(mut db,mut s)?
@@ -821,16 +852,15 @@ test "remote receipt manual CLI update approval is exact and durable" {
         let manual_id=num_at(ledger,0,0)
         let manual_at=num_at(ledger,0,6)
         let live=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
-        let .Some(rc)=bound_receipt(live) else {assert false; return}
-        assert rc.scopes==["update"] && rc.node=="developer"
+        assert !live.approved
         let recheck=receipt_recheck_question(0,rc)
-        // The exact delivered CLI batch approval authorizes each current effect recheck.
         assert publish_question_allowed(mut db,s,live,recheck)?
         assert publish_question_allowed(mut db,s,live,recheck,manual_id+1)?
+        // A still-unconsumed launch bit cannot use the manual fallback.
         let _=run_sql(mut db,"UPDATE runs SET approved=1 WHERE id=?",[num(publish_id)])?
         let _=sync(mut db,mut s)?
-        let live_approved=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
-        assert publish_question_allowed(mut db,s,live_approved,recheck)?
+        let launched=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
+        assert !publish_question_allowed(mut db,s,launched,recheck)?
         let _=run_sql(mut db,"UPDATE runs SET approved=0 WHERE id=?",[num(publish_id)])?
         let _=sync(mut db,mut s)?
         let live=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
@@ -850,7 +880,7 @@ test "remote receipt manual CLI update approval is exact and durable" {
         assert (std.sys.Fs.read_text("$replay/answer")??"").starts_with("deny\nGitHub permission")
         let _=sync(mut db,mut s)?
         let live=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
-        // Rejected, undelivered, changed, unrelated or read-only proof never works.
+        // Rejected, substituted payload, changed target/branch/head and unrelated proof fail closed.
         let _=run_sql(mut db,"UPDATE decisions SET answer='deny' WHERE id=?",[num(manual_id)])?
         assert !publish_question_allowed(mut db,s,live,recheck)?
         let _=run_sql(mut db,"UPDATE decisions SET answer='allow',delivered=0 WHERE id=?",[num(manual_id)])?
@@ -869,14 +899,15 @@ test "remote receipt manual CLI update approval is exact and durable" {
         assert !publish_question_allowed(mut db,s,live,recheck)?
         let _=run_sql(mut db,"UPDATE decisions SET request=?,question='Read something else' WHERE id=?",[txt(batch),num(manual_id)])?
         assert !publish_question_allowed(mut db,s,live,recheck)?
-        let wrong_node="Do this on GitHub in acme/repo from Local?\n1. Publish the task branch: Fix export"
-        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(wrong_node),num(manual_id)])?
+        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(question.replace("Publish the task branch: Fix export","Publish the task branch: Different payload")),num(manual_id)])?
         assert !publish_question_allowed(mut db,s,live,recheck)?
-        let wrong_repo="Do this on GitHub in other/repo from developer?\n1. Publish the task branch: Fix export"
-        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(wrong_repo),num(manual_id)])?
+        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt("${question}\n\n2. Open an issue: Extra payload"),num(manual_id)])?
         assert !publish_question_allowed(mut db,s,live,recheck)?
-        let read_only="Do this on GitHub in acme/repo from developer?\n1. Run: gh pr view 7\n\nAutomatic review: read-only in this repository."
-        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(read_only),num(manual_id)])?
+        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(question.replace("https://github.com/acme/repo/pull/3","https://github.com/acme/repo/pull/9")),num(manual_id)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(question.replace(branch("T-1-old"),branch("T-9-other"))),num(manual_id)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(question.replace(old_head.clone(),new_head.clone())),num(manual_id)])?
         assert !publish_question_allowed(mut db,s,live,recheck)?
         let _=run_sql(mut db,"UPDATE decisions SET question=?,run=? WHERE id=?",[txt(question),num(old),num(manual_id)])?
         assert !publish_question_allowed(mut db,s,live,recheck)?
@@ -884,10 +915,22 @@ test "remote receipt manual CLI update approval is exact and durable" {
         assert !publish_question_allowed(mut db,s,live,recheck)?
         let _=run_sql(mut db,"UPDATE decisions SET at=? WHERE id=?",[num(unix_now().to_u64()+10000),num(manual_id)])?
         assert !publish_question_allowed(mut db,s,live,recheck)?
-        // Ordering and live grant revocation still bind the proof.
+        // Duplicate matching manual decisions are not one proof.
         let _=run_sql(mut db,"UPDATE decisions SET at=? WHERE id=?",[num(manual_at),num(manual_id)])?
+        let _=run_sql(mut db,"INSERT INTO decisions(run,request,question,answer,delivered,auto,source,scope,at) VALUES(?,?,?,'allow',1,0,'CLI','This GitHub batch only',?)",[num(publish_id),txt("$job/.ask-duplicate"),txt(question),num(manual_at)])?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        let _=run_sql(mut db,"DELETE FROM decisions WHERE run=? AND request=?",[num(publish_id),txt("$job/.ask-duplicate")])?
         assert publish_question_allowed(mut db,s,live,recheck)?
+        // Ordering, policy, expiry and revocation still bind the proof.
         assert !publish_question_allowed(mut db,s,live,recheck,manual_id)?
+        set_option(mut db,"policy","{\"github_writes\":\"Deny\"}")?
+        let _=sync(mut db,mut s)?
+        let live=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        set_option(mut db,"policy","")?
+        let _=sync(mut db,mut s)?
+        let live=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
+        assert publish_question_allowed(mut db,s,live,recheck)?
         let plan=std.json.decode<Plan>(live.plan)??fail bsqlite.Error.Corrupt
         let expired=GithubReceipt {expires:1,..rc.clone()}
         save_receipt(mut db,expired)?
@@ -895,7 +938,7 @@ test "remote receipt manual CLI update approval is exact and durable" {
         let _=sync(mut db,mut s)?
         let live_exp=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
         assert !publish_question_allowed(mut db,s,live_exp,receipt_recheck_question(0,expired))?
-        save_receipt(mut db,rc)?
+        save_receipt(mut db,rc.clone())?
         let _=run_sql(mut db,"UPDATE runs SET plan=? WHERE id=?",[txt(std.json.encode(plan)),num(publish_id)])?
         let _=sync(mut db,mut s)?
         let live_exp=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
@@ -904,6 +947,30 @@ test "remote receipt manual CLI update approval is exact and durable" {
         let _=sync(mut db,mut s)?
         let live_revoked=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
         assert !publish_question_allowed(mut db,s,live_revoked,recheck)?
+    }
+}
+
+test "manual receipt fallback is limited to single title labels update deeds" {
+    provide {std.sys.Host} {
+        let title_deed=Deed {act:"edit",number:7,title:"New title"}
+        let title_rc=GithubReceipt {project:1,run:1,node:"developer",agent:"Codex",tree:"T-1-copy",repo:"acme/repo",repos:["acme/repo"],scopes:["title"],digest:receipt_digest([title_deed.clone()]),nonce:"n",expires:unix_now().to_u64()+RECEIPT_TTL}
+        let title_question="Do this on GitHub in acme/repo from developer?\n1. Change #7 \"Old title\": new title: New title\n\n${action_review([title_deed.clone()])}"
+        let labels_deed=Deed {act:"label",number:8,labels:["bug","triage"]}
+        let labels_rc=GithubReceipt {scopes:["labels"],digest:receipt_digest([labels_deed.clone()]),..title_rc.clone()}
+        let labels_question="Do this on GitHub in acme/repo from developer?\n1. Labels on #8 \"Issue title\": add bug, triage\n\n${action_review([labels_deed.clone()])}"
+        let update_rc=GithubReceipt {scopes:["update"],..title_rc.clone()}
+        let p=Project {id:1, runs:[Run {id:1,task:0,agent:"Codex",status:"",node:"developer",tree:"T-1-copy",publish:true,plan:std.json.encode(Plan {github:[Deed {act:"pull_request",title:"Fix export",text:"Updated public summary."}]}),output:"${PULL_LINE}https://github.com/acme/repo/pull/3"}]}
+        let r=p.runs[0]
+        let title_ok=receipt_manual_question(p,r,title_rc.clone(),[title_deed.clone()],title_question)
+        let labels_ok=receipt_manual_question(p,r,labels_rc.clone(),[labels_deed.clone()],labels_question)
+        assert title_ok && labels_ok
+        assert !receipt_manual_question(p,r,title_rc.clone(),[title_deed.clone(),title_deed.clone()],title_question)
+        let comment_rc=GithubReceipt {scopes:["comment"],..title_rc.clone()}
+        let comment_deed=Deed {act:"comment",number:7,text:"Thanks"}
+        let comment_question="Do this on GitHub in acme/repo from developer?\n1. Comment on #7 \"Title\":\n   Thanks\n\n${action_review([comment_deed.clone()])}"
+        assert !receipt_manual_question(p,r,GithubReceipt {digest:receipt_digest([comment_deed.clone()]),..comment_rc.clone()},[comment_deed],comment_question)
+        assert !receipt_manual_question(p,r,GithubReceipt {scopes:["open"],..update_rc.clone()},[Deed {act:"pull_request",title:"Fix export",text:"Updated public summary."}],"Do this on GitHub in acme/repo from developer?\n1. Publish the task branch: Fix export")
+        assert !receipt_manual_question(p,r,title_rc,[title_deed.clone(),title_deed.clone()],title_question.replace("New title","Other title"))
     }
 }
 

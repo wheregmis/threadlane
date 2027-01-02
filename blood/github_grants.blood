@@ -134,45 +134,143 @@ fn receipt_batch_question(r:Run,question:str)->bool {
 
 fn receipt_scope_words(r:Run,rc:GithubReceipt)->str { "${rc.repo} · ${std.text.join(rc.scopes, ", ")} · ${r.prompt}" }
 
-fn receipt_manual_question(r:Run,rc:GithubReceipt,question:str)->bool {
-    if !receipt_batch_question(r,question) {return false}
-    if question.contains("Automatic review: read-only") || question.contains("Automatic review: this search may read outside") {return false}
-    for line in question.lines() {
-        let parts=line.trim().split(" ")
-        if parts.len()>=3 && parts[1]=="Run:" && parts[2]=="gh" {return false}
+fn receipt_manual_header(r:Run,rc:GithubReceipt,line:str)->bool {
+    let start="Do this on GitHub in ".len()
+    let suffix=" from ${r.node}?"
+    if rc.repos.len()!=1 || !line.starts_with("Do this on GitHub in ") || !line.ends_with(suffix) || line.len()<=start+suffix.len() {return false}
+    line[start..line.len()-suffix.len()].lower()==rc.repo.lower()
+}
+
+fn receipt_manual_update_note(p:Project,r:Run,rc:GithubReceipt,note:str)->bool {
+    let parts=note.split(" ")
+    if parts.len()!=21 && parts.len()!=23 {return false}
+    if parts[0]!="Update" || parts[2]!="on" || parts[4]!="from" || parts[6]!="to" || parts[8]!="from" || parts[10]!="on" || parts[12]!="targeting" || parts[14]!="at" ||
+        parts[16]!="No" || parts[17]!="replacement" || parts[18]!="will" || parts[19]!="be" || parts[20]!="opened." {return false}
+    if parts.len()==23 && (parts[21]!="Existing" || parts[22]!="draft.") {return false}
+    let url=parts[1]
+    let repo_branch=parts[3].split(":")
+    if repo_branch.len()!=2 {return false}
+    let repo=repo_branch[0].lower()
+    let name=repo_branch[1]
+    if !outside_repo(repo) || repo!=rc.repo.lower() || !valid_ref(name) {return false}
+    let .Some((url_repo,_))=github_url(url) else {return false}
+    if url_repo!=rc.repo.lower() {return false}
+    let prior=false
+    for x in prior_drafts(p.runs,r) {if x.url==url && !x.tree.is_empty() && branch(x.tree)==name {prior=true}}
+    if !prior {return false}
+    let old=parts[5]
+    let head=parts[7]
+    let local=parts[9]
+    let node=parts[11]
+    let base=parts[13]
+    let base_head=parts[15]
+    if node.len()<2 || !node.ends_with(",") || node[0..node.len()-1]!=r.node {return false}
+    if base_head.len()<2 || !base_head.ends_with(".") {return false}
+    let base_head=base_head[0..base_head.len()-1].clone()
+    if !valid_merge_oid(old) || !valid_merge_oid(head) || old==head {return false}
+    if !valid_ref(base) || !valid_merge_oid(base_head) {return false}
+    valid_ref(local) && local==branch(r.tree)
+}
+
+fn receipt_manual_update_tail(extra:str)->bool {
+    if extra.is_empty() {return true}
+    if !extra.starts_with("\n\nPushes everything up to commit ") && !extra.starts_with("\n\nThis is not the whole change.") && !extra.starts_with("\n\nMapped checkout revisions:") {return false}
+    let seen=false
+    for part in extra.split("\n\n") {
+        if part.is_empty() {continue}
+        if part.starts_with("Mapped checkout revisions:") {return true}
+        if part.starts_with("Pushes everything up to commit ") && part.ends_with("Read it under Review on the task.") {seen=true; continue}
+        if part.starts_with("This is not the whole change.") && part.ends_with("before you approve.") {seen=true; continue}
+        return false
     }
-    let first=(question.split("\n").get(0)??"").lower().replace(","," ").replace("?"," ")
-    let words=first.split(" ")
-    for repo in rc.repos {if !words.contains(repo.lower()) {return false}}
-    true
+    seen
+}
+
+fn receipt_manual_update_question(p:Project,r:Run,rc:GithubReceipt,deeds:Vec<Deed>,question:str)->bool {
+    let nl=question.find("\n") ?? return false
+    let note=question[0..nl].clone()
+    let rest=question[nl+1..question.len()].clone()
+    if !receipt_manual_update_note(p,r,rc,note) {return false}
+    let bnl=rest.find("\n") ?? return false
+    let header=rest[0..bnl].clone()
+    if !receipt_manual_header(r,rc,header) {return false}
+    let after=rest[bnl+1..rest.len()].clone()
+    let expected="${deeds_text(deeds)}\n\n${action_review(deeds)}"
+    if !after.starts_with(expected) {return false}
+    let tail=after[expected.len()..after.len()].clone()
+    let wording="\nThe existing pull request title and summary remain unchanged. Supplied wording is only used for a new draft."
+    if !tail.starts_with(wording) {return false}
+    let extra=tail[wording.len()..tail.len()].clone()
+    receipt_manual_update_tail(extra)
+}
+
+fn receipt_manual_simple_question(r:Run,rc:GithubReceipt,deeds:Vec<Deed>,question:str)->bool {
+    if !receipt_batch_question(r,question) {return false}
+    let nl=question.find("\n") ?? return false
+    let header=question[0..nl].clone()
+    if !receipt_manual_header(r,rc,header) {return false}
+    let after=question[nl+1..question.len()].clone()
+    let review="\n\n${action_review(deeds)}"
+    let at=after.rfind(review) ?? return false
+    let tail=after[at+review.len()..after.len()].clone()
+    if !tail.is_empty() && !tail.starts_with("\n\nMapped checkout revisions:") {return false}
+    let d=deeds[0]
+    if rc.scopes[0]=="title" {
+        if d.act!="edit" || d.title.trim().is_empty() || !d.text.is_empty() || !d.base.is_empty() {return false}
+        let expected=": new title: ${d.title.trim()}"
+        let found=false
+        for line in after.split("\n") {if line.contains("Change #${d.number} ") && line.ends_with(expected) {found=true}}
+        return found
+    }
+    if rc.scopes[0]=="labels" {
+        if d.act!="label" || d.labels.is_empty() && d.remove.is_empty() {return false}
+        let parts: Vec<str>=[]
+        if !d.labels.is_empty() {parts.push("add ${std.text.join(d.labels,", ")}")}
+        if !d.remove.is_empty() {parts.push("remove ${std.text.join(d.remove,", ")}")}
+        let expected=": ${std.text.join(parts,"; ")}"
+        let found=false
+        for line in after.split("\n") {if line.contains("Labels on #${d.number} ") && line.ends_with(expected) {found=true}}
+        return found
+    }
+    false
+}
+
+fn receipt_manual_question(p:Project,r:Run,rc:GithubReceipt,deeds:Vec<Deed>,question:str)->bool {
+    if deeds.len()!=1 || rc.scopes.len()!=1 || rc.repos.len()!=1 || rc.digest!=receipt_digest(deeds) {return false}
+    let scope=rc.scopes[0]
+    if !one_of(["title","labels","update"],scope) {return false}
+    if github_scope(deeds[0],deeds[0].repo,github_updating(p,r))!=scope {return false}
+    if scope=="update" {return receipt_manual_update_question(p,r,rc,deeds,question)}
+    receipt_manual_simple_question(r,rc,deeds,question)
 }
 
 // Earlier versions already journaled the initial grant with this exact scope
 // and worker request. Bind that delivered, non-recheck decision to the same
 // live job and batch, not merely any allow on the run. The decision id gives
 // a durable prior-order proof even when both requests share a wall second.
-// An exact delivered manual owner approval of that same batch is also durable
-// proof; its generic batch scope, ask path, question/repo/node and ordering
-// must match while the receipt and current grant are rechecked below.
-priv fn receipt_initial_delivered(mut db:bsqlite.Database,r:Run,rc:GithubReceipt,before:u64)->bool needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
-    if r.job.is_empty() {return false}
+// An exact delivered manual approval of the same one-deed title/labels/update
+// batch is also proof only after the launch bit is consumed; the production
+// update note, frozen deed, receipt identity and current grant must match.
+priv fn receipt_initial_delivered(mut db:bsqlite.Database,p:Project,r:Run,rc:GithubReceipt,before:u64)->bool needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
+    if r.approved || r.job.is_empty() {return false}
     let now=unix_now().to_u64()
     let matches=0u64
-    if !r.approved {
-        let rows=read_sql(mut db,"SELECT id, request, question FROM decisions WHERE run=? AND answer='allow' AND delivered=1 AND auto=1 AND source=? AND scope=? AND at>0 AND at<=?",[num(r.id),txt(GRANT_SOURCE.clone()),txt(receipt_scope_words(r,rc)),num(now)])?
-        for i in 0..rows.len() {
-            let id=num_at(rows,i,0)
-            let path=text_at(rows,i,1)
-            let question=text_at(rows,i,2)
-            if (before==0 || id<before) && (std.path.parent(path)??"")==r.job && (std.path.file_name(path)??"").starts_with(".ask-") && receipt_batch_question(r,question) {matches+=1}
-        }
+    let rows=read_sql(mut db,"SELECT id, request, question FROM decisions WHERE run=? AND answer='allow' AND delivered=1 AND auto=1 AND source=? AND scope=? AND at>0 AND at<=?",[num(r.id),txt(GRANT_SOURCE.clone()),txt(receipt_scope_words(r,rc)),num(now)])?
+    for i in 0..rows.len() {
+        let id=num_at(rows,i,0)
+        let path=text_at(rows,i,1)
+        let question=text_at(rows,i,2)
+        if (before==0 || id<before) && (std.path.parent(path)??"")==r.job && (std.path.file_name(path)??"").starts_with(".ask-") && receipt_batch_question(r,question) {matches+=1}
     }
-    let manual=read_sql(mut db,"SELECT id, request, question FROM decisions WHERE run=? AND answer='allow' AND delivered=1 AND auto=0 AND source<>? AND scope=? AND at>0 AND at<=?",[num(r.id),txt(PERMISSION_SOURCE.clone()),txt(MANUAL_BATCH_SCOPE.clone()),num(now)])?
-    for i in 0..manual.len() {
-        let id=num_at(manual,i,0)
-        let path=text_at(manual,i,1)
-        let question=text_at(manual,i,2)
-        if (before==0 || id<before) && (std.path.parent(path)??"")==r.job && (std.path.file_name(path)??"").starts_with(".ask-") && receipt_manual_question(r,rc,question) {matches+=1}
+    let deeds=deeds_of(r)
+    if deeds.len()==1 && rc.scopes.len()==1 && rc.repos.len()==1 && one_of(["title","labels","update"],rc.scopes[0]) {
+        let manual=read_sql(mut db,"SELECT id, request, question FROM decisions WHERE run=? AND answer='allow' AND delivered=1 AND auto=0 AND source<>? AND scope=? AND at>0 AND at<=?",[num(r.id),txt(PERMISSION_SOURCE.clone()),txt(MANUAL_BATCH_SCOPE.clone()),num(now)])?
+        for i in 0..manual.len() {
+            let id=num_at(manual,i,0)
+            let path=text_at(manual,i,1)
+            let question=text_at(manual,i,2)
+            if (before==0 || id<before) && (std.path.parent(path)??"")==r.job && (std.path.file_name(path)??"").starts_with(".ask-") && receipt_manual_question(p,r,rc,deeds,question) {matches+=1}
+        }
     }
     matches==1
 }
@@ -193,7 +291,7 @@ fn publish_question_allowed(mut db: bsqlite.Database, s: State, r: Run, question
         let .Some(rc) = load_receipt(mut db, r.id)? else { return false }
         let .Some(bound) = bound_receipt(r) else { return false }
         if rc.digest != digest || rc.nonce != nonce || std.json.encode(rc) != std.json.encode(bound) || question != receipt_recheck_question(index,rc) { return false }
-        if !receipt_initial_delivered(mut db,r,rc,before)? {return false}
+        if !receipt_initial_delivered(mut db,p,r,rc,before)? {return false}
         return receipt_effect_ok(mut db, s, p, r, index)?
     }
     if !r.approved { return false }
