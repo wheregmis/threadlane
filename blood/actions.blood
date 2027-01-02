@@ -593,10 +593,60 @@ fn is_agent_pr_update(d: Deed) -> bool {
     d.act == "edit" && d.method == AGENT_PR_BODY && !d.text.trim().is_empty()
 }
 
-// Only the exact pull request this task itself published may receive a freshly
-// frozen agent description footer. Third-party posts and title-only edits stay
-// untouched. The repository and number are carried with the frozen deed so a
-// worker can recheck the live target before writing.
+// One canonical trailing footer from a frozen native plan. The worker only
+// verifies it; it never appends a second signature in the write path.
+fn frozen_attribution_ok(text: str, login: str) -> bool {
+    let (body, footer) = split_footer(text)
+    if body.trim().is_empty() || footer.is_empty() || supplied_footer(body) { return false }
+    if footer.len() <= AGENT_FOOTER.len() { return false }
+    let tail = footer[AGENT_FOOTER.len()..footer.len()].clone()
+    if tail.contains("\n") || supplied_footer(tail) { return false }
+    if valid_publisher(login) { footer.ends_with("acting for [$login](https://github.com/$login)") }
+    else { footer.ends_with("publisher not verified") }
+}
+
+fn pr_update_attribution_ok(d: Deed, login: str) -> bool {
+    is_agent_pr_update(d) && frozen_attribution_ok(d.text, login)
+}
+
+// A durable creation plan must contain exactly one native pull_request deed
+// with frozen agent attribution from the hub, not an owner/manual draft or an
+// arbitrary read request. Later update runs with the same plan shape are safe
+// only after real creation evidence exists; callers still require the exact
+// target repository and PR number in its completed native result.
+fn trusted_creation_plan(plan: Plan) -> bool {
+    let login = plan.github_login.clone()
+    let pulls = 0u64
+    for d in plan.github {
+        if d.act != "pull_request" { continue }
+        pulls += 1
+        if d.title.trim().is_empty() || !frozen_attribution_ok(d.text, login) { return false }
+    }
+    pulls == 1
+}
+
+// Pull only exact PULL_LINE results from the native publication row. This is
+// not inferred from adopted/followed pulls links, task branches, existing PR
+// footers, or arbitrary read output.
+fn created_pull_result(run: Run, repo: str, number: u64) -> bool {
+    if !run.publish || run.live || run.stop || run.status != DONE { return false }
+    let plan = std.json.decode<Plan>(run.plan) ?? return false
+    if !trusted_creation_plan(plan) { return false }
+    for line in std.text.lines(run.output) {
+        let text = line.trim()
+        if !text.starts_with(PULL_LINE) { continue }
+        let url = text[PULL_LINE.len()..text.len()].trim()
+        if "${PULL_LINE}${url}" != text { continue }
+        let .Some((u_repo, n)) = github_url(url) else { continue }
+        if u_repo == repo && n == number { return true }
+    }
+    false
+}
+
+// Only a pull request with durable, task-scoped native agent creation evidence
+// may receive a freshly frozen description footer. Third-party/manual/adopted
+// posts and title-only edits stay untouched. The exact repository and number
+// are carried with the frozen deed so the worker rechecks the live target.
 fn owned_pr_repo(s: State, r: Run, d: Deed) -> str needs { std.sys.Process } {
     if !edit_body_update(d) || r.id == 0 { return "" }
     let pi = 0u64
@@ -609,34 +659,12 @@ fn owned_pr_repo(s: State, r: Run, d: Deed) -> str needs { std.sys.Process } {
     let dir = deed_repo_dir(s, p, d)
     if dir.is_empty() { return "" }
     let repo = github_repo(dir).lower()
-    if !d.repo.is_empty() && !outside_repo(repo) { return "" }
-    let task_id = p.tasks[r.task].id
+    if !outside_repo(repo) { return "" }
     for x in p.runs {
-        if x.task != r.task || !x.publish || x.id == r.id { continue }
-        for url in opened_pulls(x.output) {
-            let .Some((u_repo, n)) = github_url(url) else { continue }
-            if n == d.number && outside_repo(u_repo) && (repo.is_empty() || u_repo == repo) { return u_repo }
-        }
-    }
-    for x in s.pulls {
-        if x.task != task_id || x.follow || x.url.is_empty() { continue }
-        let .Some((u_repo, n)) = github_url(x.url) else { continue }
-        if n == d.number && outside_repo(u_repo) && (repo.is_empty() || u_repo == repo) { return u_repo }
+        if x.task != r.task || x.id >= r.id { continue }
+        if created_pull_result(x, repo, d.number) { return repo }
     }
     ""
-}
-
-// The frozen edit already contains one canonical footer from hand_over. The
-// worker only verifies it; it never appends a second signature in the write path.
-fn pr_update_attribution_ok(d: Deed, login: str) -> bool {
-    if !is_agent_pr_update(d) { return false }
-    let (body, footer) = split_footer(d.text)
-    if body.trim().is_empty() || footer.is_empty() || supplied_footer(body) { return false }
-    if footer.len() <= AGENT_FOOTER.len() { return false }
-    let tail = footer[AGENT_FOOTER.len()..footer.len()].clone()
-    if tail.contains("\n") || supplied_footer(tail) { return false }
-    if valid_publisher(login) { footer.ends_with("acting for [$login](https://github.com/$login)") }
-    else { footer.ends_with("publisher not verified") }
 }
 
 priv fn conversational_write(d: Deed) -> bool {
@@ -995,6 +1023,56 @@ test "agent pull request description edits freeze one verified footer without wi
         assert third_words.len()==1 && std.json.encode(third_words[0])==std.json.encode(third) && planned_publisher(queued_third).is_empty()
         let _=run_sql(mut db,"UPDATE runs SET live=0, status=?, output=? WHERE id=?",[txt(DONE),txt("Changed #8."),num(queued_third.id)])?
         let _=sync(mut db,mut s)?
+        // An adopted manual/third-party PR on the same task branch is not trusted creation evidence.
+        let adopted_url="https://github.com/acme/repo/pull/9"
+        adopt_pulls(mut db,s.projects[0],"[{\"url\":\"$adopted_url\",\"headRefName\":\"${branch("T-1-copy")}\",\"isCrossRepository\":false}]")?
+        let _=load_pulls(mut db,mut s)?
+        assert s.pulls.any(|x| x.task==task && x.url==adopted_url && !x.follow)
+        let adopted_run=enqueue(mut db,task,Run {task:0,agent:"OpenCode",role:"Fullstack Developer",node:"Local",status:"",tree:"T-1-copy",prompt:"Edit adopted"})?
+        let _=sync(mut db,mut s)?
+        let ra=s.projects[0].runs[run_in(s.projects[0],adopted_run) ?? fail bsqlite.Error.Io].clone()
+        let adopted_edit=Deed {act:"edit",number:9,text:"Adopted manual description."}
+        hand_over(mut db,s,ra,job,Reply {status:DONE,output:"Done"},Answer {message:"",plan:Plan {github:[adopted_edit.clone()]}})?
+        let _=sync(mut db,mut s)?
+        let queued_adopted=s.projects[0].runs[s.projects[0].runs.len()-1].clone()
+        let adopted_words=deeds_of(queued_adopted)
+        assert adopted_words.len()==1 && std.json.encode(adopted_words[0])==std.json.encode(adopted_edit) && planned_publisher(queued_adopted).is_empty()
+        let _=run_sql(mut db,"UPDATE runs SET live=0, status=?, output=? WHERE id=?",[txt(DONE),txt("Changed #9."),num(queued_adopted.id)])?
+        let _=sync(mut db,mut s)?
+        // The same creation evidence cannot authorize another repository with the same PR number.
+        let side="$home/side"
+        assert execute(std.sys.argv_command(["git","init","-q",side.clone()])).status==DONE
+        assert git(side,["commit","--allow-empty","-m","fixture-side"]).status==DONE
+        assert git(side,["remote","add","origin","https://github.com/acme/other.git"]).status==DONE
+        let side_dirs: Vec<str>=[side.clone()]
+        let _=run_sql(mut db,"UPDATE projects SET others=? WHERE id=?",[txt(std.json.encode(side_dirs)),num(1)])?
+        let _=sync(mut db,mut s)?
+        let side_run=enqueue(mut db,task,Run {task:0,agent:"OpenCode",role:"Fullstack Developer",node:"Local",status:"",tree:"T-1-copy",prompt:"Edit wrong repo"})?
+        let _=sync(mut db,mut s)?
+        let rs=s.projects[0].runs[run_in(s.projects[0],side_run) ?? fail bsqlite.Error.Io].clone()
+        let wrong_repo=Deed {act:"edit",repo:"side",number:7,text:"Wrong repository description."}
+        hand_over(mut db,s,rs,job,Reply {status:DONE,output:"Done"},Answer {message:"",plan:Plan {github:[wrong_repo.clone()]}})?
+        let _=sync(mut db,mut s)?
+        let queued_side=s.projects[0].runs[s.projects[0].runs.len()-1].clone()
+        let side_words=deeds_of(queued_side)
+        assert side_words.len()==1 && std.json.encode(side_words[0])==std.json.encode(wrong_repo) && planned_publisher(queued_side).is_empty()
+        let _=run_sql(mut db,"UPDATE runs SET live=0, status=?, output=? WHERE id=?",[txt(DONE),txt("Changed #7."),num(queued_side.id)])?
+        let _=sync(mut db,mut s)?
+        // Arbitrary read output or an unattributed manual draft plan is not creation evidence.
+        let read_run=enqueue(mut db,task,Run {task:0,agent:"OpenCode",role:"Fullstack Developer",node:"Local",status:"",tree:"T-1-copy",publish:true})?
+        let _=run_sql(mut db,"UPDATE runs SET live=0, status=?, plan=?, output=? WHERE id=?",[txt(DONE),txt(std.json.encode(Plan {github:[Deed {act:"gh",args:["pr","view","10"]}]})),txt("${PULL_LINE}https://github.com/acme/repo/pull/10"),num(read_run)])?
+        let _=sync(mut db,mut s)?
+        let read_author=enqueue(mut db,task,Run {task:0,agent:"OpenCode",role:"Fullstack Developer",node:"Local",status:"",tree:"T-1-copy",prompt:"Edit read PR"})?
+        let _=sync(mut db,mut s)?
+        let rr=s.projects[0].runs[run_in(s.projects[0],read_author) ?? fail bsqlite.Error.Io].clone()
+        let read_edit=Deed {act:"edit",number:10,text:"Read-only URL description."}
+        hand_over(mut db,s,rr,job,Reply {status:DONE,output:"Done"},Answer {message:"",plan:Plan {github:[read_edit.clone()]}})?
+        let _=sync(mut db,mut s)?
+        let queued_read=s.projects[0].runs[s.projects[0].runs.len()-1].clone()
+        let read_words=deeds_of(queued_read)
+        assert read_words.len()==1 && std.json.encode(read_words[0])==std.json.encode(read_edit) && planned_publisher(queued_read).is_empty()
+        let _=run_sql(mut db,"UPDATE runs SET live=0, status=?, output=? WHERE id=?",[txt(DONE),txt("Changed #10."),num(queued_read.id)])?
+        let _=sync(mut db,mut s)?
         // Owner-only missing-field repairs and direct manual edits are not re-signed.
         let author=Run {task:0,status:DONE,agent:"OpenCode",role:"Fullstack Developer",model:"opencode-go/deepseek-v4.1-flash"}
         let manual_deeds: Vec<Deed>=[Deed {act:"edit",method:PLACEHOLDER_EDIT,number:7,title:"Owner title",text:"Owner summary"},Deed {act:"edit",number:7,text:"Manual"}]
@@ -1013,6 +1091,17 @@ test "agent pull request description edits freeze one verified footer without wi
         let _=sync(mut db,mut s)?
         let stopped=s.projects[0].runs[run_in(s.projects[0],forged_run) ?? fail bsqlite.Error.Io].clone()
         assert stopped.status==DEED_FAILED && !stopped.live && stopped.output.contains("Remove the supplied Threadlane footer")
+        // Native agent-draft creation evidence requires a frozen attributed
+        // publication deed and exact repository/number result, never manual
+        // wording, wrong repository or nonterminal/read output.
+        let creation_run=Run {task:0,agent:"OpenCode",status:DONE,node:"Local",publish:true,plan:std.json.encode(Plan {github:[Deed {act:"pull_request",title:"Fixture title",text:"Fixture PR description.\n\n$footer2"}],github_login:login}),output:"${PULL_LINE}https://github.com/acme/repo/pull/7"}
+        assert created_pull_result(creation_run,"acme/repo",7)
+        assert !created_pull_result(creation_run,"acme/other",7) && !created_pull_result(creation_run,"acme/repo",8)
+        assert !created_pull_result(Run {live:true,..creation_run.clone()},"acme/repo",7)
+        let manual_creation=Run {status:DONE,plan:std.json.encode(Plan {github:[Deed {act:"pull_request",title:"Manual title",text:"Manual summary."}]}),output:"${PULL_LINE}https://github.com/acme/repo/pull/11",..creation_run.clone()}
+        assert !created_pull_result(manual_creation,"acme/repo",11)
+        let read_creation=Run {status:DONE,plan:std.json.encode(Plan {github:[Deed {act:"gh",args:["pr","view","12"]}]}),output:"${PULL_LINE}https://github.com/acme/repo/pull/12",..creation_run.clone()}
+        assert !created_pull_result(read_creation,"acme/repo",12)
         // The frozen edit never becomes a grantable write.
         let marked=Deed {act:"edit",number:7,method:AGENT_PR_BODY,to:"acme/repo",text:"Corrected PR description.\n\n$footer2"}
         assert attributed_write(marked) && github_action(marked,"") is .Ask && github_scope(marked,"")==""
