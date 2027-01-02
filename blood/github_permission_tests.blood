@@ -623,6 +623,7 @@ test "remote receipt is scoped expiring and hub recheck denies revoked authority
         assert !consumed.approved && consumed.request.is_empty()
         assert !publish_question_allowed(mut db,s,consumed,"Do this on GitHub in acme/repo from Office-Linux?\n1. Open an issue")?
         assert publish_question_allowed(mut db,s,consumed,recheck)?
+        assert publish_question_allowed(mut db,s,consumed,receipt_recheck_question(1,rc.clone(),hash_of("initial batch")))?
         let ask="$job/.ask-effect"
         std.sys.Fs.make_dir_all(ask.clone())?
         assert save_projects("$ask/question",recheck)
@@ -833,8 +834,11 @@ test "remote receipt manual CLI update approval binds production update question
         let wanted=prepare_deeds(ticket,copies,home)
         assert wanted.problem.is_empty() && !wanted.question.is_empty()
         let update=DraftUpdate {note:"Update https://github.com/acme/repo/pull/3 on acme/repo:${branch("T-1-old")} from ${old_head} to ${new_head} from ${branch("T-1-copy")} on developer, targeting main at ${base_head}. No replacement will be opened. Existing draft.",remote:"https://github.com/acme/repo.git",old:old_head.clone(),head:new_head.clone(),name:branch("T-1-old"),url:"https://github.com/acme/repo/pull/3",repo:"acme/repo"}
-        let question=update_question(update,ticket,wanted.question,copies)
+        wanted.update=update.clone()
+        let question=receipt_approval_question(ticket,wanted,copies)
+        assert question==update_question(update,ticket,wanted.question,copies)
         assert question.starts_with("Update https://github.com/acme/repo/pull/3 on acme/repo:${branch("T-1-old")} from ") && question.contains("Pushes everything up to commit")
+        let approval=hash_of(question)
         let batch="$job/.ask-initial"
         std.sys.Fs.make_dir_all(batch)?
         assert save_projects("$job/ticket","test")
@@ -853,9 +857,14 @@ test "remote receipt manual CLI update approval binds production update question
         let manual_at=num_at(ledger,0,6)
         let live=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
         assert !live.approved
-        let recheck=receipt_recheck_question(0,rc)
+        let recheck=receipt_recheck_question(0,rc,approval)
         assert publish_question_allowed(mut db,s,live,recheck)?
         assert publish_question_allowed(mut db,s,live,recheck,manual_id+1)?
+        // Old unhashed, mismatched and malformed manual recheck proof fails closed.
+        assert !publish_question_allowed(mut db,s,live,receipt_recheck_question(0,rc))?
+        assert !publish_question_allowed(mut db,s,live,receipt_recheck_question(0,rc,hash_of("other question")))?
+        assert !publish_question_allowed(mut db,s,live,"${RECHECK_PREFIX}0 ${rc.digest} ${rc.nonce} bad!")?
+        assert !publish_question_allowed(mut db,s,live,"${RECHECK_PREFIX}0 ${rc.digest} ${rc.nonce} extra token")?
         // A still-unconsumed launch bit cannot use the manual fallback.
         let _=run_sql(mut db,"UPDATE runs SET approved=1 WHERE id=?",[num(publish_id)])?
         let _=sync(mut db,mut s)?
@@ -880,6 +889,15 @@ test "remote receipt manual CLI update approval binds production update question
         assert (std.sys.Fs.read_text("$replay/answer")??"").starts_with("deny\nGitHub permission")
         let _=sync(mut db,mut s)?
         let live=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
+        assert receipt_recheck_key(recheck)==receipt_recheck_key(receipt_recheck_question(0,rc,hash_of("other hash")))
+        let replay_hash="$job/.ask-replay-hash"
+        std.sys.Fs.make_dir_all(replay_hash)?
+        assert save_projects("$replay_hash/question",receipt_recheck_question(0,rc,hash_of("other hash")))
+        watch(mut db,s,live,false)?
+        deliver(mut db,s)?
+        assert (std.sys.Fs.read_text("$replay_hash/answer")??"").starts_with("deny\nGitHub permission")
+        let _=sync(mut db,mut s)?
+        let live=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
         // Rejected, substituted payload, changed target/branch/head and unrelated proof fail closed.
         let _=run_sql(mut db,"UPDATE decisions SET answer='deny' WHERE id=?",[num(manual_id)])?
         assert !publish_question_allowed(mut db,s,live,recheck)?
@@ -899,15 +917,25 @@ test "remote receipt manual CLI update approval binds production update question
         assert !publish_question_allowed(mut db,s,live,recheck)?
         let _=run_sql(mut db,"UPDATE decisions SET request=?,question='Read something else' WHERE id=?",[txt(batch),num(manual_id)])?
         assert !publish_question_allowed(mut db,s,live,recheck)?
-        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(question.replace("Publish the task branch: Fix export","Publish the task branch: Different payload")),num(manual_id)])?
+        let different_body=question.replace("Updated public summary.","Different public summary.")
+        assert different_body!=question
+        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(different_body),num(manual_id)])?
         assert !publish_question_allowed(mut db,s,live,recheck)?
-        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt("${question}\n\n2. Open an issue: Extra payload"),num(manual_id)])?
+        let extra_lines="${question}\n\n2. Open an issue: Extra payload"
+        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(extra_lines),num(manual_id)])?
         assert !publish_question_allowed(mut db,s,live,recheck)?
-        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(question.replace("https://github.com/acme/repo/pull/3","https://github.com/acme/repo/pull/9")),num(manual_id)])?
+        let different_target=question.replace("https://github.com/acme/repo/pull/3","https://github.com/acme/repo/pull/9")
+        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(different_target),num(manual_id)])?
         assert !publish_question_allowed(mut db,s,live,recheck)?
-        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(question.replace(branch("T-1-old"),branch("T-9-other"))),num(manual_id)])?
+        let different_branch=question.replace(branch("T-1-old"),branch("T-9-other"))
+        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(different_branch),num(manual_id)])?
         assert !publish_question_allowed(mut db,s,live,recheck)?
-        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(question.replace(old_head.clone(),new_head.clone())),num(manual_id)])?
+        let other_old="1".repeat(40)
+        let other_head="2".repeat(40)
+        let other_base="3".repeat(40)
+        let different_oids=question.replace(old_head.clone(),other_old.clone()).replace(new_head.clone(),other_head.clone()).replace(base_head.clone(),other_base.clone())
+        assert different_oids!=question && different_oids.contains(other_old) && different_oids.contains(other_head) && different_oids.contains(other_base)
+        let _=run_sql(mut db,"UPDATE decisions SET question=? WHERE id=?",[txt(different_oids),num(manual_id)])?
         assert !publish_question_allowed(mut db,s,live,recheck)?
         let _=run_sql(mut db,"UPDATE decisions SET question=?,run=? WHERE id=?",[txt(question),num(old),num(manual_id)])?
         assert !publish_question_allowed(mut db,s,live,recheck)?
@@ -932,6 +960,11 @@ test "remote receipt manual CLI update approval binds production update question
         let live=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
         assert publish_question_allowed(mut db,s,live,recheck)?
         let plan=std.json.decode<Plan>(live.plan)??fail bsqlite.Error.Corrupt
+        let changed_receipt=GithubReceipt {nonce:"changed-nonce",..rc.clone()}
+        save_receipt(mut db,changed_receipt)?
+        assert !publish_question_allowed(mut db,s,live,recheck)?
+        save_receipt(mut db,rc.clone())?
+        assert publish_question_allowed(mut db,s,live,recheck)?
         let expired=GithubReceipt {expires:1,..rc.clone()}
         save_receipt(mut db,expired)?
         let _=run_sql(mut db,"UPDATE runs SET plan=? WHERE id=?",[txt(std.json.encode(Plan {github_receipt:.Some(expired.clone()),..plan.clone()})),num(publish_id)])?
@@ -952,25 +985,23 @@ test "remote receipt manual CLI update approval binds production update question
 
 test "manual receipt fallback is limited to single title labels update deeds" {
     provide {std.sys.Host} {
-        let title_deed=Deed {act:"edit",number:7,title:"New title"}
-        let title_rc=GithubReceipt {project:1,run:1,node:"developer",agent:"Codex",tree:"T-1-copy",repo:"acme/repo",repos:["acme/repo"],scopes:["title"],digest:receipt_digest([title_deed.clone()]),nonce:"n",expires:unix_now().to_u64()+RECEIPT_TTL}
-        let title_question="Do this on GitHub in acme/repo from developer?\n1. Change #7 \"Old title\": new title: New title\n\n${action_review([title_deed.clone()])}"
-        let labels_deed=Deed {act:"label",number:8,labels:["bug","triage"]}
-        let labels_rc=GithubReceipt {scopes:["labels"],digest:receipt_digest([labels_deed.clone()]),..title_rc.clone()}
-        let labels_question="Do this on GitHub in acme/repo from developer?\n1. Labels on #8 \"Issue title\": add bug, triage\n\n${action_review([labels_deed.clone()])}"
-        let update_rc=GithubReceipt {scopes:["update"],..title_rc.clone()}
-        let p=Project {id:1, runs:[Run {id:1,task:0,agent:"Codex",status:"",node:"developer",tree:"T-1-copy",publish:true,plan:std.json.encode(Plan {github:[Deed {act:"pull_request",title:"Fix export",text:"Updated public summary."}]}),output:"${PULL_LINE}https://github.com/acme/repo/pull/3"}]}
-        let r=p.runs[0]
-        let title_ok=receipt_manual_question(p,r,title_rc.clone(),[title_deed.clone()],title_question)
-        let labels_ok=receipt_manual_question(p,r,labels_rc.clone(),[labels_deed.clone()],labels_question)
-        assert title_ok && labels_ok
-        assert !receipt_manual_question(p,r,title_rc.clone(),[title_deed.clone(),title_deed.clone()],title_question)
-        let comment_rc=GithubReceipt {scopes:["comment"],..title_rc.clone()}
-        let comment_deed=Deed {act:"comment",number:7,text:"Thanks"}
-        let comment_question="Do this on GitHub in acme/repo from developer?\n1. Comment on #7 \"Title\":\n   Thanks\n\n${action_review([comment_deed.clone()])}"
-        assert !receipt_manual_question(p,r,GithubReceipt {digest:receipt_digest([comment_deed.clone()]),..comment_rc.clone()},[comment_deed],comment_question)
-        assert !receipt_manual_question(p,r,GithubReceipt {scopes:["open"],..update_rc.clone()},[Deed {act:"pull_request",title:"Fix export",text:"Updated public summary."}],"Do this on GitHub in acme/repo from developer?\n1. Publish the task branch: Fix export")
-        assert !receipt_manual_question(p,r,title_rc,[title_deed.clone(),title_deed.clone()],title_question.replace("New title","Other title"))
+        let old=Run {id:1,task:0,agent:"Codex",status:DONE,node:"Local",tree:"T-1-old",publish:true,output:"${PULL_LINE}https://github.com/acme/repo/pull/3"}
+        let base=Run {id:2,task:0,agent:"Codex",status:"",node:"developer",tree:"T-1-copy",publish:true,plan:std.json.encode(Plan {github:[Deed {act:"edit",number:7,title:"New title"}]})}
+        let p=Project {id:1,runs:[old.clone(),base.clone()]}
+        let r=base.clone()
+        let title_rc=GithubReceipt {project:1,run:2,node:"developer",agent:"Codex",tree:"T-1-copy",repo:"acme/repo",repos:["acme/repo"],scopes:["title"],digest:receipt_digest(deeds_of(r)),nonce:"n",expires:unix_now().to_u64()+RECEIPT_TTL}
+        assert receipt_manual_scope(p,r,title_rc)
+        let labels=Run {plan:std.json.encode(Plan {github:[Deed {act:"label",number:8,labels:["bug"]}]}),..r.clone()}
+        assert receipt_manual_scope(p,labels,GithubReceipt {scopes:["labels"],digest:receipt_digest(deeds_of(labels)),..title_rc.clone()})
+        let update=Run {plan:std.json.encode(Plan {github:[Deed {act:"pull_request",title:"Fix export",text:"Updated summary."}]}),..r.clone()}
+        let p_update=Project {id:1,runs:[old.clone(),update.clone()]}
+        assert receipt_manual_scope(p_update,update,GithubReceipt {scopes:["update"],digest:receipt_digest(deeds_of(update)),..title_rc.clone()})
+        let multi=Run {plan:std.json.encode(Plan {github:[Deed {act:"label",number:8,labels:["bug"]},Deed {act:"label",number:9,labels:["bug"]}]}),..r.clone()}
+        assert !receipt_manual_scope(p,multi,GithubReceipt {digest:receipt_digest(deeds_of(multi)),..title_rc.clone()})
+        let comment=Run {plan:std.json.encode(Plan {github:[Deed {act:"comment",number:7,text:"Thanks"}]}),..r.clone()}
+        assert !receipt_manual_scope(p,comment,GithubReceipt {scopes:["comment"],digest:receipt_digest(deeds_of(comment)),..title_rc.clone()})
+        assert !receipt_manual_scope(p_update,update,GithubReceipt {scopes:["open"],digest:receipt_digest(deeds_of(update)),..title_rc.clone()})
+        assert !receipt_manual_scope(p,r,GithubReceipt {scopes:["title","labels"],digest:receipt_digest(deeds_of(r)),..title_rc})
     }
 }
 

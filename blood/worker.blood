@@ -1596,3 +1596,7 @@ fn update_question(update: DraftUpdate,t: Ticket,question: str,copies: Vec<Part>
     let wording_note=if !update.url.is_empty() && update.replacement_base.is_empty() && t.deeds.any(|d| d.act=="pull_request") { "\nThe existing pull request title and summary remain unchanged. Supplied wording is only used for a new draft." } else { "" }
     "${update.note}${if t.deeds.is_empty() { "" } else { "\n${question}" }}$wording_note${push_note(copies)}"
 }
+
+fn receipt_approval_question(t: Ticket, q: Request, copies: Vec<Part>) -> str needs { std.sys.Process } {
+    if q.update.url.is_empty() { q.question.clone() } else { update_question(q.update, t, q.question, copies) }
+}
