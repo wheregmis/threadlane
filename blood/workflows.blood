@@ -230,8 +230,10 @@ fn workflow_review_stale(p: Project,w: WorkflowInstance) -> bool {
     let checked=last_work(p,child) ?? return true
     let by=p.runs[checked]
     let link=p.tasks[k].review_link ?? return true
-    if (w.template.version==2 || !workflow_receipt_chain(p,w,w.tasks.len())) && w.tasks.any(|id| if spot(p,id) is .Some(k) && last_work(p,k) is .Some(at) {p.runs[at].id>=by.id} else {true}) {return true}
-    if by.id<=source.id || link.run!=source.id || link.author_digest.is_empty() || link.author_digest!=review_author_digest(source) || (link.queued!=w.review && link.publication_review!=w.review) || by.delegated!="review" || by.role!="Reviewer" || by.role==source.role { return true }
+    let original=review_source_run(p,link) ?? return true
+    if review_link_author(p,k,link) is .None { return true }
+    if (w.template.version==2 || !workflow_receipt_chain(p,w,w.tasks.len())) && w.tasks.any(|id| if spot(p,id) is .Some(task) && last_work(p,task) is .Some(n) {let effective=if id==p.tasks[k].id {link.run} else {p.runs[n].id}; effective>=by.id} else {true}) {return true}
+    if by.id<=link.run || link.author_digest.is_empty() || link.author_digest!=review_author_digest(original) || (link.queued!=w.review && link.publication_review!=w.review) || by.delegated!="review" || by.role!="Reviewer" || by.role==original.role { return true }
     if review_pin(p.tasks[child].base) is .Some((_,_,head,_)) { return head!=link.head }
     if local_review_pin(p.tasks[child].base) is .Some((head,tree,proof)) {
         return head!=link.head || tree!=source.tree || by.node!=source.node || proof.base!=link.proof.base || proof.identity!=link.proof.identity
@@ -244,7 +246,9 @@ fn workflow_review_timing(p:Project,w:WorkflowInstance) -> str {
     let k=spot(p,w.review) ?? return ""
     let at=last_work(p,k) ?? return ""
     let status=p.runs[at]
-    if w.tasks.any(|id| if spot(p,id) is .Some(j) && last_work(p,j) is .Some(n) {p.runs[n].id>status.id} else {false}) {
+    let source_task=workflow_review_source(p,w) ?? return ""
+    let link=p.tasks[source_task].review_link ?? return ""
+    if w.tasks.any(|id| if spot(p,id) is .Some(j) && last_work(p,j) is .Some(n) {let effective=if id==p.tasks[source_task].id {link.run} else {p.runs[n].id}; effective>status.id} else {false}) {
         return "This exact code review predates the final verification; no fresh post-check verdict was requested."
     }
     ""

@@ -122,7 +122,7 @@ fn review_task(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, name: str
     }
     // A current exact PR child is portable and can be inspected even when
     // the original author worker is different or legacy proof was absent.
-    if graph.is_none() && p.tasks[k].review_link is .Some(existing) && existing.run==r.id && !existing.author_digest.is_empty() && existing.author_digest==review_author_digest(r) {
+    if graph.is_none() && p.tasks[k].review_link is .Some(existing) && review_link_author(p,k,existing) is .Some(_) {
         for child_id in [existing.publication_review,existing.queued] {
             if child_id>0 && spot(p,child_id) is .Some(at) && away(p,at)==0 && review_pin(p.tasks[at].base) is .Some((_,_,head,_)) && head==existing.head {
                 s.view.notice="Inspect the existing exact PR reviewer T-$child_id."
@@ -136,7 +136,8 @@ fn review_task(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, name: str
         return 0
     }
     let link=p.tasks[k].review_link ?? { s.view.notice="No immutable author checkpoint is available. Publish an exact pull request and choose Review there."; return 0 }
-    if link.run!=r.id || link.author_digest.is_empty() || link.author_digest!=review_author_digest(r) || !valid_review_proof(link.head,link.proof) || !valid_label(r.tree) {
+    let .Some(source)=review_source_run(p,link) else { s.view.notice="The original author checkpoint is missing. Publish an exact pull request and choose Review there."; return 0 }
+    if review_link_author(p,k,link) is .None || link.author_digest.is_empty() || link.author_digest!=review_author_digest(source) || !valid_review_proof(link.head,link.proof) || !valid_label(r.tree) {
         s.view.notice="The original author checkpoint or review baseline is unverified. Publish an exact pull request and choose Review there."
         return 0
     }
@@ -163,8 +164,10 @@ fn review_task(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, name: str
             if fresh.review!=previous || fresh.template.version!=2 || saved.publication_review!=0 {return 0u64}
             if previous>0 && !workflow_graph_review_terminal(mut tx,w.project,previous,id,link.head,r.tree,link.proof)? {return 0u64}
         }
-        if current!=r.id || saved.run!=r.id || saved.queued!=previous || saved.head!=link.head || saved.proof.base!=link.proof.base || saved.proof.identity!=link.proof.identity || saved.author_digest!=link.author_digest || saved.author_digest!=stored_review_author_digest(mut tx,r.id)? { return 0u64 }
-        let child=queue_change_review(mut tx,s,r,by,saved.head,saved.proof)?
+        let direct=saved.run==r.id && saved.author_digest==stored_review_author_digest(mut tx,r.id)?
+        let continued=saved.run!=r.id && saved.continuation.run==r.id && stored_review_continuation_ok(mut tx,id,saved,r.id)?
+        if current!=r.id || !(direct || continued) || saved.run!=source.id || saved.queued!=previous || saved.head!=link.head || saved.proof.base!=link.proof.base || saved.proof.identity!=link.proof.identity || saved.author_digest!=link.author_digest || saved.author_digest!=stored_review_author_digest(mut tx,source.id)? { return 0u64 }
+        let child=queue_change_review(mut tx,s,source,by,saved.head,saved.proof)?
         if child==0 { return 0u64 }
         saved.queued=child
         saved.required=true

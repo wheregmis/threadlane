@@ -26,13 +26,14 @@ priv fn link_pinned_review_task(mut db: bsqlite.Database, s:State, project: u64,
     let at=spot(p,child) ?? return false
     if p.tasks[k].gone!=0 || p.tasks[at].gone!=0 || p.tasks[at].base!=pin {return false}
     let author=review_owner(p,k,GithubPull {url:url.clone(),headRefName:observed.head_branch.clone()}) ?? return false
-    if author.role=="Reviewer" || author.stop || !p.runs.any(|r| r.task==k && r.id>author.id && wants_draft(r) && !r.live && !r.stop && r.status==DONE && same_copy(r,author) && opened_pulls(r.output).contains(url)) {return false}
-    let by=p.runs[last_work(p,at) ?? return false]
-    if by.id<=author.id || by.role!="Reviewer" || by.stop || (!by.live && by.status!=DONE) || (!by.delegated.is_empty() && by.delegated!="review") || !by.prompt.ends_with(VERDICT_FORM) {return false}
     let key="auto-review-outcome:$owner"
     let raw_saved=text_at(read_sql(mut db,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)
     let saved=std.json.decode<AutoReviewOutcome>(raw_saved) ?? return false
-    if !saved.required || saved.head!=head || saved.run!=author.id || saved.author_digest.is_empty() || saved.author_digest!=review_author_digest(author) || stored_review_author_digest(mut db,author.id)?!=saved.author_digest {return false}
+    if !saved.required || saved.head!=head || saved.author_digest.is_empty() || review_link_author(p,k,saved) is .None || saved.author_digest!=stored_review_author_digest(mut db,saved.run)? {return false}
+    let source_id=saved.run
+    if author.role=="Reviewer" || author.stop || !p.runs.any(|r| r.task==k && r.id>source_id && wants_draft(r) && !r.live && !r.stop && r.status==DONE && same_copy(r,author) && opened_pulls(r.output).contains(url)) {return false}
+    let by=p.runs[last_work(p,at) ?? return false]
+    if by.id<=source_id || by.role!="Reviewer" || by.stop || (!by.live && by.status!=DONE) || (!by.delegated.is_empty() && by.delegated!="review") || !by.prompt.ends_with(VERDICT_FORM) {return false}
     let others=read_sql(mut db,"SELECT name,value FROM options WHERE name LIKE 'auto-review-outcome:%'",[])?
     for i in 0..others.len() {
         if text_at(others,i,0)==key {continue}
@@ -44,7 +45,7 @@ priv fn link_pinned_review_task(mut db: bsqlite.Database, s:State, project: u64,
     // replace that legacy primary. Keep the old run and full old receipt.
     if saved.reviewer_run>0 && saved.public_pin.is_empty() && saved.public_run==0 && spot(p,saved.queued) is .Some(old_at) && review_pin(p.tasks[old_at].base) is .Some((old_repo,old_number,old_head,_)) {
         let old=p.runs[last_work(p,old_at) ?? return false]
-        if old_repo!=repo || old_number!=number || old_head!=head || saved.reviewed_head!=head || !one_of(["Ready","Not ready"],saved.verdict) || old.id!=saved.reviewer_run || old.id<=author.id || old.live || old.stop || old.status!=DONE || old.role!="Reviewer" || child==saved.queued || !by.live || by.id<=old.id {return false}
+        if old_repo!=repo || old_number!=number || old_head!=head || saved.reviewed_head!=head || !one_of(["Ready","Not ready"],saved.verdict) || old.id!=saved.reviewer_run || old.id<=source_id || old.live || old.stop || old.status!=DONE || old.role!="Reviewer" || child==saved.queued || !by.live || by.id<=old.id {return false}
         if !read_sql(mut db,"SELECT 1 FROM runs WHERE live=1 AND publish=1 AND task IN (?,?) LIMIT 1",[num(saved.queued),num(saved.publication_review)])?.is_empty() {return false}
         if saved.publication_review>0 && saved.publication_review!=child && !read_sql(mut db,"SELECT 1 FROM runs WHERE task=? AND live=1 LIMIT 1",[num(saved.publication_review)])?.is_empty() {return false}
         let archive="retired-public-review:$owner:${saved.reviewer_run}"
@@ -132,7 +133,8 @@ fn reconcile_linked_review(mut db: bsqlite.Database, s: State, task: u64, repo: 
             if existing_at_pin && !p.runs.any(|r| r.task == k && r.live) {
                 let author = review_owner(p,k,pr) ?? return
                 let outcome = std.json.decode<AutoReviewOutcome>(option_of(s,"auto-review-outcome:$task")) ?? AutoReviewOutcome {}
-                if outcome.head != pr.headRefOid || outcome.run != author.id { return }
+                let matched=review_link_author(p,k,outcome) ?? return
+                if outcome.head != pr.headRefOid || p.runs[matched].id != author.id { return }
                 let candidates: Vec<u64> = []
                 for t in p.tasks { if t.base == pin && t.gone == 0 { candidates.push(t.id) } }
                 let child = if outcome.queued > 0 && candidates.contains(outcome.queued) { outcome.queued }
@@ -160,11 +162,13 @@ fn reconcile_linked_review(mut db: bsqlite.Database, s: State, task: u64, repo: 
             if num_at(current,0,0) != author.id { return }
             let key="auto-review-outcome:$task"
             let saved=std.json.decode<AutoReviewOutcome>(text_at(read_sql(mut tx,"SELECT value FROM options WHERE name=?",[txt(key)])?,0,0)) ?? AutoReviewOutcome {}
-            let exact_author = !saved.author_digest.is_empty() && saved.author_digest==stored_review_author_digest(mut tx,author.id)?
+            let direct = saved.run==author.id && saved.author_digest==stored_review_author_digest(mut tx,author.id)?
+            let continued = saved.run!=author.id && saved.continuation.run==author.id && stored_review_continuation_ok(mut tx,task,saved,author.id)?
+            let exact_author = !saved.author_digest.is_empty() && (direct || continued) && saved.author_digest==stored_review_author_digest(mut tx,saved.run)?
             let title = "Review $repo#${pr.number} for T-$task at ${short_label(pr.headRefOid,12)}"
             // Upgrade an untouched queued review of this very commit. Never
             // retarget a running checkout or overwrite a manually revised run.
-            if exact_author && saved.run==outcome.run && saved.head==outcome.head && saved.queued==outcome.queued && saved.reviewer_run==0 && outcome.run == author.id && outcome.head == pr.headRefOid && outcome.queued > 0 && spot(p,outcome.queued) is .Some(at) && last_work(p,at) is .Some(j) {
+            if exact_author && saved.run==outcome.run && saved.head==outcome.head && saved.queued==outcome.queued && saved.reviewer_run==0 && outcome.head == pr.headRefOid && outcome.queued > 0 && spot(p,outcome.queued) is .Some(at) && last_work(p,at) is .Some(j) {
                 let old = p.runs[j]
                 let prior_task = p.tasks[at]
                 let prior_title = "Review ${tag(p,k)}: ${short_label(subject(p.tasks[k].text),90)}"
@@ -184,7 +188,7 @@ fn reconcile_linked_review(mut db: bsqlite.Database, s: State, task: u64, repo: 
             let id = add_task(mut tx,p.id,title,TASK,[])?
             let _ = run_sql(mut tx,"UPDATE tasks SET base=? WHERE id=?",[txt(pin),num(id)])?
             if enqueue(mut tx,id,by)? == 0 { fail bsqlite.Error.Io }
-            if exact_author && saved.run==author.id && saved.head==pr.headRefOid {
+            if exact_author && saved.head==pr.headRefOid {
                 let _=link_pinned_review_task(mut tx,s,p.id,pin,id,observed_linked_review(repo,pr))?
             }
         }?

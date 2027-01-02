@@ -959,7 +959,10 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
             // One correction. An agent that fails twice in a row needs the person.
             if reply.status == DEED_FAILED && last.prompt == prompt { continue }
             if !may_go_on(mut tx, p.tasks[r.task].id)? { continue }
-            let _ = enqueue(mut tx, p.tasks[r.task].id, Run { task: 0, auto: true, agent: last.agent.clone(), role: last.role.clone(), model: last.model.clone(), status: "", node: last.node.clone(), session: last.session.clone(), tree: last.tree.clone(), routine: r.routine, prompt: resume, approved: !why.is_empty() || mode_for(s.team, p, last.role) > 0 })?
+            let next_id = enqueue(mut tx, p.tasks[r.task].id, Run { task: 0, auto: true, agent: last.agent.clone(), role: last.role.clone(), model: last.model.clone(), status: "", node: last.node.clone(), session: last.session.clone(), tree: last.tree.clone(), routine: r.routine, prompt: resume, approved: !why.is_empty() || mode_for(s.team, p, last.role) > 0 })?
+            if next_id > 0 && why.is_empty() && reply.status == DONE && plan.resume && !is_verdict(plan.github.clone()) && reads_github(plan.github.clone()) && stays_here(plan.github.clone()) {
+                mark_read_only_continuation(mut tx, p, r, last, next_id)?
+            }
         }
     }?
     discard(dir)

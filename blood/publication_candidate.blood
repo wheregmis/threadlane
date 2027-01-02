@@ -1152,8 +1152,9 @@ priv fn publication_prepare_db_problem(mut db: bsqlite.Database, req: Publicatio
     let orows = read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("auto-review-outcome:${req.task}")])?
     if orows.len() != 1 { return "The exact author source outcome is missing." }
     let link = std.json.decode<AutoReviewOutcome>(text_at(orows, 0, 0)) ?? return "The exact author source outcome is unreadable."
-    let digest = stored_review_author_digest(mut db, req.run)?
-    if link.run != req.run || link.head != req.head || !valid_review_proof(link.head, link.proof) || link.proof.base != req.proof.base || link.proof.identity != req.proof.identity || link.author_digest.is_empty() || link.author_digest != digest { return "The exact author head, checkout proof or latest outcome changed." }
+    let direct = link.run == req.run && !link.author_digest.is_empty() && link.author_digest == stored_review_author_digest(mut db, req.run)?
+    let continued = link.run != req.run && link.continuation.run == req.run && stored_review_continuation_ok(mut db, req.task, link, req.run)? && !link.author_digest.is_empty() && link.author_digest == stored_review_author_digest(mut db, link.run)?
+    if !(direct || continued) || link.head != req.head || !valid_review_proof(link.head, link.proof) || link.proof.base != req.proof.base || link.proof.identity != req.proof.identity || link.author_digest.is_empty() { return "The exact author head, checkout proof or latest outcome changed." }
     let drows = read_sql(mut db, "SELECT run, request, question, answer, auto, delivered, at, scope, source FROM decisions WHERE id = ?", [num(req.owner_decision)])?
     if drows.len() != 1 || num_at(drows, 0, 0) != req.run || text_at(drows, 0, 1) != PUBLICATION_PREPARE_DECISION || text_at(drows, 0, 2) != publication_prepare_question(req) || text_at(drows, 0, 3) != "allow" || num_at(drows, 0, 4) != 0 || num_at(drows, 0, 5) != 1 || text_at(drows, 0, 7) != PUBLICATION_PREPARE_SCOPE || text_at(drows, 0, 8) != "Desktop" { return "An exact explicit native Desktop owner approval for this prepare request is required." }
     let at = num_at(drows, 0, 6)
