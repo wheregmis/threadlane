@@ -166,7 +166,7 @@ priv fn receipt_initial_delivered(mut db:bsqlite.Database,p:Project,r:Run,rc:Git
             let id=num_at(manual,i,0)
             let path=text_at(manual,i,1)
             let question=text_at(manual,i,2)
-            if (before==0 || id<before) && (std.path.parent(path)??"")==r.job && (std.path.file_name(path)??"").starts_with(".ask-") && hash_of(question)==approval {matches+=1}
+            if (before==0 || id<before) && (std.path.parent(path)??"")==r.job && (std.path.file_name(path)??"").starts_with(".ask-") && permission_digest(question)==approval {matches+=1}
         }
     }
     matches==1
@@ -280,11 +280,15 @@ fn receipt_local_ok(t: Ticket, q: Request, i: u64) -> bool needs { std.sys.Clock
 fn is_receipt_recheck(question:str) -> bool { question.starts_with(RECHECK_PREFIX.trim()) }
 
 fn valid_question_hash(value:str)->bool {
-    if value.is_empty() || value.len()>20 {return false}
-    for c in value.chars() {if !(c>=48 && c<=57) {return false}}
+    if value.len()!=64 {return false}
+    for c in value.chars() {if !(c>=48 && c<=57 || c>=97 && c<=102) {return false}}
     true
 }
 
+// New workers append SHA-256 (permission_digest) of their exact initial
+// approval question. Hubs keep accepting legacy 3-part rechecks for existing
+// automatic grants only; manual approval needs the 4-part hash. An old hub
+// rejects the 4-part form rather than accepting a weaker manual proof.
 fn receipt_recheck_question(i: u64, rc: GithubReceipt, approval: str = "") -> str {
     if approval.is_empty() { "${RECHECK_PREFIX}${i} ${rc.digest} ${rc.nonce}" }
     else { "${RECHECK_PREFIX}${i} ${rc.digest} ${rc.nonce} ${approval}" }
@@ -483,7 +487,7 @@ fn still_granted(job: str, t: Ticket, q: Request, i: u64, copies: Vec<Part> = []
     if t.node != "Local" {
         if job.is_empty() || !receipt_local_ok(t, q, i) { return false }
         let .Some(rc) = t.github_receipt else { return false }
-        let approval=hash_of(receipt_approval_question(t,q,copies))
+        let approval=permission_digest(receipt_approval_question(t,q,copies))
         let answer = ask(job, receipt_recheck_question(i, rc, approval), 300)
         return answer == "allow"
     }

@@ -623,7 +623,7 @@ test "remote receipt is scoped expiring and hub recheck denies revoked authority
         assert !consumed.approved && consumed.request.is_empty()
         assert !publish_question_allowed(mut db,s,consumed,"Do this on GitHub in acme/repo from Office-Linux?\n1. Open an issue")?
         assert publish_question_allowed(mut db,s,consumed,recheck)?
-        assert publish_question_allowed(mut db,s,consumed,receipt_recheck_question(1,rc.clone(),hash_of("initial batch")))?
+        assert publish_question_allowed(mut db,s,consumed,receipt_recheck_question(1,rc.clone(),permission_digest("initial batch")))?
         let ask="$job/.ask-effect"
         std.sys.Fs.make_dir_all(ask.clone())?
         assert save_projects("$ask/question",recheck)
@@ -838,7 +838,7 @@ test "remote receipt manual CLI update approval binds production update question
         let question=receipt_approval_question(ticket,wanted,copies)
         assert question==update_question(update,ticket,wanted.question,copies)
         assert question.starts_with("Update https://github.com/acme/repo/pull/3 on acme/repo:${branch("T-1-old")} from ") && question.contains("Pushes everything up to commit")
-        let approval=hash_of(question)
+        let approval=permission_digest(question)
         let batch="$job/.ask-initial"
         std.sys.Fs.make_dir_all(batch)?
         assert save_projects("$job/ticket","test")
@@ -862,9 +862,10 @@ test "remote receipt manual CLI update approval binds production update question
         assert publish_question_allowed(mut db,s,live,recheck,manual_id+1)?
         // Old unhashed, mismatched and malformed manual recheck proof fails closed.
         assert !publish_question_allowed(mut db,s,live,receipt_recheck_question(0,rc))?
-        assert !publish_question_allowed(mut db,s,live,receipt_recheck_question(0,rc,hash_of("other question")))?
+        assert !publish_question_allowed(mut db,s,live,receipt_recheck_question(0,rc,permission_digest("other question")))?
         assert !publish_question_allowed(mut db,s,live,"${RECHECK_PREFIX}0 ${rc.digest} ${rc.nonce} bad!")?
         assert !publish_question_allowed(mut db,s,live,"${RECHECK_PREFIX}0 ${rc.digest} ${rc.nonce} extra token")?
+        assert !publish_question_allowed(mut db,s,live,"${RECHECK_PREFIX}0 ${rc.digest} ${rc.nonce} ${approval.upper()}")?
         // A still-unconsumed launch bit cannot use the manual fallback.
         let _=run_sql(mut db,"UPDATE runs SET approved=1 WHERE id=?",[num(publish_id)])?
         let _=sync(mut db,mut s)?
@@ -889,10 +890,10 @@ test "remote receipt manual CLI update approval binds production update question
         assert (std.sys.Fs.read_text("$replay/answer")??"").starts_with("deny\nGitHub permission")
         let _=sync(mut db,mut s)?
         let live=s.projects[0].runs[run_in(s.projects[0],publish_id)??fail bsqlite.Error.Corrupt]
-        assert receipt_recheck_key(recheck)==receipt_recheck_key(receipt_recheck_question(0,rc,hash_of("other hash")))
+        assert receipt_recheck_key(recheck)==receipt_recheck_key(receipt_recheck_question(0,rc,permission_digest("other hash")))
         let replay_hash="$job/.ask-replay-hash"
         std.sys.Fs.make_dir_all(replay_hash)?
-        assert save_projects("$replay_hash/question",receipt_recheck_question(0,rc,hash_of("other hash")))
+        assert save_projects("$replay_hash/question",receipt_recheck_question(0,rc,permission_digest("other hash")))
         watch(mut db,s,live,false)?
         deliver(mut db,s)?
         assert (std.sys.Fs.read_text("$replay_hash/answer")??"").starts_with("deny\nGitHub permission")
@@ -1002,6 +1003,9 @@ test "manual receipt fallback is limited to single title labels update deeds" {
         assert !receipt_manual_scope(p,comment,GithubReceipt {scopes:["comment"],digest:receipt_digest(deeds_of(comment)),..title_rc.clone()})
         assert !receipt_manual_scope(p_update,update,GithubReceipt {scopes:["open"],digest:receipt_digest(deeds_of(update)),..title_rc.clone()})
         assert !receipt_manual_scope(p,r,GithubReceipt {scopes:["title","labels"],digest:receipt_digest(deeds_of(r)),..title_rc})
+        let mapped_ticket=Ticket {node:"developer",agent:0,prompt:"",tree:"T-1-copy",publish:true,deeds:[Deed {act:"label",number:7,labels:["bug"]}],mapped:[MappedBeside {name:"",place:"p",base:"",identity:"id",head:"abc123"}]}
+        let mapped_request=Request {question:"Do this on GitHub in acme/repo from developer?",draft:DraftPlan {note:"\nExtra production note."}}
+        assert receipt_approval_question(mapped_ticket,mapped_request,[]) == "Do this on GitHub in acme/repo from developer?\nExtra production note.\n\nMapped checkout revisions:\n- main: abc123"
     }
 }
 

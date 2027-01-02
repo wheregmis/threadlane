@@ -1598,5 +1598,12 @@ fn update_question(update: DraftUpdate,t: Ticket,question: str,copies: Vec<Part>
 }
 
 fn receipt_approval_question(t: Ticket, q: Request, copies: Vec<Part>) -> str needs { std.sys.Process } {
-    if q.update.url.is_empty() { q.question.clone() } else { update_question(q.update, t, q.question, copies) }
+    let question = if !q.update.url.is_empty() { update_question(q.update, t, q.question, copies) }
+        else if !t.deeds.is_empty() { "${q.question}${q.draft.note}" }
+        else { q.question.clone() }
+    if !t.mapped.is_empty() {
+        question = "$question\n\nMapped checkout revisions:"
+        for row in t.mapped { question = "$question\n- ${if row.name.is_empty() { "main" } else { row.name.clone() }}: ${row.head}" }
+    }
+    question
 }
