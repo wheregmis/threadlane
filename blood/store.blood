@@ -471,7 +471,7 @@ fn answer(mut db: bsqlite.Database, run: u64, rev: u64, request: str, ok: bool, 
         let made = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, source, scope) SELECT id, request, question, ?, ?, ?, CASE WHEN request = '$PLAN_REQUEST' THEN 'This plan only' WHEN publish = 1 AND plan = '' THEN 'This draft PR only' WHEN publish = 1 THEN 'This GitHub batch only' ELSE ? END FROM runs WHERE id = ? AND rev = ? AND request = ? AND live = 1 AND stop = 0",
             [txt(if ok && request == PLAN_REQUEST && (note == "later" || !only_of(note).is_empty()) { note.clone() } else if ok { "allow" } else if note.trim().is_empty() { "deny" } else { "$DENY_NOTE${short_label(note.trim(), 2000)}" }), num(unix_now().to_u64()), txt(source), txt(if rule.is_empty() { "This request only" } else { rule_scope(rule) }), num(run), num(rev), txt(request)])?
         if made == 1 {
-            let _ = run_sql(mut tx, "UPDATE runs SET request = '', question = '', status = ? WHERE id = ?",
+            let _ = run_sql(mut tx, "UPDATE runs SET request = '', question = '', status = ?, approved = CASE WHEN publish = 1 THEN 0 ELSE approved END WHERE id = ?",
                 [txt(if ok { APPROVED } else { DECLINING }), num(run)])?
         }
         made == 1

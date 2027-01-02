@@ -913,9 +913,14 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         db.transaction_immediate { mut tx =>
             // A worker performs one recheck per deed. A different ask token
             // for the same canonical receipt/index is a replay, not a fresh
-            // authorization, even if the first answer has not been delivered.
-            let earlier=read_sql(mut tx,"SELECT 1 FROM decisions WHERE run=? AND question=? AND request<>? LIMIT 1",[num(r.id),txt(job.question.clone()),txt(job.request.clone())])?
-            let answer=if publish_ok && earlier.is_empty() {"allow"} else {GITHUB_RECHECK_DENIED.clone()}
+            // authorization, even if the answer hash or first delivery differs.
+            let prior=read_sql(mut tx,"SELECT question FROM decisions WHERE run=? AND request<>?",[num(r.id),txt(job.request.clone())])?
+            let current_key=receipt_recheck_key(job.question) ?? ""
+            let earlier=false
+            if !current_key.is_empty() {
+                for p in 0..prior.len() { if (receipt_recheck_key(text_at(prior,p,0))??"")==current_key {earlier=true} }
+            }
+            let answer=if publish_ok && !earlier {"allow"} else {GITHUB_RECHECK_DENIED.clone()}
             let made=run_sql(mut tx,"INSERT INTO decisions(run,request,question,answer,at,auto,source,scope) SELECT id,?,?,?, ?,1,?,'This GitHub batch only' FROM runs WHERE id=? AND rev=? AND publish=1 AND live=1 AND stop=0 AND job=? AND request=? AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.run=runs.id AND d.request=?)",[txt(job.request.clone()),txt(job.question.clone()),txt(answer),num(unix_now().to_u64()),txt(GRANT_SOURCE.clone()),num(r.id),num(r.rev),txt(dir),txt(r.request.clone()),txt(job.request.clone())])?
             if made==1 {
                 // Rechecks do not consume or recreate the launch bit. A
@@ -1006,8 +1011,13 @@ priv fn deliver_github_receipt(mut db:bsqlite.Database,s:State,id:u64,run_id:u64
         let allowed=false
         if text_at(rows,0,0)=="allow" {
             if recheck {
-                let earlier=read_sql(mut tx,"SELECT 1 FROM decisions WHERE run=? AND question=? AND request<>? AND id<? LIMIT 1",[num(run_id),txt(question),txt(path),num(id)])?
-                allowed=earlier.is_empty() && publish_question_allowed(mut tx,current,run,question,id)?
+                let prior=read_sql(mut tx,"SELECT question FROM decisions WHERE run=? AND request<>? AND id<?",[num(run_id),txt(path),num(id)])?
+                let current_key=receipt_recheck_key(question) ?? ""
+                let earlier=false
+                if !current_key.is_empty() {
+                    for p in 0..prior.len() { if (receipt_recheck_key(text_at(prior,p,0))??"")==current_key {earlier=true} }
+                }
+                allowed=!earlier && publish_question_allowed(mut tx,current,run,question,id)?
             } else if run.node!="Local" && !run.approved && text_at(rows,0,1)==GRANT_SOURCE && receipt_batch_question(run,question) {
                 // The initial approval bit was consumed when journaled. Its
                 // exact receipt and scope still must be valid at delivery.

@@ -1,6 +1,7 @@
 namespace threadlane
 
 const GRANT_SOURCE: str = "Automatic · GitHub owner grant"
+const MANUAL_BATCH_SCOPE: str = "This GitHub batch only"
 const RECEIPT_SOURCE: str = "github-receipt:"
 const RECEIPT_TTL: u64 = 900
 const RECHECK_PREFIX: str = "Recheck GitHub owner grant "
@@ -133,19 +134,40 @@ fn receipt_batch_question(r:Run,question:str)->bool {
 
 fn receipt_scope_words(r:Run,rc:GithubReceipt)->str { "${rc.repo} · ${std.text.join(rc.scopes, ", ")} · ${r.prompt}" }
 
+fn receipt_manual_scope(p:Project,r:Run,rc:GithubReceipt)->bool {
+    let deeds=deeds_of(r)
+    if deeds.len()!=1 || rc.scopes.len()!=1 || rc.repos.len()!=1 || rc.digest!=receipt_digest(deeds) {return false}
+    let scope=rc.scopes[0]
+    if !one_of(["title","labels","update"],scope) {return false}
+    github_scope(deeds[0],deeds[0].repo,github_updating(p,r))==scope
+}
+
 // Earlier versions already journaled the initial grant with this exact scope
 // and worker request. Bind that delivered, non-recheck decision to the same
 // live job and batch, not merely any allow on the run. The decision id gives
 // a durable prior-order proof even when both requests share a wall second.
-priv fn receipt_initial_delivered(mut db:bsqlite.Database,r:Run,rc:GithubReceipt,before:u64)->bool needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
+// Manual approval is exact only when the worker's hash of its initial
+// approval question matches one delivered manual decision on this job, after
+// the launch bit is consumed and the narrow single-deed scope still holds.
+priv fn receipt_initial_delivered(mut db:bsqlite.Database,p:Project,r:Run,rc:GithubReceipt,approval:str,before:u64)->bool needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
     if r.approved || r.job.is_empty() {return false}
-    let rows=read_sql(mut db,"SELECT id, request, question FROM decisions WHERE run=? AND answer='allow' AND delivered=1 AND auto=1 AND source=? AND scope=? AND at>0 AND at<=?",[num(r.id),txt(GRANT_SOURCE.clone()),txt(receipt_scope_words(r,rc)),num(unix_now().to_u64())])?
+    let now=unix_now().to_u64()
     let matches=0u64
+    let rows=read_sql(mut db,"SELECT id, request, question FROM decisions WHERE run=? AND answer='allow' AND delivered=1 AND auto=1 AND source=? AND scope=? AND at>0 AND at<=?",[num(r.id),txt(GRANT_SOURCE.clone()),txt(receipt_scope_words(r,rc)),num(now)])?
     for i in 0..rows.len() {
         let id=num_at(rows,i,0)
         let path=text_at(rows,i,1)
         let question=text_at(rows,i,2)
         if (before==0 || id<before) && (std.path.parent(path)??"")==r.job && (std.path.file_name(path)??"").starts_with(".ask-") && receipt_batch_question(r,question) {matches+=1}
+    }
+    if !approval.is_empty() && receipt_manual_scope(p,r,rc) {
+        let manual=read_sql(mut db,"SELECT id, request, question FROM decisions WHERE run=? AND answer='allow' AND delivered=1 AND auto=0 AND source<>? AND scope=? AND at>0 AND at<=?",[num(r.id),txt(PERMISSION_SOURCE.clone()),txt(MANUAL_BATCH_SCOPE.clone()),num(now)])?
+        for i in 0..manual.len() {
+            let id=num_at(manual,i,0)
+            let path=text_at(manual,i,1)
+            let question=text_at(manual,i,2)
+            if (before==0 || id<before) && (std.path.parent(path)??"")==r.job && (std.path.file_name(path)??"").starts_with(".ask-") && permission_digest(question)==approval {matches+=1}
+        }
     }
     matches==1
 }
@@ -162,11 +184,11 @@ fn publish_question_allowed(mut db: bsqlite.Database, s: State, r: Run, question
         // its own exact receipt after that bit has been consumed; a manual
         // launch or read-only request cannot substitute for the receipt.
         if r.node == "Local" { return false }
-        let .Some((index, digest, nonce)) = receipt_recheck_index(question) else { return false }
+        let .Some((index, digest, nonce, approval)) = receipt_recheck_index(question) else { return false }
         let .Some(rc) = load_receipt(mut db, r.id)? else { return false }
         let .Some(bound) = bound_receipt(r) else { return false }
-        if rc.digest != digest || rc.nonce != nonce || std.json.encode(rc) != std.json.encode(bound) || question != receipt_recheck_question(index,rc) { return false }
-        if !receipt_initial_delivered(mut db,r,rc,before)? {return false}
+        if rc.digest != digest || rc.nonce != nonce || std.json.encode(rc) != std.json.encode(bound) || question != receipt_recheck_question(index,rc,approval) { return false }
+        if !receipt_initial_delivered(mut db,p,r,rc,approval,before)? {return false}
         return receipt_effect_ok(mut db, s, p, r, index)?
     }
     if !r.approved { return false }
@@ -257,16 +279,43 @@ fn receipt_local_ok(t: Ticket, q: Request, i: u64) -> bool needs { std.sys.Clock
 // It is not a user-facing question and cannot use generic approval rules.
 fn is_receipt_recheck(question:str) -> bool { question.starts_with(RECHECK_PREFIX.trim()) }
 
-fn receipt_recheck_question(i: u64, rc: GithubReceipt) -> str { "${RECHECK_PREFIX}${i} ${rc.digest} ${rc.nonce}" }
+fn valid_question_hash(value:str)->bool {
+    if value.len()!=64 {return false}
+    for c in value.chars() {if !(c>=48 && c<=57 || c>=97 && c<=102) {return false}}
+    true
+}
 
-fn receipt_recheck_index(question: str) -> Option<(u64, str, str)> {
+// New workers append SHA-256 (permission_digest) of their exact initial
+// approval question. Hubs keep accepting legacy 3-part rechecks for existing
+// automatic grants only; manual approval needs the 4-part hash. An old hub
+// rejects the 4-part form rather than accepting a weaker manual proof.
+fn receipt_recheck_question(i: u64, rc: GithubReceipt, approval: str = "") -> str {
+    if approval.is_empty() { "${RECHECK_PREFIX}${i} ${rc.digest} ${rc.nonce}" }
+    else { "${RECHECK_PREFIX}${i} ${rc.digest} ${rc.nonce} ${approval}" }
+}
+
+fn receipt_recheck_key(question: str) -> Option<str> {
     if !question.starts_with(RECHECK_PREFIX) { return .None }
     let rest = question[RECHECK_PREFIX.len()..question.len()].clone()
     let parts = rest.split(" ")
-    if parts.len() != 3 { return .None }
+    if parts.len()!=3 && parts.len()!=4 { return .None }
+    let index = std.text.parse_u64(parts[0]) ?? return .None
+    if parts[1].is_empty() || parts[2].is_empty() || parts.len()==4 && parts[3].is_empty() { return .None }
+    .Some("${index} ${parts[1]} ${parts[2]}")
+}
+
+fn receipt_recheck_index(question: str) -> Option<(u64, str, str, str)> {
+    if !question.starts_with(RECHECK_PREFIX) { return .None }
+    let rest = question[RECHECK_PREFIX.len()..question.len()].clone()
+    let parts = rest.split(" ")
+    if parts.len()!=3 && parts.len()!=4 { return .None }
     let index = std.text.parse_u64(parts[0]) ?? return .None
     if parts[1].is_empty() || parts[2].is_empty() { return .None }
-    .Some((index, parts[1].clone(), parts[2].clone()))
+    let approval=if parts.len()==4 {
+        if !valid_question_hash(parts[3]) {return .None}
+        parts[3].clone()
+    } else {""}
+    .Some((index, parts[1].clone(), parts[2].clone(), approval))
 }
 
 // Space, project and member policy layers all apply. The most restrictive
@@ -438,7 +487,8 @@ fn still_granted(job: str, t: Ticket, q: Request, i: u64, copies: Vec<Part> = []
     if t.node != "Local" {
         if job.is_empty() || !receipt_local_ok(t, q, i) { return false }
         let .Some(rc) = t.github_receipt else { return false }
-        let answer = ask(job, receipt_recheck_question(i, rc), 300)
+        let approval=permission_digest(receipt_approval_question(t,q,copies))
+        let answer = ask(job, receipt_recheck_question(i, rc, approval), 300)
         return answer == "allow"
     }
     let run_id = if t.grant_run != 0 { t.grant_run } else { match t.github_receipt { .Some(rc) => rc.run, .None => return false } }
@@ -455,7 +505,7 @@ fn still_granted(job: str, t: Ticket, q: Request, i: u64, copies: Vec<Part> = []
         // A separate single-use decision still needs the exact live owner grant below.
         let .Some(rc) = t.github_receipt else { return false }
         if t.deeds.len() != 1 || rc.scopes.len() != 1 || !one_of(["title","labels","update"],rc.scopes[0]) { return false }
-        let question = if q.update.url.is_empty() { q.question.clone() } else { update_question(q.update,t,q.question,copies) }
+        let question = receipt_approval_question(t,q,copies)
         let decision = read_sql(mut db,"SELECT source FROM decisions WHERE run=? AND answer='allow' AND delivered=1 AND question=? AND (auto=0 OR source=?)",[num(run_id),txt(question),txt(PERMISSION_SOURCE.clone())])?
         if decision.len() != 1 { return false }
         if text_at(decision,0,0) == PERMISSION_SOURCE && !(std.sys.Fs.exists("$job/permission") ?? false) { return false }
