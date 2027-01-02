@@ -282,16 +282,30 @@ fn publish(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, reques
     if plan.targets.len() != approved.targets.len() { return changed }
     for n in 0..plan.targets.len() { if !same_draft(plan.targets[n], approved.targets[n]) { return changed } }
     let urls: Vec<str> = []
-    for target in plan.targets {
+    let created: Vec<str> = []
+    for n in 0..plan.targets.len() {
+        let target = plan.targets[n]
+        // Only a target that was empty when approved and is still empty at
+        // execution may produce creation evidence; otherwise it is an update.
+        let creation = target.pull.is_empty() && n < approved.targets.len() && approved.targets[n].pull.is_empty()
         let made = publish_one(target, title, "$body${if urls.is_empty() { "" } else { "\n\nGoes with ${std.text.join(urls, " and ")}" }}",t.github_login)
         if made.status != DONE {
             let open = ""
             for url in urls { open = "$open$PULL_LINE$url\n" }
             return Reply { status: PUBLISH_FAILED, output: "$open${made.output}" }
         }
-        urls.push(made.output.clone())
+        let lines = std.text.lines(made.output.trim())
+        if lines.is_empty() { return Reply { status: PUBLISH_FAILED, output: "GitHub returned no created draft result." } }
+        let url = lines[0].trim()
+        let marked = false
+        for line in lines { if line.trim() == "${NATIVE_CREATED_LINE}${url}" { marked = true } }
+        if creation && !marked { return Reply { status: PUBLISH_FAILED, output: "Cannot confirm native creation of the approved draft. Review GitHub before retrying." } }
+        urls.push(url.clone())
+        if creation && marked { created.push(url.clone()) }
     }
-    Reply { status: DONE, output: std.text.join(urls, "\n") }
+    let rows: Vec<str> = urls.clone()
+    for url in created { rows.push("${NATIVE_CREATED_LINE}${url}") }
+    Reply { status: DONE, output: std.text.join(rows, "\n") }
 }
 
 priv fn publish_one(target: DraftTarget, title: str, body: str, login: str) -> Reply needs { std.sys.Process } {
@@ -304,7 +318,10 @@ priv fn publish_one(target: DraftTarget, title: str, body: str, login: str) -> R
     if !target.pull.is_empty() { return Reply { status: DONE, output: target.pull.clone() } }
     if !login.is_empty() && verified_publisher(target.path,"gh")!=login {return Reply {status:PUBLISH_FAILED,output:"Cannot confirm the approved GitHub publisher after pushing the branch. No draft was opened."}}
     let made = gh(target.path, ["pr", "create", "--repo", "github.com/${target.repo}", "--draft", "--head", target.name.clone(), "--base", target.base.clone(), "--title", title.trim(), "--body", body.clone()])
-    if made.status == DONE { return made }
+    if made.status == DONE {
+        let url = made.output.trim()
+        return Reply { status: DONE, output: "$url\n${NATIVE_CREATED_LINE}$url" }
+    }
     Reply { status: PUBLISH_FAILED, output: "Pushed ${target.name}, but could not confirm a draft into ${target.base}. Request publication again to check for an existing draft before creating one. ${gh_reason(made.output)}" }
 }
 

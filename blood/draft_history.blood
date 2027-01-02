@@ -285,8 +285,9 @@ fn send_update(home: str, t: Ticket, title: str, body: str, parts: Vec<Part>, ap
             let ended = if now.fresh { "${now.url} was merged and stays unchanged." } else { "${now.url} remains open." }
             return Reply { status: "Publish failed", output: "Check ${now.name} on GitHub before retrying. The $what could not be confirmed. $ended" }
         }
-        if now.fresh { return Reply { status: DONE, output: "${made.output}\n$SUPERSEDES_LINE${now.url}" } }
-        return move made
+        if now.fresh { return Reply { status: DONE, output: "${made.output}\n$SUPERSEDES_LINE${now.url}\n${NATIVE_CREATED_LINE}${made.output}" } }
+        let url = made.output.trim()
+        return Reply { status: DONE, output: "$url\n${NATIVE_CREATED_LINE}$url" }
     }
     Reply { status: DONE, output: now.url.clone() }
 }
